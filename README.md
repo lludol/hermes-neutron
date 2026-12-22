@@ -25,7 +25,8 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 - Shows what Hermes does while it works: thinking, running a tool, writing, or waiting for you
 - Shows a chat at once when you come back to it: the last 12 stay in memory, and likely next ones are read ahead
 - Draws only what changed and what is in view, to keep up with fast screens
-- Stops a turn, queues what you send meanwhile, and shows Hermes' questions and permission requests
+- Queues what you send while Hermes works, shows the whole queue, and cancels messages in it
+- Stops a turn, and shows Hermes' questions and permission requests
 - Tells you with a notification when Hermes is done or needs you, while you use another window
 - Has a sidebar that you can resize by dragging its edge, and that keeps its width
 - Follows the light or dark mode of the OS
@@ -74,13 +75,11 @@ Only gateways that you host yourself, with a username and a password, work for n
 ## Where things are kept
 
 - **Passwords** are in the keyring of the OS only: the Secret Service on Linux (GNOME Keyring, KWallet or KeePassXC), the Keychain on macOS, and the Credential Manager on Windows. Without a keyring, the app says so and saves no password.
-- **Machines**, without their passwords, are in `~/.config/hermes-gpui/machines.json`.
-- **Favorite models** are in `~/.config/hermes-gpui/favorite-models.json`.
-- **Files that you open** are copied to `~/.cache/hermes-gpui/files`, and deleted at the first launch after a day. Files that you save go to your downloads.
-- **When you last saw which chat** is in `~/.local/state/hermes-gpui/seen.json`. Hermes and its other apps don't get to know it.
-- **Open chats** (their ids and titles) and the width of the sidebar are in `~/.local/state/hermes-gpui`.
-
-The folders and the keyring entries have the app's first name, `hermes-gpui`.
+- **Machines**, without their passwords, are in `~/.config/hermes-neutron/machines.json`.
+- **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
+- **Files that you open** are copied to `~/.cache/hermes-neutron/files`, and deleted at the first launch after a day. Files that you save go to your downloads.
+- **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes and its other apps don't get to know it.
+- **Open chats** (their ids and titles) and the width of the sidebar are in `~/.local/state/hermes-neutron`.
 
 Earlier versions used a `.env` file. If there is one and no machine is saved yet, the app takes it over at launch. You can delete the file after that.
 

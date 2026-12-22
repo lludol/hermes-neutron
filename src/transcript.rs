@@ -16,6 +16,8 @@ pub struct Event {
     pub seq: u64,
     /// The turn that a stop or an answer is for.
     pub generation: Option<u64>,
+    /// The message that the turn answers, as the gateway calls it.
+    pub message: Option<String>,
     pub payload: Value,
 }
 
@@ -26,6 +28,7 @@ impl Event {
             session_id: string(params, "session_id").to_owned(),
             seq: params["seq"].as_u64().unwrap_or(0),
             generation: params["execution_generation"].as_u64(),
+            message: params["admission_id"].as_str().map(str::to_owned),
             payload: params["payload"].clone(),
         }
     }
@@ -103,6 +106,45 @@ impl Prompt {
     }
 }
 
+/// A message that waits for the current turn to end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Queued {
+    /// What the app that sent the message calls it.
+    pub submission: String,
+    /// What the gateway calls it, once it has it.
+    pub id: Option<String>,
+    /// What to show for it.
+    pub item: Item,
+    /// The gateway had it in its queue, so it is gone once it isn't there any more.
+    is_listed: bool,
+}
+
+impl Queued {
+    fn parse(row: &Value) -> Self {
+        let text = string(row, "text").to_owned();
+        let item = if string(row, "display_kind") == "hidden" {
+            Item::Notice("Setup note".into())
+        } else if row["automation"] == Value::Bool(true) {
+            Item::Notice(text)
+        } else {
+            Item::User(text)
+        };
+        Self {
+            submission: string(row, "input_id").to_owned(),
+            id: row["admission_id"].as_str().map(str::to_owned),
+            item,
+            is_listed: true,
+        }
+    }
+
+    pub fn text(&self) -> &str {
+        match &self.item {
+            Item::User(text) | Item::Notice(text) => text,
+            _ => "",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Phase {
     #[default]
@@ -140,8 +182,11 @@ pub struct Transcript {
     next_key: u64,
     pub phase: Phase,
     pub prompts: Vec<Prompt>,
-    /// Messages that wait for the current turn to end.
-    pub queued: VecDeque<String>,
+    pub queued: VecDeque<Queued>,
+    /// Another app stopped a turn and the messages after it, until someone resumes them.
+    pub is_paused: bool,
+    /// The message that is sent and whose turn hasn't started: its submission, and its id once known.
+    sending: Option<(String, Option<String>)>,
     pub generation: Option<u64>,
     /// When the turn started, in seconds since the Unix epoch.
     pub started_at: Option<f64>,
@@ -193,10 +238,9 @@ impl Transcript {
     pub fn join(&mut self, snapshot: &Value, events: &[Event], last_user_message: Option<f64>) {
         self.generation = snapshot["execution_generation"].as_u64();
         self.prompts = list(&snapshot["prompts"]).filter_map(Prompt::parse).collect();
-        self.queued = list(&snapshot["pending"])
-            .filter(|row| string(row, "status") == "queued")
-            .map(|row| string(row, "text").to_owned())
-            .collect();
+        self.sending = None;
+        self.queued.clear();
+        self.follow_queue(snapshot);
         self.status = None;
         if !snapshot["running"].as_bool().unwrap_or(false) {
             self.phase = Phase::Idle;
@@ -239,22 +283,70 @@ impl Transcript {
         }
     }
 
-    /// Shows a message that the user sends. It waits if a turn is running.
-    pub fn send(&mut self, text: String, now: f64) -> Vec<Change> {
-        if self.phase != Phase::Idle {
-            self.queued.push_back(text);
+    /// Shows a message that the user sends. It waits if a turn is running or others wait already.
+    pub fn send(&mut self, submission: &str, text: String, now: f64) -> Vec<Change> {
+        let submission = submission.to_owned();
+        if self.phase != Phase::Idle || !self.queued.is_empty() {
+            self.queued.push_back(Queued { submission, id: None, item: Item::User(text), is_listed: false });
             return Vec::new();
         }
+        self.sending = Some((submission, None));
         self.phase = Phase::Sending;
         self.started_at = Some(now);
         vec![self.push(Item::User(text))]
     }
 
+    /// The gateway has the message, and calls it `id`.
+    pub fn accepted(&mut self, submission: &str, id: &str) {
+        if let Some(queued) = self.queued.iter_mut().find(|it| it.submission == submission) {
+            queued.id = Some(id.to_owned());
+        } else if let Some(sending) = self.sending.as_mut().filter(|it| it.0 == submission) {
+            sending.1 = Some(id.to_owned());
+        }
+    }
+
+    /// Takes a message out of the queue that will never run.
+    pub fn cancelled(&mut self, id: &str) -> Vec<Change> {
+        self.queued.retain(|it| it.id.as_deref() != Some(id));
+        if self.phase == Phase::Sending && self.sending.as_ref().is_some_and(|it| it.1.as_deref() == Some(id))
+        {
+            self.finish(ToolState::Stopped);
+            return vec![self.push(Item::Notice("Cancelled".into()))];
+        }
+        Vec::new()
+    }
+
+    /// A message starts the next turn as soon as this one ends.
+    pub fn has_next(&self) -> bool {
+        !self.queued.is_empty() && !self.is_paused
+    }
+
+    /// Takes over the gateway's queue, if `state` has it.
+    fn follow_queue(&mut self, state: &Value) {
+        let Some(rows) = state["pending"].as_array() else { return };
+        self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
+        let known = std::mem::take(&mut self.queued);
+        for row in rows.iter().filter(|row| string(row, "status") == "queued") {
+            let mut queued = Queued::parse(row);
+            if self.sending.as_ref().is_some_and(|it| it.0 == queued.submission) {
+                continue;
+            }
+            // What the user sent here also names its files.
+            if let Some(own) = known.iter().find(|it| it.submission == queued.submission) {
+                queued.item = own.item.clone();
+            }
+            self.queued.push_back(queued);
+        }
+        let is_known = |it: &Queued| rows.iter().any(|row| string(row, "input_id") == it.submission);
+        self.queued.extend(known.into_iter().filter(|it| !it.is_listed && !is_known(it)));
+    }
+
     /// Takes back a message that the gateway didn't accept.
-    pub fn send_failed(&mut self, text: &str, error: String) -> Vec<Change> {
-        if let Some(index) = self.queued.iter().rposition(|it| it == text) {
+    pub fn send_failed(&mut self, submission: &str, error: String) -> Vec<Change> {
+        if let Some(index) = self.queued.iter().rposition(|it| it.submission == submission) {
             self.queued.remove(index);
         } else if self.phase == Phase::Sending {
+            self.sending = None;
             self.phase = Phase::Idle;
             self.started_at = None;
         }
@@ -268,9 +360,13 @@ impl Transcript {
             self.generation = Some(generation);
         }
         match event.kind.as_str() {
-            "message.start" => self.start(),
+            "message.start" => self.start(event.message.as_deref()),
             "message.delta" => self.reply_delta(payload),
             "message.interim" => self.reply_part_ends(payload),
+            // A message that never had a turn, such as a cancelled one. The current turn goes on.
+            "message.complete" if event.generation.is_none() && payload["outcome"].is_string() => {
+                self.cancelled(string(payload, "admission_id"))
+            }
             "message.complete" => self.complete(payload),
             "reasoning.delta" => self.think(string(payload, "text"), false),
             "reasoning.available" => self.think(string(payload, "text"), true),
@@ -321,6 +417,7 @@ impl Transcript {
                 vec![self.push(Item::Error(message))]
             }
             "session.info" => {
+                self.follow_queue(payload);
                 // The end of a turn whose last event was lost.
                 if payload["running"] == Value::Bool(false) && self.phase == Phase::Working {
                     self.is_stale = true;
@@ -363,8 +460,10 @@ impl Transcript {
         })
     }
 
-    fn start(&mut self) -> Vec<Change> {
+    /// A turn starts, which answers the message that the gateway calls `id`.
+    fn start(&mut self, id: Option<&str>) -> Vec<Change> {
         let was_sending = self.phase == Phase::Sending;
+        self.sending = None;
         self.phase = Phase::Working;
         self.segment = None;
         self.thinking = None;
@@ -373,8 +472,21 @@ impl Transcript {
             return Vec::new();
         }
         self.started_at = Some(crate::ago::now());
-        match self.queued.pop_front() {
-            Some(text) => vec![self.push(Item::User(text))],
+        let index = match id {
+            // It may have started before the gateway told what it calls it.
+            Some(_) => {
+                let find = |id: Option<&str>| self.queued.iter().position(|it| it.id.as_deref() == id);
+                find(id).or_else(|| find(None))
+            }
+            None => Some(0),
+        };
+        match index.and_then(|index| self.queued.remove(index)) {
+            Some(Queued { item: Item::Notice(text), .. }) => {
+                // The stored rows say how Hermes shows it.
+                self.is_stale = true;
+                vec![self.push(Item::Notice(one_line(&text)))]
+            }
+            Some(queued) => vec![self.push(queued.item)],
             None => {
                 // The turn came from somewhere else, and its message is only in the stored rows.
                 self.is_stale = true;
@@ -718,7 +830,7 @@ mod tests {
     fn follows_a_turn() {
         let mut chat = Transcript::default();
         assert_eq!(chat.activity(), None);
-        chat.send("hi".into(), 1.);
+        chat.send("hi", "hi".into(), 1.);
         assert_eq!(chat.activity().unwrap(), "Sending");
         chat.apply(&event("message.start", json!({"turn_id": "t"})));
         assert_eq!(chat.activity().unwrap(), "Thinking");
@@ -754,7 +866,7 @@ mod tests {
     #[test]
     fn drops_chunks_that_come_twice() {
         let mut chat = Transcript::default();
-        chat.send("hi".into(), 1.);
+        chat.send("hi", "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&delta(0, 0, "🌴 a"));
         // The palm is two units, so this repeats all of it and adds one letter.
@@ -770,7 +882,7 @@ mod tests {
     #[test]
     fn text_goes_on_below_a_tool_call() {
         let mut chat = Transcript::default();
-        chat.send("hi".into(), 1.);
+        chat.send("hi", "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&delta(0, 0, "one "));
         chat.apply(&event("tool.start", json!({"tool_id": "a", "name": "x"})));
@@ -785,7 +897,7 @@ mod tests {
     #[test]
     fn a_reply_without_chunks_is_shown_once() {
         let mut chat = Transcript::default();
-        chat.send("hi".into(), 1.);
+        chat.send("hi", "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&event("message.interim", json!({"turn_id": "t", "segment": 0, "text": "Hello"})));
         chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
@@ -795,9 +907,9 @@ mod tests {
     #[test]
     fn queued_messages_come_after_the_turn() {
         let mut chat = Transcript::default();
-        chat.send("one".into(), 1.);
+        chat.send("one", "one".into(), 1.);
         chat.apply(&event("message.start", json!({})));
-        assert_eq!(chat.send("two".into(), 2.), []);
+        assert_eq!(chat.send("two", "two".into(), 2.), []);
         chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
         assert_eq!(items(&chat).len(), 2);
         chat.apply(&event("message.start", json!({})));
@@ -809,13 +921,85 @@ mod tests {
         assert!(chat.is_stale);
     }
 
+    /// A message in the gateway's queue.
+    fn waiting(name: &str, status: &str) -> Value {
+        json!({"admission_id": format!("id-{name}"), "input_id": name, "status": status, "text": name})
+    }
+
+    fn queue(chat: &Transcript) -> Vec<(&str, Option<&str>)> {
+        chat.queued.iter().map(|it| (it.text(), it.id.as_deref())).collect()
+    }
+
+    fn working() -> Transcript {
+        let mut chat = Transcript::default();
+        chat.send("one", "one".into(), 1.);
+        chat.apply(&event("message.start", json!({})));
+        chat
+    }
+
+    #[test]
+    fn follows_the_queue_of_the_gateway() {
+        let mut chat = working();
+        chat.send("two", "@file:a two".into(), 2.);
+        assert_eq!(queue(&chat), [("@file:a two", None)]);
+        // Another app was faster, and the gateway doesn't have ours yet.
+        chat.apply(&event("session.info", json!({"running": true, "pending": [waiting("other", "queued")]})));
+        assert_eq!(queue(&chat), [("other", Some("id-other")), ("@file:a two", None)]);
+        let pending =
+            json!([waiting("one", "started"), waiting("other", "queued"), waiting("two", "queued")]);
+        chat.apply(&event("session.info", json!({"running": true, "pending": pending, "queue_held": true})));
+        assert_eq!(queue(&chat), [("other", Some("id-other")), ("@file:a two", Some("id-two"))]);
+        assert!(chat.is_paused && !chat.has_next());
+        // News about something else leaves it as it is.
+        chat.apply(&event("session.info", json!({"running": true})));
+        assert_eq!(chat.queued.len(), 2);
+        chat.apply(&event("session.info", json!({"running": true, "pending": []})));
+        assert!(chat.queued.is_empty() && !chat.is_paused);
+    }
+
+    #[test]
+    fn a_cancelled_message_does_not_end_the_turn() {
+        let mut chat = working();
+        chat.send("two", "two".into(), 2.);
+        chat.accepted("two", "id-two");
+        chat.send("three", "three".into(), 2.);
+        let end = json!({"text": "", "admission_id": "id-two", "outcome": "cancelled"});
+        chat.apply(&Event { generation: None, ..event("message.complete", end) });
+        assert_eq!((chat.phase, queue(&chat)), (Phase::Working, vec![("three", None)]));
+        // The message that is sent right now can be cancelled too.
+        let mut chat = Transcript::default();
+        chat.send("one", "one".into(), 1.);
+        chat.apply(&event("session.info", json!({"pending": [waiting("one", "queued")]})));
+        assert!(chat.queued.is_empty());
+        chat.accepted("one", "id-one");
+        chat.cancelled("id-one");
+        assert_eq!((chat.phase, items(&chat).len()), (Phase::Idle, 2));
+    }
+
+    #[test]
+    fn the_message_that_starts_leaves_the_queue() {
+        let mut chat = working();
+        let mut wake = waiting("wake", "queued");
+        wake["automation"] = true.into();
+        let pending = json!([waiting("two", "queued"), wake]);
+        chat.apply(&event("session.info", json!({"running": true, "pending": pending})));
+        chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+        assert!(chat.has_next());
+        let start = |id: &str| Event { message: Some(id.into()), ..event("message.start", json!({})) };
+        chat.apply(&start("id-wake"));
+        assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::Notice("wake".into())), 1));
+        chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
+        chat.apply(&start("id-two"));
+        assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::User("two".into())), 0));
+    }
+
     #[test]
     fn failures_are_shown() {
         let mut chat = Transcript::default();
-        chat.send("one".into(), 1.);
+        chat.send("one", "one".into(), 1.);
         chat.send_failed("one", "No.".into());
         assert_eq!((chat.phase, &items(&chat)[1]), (Phase::Idle, &Item::Error("No.".into())));
-        chat.send("two".into(), 1.);
+        chat.send("two", "two".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&event("message.complete", json!({"text": "Out of credits", "status": "error"})));
         assert_eq!(items(&chat)[3], Item::Error("Out of credits".into()));
@@ -824,7 +1008,7 @@ mod tests {
     #[test]
     fn asks_and_settles() {
         let mut chat = Transcript::default();
-        chat.send("hi".into(), 1.);
+        chat.send("hi", "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         let ask = json!({"kind": "approval", "prompt_id": "p", "execution_generation": 7, "command": "rm x",
             "description": "deletes", "choices": ["once", "deny"]});

@@ -9,9 +9,8 @@ use std::collections::HashMap;
 use ureq::http::Uri;
 
 /// Marks this app's entries in the keyring. The username there is always the same, so that a new password
-/// replaces the old one, even if the login's name changed. It is the app's first name, so that saved passwords
-/// are still found.
-const KEYRING_USER: &str = "hermes-gpui";
+/// replaces the old one, even if the login's name changed.
+const KEYRING_USER: &str = "hermes-neutron";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Machine {
@@ -37,7 +36,7 @@ impl Machine {
     }
 
     fn keyring_url(id: &str) -> String {
-        format!("hermes-gpui://{id}")
+        format!("hermes-neutron://{id}")
     }
 
     pub fn read_password(&self, cx: &App) -> Task<Result<String>> {

@@ -337,7 +337,7 @@ mod tests {
 
     #[test]
     fn never_replaces_a_file() {
-        let folder = std::env::temp_dir().join(format!("hermes-gpui-test-{}", uuid::Uuid::new_v4()));
+        let folder = std::env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&folder).unwrap();
         let names = [0; 3].map(|_| free_path(&folder, "a.txt").unwrap().file_name().unwrap().to_owned());
         assert_eq!(names, ["a.txt", "a (1).txt", "a (2).txt"]);

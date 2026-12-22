@@ -224,6 +224,13 @@ pub fn summary(text: &str) -> String {
     names.chain(words).collect::<Vec<_>>().join(" ")
 }
 
+/// A whole message, with the names of its files on the first line.
+pub fn readable(text: &str) -> String {
+    let (files, text) = split_message(text);
+    let names = files.iter().map(|path| name(path)).collect::<Vec<_>>().join(", ");
+    [names.as_str(), text.trim()].into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join("\n")
+}
+
 pub fn name(path: &str) -> &str {
     path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("file")
 }

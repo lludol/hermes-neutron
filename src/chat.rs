@@ -11,7 +11,7 @@ use crate::{
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
     refs::{self, Part},
     theme::{Theme, loader, paperclip_icon},
-    transcript::{self, Change, Event, Item, Phase, Prompt, PromptKind, Tool, ToolState, Transcript},
+    transcript::{self, Change, Event, Item, Phase, Prompt, PromptKind, Queued, Tool, ToolState, Transcript},
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -56,6 +56,9 @@ const FORMATTED_FIRST: usize = 12_000;
 
 /// How long a chat waits for that at most.
 const MAX_FORMATTING: Duration = Duration::from_millis(200);
+
+/// A message in the queue can be opened if it has more characters than surely fit in its two lines.
+const SHORT_QUEUED: usize = 80;
 
 /// Two machines or two profiles can have a chat with the same id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,6 +136,11 @@ pub struct ChatView {
     attaching: usize,
     /// Why files couldn't be attached.
     attach_error: Option<SharedString>,
+    queue_error: Option<SharedString>,
+    /// The messages in the queue that show their whole text, by their submission.
+    open_queued: HashSet<String>,
+    /// The messages in the queue that are being cancelled, by their id.
+    cancelling: HashSet<String>,
     model: Selection,
     catalog: Option<Arc<Catalog>>,
     picker: Option<Entity<ModelPicker>>,
@@ -258,10 +266,15 @@ impl ChatView {
         })
         .detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
-        // The user may have come back to the end, where stale rows can be replaced.
-        cx.observe(&scroller, |this, _, cx| this.repair(cx)).detach();
         let this = cx.weak_entity();
         let messages = cx.new(|_| Messages { chat: this });
+        cx.observe(&scroller, |this, _, cx| {
+            // The scroller is no view, so what it says doesn't reach the cached one that shows it.
+            this.messages.update(cx, |_, cx| cx.notify());
+            // The user may have come back to the end, where stale rows can be replaced.
+            this.repair(cx);
+        })
+        .detach();
         let files = cx.new(|cx| Files::new(key.profile.clone(), cx));
         files.update(cx, |files, _| files.set_chat(&key.id));
         cx.observe(&files, |_, _, cx| cx.notify()).detach();
@@ -285,6 +298,9 @@ impl ChatView {
             attachments: Vec::new(),
             attaching: 0,
             attach_error: None,
+            queue_error: None,
+            open_queued: HashSet::new(),
+            cancelling: HashSet::new(),
             model: Selection::default(),
             catalog: None,
             picker: None,
@@ -467,6 +483,7 @@ impl ChatView {
         self.subscription = subscription;
         self.answering = None;
         self.is_stopping = false;
+        self.queue_error = None;
         // What is right already stays as it is, with the user's place in it.
         let last_user_message = transcript::last_user_message(&page.rows);
         let is_same = self.shown.as_ref() == Some(&page) && !page.rows.is_empty();
@@ -717,7 +734,7 @@ impl ChatView {
             (Status::Working | Status::Waiting, Status::Idle) if has_failed => cx.emit(ChatEvent::Failed),
             // The user knows about a stop, and a message that waits starts the next turn at once.
             (Status::Working | Status::Waiting, Status::Idle)
-                if !was_stopping && self.transcript.queued.is_empty() =>
+                if !was_stopping && !self.transcript.has_next() =>
             {
                 cx.emit(ChatEvent::Finished);
             }
@@ -801,7 +818,9 @@ impl ChatView {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
         let attachments = std::mem::take(&mut self.attachments);
         self.attach_error = None;
-        let mut params = self.params(json!({"submission_id": uuid::Uuid::new_v4().to_string()}));
+        self.queue_error = None;
+        let submission = uuid::Uuid::new_v4().to_string();
+        let mut params = self.params(json!({"submission_id": submission}));
         let creation = self.key.is_new().then(|| {
             let mut creation =
                 json!({"request_id": self.creation, "source": "gui", "profile": self.key.profile.as_str()});
@@ -815,7 +834,7 @@ impl ChatView {
         self.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
         let references = attachments.iter().map(Attachment::reference).collect::<Vec<_>>();
         let shown = with_references(&references, &text);
-        let changes = self.transcript.send(shown.clone(), now());
+        let changes = self.transcript.send(&submission, shown, now());
         self.changed(changes, cx);
         self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         cx.spawn_in(window, async move |this, cx| {
@@ -839,9 +858,14 @@ impl ChatView {
             this.update_in(cx, |this, window, cx| {
                 this.is_preparing = false;
                 cx.notify();
-                let Err(error) = result else { return };
-                let error = format!("Your message may not have been sent. {error}");
-                let changes = this.transcript.send_failed(&shown, error);
+                let error = match result {
+                    Ok(receipt) => {
+                        let id = receipt["admission_id"].as_str().unwrap_or_default();
+                        return this.transcript.accepted(&submission, id);
+                    }
+                    Err(error) => format!("Your message may not have been sent. {error}"),
+                };
+                let changes = this.transcript.send_failed(&submission, error);
                 this.changed(changes, cx);
                 this.attachments.splice(0..0, attachments);
                 this.composer.update(cx, |composer, cx| {
@@ -878,6 +902,51 @@ impl ChatView {
                 // The turn may have ended meanwhile, so look at what is true now.
                 this.update(cx, |this, cx| this.open(cx)).ok();
             }
+        })
+        .detach();
+    }
+
+    /// Takes a message out of the queue. If its turn started meanwhile, Hermes stops it.
+    fn cancel_queued(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
+        self.cancelling.insert(id.clone());
+        self.queue_error = None;
+        cx.notify();
+        let params = self.params(json!({"admission_id": id}));
+        cx.spawn(async move |this, cx| {
+            let result = gateway.call("prompt.cancel", params).await;
+            this.update(cx, |this, cx| {
+                this.cancelling.remove(&id);
+                match result {
+                    Ok(_) => {
+                        let changes = this.transcript.cancelled(&id);
+                        this.changed(changes, cx);
+                    }
+                    Err(error) => {
+                        this.queue_error =
+                            Some(format!("Couldn't confirm that the message was cancelled. {error}").into());
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn resume_queue(&mut self, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
+        self.queue_error = None;
+        cx.notify();
+        let params = self.params(json!({}));
+        cx.spawn(async move |this, cx| {
+            // The gateway tells every app when it goes on.
+            let Err(error) = gateway.call("prompt.resume_queue", params).await else { return };
+            this.update(cx, |this, cx| {
+                this.queue_error = Some(format!("Can't resume the queue. {error}").into());
+                cx.notify();
+            })
+            .ok();
         })
         .detach();
     }
@@ -1353,17 +1422,101 @@ impl ChatView {
         Some(row.into_any_element())
     }
 
-    fn queued(&self, theme: Theme) -> impl Iterator<Item = Div> {
-        self.transcript.queued.iter().map(move |text| {
-            div()
-                .flex()
-                .gap_2()
-                .px_2()
-                .text_xs()
-                .text_color(theme.muted)
-                .child(div().flex_none().child("Next:"))
-                .child(div().min_w_0().truncate().child(SharedString::from(refs::summary(text))))
-        })
+    /// The messages that wait for the current turn to end.
+    fn queue(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let queued = &self.transcript.queued;
+        let count = queued.len();
+        if count == 0 {
+            return None;
+        }
+        let is_paused = self.transcript.is_paused;
+        let title = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(24.))
+            .child(Icon::new(IconName::Inbox).xsmall())
+            .child(if is_paused { format!("{count} queued, paused") } else { format!("{count} queued") })
+            .child(div().flex_1())
+            .when(is_paused, |title| {
+                title.child(
+                    Button::new("resume-queue")
+                        .xsmall()
+                        .outline()
+                        .label("Resume")
+                        .disabled(!self.is_ready())
+                        .on_click(cx.listener(|this, _, _, cx| this.resume_queue(cx))),
+                )
+            });
+        let rows = queued.iter().enumerate().map(|(index, message)| {
+            self.queued_message(format!("{}/{count}", index + 1), message, theme, cx).into_any_element()
+        });
+        let rows = rows.collect::<Vec<_>>();
+        let list = div().id("queue").flex().flex_col().max_h(px(220.)).overflow_y_scroll().children(rows);
+        let card = div().p_1().rounded_lg().border_1().border_color(theme.border).text_xs();
+        Some(card.text_color(theme.muted).child(title).child(list).into_any_element())
+    }
+
+    fn queued_message(
+        &self,
+        place: String,
+        message: &Queued,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let text = refs::summary(message.text());
+        let is_long = text.chars().count() > SHORT_QUEUED || message.text().trim().contains('\n');
+        let is_open = is_long && self.open_queued.contains(&message.submission);
+        let text = if is_open { refs::readable(message.text()) } else { text };
+        let submission = message.submission.clone();
+        let id = message.id.clone();
+        // The gateway can't be asked about a message that it doesn't have yet.
+        let can_cancel = self.is_ready() && id.as_ref().is_some_and(|id| !self.cancelling.contains(id));
+        let cancel = Button::new(SharedString::from(format!("cancel-{submission}")))
+            .xsmall()
+            .ghost()
+            .icon(IconName::Close)
+            .tooltip("Cancel this message")
+            .disabled(!can_cancel)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                if let Some(id) = id.clone() {
+                    this.cancel_queued(id, cx);
+                }
+            }));
+        div()
+            .id(SharedString::from(format!("queued-{submission}")))
+            .flex()
+            .flex_none()
+            .items_start()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .hover(|style| style.bg(theme.hover))
+            .when(is_long, |row| {
+                row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.open_queued.remove(&submission) {
+                        this.open_queued.insert(submission.clone());
+                    }
+                    cx.notify();
+                }))
+            })
+            .child(div().flex_none().child(place))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(theme.text)
+                    .when(!is_open, |text| text.line_clamp(2).text_ellipsis())
+                    .child(SharedString::from(text)),
+            )
+            .when(is_long, |row| {
+                let icon = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
+                row.child(Icon::new(icon).xsmall().mt(px(5.)))
+            })
+            .child(cancel)
     }
 
     fn prompt(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1655,7 +1808,8 @@ impl Render for ChatView {
                 div().flex_1().min_h_0().child(messages).into_any_element()
             }
         };
-        let problems = [&self.attach_error, &self.model.error].into_iter().flatten().cloned();
+        let problems = [&self.queue_error, &self.attach_error, &self.model.error];
+        let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
         div()
             .size_full()
@@ -1678,7 +1832,7 @@ impl Render for ChatView {
                         .children(self.prompt(theme, cx))
                         .children(self.model_question(theme, cx))
                         .children(self.activity(theme, cx))
-                        .children(self.queued(theme))
+                        .children(self.queue(theme, cx))
                         .children(problems)
                         .child(self.composer(theme, cx)),
                 ),
