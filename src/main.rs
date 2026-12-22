@@ -37,13 +37,13 @@ fn main() {
             gpui_kit::init(cx);
             highlight::init(cx);
             cx.on_app_quit(|_| store::finish()).detach();
-            cx.set_app_identity("hermes-gpui", "Hermes");
+            cx.set_app_identity("hermes-neutron", "Hermes");
             cx.background_spawn(async { store::delete_old_copies() }).detach();
             let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions { title: Some("Hermes".into()), ..Default::default() }),
-                app_id: Some("hermes-gpui".into()),
+                app_id: Some("hermes-neutron".into()),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx)))

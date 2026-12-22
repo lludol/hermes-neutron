@@ -1,6 +1,8 @@
-# hermes-gpui
+# hermes-neutron
 
-A small, fast, native desktop client for Hermes.
+A small, fast, native desktop client for [Hermes Agent](https://github.com/NousResearch/hermes-agent). A neutron is what you get without the electron.
+
+This is an unofficial client. It is not made or endorsed by Nous Research.
 
 ## Why
 
@@ -57,7 +59,15 @@ Your favorites start as those of the official app on this computer. Once you cha
 
 ## Run it
 
-Run `cargo run --release`. The first launch asks for the address, username and password of a machine that runs Hermes. The gear above the list opens the same page later, to add, edit or remove machines.
+You need [Rust](https://rustup.rs) and a running Hermes gateway.
+
+```bash
+git clone https://github.com/lludol/hermes-neutron
+cd hermes-neutron
+cargo run --release
+```
+
+The first launch asks for the address, username and password of a machine that runs Hermes. The gear above the list opens the same page later, to add, edit or remove machines.
 
 Only gateways that you host yourself, with a username and a password, work for now. The address must use https, except on this computer.
 
@@ -70,8 +80,12 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **When you last saw which chat** is in `~/.local/state/hermes-gpui/seen.json`. Hermes and its other apps don't get to know it.
 - **Open chats** (their ids and titles) and the width of the sidebar are in `~/.local/state/hermes-gpui`.
 
+The folders and the keyring entries have the app's first name, `hermes-gpui`.
+
 Earlier versions used a `.env` file. If there is one and no machine is saved yet, the app takes it over at launch. You can delete the file after that.
 
 `cargo test` runs the tests, which need no gateway. Only Linux is tested.
 
-The icons in `assets` are from [Lucide](https://lucide.dev/license) (ISC license).
+## License
+
+[MIT](LICENSE). The icons in `assets` are from [Lucide](https://lucide.dev), under [their own license](assets/LICENSE-LUCIDE).

@@ -9,7 +9,8 @@ use std::collections::HashMap;
 use ureq::http::Uri;
 
 /// Marks this app's entries in the keyring. The username there is always the same, so that a new password
-/// replaces the old one, even if the login's name changed.
+/// replaces the old one, even if the login's name changed. It is the app's first name, so that saved passwords
+/// are still found.
 const KEYRING_USER: &str = "hermes-gpui";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

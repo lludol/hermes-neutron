@@ -1,7 +1,12 @@
 [package]
-name = "hermes-gpui"
+name = "hermes-neutron"
 version = "0.1.0"
 edition = "2024"
+description = "A small, fast, native desktop client for Hermes Agent, without Electron"
+license = "MIT"
+repository = "https://github.com/lludol/hermes-neutron"
+# It is an app and not a library, so it isn't meant for crates.io.
+publish = false
 
 [dependencies]
 anyhow = "1.0.105"

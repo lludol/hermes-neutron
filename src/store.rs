@@ -14,6 +14,9 @@ use std::{
     time::Duration,
 };
 
+/// The app's first name, so that what was saved is still found.
+const FOLDER: &str = "hermes-gpui";
+
 type Work = Box<dyn FnOnce() + Send>;
 
 /// Does `work` after all that was given before, in a thread of its own. It is done even if nobody waits for
@@ -130,7 +133,7 @@ fn state_file(name: &str) -> Option<PathBuf> {
 
 fn folder(variable: &str, default: &str) -> Option<PathBuf> {
     let base = env::var_os(variable).map(PathBuf::from).filter(|path| path.is_absolute());
-    Some(base.or_else(|| Some(env::home_dir()?.join(default)))?.join("hermes-gpui"))
+    Some(base.or_else(|| Some(env::home_dir()?.join(default)))?.join(FOLDER))
 }
 
 fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
