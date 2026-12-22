@@ -9,16 +9,20 @@ use crate::{
     highlight::{self, Colors},
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
+    preferences::Preferences,
     refs::{self, Part},
-    theme::{Theme, icon_slot, loader, paperclip_icon},
-    transcript::{self, Change, Event, Item, Phase, Prompt, PromptKind, Queued, Tool, ToolState, Transcript},
+    secret::{self, Fields, SecretEvent},
+    theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon},
+    transcript::{
+        self, Change, Event, Item, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState, Transcript,
+    },
 };
 use anyhow::Result;
 use futures::channel::oneshot;
 use gpui::{
     Anchor, AnyElement, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths,
-    FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement, Task, WeakEntity, Window,
-    div, img, prelude::*, px,
+    Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement, Task,
+    WeakEntity, Window, div, img, prelude::*, px,
 };
 use gpui_kit::{
     base::{SelectableText, TextView, TextViewState},
@@ -166,6 +170,8 @@ pub struct ChatView {
     picks: BTreeSet<usize>,
     /// The prompt whose answer is on its way.
     answering: Option<String>,
+    /// Where the user types what the first prompt asks for, if that is secret.
+    fields: Option<Entity<Fields>>,
     is_stopping: bool,
 }
 
@@ -278,6 +284,12 @@ impl ChatView {
         let files = cx.new(|cx| Files::new(key.profile.clone(), cx));
         files.update(cx, |files, _| files.set_chat(&key.id));
         cx.observe(&files, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<Preferences>(|this, cx| {
+            // The steps take space or not.
+            this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
+            cx.notify();
+        })
+        .detach();
         Self {
             session_id: key.id.to_string(),
             key,
@@ -319,6 +331,7 @@ impl ChatView {
             composer,
             picks: BTreeSet::new(),
             answering: None,
+            fields: None,
             is_stopping: false,
         }
     }
@@ -329,9 +342,9 @@ impl ChatView {
 
     pub fn status(&self) -> Status {
         match self.transcript.phase {
+            _ if !self.transcript.prompts.is_empty() => Status::Waiting,
             Phase::Idle => Status::Idle,
-            _ if self.transcript.prompts.is_empty() => Status::Working,
-            _ => Status::Waiting,
+            _ => Status::Working,
         }
     }
 
@@ -356,7 +369,10 @@ impl ChatView {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |composer, cx| composer.focus(window, cx));
+        match &self.fields {
+            Some(fields) => fields.update(cx, |fields, cx| fields.focus(window, cx)),
+            None => self.composer.update(cx, |composer, cx| composer.focus(window, cx)),
+        }
     }
 
     pub fn is_connected(&self) -> bool {
@@ -493,7 +509,7 @@ impl ChatView {
         let shown = self.transcript.entries().len();
         self.transcript.join(&snapshot, &events, last_user_message);
         for event in std::mem::take(&mut self.early) {
-            if event.session_id == self.session_id && event.seq > last_seq {
+            if event.session_id == self.session_id && (event.seq > last_seq || event.is_uncounted()) {
                 self.transcript.apply(&event);
                 self.model.follow(&event);
             }
@@ -603,9 +619,9 @@ impl ChatView {
     /// The closest one, since the user gets there first.
     fn unformatted_above(&self) -> Option<(u64, String)> {
         let entries = self.transcript.entries();
-        let end = self.drawn.min(entries.len());
-        let above = &entries[end.saturating_sub(FORMATTED_ABOVE)..end];
-        above.iter().rev().find_map(|entry| match &entry.item {
+        // The steps may be hidden, and then don't fill any space.
+        let above = entries[..self.drawn.min(entries.len())].iter().rev().filter(|it| !is_step(&it.item));
+        above.take(FORMATTED_ABOVE).find_map(|entry| match &entry.item {
             Item::Assistant(text) if !self.replies.contains_key(&entry.key) => {
                 Some((entry.key, text.clone()))
             }
@@ -714,6 +730,7 @@ impl ChatView {
         let mut changes = Vec::new();
         let mut is_ours = false;
         let before = self.status();
+        let was_idle = self.transcript.phase == Phase::Idle;
         let was_stopping = self.is_stopping;
         let mut has_failed = false;
         for event in events.iter().filter(|event| event.session_id == self.session_id) {
@@ -734,7 +751,7 @@ impl ChatView {
             (Status::Working | Status::Waiting, Status::Idle) if has_failed => cx.emit(ChatEvent::Failed),
             // The user knows about a stop, and a message that waits starts the next turn at once.
             (Status::Working | Status::Waiting, Status::Idle)
-                if !was_stopping && !self.transcript.has_next() =>
+                if !was_idle && !was_stopping && !self.transcript.has_next() =>
             {
                 cx.emit(ChatEvent::Finished);
             }
@@ -786,13 +803,21 @@ impl ChatView {
             self.answering = None;
             self.picks.clear();
         }
+        if self.secret().is_none() {
+            // What was typed must not stay in memory.
+            self.fields = None;
+        }
         self.repair(cx);
         self.tick(cx);
         cx.notify();
     }
 
+    fn is_live(&self) -> bool {
+        self.gateway.is_some() && self.loading == Loading::Done
+    }
+
     fn is_ready(&self) -> bool {
-        self.gateway.is_some() && self.loading == Loading::Done && !self.is_preparing && self.attaching == 0
+        self.is_live() && !self.is_preparing && self.attaching == 0
     }
 
     /// Sends the composer's text, as an answer if Hermes waits for one.
@@ -953,6 +978,46 @@ impl ChatView {
 
     fn question(&self) -> Option<&Prompt> {
         self.transcript.prompts.first().filter(|prompt| matches!(prompt.kind, PromptKind::Question { .. }))
+    }
+
+    /// The first prompt, if it asks for something secret.
+    fn secret(&self) -> Option<&Prompt> {
+        self.transcript.prompts.first().filter(|prompt| matches!(prompt.kind, PromptKind::Secret(_)))
+    }
+
+    /// Has the right fields for the first prompt.
+    fn update_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(prompt) = self.secret() else {
+            self.fields = None;
+            return;
+        };
+        let PromptKind::Secret(secret) = &prompt.kind else { return };
+        if let Some(fields) = self.fields.clone().filter(|fields| fields.read(cx).id == prompt.id) {
+            let is_live = self.is_live();
+            return fields.update(cx, |fields, cx| fields.set_live(is_live, cx));
+        }
+        let (id, secret) = (prompt.id.clone(), secret.clone());
+        let fields = cx.new(|cx| Fields::new(id, secret, window, cx));
+        cx.subscribe_in(&fields, window, |this, fields, SecretEvent(value), window, cx| {
+            if !this.is_live() {
+                return;
+            }
+            let Some(gateway) = this.gateway.clone() else { return };
+            let id = fields.read(cx).id.clone();
+            // There is no reply. If the connection is lost right now, Hermes asks again.
+            gateway.respond(&id, value);
+            this.transcript.settle(&id);
+            this.fields = None;
+            this.changed(Vec::new(), cx);
+            this.focus(window, cx);
+        })
+        .detach();
+        // Somebody who writes a message goes on with it.
+        let composer = self.composer.read(cx);
+        if composer.focus_handle(cx).is_focused(window) && composer.value().is_empty() {
+            fields.update(cx, |fields, cx| fields.focus(window, cx));
+        }
+        self.fields = Some(fields);
     }
 
     fn answer_question(&mut self, prompt: &Prompt, typed: String, cx: &mut Context<Self>) {
@@ -1195,6 +1260,11 @@ impl ChatView {
         self.format_above(index, cx);
         let Some(entry) = self.transcript.entries().get(index) else { return div().into_any_element() };
         let key = entry.key;
+        let shows_steps = Preferences::of(cx).shows_steps;
+        if !shows_steps && is_step(&entry.item) {
+            let older = if index == 0 { self.older_failure(theme, cx) } else { None };
+            return column().children(older).into_any_element();
+        }
         let content = match &entry.item {
             Item::User(text) => {
                 let question = self.questions.entry(key).or_insert_with(|| {
@@ -1261,8 +1331,8 @@ impl ChatView {
         // Tools and thoughts that follow each other are lines of one list. The space depends on what is
         // above and not below, so that a new entry doesn't move the one before it.
         let entries = self.transcript.entries();
-        let is_line_here = is_line(&entries[index].item);
-        let is_after_line = index > 0 && is_line(&entries[index - 1].item);
+        let is_line_here = is_step(&entries[index].item);
+        let is_after_line = shows_steps && index > 0 && is_step(&entries[index - 1].item);
         let is_question = matches!(entries[index].item, Item::User(_));
         column()
             .when(!is_line_here, |it| it.pb_3())
@@ -1386,7 +1456,7 @@ impl ChatView {
         Some(failure(error.into(), retry, theme).mb_3())
     }
 
-    /// What Hermes does now, for how long, and the button that stops it.
+    /// What Hermes does now, and for how long.
     fn activity(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
         let is_offline = self.gateway.is_none();
         let activity = if is_offline {
@@ -1394,11 +1464,12 @@ impl ChatView {
                 Some(problem) => format!("{problem} · Reconnecting…"),
                 None => "Connecting…".into(),
             })
+        } else if self.is_stopping {
+            Some("Stopping".into())
         } else {
-            self.transcript.activity()
+            self.transcript.activity(Preferences::of(cx).shows_steps)
         }?;
         let elapsed = self.transcript.started_at.filter(|_| !is_offline).map(|start| elapsed(now() - start));
-        let can_stop = !is_offline && self.transcript.phase == Phase::Working;
         let row = div()
             .flex()
             .items_center()
@@ -1416,19 +1487,7 @@ impl ChatView {
                 false => loader(12., theme.accent).into_any_element(),
             }))
             .child(div().min_w_0().truncate().child(activity))
-            .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)))
-            .child(div().flex_1())
-            .when(can_stop, |row| {
-                row.child(
-                    Button::new("stop")
-                        .xsmall()
-                        .outline()
-                        .icon(IconName::Square)
-                        .label(if self.is_stopping { "Stopping…" } else { "Stop" })
-                        .disabled(self.is_stopping)
-                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                )
-            });
+            .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)));
         Some(row.into_any_element())
     }
 
@@ -1535,6 +1594,18 @@ impl ChatView {
         let mut buttons = div().flex().flex_wrap().gap_2();
         let card = card(theme.highlight).flex().flex_col().gap_3();
         Some(match &prompt.kind {
+            PromptKind::Secret(secret) => {
+                let command = match secret {
+                    Secret::Sudo { command } if !command.is_empty() => Some(command.clone()),
+                    _ => None,
+                };
+                let fields = self.fields.clone()?;
+                card.child(div().font_weight(FontWeight::SEMIBOLD).child(secret::title(secret)))
+                    .children(secret::text(secret))
+                    .children(command.map(|it| code("command", it, theme, cx).max_h(px(200.))))
+                    .child(fields)
+                    .into_any_element()
+            }
             PromptKind::Approval { command, description } => {
                 // To refuse comes last, and not between two ways to agree.
                 let mut choices = prompt.choices.iter().enumerate().collect::<Vec<_>>();
@@ -1751,6 +1822,8 @@ impl ChatView {
         let is_question = self.question().is_some();
         let has_more = if is_question { !self.picks.is_empty() } else { !self.attachments.is_empty() };
         let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
+        // What the user wrote can still be sent while Hermes works.
+        let can_stop = is_empty && self.gateway.is_some() && self.transcript.phase == Phase::Working;
         div()
             .flex()
             .items_center()
@@ -1764,15 +1837,22 @@ impl ChatView {
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
             .child(div().flex_1().min_w_0().flex().child(self.model_button(theme, cx)))
-            .child(
-                Button::new("send")
+            .child(match can_stop {
+                true => Button::new("stop")
+                    .primary()
+                    .small()
+                    .icon(stop_icon())
+                    .tooltip("Stop")
+                    .disabled(self.is_stopping)
+                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                false => Button::new("send")
                     .primary()
                     .small()
                     .icon(IconName::ArrowUp)
                     .tooltip("Send (Enter)")
                     .disabled(is_empty || !self.is_ready())
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-            )
+            })
     }
 }
 
@@ -1801,6 +1881,7 @@ impl Render for Messages {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
+        self.update_fields(window, cx);
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
@@ -1974,8 +2055,8 @@ async fn read_page(gateway: &Gateway, params: Value) -> Result<Page> {
     Ok(Page { rows, older: answer["next_cursor"].as_str().map(str::to_owned) })
 }
 
-/// Whether an entry is drawn as one line that can be unfolded.
-fn is_line(item: &Item) -> bool {
+/// Whether an entry is a thought or a tool call. They are drawn as lines that can be unfolded, or not at all.
+fn is_step(item: &Item) -> bool {
     matches!(item, Item::Tool(_) | Item::Thinking(_))
 }
 

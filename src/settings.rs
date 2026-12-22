@@ -1,9 +1,10 @@
-//! The settings page, where the user manages the machines that run Hermes.
+//! The settings page, for the machines that run Hermes and for how chats look.
 
 use crate::{
     api::{Client, Session, SignInError},
     ask,
     config::{self, Machine},
+    preferences::Preferences,
     theme::{Theme, loader, status_dot},
 };
 use gpui::{Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, px};
@@ -11,6 +12,7 @@ use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    switch::Switch,
 };
 
 pub enum MachineState {
@@ -321,7 +323,7 @@ impl Render for SettingsView {
                     div()
                         .flex()
                         .items_center()
-                        .child(div().flex_1().text_xl().font_weight(FontWeight::SEMIBOLD).child("Machines"))
+                        .child(div().flex_1().text_xl().font_weight(FontWeight::SEMIBOLD).child("Settings"))
                         .when(!self.machines.is_empty(), |row| {
                             row.child(
                                 Button::new("close-settings")
@@ -333,8 +335,10 @@ impl Render for SettingsView {
                             )
                         }),
                 )
-                .child(div().text_color(theme.muted).child(
-                    "The computers that run your own Hermes. The list shows the chats of all of them.",
+                .child(section(
+                    "Machines",
+                    Some("The computers that run your own Hermes. The list shows the chats of all of them."),
+                    theme,
                 ))
                 .children(self.problem.clone().map(|problem| {
                     div()
@@ -356,9 +360,46 @@ impl Render for SettingsView {
                                 .on_click(cx.listener(|this, _, window, cx| this.edit(None, window, cx))),
                         ),
                     )
-                }),
+                })
+                .when(!self.machines.is_empty(), |page| page.child(chats(theme, cx).pt_4())),
         )
     }
+}
+
+/// The start of a part of the page.
+fn section(title: &'static str, about: Option<&'static str>, theme: Theme) -> Div {
+    let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
+    let about = about.map(|about| div().text_color(theme.muted).child(about));
+    div().flex().flex_col().gap_1().child(title).children(about)
+}
+
+/// What the user can choose for all chats.
+fn chats(theme: Theme, cx: &mut Context<SettingsView>) -> Div {
+    let preferences = Preferences::of(cx);
+    let switch = Switch::new("steps").checked(preferences.shows_steps).on_change(cx.listener(
+        move |_, shows_steps: &bool, _, cx| {
+            Preferences { shows_steps: *shows_steps }.change(cx);
+            cx.notify();
+        },
+    ));
+    let about = "What Hermes does between its messages. Without it, a chat only says that Hermes works.";
+    div().flex().flex_col().gap_4().child(section("Chats", None, theme)).child(
+        card(theme)
+            .flex()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child("Show thoughts and tool calls")
+                    .child(div().text_xs().text_color(theme.muted).child(about)),
+            )
+            .child(switch),
+    )
 }
 
 fn card(theme: Theme) -> Div {

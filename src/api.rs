@@ -26,6 +26,9 @@ const PAGE_SIZE: usize = 500;
 /// How many chats an update of the list reads.
 const RECENT: usize = 50;
 
+/// How many chats a search in the messages of a profile finds at most.
+const MAX_HITS: usize = 30;
+
 /// Runs that nobody chats in: editors, scheduled and scripted runs, and workers. The official app leaves
 /// them out of its list too.
 const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
@@ -46,12 +49,30 @@ pub struct Chat {
     started_at: Option<f64>,
     unread: Option<bool>,
     last_read_at: Option<f64>,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
     /// The ids that the chat had before Hermes shortened its history.
     #[serde(rename = "_lineage_ids")]
     lineage: Option<Vec<String>>,
 }
 
+/// A chat in whose messages a search found something.
+#[derive(Deserialize)]
+pub struct Hit {
+    #[serde(flatten)]
+    pub chat: Chat,
+    /// The words around it, with `>>>` and `<<<` around the hits.
+    pub snippet: Option<String>,
+}
+
 impl Chat {
+    /// Whether Hermes or the user gave it a title.
+    pub fn is_named(&self) -> bool {
+        self.title.as_ref().is_some_and(|title| !title.trim().is_empty())
+    }
+
     /// The title on one line, or else the start of the first message.
     pub fn title(&self) -> String {
         // The first message may start with the paths of its files.
@@ -216,16 +237,27 @@ impl Client {
 
     /// All chats of all profiles, without `HIDDEN_SOURCES` and chats that have no message.
     pub fn chats(&self) -> Result<ChatList, ureq::Error> {
+        self.list(false)
+    }
+
+    /// The same for the archived chats, which `chats` doesn't have.
+    pub fn archived_chats(&self) -> Result<ChatList, ureq::Error> {
+        self.list(true)
+    }
+
+    fn list(&self, is_archived: bool) -> Result<ChatList, ureq::Error> {
         let mut list = ChatList::default();
         let mut seen = HashSet::new();
         let mut offset = 0;
         loop {
-            let page = self.page(PAGE_SIZE, offset)?;
+            let page = self.page(is_archived, PAGE_SIZE, offset)?;
             let is_empty = page.sessions.is_empty();
             // Pinned chats can come again with a later page.
             list.chats.extend(
                 page.sessions
                     .into_iter()
+                    // Pinned chats come in any case.
+                    .filter(|chat| chat.archived == is_archived)
                     .filter(|chat| seen.insert((chat.profile().to_owned(), chat.id.clone()))),
             );
             list.failed_profiles = page.errors.into_iter().map(|error| error.profile).collect();
@@ -236,9 +268,29 @@ impl Client {
         }
     }
 
-    /// The chats that changed last.
+    /// The chats that changed last, and all pinned ones.
     pub fn recent_chats(&self) -> Result<Vec<Chat>, ureq::Error> {
-        Ok(self.page(RECENT, 0)?.sessions)
+        let chats = self.page(false, RECENT, 0)?.sessions;
+        Ok(chats.into_iter().filter(|chat| !chat.archived).collect())
+    }
+
+    /// Searches in the messages of a profile, also in those of its archived chats.
+    pub fn search(&self, profile: &str, text: &str) -> Result<Vec<Hit>, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Hits {
+            results: Vec<Hit>,
+        }
+        let answer: Hits = self
+            .agent
+            .get(format!("{}/api/sessions/search", self.url))
+            .query("q", text)
+            .query("profile", profile)
+            .query("exclude_sources", HIDDEN_SOURCES)
+            .query("limit", MAX_HITS.to_string())
+            .call()?
+            .body_mut()
+            .read_json()?;
+        Ok(answer.results)
     }
 
     /// The names of all profiles.
@@ -273,12 +325,12 @@ impl Client {
         Ok(Some(tags.collect()))
     }
 
-    fn page(&self, limit: usize, offset: usize) -> Result<Page, ureq::Error> {
+    fn page(&self, is_archived: bool, limit: usize, offset: usize) -> Result<Page, ureq::Error> {
         self.agent
             .get(format!("{}/api/profiles/sessions", self.url))
             .query("profile", "all")
             .query("order", "recent")
-            .query("archived", "exclude")
+            .query("archived", if is_archived { "only" } else { "exclude" })
             .query("exclude_sources", HIDDEN_SOURCES)
             .query("min_messages", "1")
             .query("limit", limit.to_string())
@@ -290,17 +342,33 @@ impl Client {
 
     /// Takes a chat out of the list, or puts it back.
     pub fn archive(&self, profile: &str, chat: &str, is_archived: bool) -> Result<Change, ureq::Error> {
+        let change = match is_archived {
+            true => json!({"archived": true, "pinned": false}),
+            false => json!({"archived": false}),
+        };
+        self.change(profile, chat, change)
+    }
+
+    /// Keeps a chat above the others, or not any more. The official app shows the same pins.
+    pub fn pin(&self, profile: &str, chat: &str, is_pinned: bool) -> Result<Change, ureq::Error> {
+        self.change(profile, chat, json!({"pinned": is_pinned}))
+    }
+
+    pub fn rename(&self, profile: &str, chat: &str, title: &str) -> Result<Change, ureq::Error> {
+        self.change(profile, chat, json!({"title": title}))
+    }
+
+    fn change(&self, profile: &str, chat: &str, change: Value) -> Result<Change, ureq::Error> {
         let mut tries = 0;
         loop {
             let version = match self.version(profile, chat)? {
                 Ok(version) => version,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            let mut body = json!({"archived": is_archived, "profile": profile,
-                "request_id": version.request, "expected_revision": version.revision});
-            if is_archived {
-                body["pinned"] = false.into();
-            }
+            let mut body = change.clone();
+            body["profile"] = profile.into();
+            body["request_id"] = version.request.into();
+            body["expected_revision"] = version.revision.into();
             if let Some(generation) = version.generation {
                 body["expected_generation"] = generation.into();
             }
@@ -449,6 +517,11 @@ impl Session {
         })?
     }
 
+    /// The address of the machine.
+    pub fn url(&self) -> String {
+        self.lock().config.url.clone()
+    }
+
     /// Lets a refused login be tried again.
     pub fn retry(&self) {
         self.lock().refusal = None;
@@ -511,6 +584,15 @@ mod tests {
         assert_eq!(chat(r#"{"id":"1","title":"  ","preview":"p"}"#).title(), "p");
         assert_eq!(chat(r#"{"id":"1","title":null}"#).title(), "Untitled");
         assert_eq!(chat(r#"{"id":"1","preview":"@image:/a/b.png\n\nHi you"}"#).title(), "b.png Hi you");
+    }
+
+    #[test]
+    fn reads_what_a_search_finds() {
+        let hit =
+            r#"{"id":"1","title":"A","snippet":">>>b<<<","profile":"work","archived":true,"role":"user"}"#;
+        let hit: Hit = serde_json::from_str(hit).unwrap();
+        assert_eq!((hit.chat.title().as_str(), hit.chat.profile(), hit.chat.archived), ("A", "work", true));
+        assert_eq!(hit.snippet.as_deref(), Some(">>>b<<<"));
     }
 
     #[test]

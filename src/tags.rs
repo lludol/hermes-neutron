@@ -15,16 +15,16 @@ impl Tag {
     const ALL: [Self; 5] = [Self::Doing, Self::Waiting, Self::Later, Self::Done, Self::Ref];
 
     pub fn parse(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|tag| tag.label()[1..].eq_ignore_ascii_case(name))
+        Self::ALL.into_iter().find(|tag| tag.name().eq_ignore_ascii_case(name))
     }
 
-    pub fn label(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Doing => "#doing",
-            Self::Waiting => "#waiting",
-            Self::Later => "#later",
-            Self::Done => "#done",
-            Self::Ref => "#ref",
+            Self::Doing => "doing",
+            Self::Waiting => "waiting",
+            Self::Later => "later",
+            Self::Done => "done",
+            Self::Ref => "ref",
         }
     }
 
@@ -52,6 +52,14 @@ pub fn split(title: &str) -> (&str, Option<Tag>) {
     (title, None)
 }
 
+/// The title with its tag, unless it has one already.
+pub fn join(title: &str, tag: Option<Tag>) -> String {
+    match tag.filter(|_| split(title).1.is_none()) {
+        Some(tag) => format!("{title} #{}", tag.name()),
+        None => title.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,5 +71,8 @@ mod tests {
         for title in ["Fix issue #42", "#done", "All done", "Tags #doing it", "Réunion #été", ""] {
             assert_eq!(split(title), (title, None));
         }
+        assert_eq!(join("New name", Some(Tag::Done)), "New name #done");
+        assert_eq!(join("New name #ref", Some(Tag::Done)), "New name #ref");
+        assert_eq!(join("New name", None), "New name");
     }
 }

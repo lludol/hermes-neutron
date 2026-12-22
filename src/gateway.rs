@@ -1,6 +1,6 @@
 //! The live connection to the Hermes gateway: JSON-RPC over one WebSocket.
 
-use crate::transcript::Event;
+use crate::transcript::{Event, REQUEST};
 use anyhow::{Context, Result, anyhow, bail};
 use async_channel::{Receiver, Sender};
 use async_io::Timer;
@@ -116,6 +116,15 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
         events.try_send(Event::parse(&frame["params"])).ok();
         return;
     }
+    if let (Some(id), Some(_)) = (frame["id"].as_str(), frame["method"].as_str()) {
+        // Hermes asks for something itself, such as a password.
+        let session_id = frame["params"]["session_id"].as_str().unwrap_or_default().to_owned();
+        let kind = REQUEST.to_owned();
+        if !id.is_empty() {
+            events.try_send(Event { kind, session_id, payload: frame, ..Event::default() }).ok();
+        }
+        return;
+    }
     let answer = frame["id"]
         .as_u64()
         .and_then(|id| waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id));
@@ -142,6 +151,12 @@ impl Gateway {
         // Zero is no call's id, so nothing waits for the answer.
         let request = json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params});
         self.outgoing.try_send(request.to_string()).ok();
+    }
+
+    /// Answers a request of Hermes. The value may be a password, so it must not get into an error.
+    pub fn respond(&self, id: &str, value: &str) {
+        let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"value": value}});
+        self.outgoing.try_send(answer.to_string()).ok();
     }
 
     /// Like `call`, for parameters that hold a file.
@@ -196,23 +211,28 @@ mod tests {
                 };
                 socket.send(Message::text(answer.to_string())).unwrap();
             }
+            let request = json!({"jsonrpc": "2.0", "id": "srq-1", "method": "sudo",
+                "params": {"session_id": "s", "command": "ls"}});
+            socket.send(Message::text(request.to_string())).unwrap();
+            let answer: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+            assert_eq!(answer, json!({"jsonrpc": "2.0", "id": "srq-1", "result": {"value": "pw"}}));
             // The third call is never answered.
             socket.read().unwrap();
         });
         futures::executor::block_on(async {
             let (gateway, events, driver) = connect(&url).await.unwrap();
             let calls = async {
+                assert_eq!(events.recv().await.unwrap().kind, "message.start");
                 assert_eq!(gateway.call("good", json!({"a": 1})).await.unwrap(), json!({"a": 1}));
                 assert_eq!(gateway.call("bad", json!({})).await.unwrap_err().to_string(), "Nope");
+                let request = events.recv().await.unwrap();
+                assert_eq!((request.kind.as_str(), request.session_id.as_str()), (REQUEST, "s"));
+                assert_eq!(request.payload["params"]["command"], "ls");
+                gateway.respond("srq-1", "pw");
                 let lost = gateway.call("good", json!({})).await.unwrap_err();
                 assert_eq!(lost.to_string(), "The connection to Hermes was lost.");
             };
             futures::join!(driver, calls);
-            let event = events.recv().await.unwrap();
-            assert_eq!(
-                (event.kind.as_str(), event.session_id.as_str(), event.seq),
-                ("message.start", "s", 4)
-            );
             assert!(events.recv().await.is_err());
         });
         server.join().unwrap();

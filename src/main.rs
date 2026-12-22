@@ -11,10 +11,13 @@ mod layout;
 mod lazy;
 mod models;
 mod picture;
+mod preferences;
 mod refs;
+mod secret;
 mod seen;
 mod settings;
 mod sidebar;
+mod snippet;
 mod store;
 mod tags;
 mod theme;
@@ -38,9 +41,10 @@ fn main() {
         .run(|cx: &mut App| {
             gpui_kit::init(cx);
             highlight::init(cx);
+            preferences::Preferences::init(cx);
+            workspace::bind_keys(cx);
             cx.on_app_quit(|_| store::finish()).detach();
             cx.set_app_identity("hermes-neutron", "Hermes");
-            cx.background_spawn(async { store::delete_old_copies() }).detach();
             let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

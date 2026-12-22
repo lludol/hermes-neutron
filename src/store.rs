@@ -1,6 +1,6 @@
 //! The files that the app keeps between launches.
 
-use crate::{chat::ChatRef, config::Machine, layout::Layout, seen::Seen};
+use crate::{chat::ChatRef, config::Machine, layout::Layout, preferences::Preferences, seen::Seen};
 use anyhow::{Context, Result};
 use futures::channel::oneshot;
 use serde::{Serialize, de::DeserializeOwned};
@@ -11,7 +11,6 @@ use std::{
     path::{Path, PathBuf},
     sync::{LazyLock, mpsc},
     thread,
-    time::Duration,
 };
 
 type Work = Box<dyn FnOnce() + Send>;
@@ -48,6 +47,15 @@ pub fn save_machines(machines: Vec<Machine>) -> impl Future<Output = Result<()>>
     async { saving.await.context("Can't save the machines.")? }
 }
 
+/// The defaults if there are none, or if they can't be read.
+pub fn preferences() -> Preferences {
+    config_file("preferences.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+}
+
+pub fn save_preferences(preferences: Preferences) {
+    save(config_file("preferences.json"), preferences);
+}
+
 /// The arrangement of the open chats. The app can do without it, and so without its errors.
 pub fn layout() -> Option<Layout<ChatRef>> {
     read(&state_file("layout.json")?).ok()?
@@ -74,6 +82,15 @@ pub fn save_sidebar_width(width: f32) {
     save(state_file("sidebar-width"), width);
 }
 
+/// Whether the user closed the pinned chats.
+pub fn are_pins_closed() -> bool {
+    state_file("pins-are-closed").and_then(|file| read(&file).ok().flatten()).unwrap_or(false)
+}
+
+pub fn save_pins_closed(are_closed: bool) {
+    save(state_file("pins-are-closed"), are_closed);
+}
+
 /// The keys of the user's favorite models. Until the user changes them here, they are those of the official
 /// app on this computer.
 pub fn favorite_models() -> Vec<String> {
@@ -94,17 +111,6 @@ fn official_favorites() -> Option<Vec<String>> {
 /// Where the copies are of files that another program opens.
 pub fn copies_folder() -> Result<PathBuf> {
     Ok(folder("XDG_CACHE_HOME", ".cache").context("There is no home folder.")?.join("files"))
-}
-
-/// Deletes copies of files that were opened more than a day ago.
-pub fn delete_old_copies() {
-    let Ok(folder) = copies_folder() else { return };
-    for copy in fs::read_dir(folder).into_iter().flatten().flatten() {
-        let age = copy.metadata().and_then(|it| it.modified()).ok().and_then(|it| it.elapsed().ok());
-        if age.is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
-            fs::remove_dir_all(copy.path()).ok();
-        }
-    }
 }
 
 /// Makes a folder that only the user can look into.

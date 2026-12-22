@@ -56,7 +56,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ### Signs
 
 - A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.
-- A badge with an outline is a tag, and a filled one is a profile. Both come from `badge()`.
+- Only a tag is a badge, and a row has one at most. A profile is its name in its color, after that of its machine if there are several, or a square dot where there is no space for the name.
 - `loader()` means that Hermes or the app is working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
 
 ### Buttons and questions
@@ -64,9 +64,13 @@ Before you draw something new, find the thing in the app that is most like it, a
 - One `primary` button at most in a box, for what the user most likely wants. The others are `outline`, and those in a toolbar are `ghost`.
 - Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
 - To refuse or cancel never stands between two ways to agree.
-- What can't be undone asks first, with `ask::confirm`. What can be undone happens at once, and offers to undo it.
+- What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
 - Labels are short and in plain words: a verb for a button, no exclamation marks.
+
+### Shortcuts
+
+- They are all in `workspace::bind_keys`. They work wherever the cursor is, but not behind a dialog.
 
 ## How it stays fast
 
@@ -78,5 +82,6 @@ Before you draw something new, find the thing in the app that is most like it, a
 ## Security
 
 - Passwords are only in the keyring of the system. Never write one to a file, a log or an error, and neither the address of the socket, which has a ticket in it.
+- What the user types because Hermes asks for a secret stays in `src/secret.rs`, goes out with `Gateway::respond`, and is forgotten.
 - Only HTTPS, except for this computer.
 - This repository is public: no real addresses, names, chats or logins in code, tests, pictures or commits.

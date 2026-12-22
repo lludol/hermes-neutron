@@ -13,6 +13,7 @@ use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
 
@@ -268,10 +269,13 @@ impl Request {
                 Picture::decode(&bytes).map(Fetched::Picture)
             }
             Target::Program => {
-                let folder = store::copies_folder()?.join(uuid::Uuid::new_v4().to_string());
+                let folder = store::copies_folder()?.join(self.copy_id());
                 store::create_private_folder(&folder)?;
                 let path = folder.join(safe_name(&self.path));
-                self.write_to(&path)?;
+                // A copy that is already there stays whole until the new one is.
+                let new = folder.join(format!(".{}", uuid::Uuid::new_v4()));
+                self.write_to(&new)?;
+                fs::rename(&new, &path)?;
                 Ok(Fetched::Copy(path))
             }
             Target::Downloads => {
@@ -283,6 +287,13 @@ impl Request {
                 Ok(Fetched::Saved(path))
             }
         }
+    }
+
+    /// The same for the same file, so that opening it again replaces its copy.
+    fn copy_id(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        (self.session.url(), &self.profile, &self.path).hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
     }
 
     fn write_to(&self, path: &Path) -> Result<()> {

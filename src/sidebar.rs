@@ -2,23 +2,28 @@
 
 use crate::{
     ago::{ago, now},
-    api::{Chat, Session},
+    api::{Chat, Hit, Session},
     ask,
     chat::{ChatKey, ChatRef, Status},
     config::Machine,
     seen::{Reading, Seen},
+    snippet::Snippet,
     store,
     tags::{self, Tag},
-    theme::{BAR_HEIGHT, Theme, icon_slot, loader, profile_dot, profile_hue, status_dot, title_tooltip},
+    theme::{
+        BAR_HEIGHT, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, small_text_width,
+        status_dot, title_tooltip,
+    },
     tiles::{DragLabel, Dragged},
 };
+use futures::future::join_all;
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, Hsla, MouseButton, MouseMoveEvent,
-    Pixels, ScrollStrategy, SharedString, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
-    px, uniform_list,
+    AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, HighlightStyle, MouseButton,
+    MouseMoveEvent, Pixels, ScrollStrategy, SharedString, StyledText, Task, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::*, px, uniform_list,
 };
 use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
+    Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
@@ -50,11 +55,23 @@ const TAG_DELAYS: [Duration; 2] = [Duration::from_secs(6), Duration::from_secs(1
 /// In a narrower list, a tag is only a dot, to leave room for the title.
 const TAG_WIDTH: Pixels = px(330.);
 
+/// The most of a row that the names of the machine and the profile take.
+const MAX_ORIGIN: f32 = 0.35;
+
+/// What is between them. Its spaces have to keep their width.
+const SEPARATOR: &str = "\u{a0}·\u{a0}";
+
+/// The most of the window's height that the pinned chats take.
+const MAX_PINS: f32 = 0.4;
+
 /// How often the times of the last updates are drawn again, and the tags are read.
 const TICK: Duration = Duration::from_secs(30);
 
-/// How long an archived chat can be taken back.
-const UNDO_TIME: Duration = Duration::from_secs(10);
+/// The user may still be typing, so the messages aren't searched at once.
+const SEARCH_DELAY: Duration = Duration::from_millis(250);
+
+/// A shorter text is in nearly every message.
+const MIN_SEARCH: usize = 2;
 
 /// Lists that were on their way when a chat was removed may still have it.
 const GONE_TIME: Duration = Duration::from_secs(30);
@@ -66,10 +83,7 @@ pub enum SidebarEvent {
     /// The chats of the list, or their titles, may have changed.
     Listed,
     /// The user chose a chat, or the profile for a new one.
-    Open {
-        chat: ChatRef,
-        in_new_tab: bool,
-    },
+    Open(ChatRef),
     /// The pointer rests on a chat, which the user may open next.
     Hovered(ChatKey),
     /// The chat was archived or deleted.
@@ -80,18 +94,23 @@ pub enum SidebarEvent {
 }
 
 /// What the user does with a chat.
-#[derive(Clone, Copy, PartialEq)]
-enum Removal {
+#[derive(Clone, PartialEq)]
+enum Action {
     Archive,
     /// Takes an archived chat back.
     Restore,
     Delete,
+    /// Keeps it above the others, or not any more.
+    Pin(bool),
+    /// Gives it another title, which has no tag.
+    Rename(String),
 }
 
-/// What is said below the list.
+/// What didn't work, which is said below the list.
 enum Notice {
-    Archived(ChatRef),
     Failed(SharedString),
+    /// The chat, the name that it can't have, and why.
+    NotRenamed(ChatRef, SharedString, SharedString),
 }
 
 /// The part of the list that comes from one machine.
@@ -138,6 +157,9 @@ struct Row {
     key: ChatKey,
     /// Without its tag.
     title: SharedString,
+    /// Otherwise, the title is the start of the first message.
+    is_named: bool,
+    is_pinned: bool,
     tag: Option<Tag>,
     /// What a search looks in.
     text: String,
@@ -145,6 +167,8 @@ struct Row {
     updated_at: Option<f64>,
     reading: Reading,
     other_ids: Box<[String]>,
+    /// What a search found in its messages.
+    snippet: Option<Snippet>,
 }
 
 impl Row {
@@ -155,13 +179,25 @@ impl Row {
         Self {
             key: ChatKey { machine: machine.clone(), profile, id: chat.id.clone().into() },
             title: title.to_owned().into(),
+            is_named: chat.is_named(),
+            is_pinned: chat.pinned,
             tag,
             text: simplified(&format!("{title} {}", chat.profile())),
             hue: profile_hue(chat.profile()),
             updated_at: chat.updated_at(),
             reading: chat.reading(),
             other_ids: chat.other_ids().cloned().collect(),
+            snippet: None,
         }
+    }
+
+    fn of_hit(machine: &SharedString, hit: &Hit) -> Self {
+        let snippet = hit.snippet.as_deref().map(Snippet::parse).filter(|it| !it.text.is_empty());
+        Self { snippet, ..Self::new(machine, &hit.chat) }
+    }
+
+    fn chat(&self) -> ChatRef {
+        ChatRef { key: self.key.clone(), title: self.title.clone() }
     }
 }
 
@@ -169,9 +205,23 @@ pub struct Sidebar {
     sources: Vec<Source>,
     /// The chats of all machines, the most recent first.
     rows: Vec<Row>,
+    /// The archived chats, if they are shown instead of the others.
+    archived: Option<Vec<Row>>,
+    /// The machines whose archived chats are being read.
+    reading_archived: HashSet<SharedString>,
     search: Entity<InputState>,
-    /// The indices of the rows that the search finds, unless there is no search.
-    found: Option<Vec<usize>>,
+    is_searching: bool,
+    /// The indices of the chats in the list, which are those that the search finds, if there is one.
+    shown: Vec<usize>,
+    /// The indices of the pinned chats, which are above the others. A search finds them with the others.
+    pins: Vec<usize>,
+    are_pins_closed: bool,
+    /// The machines and profiles that have chats.
+    origins: HashSet<(SharedString, SharedString)>,
+    /// Chats that the search finds only in their messages.
+    hits: Vec<Row>,
+    /// Hermes searches in the messages, or why it can't.
+    searching: Option<Result<Task<()>, SharedString>>,
     scroll: UniformListScrollHandle,
     selected: Option<ChatKey>,
     /// The chats that the user sees now.
@@ -183,8 +233,6 @@ pub struct Sidebar {
     /// The chat whose menu was opened last. Its tooltip would cover the menu.
     menu: Option<ChatKey>,
     notice: Option<Notice>,
-    /// Ends the time to take an archived chat back.
-    forgetting: Task<()>,
     /// Chats that Hermes archives or deletes now.
     leaving: HashSet<ChatKey>,
     /// Chats that are archived or deleted, and since when.
@@ -198,6 +246,7 @@ impl Sidebar {
             if let InputEvent::Change = event {
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                 this.find(cx);
+                this.search_messages(cx);
             }
         })
         .detach();
@@ -218,8 +267,16 @@ impl Sidebar {
         Self {
             sources: Vec::new(),
             rows: Vec::new(),
+            archived: None,
+            reading_archived: HashSet::new(),
             search,
-            found: None,
+            is_searching: false,
+            shown: Vec::new(),
+            pins: Vec::new(),
+            are_pins_closed: store::are_pins_closed(),
+            origins: HashSet::new(),
+            hits: Vec::new(),
+            searching: None,
             scroll: UniformListScrollHandle::new(),
             selected: None,
             in_view: Vec::new(),
@@ -229,7 +286,6 @@ impl Sidebar {
             hovering: Task::ready(()),
             menu: None,
             notice: None,
-            forgetting: Task::ready(()),
             leaving: HashSet::new(),
             gone: HashMap::new(),
         }
@@ -262,7 +318,8 @@ impl Sidebar {
 
     pub fn remove_machine(&mut self, id: &SharedString, cx: &mut Context<Self>) {
         self.sources.retain(|source| source.id != *id);
-        self.rows.retain(|row| row.key.machine != *id);
+        self.retain(|row| row.key.machine != *id);
+        self.reading_archived.remove(id);
         self.seen.remove_machine(id);
         store::save_seen(self.seen.clone());
         self.find(cx);
@@ -292,7 +349,139 @@ impl Sidebar {
         for id in ids {
             self.load(&id, cx);
         }
+        self.load_archived(cx);
         cx.emit(SidebarEvent::Refresh);
+    }
+
+    /// The chats that are shown, unless there is a search.
+    fn listed(&self) -> &[Row] {
+        self.archived.as_deref().unwrap_or(&self.rows)
+    }
+
+    /// All chats that this app knows, some of them more than once.
+    fn known(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().chain(self.archived.iter().flatten()).chain(&self.hits)
+    }
+
+    fn retain(&mut self, mut is_kept: impl FnMut(&Row) -> bool) {
+        self.rows.retain(&mut is_kept);
+        self.archived.iter_mut().for_each(|rows| rows.retain(&mut is_kept));
+        self.hits.retain(is_kept);
+    }
+
+    /// Shows the archived chats, or the others again.
+    fn toggle_archived(&mut self, cx: &mut Context<Self>) {
+        self.notice = None;
+        self.archived = match self.archived {
+            Some(_) => None,
+            None => Some(Vec::new()),
+        };
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.load_archived(cx);
+        self.find(cx);
+        self.search_messages(cx);
+    }
+
+    /// Reads the archived chats if they are shown.
+    fn load_archived(&mut self, cx: &mut Context<Self>) {
+        if self.archived.is_none() {
+            return;
+        }
+        for source in &self.sources {
+            let Some(session) = source.session.clone() else { continue };
+            let id = source.id.clone();
+            self.reading_archived.insert(id.clone());
+            cx.spawn(async move |this, cx| {
+                let chats =
+                    cx.background_spawn(async move { session.run(|client| client.archived_chats()) }).await;
+                this.update(cx, |this, cx| {
+                    this.reading_archived.remove(&id);
+                    cx.notify();
+                    if this.source(&id).is_none() {
+                        return;
+                    }
+                    let Some(rows) = &mut this.archived else { return };
+                    match chats {
+                        Ok(list) => {
+                            rows.retain(|row| row.key.machine != id);
+                            rows.extend(list.chats.iter().map(|chat| Row::new(&id, chat)));
+                            sort(rows);
+                            this.find(cx);
+                        }
+                        Err(error) => {
+                            let text = format!("Couldn't read the archived chats. {error}");
+                            this.notice = Some(Notice::Failed(text.into()));
+                        }
+                    }
+                })
+                .ok();
+            })
+            .detach();
+        }
+    }
+
+    /// Asks Hermes for the chats that have the search in their messages.
+    fn search_messages(&mut self, cx: &mut Context<Self>) {
+        self.hits.clear();
+        self.searching = None;
+        cx.notify();
+        let text = self.search.read(cx).value().trim().to_owned();
+        // A tag is in no message.
+        if text.chars().count() < MIN_SEARCH || text.starts_with('#') {
+            return;
+        }
+        let mut requests = Vec::new();
+        for source in &self.sources {
+            let Some(session) = &source.session else { continue };
+            for profile in self.profiles_of(source) {
+                requests.push((source.id.clone(), session.clone(), profile));
+            }
+        }
+        if requests.is_empty() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DELAY).await;
+            let answers = requests.into_iter().map(|(id, session, profile)| {
+                let text = text.clone();
+                cx.background_spawn(async move {
+                    let hits = session.run(|client| client.search(&profile, &text))?;
+                    anyhow::Ok(
+                        hits.iter().map(|hit| (hit.chat.archived, Row::of_hit(&id, hit))).collect::<Vec<_>>(),
+                    )
+                })
+            });
+            let answers = join_all(answers.collect::<Vec<_>>()).await;
+            this.update(cx, |this, cx| {
+                // The other profiles still count if one can't be searched.
+                let error = match answers.iter().all(Result::is_err) {
+                    true => answers.iter().find_map(|answer| answer.as_ref().err()).map(ToString::to_string),
+                    false => None,
+                };
+                this.searching = error.map(|error| Err(error.into()));
+                let hits = answers.into_iter().flatten().flatten();
+                let is_archived = this.archived.is_some();
+                let hits = hits.filter(|(is_in_archive, _)| *is_in_archive == is_archived);
+                this.hits = hits
+                    .map(|(_, row)| row)
+                    .filter(|row| this.sources.iter().any(|it| it.id == row.key.machine))
+                    .collect();
+                sort(&mut this.hits);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.searching = Some(Ok(task));
+    }
+
+    /// The hits whose chats the search doesn't find by their titles.
+    fn new_hits(&self) -> Vec<usize> {
+        if self.hits.is_empty() {
+            return Vec::new();
+        }
+        let listed = self.listed();
+        let found: HashSet<_> = self.shown.iter().map(|index| &listed[*index].key).collect();
+        (0..self.hits.len()).filter(|index| !found.contains(&self.hits[*index].key)).collect()
     }
 
     /// Reads all chats and profiles of a machine.
@@ -416,6 +605,11 @@ impl Sidebar {
                 if let Ok(recent) = recent
                     && this.source(&id).is_some()
                 {
+                    // All pinned ones are among these.
+                    this.rows
+                        .iter_mut()
+                        .filter(|row| row.key.machine == id)
+                        .for_each(|row| row.is_pinned = false);
                     this.merge(recent.iter().map(|chat| Row::new(&id, chat)).collect(), cx);
                 }
             })
@@ -433,8 +627,7 @@ impl Sidebar {
         self.rows.splice(0..0, new);
         // What happens in front of the user is no news later.
         self.mark_seen(self.in_view.clone());
-        // Rows with the same time keep the order of the gateway.
-        self.rows.sort_by(|a, b| b.updated_at.unwrap_or(0.).total_cmp(&a.updated_at.unwrap_or(0.)));
+        sort(&mut self.rows);
         self.find(cx);
         cx.emit(SidebarEvent::Listed);
     }
@@ -445,16 +638,28 @@ impl Sidebar {
         let search = simplified(&self.search.read(cx).value());
         let words: Vec<_> = search.split_whitespace().collect();
         let machines: Vec<_> = self.sources.iter().map(|it| (&it.id, simplified(&it.name))).collect();
+        let listed = self.listed();
         let is_found = |row: &Row| {
             // With one machine, its name is not shown, so it would only confuse.
             let machine = machines.iter().find(|(id, _)| machines.len() > 1 && **id == row.key.machine);
             let machine = machine.map_or("", |(_, name)| name);
-            let tag = self.tag(row).map_or("", Tag::label);
-            let has_tag = |word: &str| word.starts_with('#') && tag.starts_with(word);
+            let tag = self.tag(row).map(Tag::name);
+            // A part of a tag needs the sign, or else "do" would find all that is done.
+            let has_tag = |word: &str| match word.strip_prefix('#') {
+                Some(start) => tag.is_some_and(|tag| tag.starts_with(start)),
+                None => tag == Some(word),
+            };
             words.iter().all(|word| row.text.contains(word) || machine.contains(word) || has_tag(word))
         };
-        self.found = (!words.is_empty())
-            .then(|| (0..self.rows.len()).filter(|index| is_found(&self.rows[*index])).collect());
+        let is_searching = !words.is_empty();
+        let has_pins = !is_searching && self.archived.is_none();
+        let (pins, shown) = (0..listed.len())
+            .filter(|index| is_found(&listed[*index]))
+            .partition(|index| has_pins && listed[*index].is_pinned);
+        let origins: HashSet<_> = listed.iter().map(|row| (&row.key.machine, &row.key.profile)).collect();
+        self.origins = origins.into_iter().map(|(id, profile)| (id.clone(), profile.clone())).collect();
+        self.is_searching = is_searching;
+        (self.pins, self.shown) = (pins, shown);
         cx.notify();
     }
 
@@ -570,7 +775,7 @@ impl Sidebar {
     }
 
     pub fn updated_at(&self, key: &ChatKey) -> Option<f64> {
-        self.rows.iter().find(|row| row.key == *key)?.updated_at
+        self.known().find(|row| row.key == *key)?.updated_at
     }
 
     fn hover(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
@@ -588,21 +793,24 @@ impl Sidebar {
     }
 
     pub fn title(&self, key: &ChatKey) -> Option<SharedString> {
-        self.rows.iter().find(|row| row.key == *key).map(|row| row.title.clone())
+        self.known().find(|row| row.key == *key).map(|row| row.title.clone())
     }
 
     pub fn is_resizing(&self) -> bool {
         self.is_resizing
     }
 
-    fn open(&mut self, index: usize, in_new_tab: bool, cx: &mut Context<Self>) {
-        let Some(row) = self.rows.get(index) else { return };
-        let chat = ChatRef { key: row.key.clone(), title: row.title.clone() };
-        cx.emit(SidebarEvent::Open { chat, in_new_tab });
+    /// The machine and the profile of the chat that changed last, or else the first ones.
+    pub fn usual_profile(&self) -> Option<(SharedString, SharedString)> {
+        let row = self.rows.first().map(|row| (row.key.machine.clone(), row.key.profile.clone()));
+        row.or_else(|| {
+            let (machine, _, profiles) = self.choices().into_iter().next()?;
+            Some((machine, profiles.into_iter().next()?))
+        })
     }
 
-    /// Asks Hermes to archive or delete a chat, or to take it back.
-    fn remove(&mut self, chat: ChatRef, removal: Removal, cx: &mut Context<Self>) {
+    /// Asks Hermes to change a chat.
+    fn change(&mut self, chat: ChatRef, action: Action, cx: &mut Context<Self>) {
         self.notice = None;
         cx.notify();
         let Some(session) = self.source(&chat.key.machine).and_then(|source| source.session.clone()) else {
@@ -611,30 +819,40 @@ impl Sidebar {
         if !self.leaving.insert(chat.key.clone()) {
             return;
         }
+        // The plugin that sets the tags looks for them in the titles.
+        let tag = self.known().find(|row| row.key == chat.key).and_then(|row| row.tag);
         cx.spawn(async move |this, cx| {
-            let key = chat.key.clone();
+            let (key, act) = (chat.key.clone(), action.clone());
             let request = cx.background_spawn(async move {
-                session.run(|client| match removal {
-                    Removal::Archive => client.archive(&key.profile, &key.id, true),
-                    Removal::Restore => client.archive(&key.profile, &key.id, false),
-                    Removal::Delete => client.delete(&key.profile, &key.id),
+                session.run(|client| match &act {
+                    Action::Archive => client.archive(&key.profile, &key.id, true),
+                    Action::Restore => client.archive(&key.profile, &key.id, false),
+                    Action::Delete => client.delete(&key.profile, &key.id),
+                    Action::Pin(is_pinned) => client.pin(&key.profile, &key.id, *is_pinned),
+                    Action::Rename(name) => client.rename(&key.profile, &key.id, &tags::join(name, tag)),
                 })
             });
             let result = request.await;
             this.update(cx, |this, cx| {
                 this.leaving.remove(&chat.key);
                 let problem = match result {
-                    Ok(Ok(())) => return this.removed(chat, removal, cx),
+                    Ok(Ok(())) => return this.done(chat, action, tag, cx),
                     Ok(Err(refusal)) => reason(&refusal),
                     Err(error) => error.to_string(),
                 };
-                let what = match removal {
-                    Removal::Archive => "archive",
-                    Removal::Restore => "take back",
-                    Removal::Delete => "delete",
+                let what = match &action {
+                    Action::Archive => "archive",
+                    Action::Restore => "restore",
+                    Action::Delete => "delete",
+                    Action::Pin(true) => "pin",
+                    Action::Pin(false) => "unpin",
+                    Action::Rename(_) => "rename",
                 };
-                let text = format!("Couldn't {what} “{}”. {problem}", chat.title);
-                this.notice = Some(Notice::Failed(text.into()));
+                let text = format!("Couldn't {what} “{}”. {problem}", chat.title).into();
+                this.notice = Some(match action {
+                    Action::Rename(name) => Notice::NotRenamed(chat, name.into(), text),
+                    _ => Notice::Failed(text),
+                });
                 cx.notify();
             })
             .ok();
@@ -642,32 +860,47 @@ impl Sidebar {
         .detach();
     }
 
-    fn removed(&mut self, chat: ChatRef, removal: Removal, cx: &mut Context<Self>) {
-        if removal == Removal::Restore {
+    /// Hermes has changed a chat.
+    fn done(&mut self, chat: ChatRef, action: Action, tag: Option<Tag>, cx: &mut Context<Self>) {
+        let is_restored = action == Action::Restore;
+        if let Action::Rename(name) = action {
+            return self.renamed(&chat.key, &tags::join(&name, tag), cx);
+        }
+        if let Action::Pin(is_pinned) = action {
+            for row in self.rows.iter_mut().chain(&mut self.hits).filter(|row| row.key == chat.key) {
+                row.is_pinned = is_pinned;
+            }
+            self.find(cx);
+            return self.update_soon(&chat.key.machine, cx);
+        }
+        self.retain(|row| row.key != chat.key);
+        self.find(cx);
+        if is_restored {
             self.gone.remove(&chat.key);
             // An older chat isn't among the most recent ones.
             return self.load(&chat.key.machine, cx);
         }
         self.gone.insert(chat.key.clone(), Instant::now());
-        self.rows.retain(|row| row.key != chat.key);
-        self.find(cx);
-        cx.emit(SidebarEvent::Removed(chat.key.clone()));
-        if removal == Removal::Archive {
-            self.notice = Some(Notice::Archived(chat));
-            self.forgetting = cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(UNDO_TIME).await;
-                this.update(cx, |this, cx| {
-                    if let Some(Notice::Archived(_)) = this.notice {
-                        this.notice = None;
-                        cx.notify();
-                    }
-                })
-                .ok();
-            });
-        }
+        self.load_archived(cx);
+        cx.emit(SidebarEvent::Removed(chat.key));
     }
 
-    /// The question or the message below the list.
+    fn renamed(&mut self, key: &ChatKey, title: &str, cx: &mut Context<Self>) {
+        let (title, tag) = tags::split(title);
+        let archived = self.archived.iter_mut().flatten();
+        let rows = self.rows.iter_mut().chain(archived).chain(&mut self.hits);
+        for row in rows.filter(|row| row.key == *key) {
+            row.title = title.to_owned().into();
+            row.is_named = true;
+            row.tag = tag;
+            row.text = simplified(&format!("{title} {}", key.profile));
+        }
+        self.find(cx);
+        cx.emit(SidebarEvent::Listed);
+        self.update_soon(&key.machine, cx);
+    }
+
+    /// The message below the list.
     fn notice(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let button = |id: &'static str, label: &'static str| Button::new(id).small().label(label);
         let close = |label| {
@@ -676,19 +909,17 @@ impl Sidebar {
                 cx.notify();
             }))
         };
-        let act = |id, label, chat: &ChatRef, removal| {
-            let chat = chat.clone();
-            button(id, label)
-                .on_click(cx.listener(move |this, _, _, cx| this.remove(chat.clone(), removal, cx)))
-        };
         let (text, buttons): (SharedString, _) = match self.notice.as_ref()? {
-            Notice::Archived(chat) => (
-                format!("Archived “{}”", chat.title).into(),
-                vec![act("undo", "Undo", chat, Removal::Restore).outline()],
-            ),
             Notice::Failed(text) => (text.clone(), vec![close("OK")]),
+            Notice::NotRenamed(chat, name, text) => {
+                let (chat, name) = (chat.clone(), name.clone());
+                let again = button("rename-again", "Change the name").outline();
+                let again = again.on_click(cx.listener(move |_, _, window, cx| {
+                    ask_for_name(cx.weak_entity(), chat.clone(), name.clone(), window, cx);
+                }));
+                (text.clone(), vec![close("Cancel"), again])
+            }
         };
-        let is_failure = matches!(self.notice, Some(Notice::Failed(_)));
         Some(
             div()
                 .flex()
@@ -700,13 +931,7 @@ impl Sidebar {
                 .border_t_1()
                 .border_color(theme.border)
                 .text_xs()
-                .child(
-                    div()
-                        .line_clamp(4)
-                        .text_ellipsis()
-                        .when(is_failure, |text| text.text_color(theme.error))
-                        .child(text),
-                )
+                .child(div().line_clamp(4).text_ellipsis().text_color(theme.error).child(text))
                 .child(div().flex().justify_end().gap_2().children(buttons)),
         )
     }
@@ -778,12 +1003,16 @@ impl Sidebar {
     }
 
     fn header(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_loading = self.sources.iter().any(|source| source.is_loading);
-        let status = match (is_loading, &self.found, self.rows.len()) {
+        let is_archive = self.archived.is_some();
+        let is_loading = match is_archive {
+            true => !self.reading_archived.is_empty(),
+            false => self.sources.iter().any(|source| source.is_loading),
+        };
+        let status = match (is_loading, self.is_searching, self.listed().len()) {
             (true, ..) => "Loading…".to_owned(),
-            (false, Some(found), count) => format!("{} of {count}", found.len()),
-            (false, None, 0) => String::new(),
-            (false, None, count) => count.to_string(),
+            (false, true, count) => format!("{} of {count}", self.shown.len()),
+            (false, false, 0) => String::new(),
+            (false, false, count) => count.to_string(),
         };
         let button = |id, icon, tooltip| Button::new(id).ghost().small().icon(icon).tooltip(tooltip);
         div()
@@ -794,8 +1023,21 @@ impl Sidebar {
             .pl_4()
             .pr_2()
             .h(BAR_HEIGHT)
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Chats"))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(if is_archive {
+                "Archived"
+            } else {
+                "Chats"
+            }))
             .child(div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).child(status))
+            .child(
+                Button::new("archived")
+                    .ghost()
+                    .small()
+                    .icon(archive_icon())
+                    .selected(is_archive)
+                    .tooltip(if is_archive { "Back to all chats" } else { "Archived chats" })
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_archived(cx))),
+            )
             .child(
                 button("settings", IconName::Settings, "Settings")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenSettings))),
@@ -834,13 +1076,27 @@ impl Sidebar {
                             id: SharedString::default(),
                         };
                         let chat = ChatRef { key, title: "New chat".into() };
-                        // A new chat doesn't take the place of the one that is shown.
-                        this.update(cx, |_, cx| cx.emit(SidebarEvent::Open { chat, in_new_tab: true })).ok();
+                        this.update(cx, |_, cx| cx.emit(SidebarEvent::Open(chat))).ok();
                     }));
                 }
             }
             menu
         })
+    }
+
+    /// The width of the names before all titles, so that the titles line up.
+    fn origin_width(&self, window: &Window) -> Pixels {
+        let widths = self.origins.iter().map(|(id, profile)| {
+            let machine = self.sources.iter().find(|source| source.id == *id);
+            let text: SharedString = match machine.filter(|_| self.sources.len() > 1) {
+                Some(machine) => format!("{}{SEPARATOR}{profile}", machine.name).into(),
+                None => profile.clone(),
+            };
+            small_text_width(text, window)
+        });
+        let widest = widths.fold(px(0.), Pixels::max);
+        // The parts are drawn one by one, which can take a little more.
+        (widest.ceil() + px(2.)).min(self.width * MAX_ORIGIN)
     }
 
     /// What the row shows before the title.
@@ -853,11 +1109,84 @@ impl Sidebar {
         }
     }
 
-    fn row(&self, index: usize, now: f64, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let row = &self.rows[index];
+    /// The pinned chats, which stay above the list, and the line that opens and closes them.
+    fn pinned(
+        &self,
+        origin_width: Pixels,
+        window: &Window,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if self.pins.is_empty() {
+            return None;
+        }
+        let is_closed = self.are_pins_closed;
+        let chevron = if is_closed { IconName::ChevronRight } else { IconName::ChevronDown };
+        let title = div()
+            .id("pins-title")
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(28.))
+            .mx_2()
+            .px_2()
+            .rounded_md()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(theme.muted)
+            .hover(|style| style.bg(theme.hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.are_pins_closed = !this.are_pins_closed;
+                store::save_pins_closed(this.are_pins_closed);
+                cx.notify();
+            }))
+            .child(icon_slot().child(Icon::new(chevron).xsmall()))
+            .child("Pinned")
+            .child(self.pins.len().to_string());
+        let list = (!is_closed).then(|| {
+            let now = now();
+            let rows = self.pins.iter().enumerate().filter_map(|(index, place)| {
+                let row = self.row(index, self.listed().get(*place)?, origin_width, now, theme, cx);
+                Some(div().flex_none().w_full().child(row))
+            });
+            let rows = rows.collect::<Vec<_>>();
+            let max_height = window.viewport_size().height * MAX_PINS;
+            div().id("pins").flex().flex_col().max_h(max_height).overflow_y_scroll().children(rows)
+        });
+        let pins = div().flex().flex_none().flex_col().pb_2().mb_2().border_b_1().border_color(theme.border);
+        Some(pins.child(title).children(list))
+    }
+
+    /// The line above the chats that have the search in their messages.
+    fn hits_title(&self, theme: Theme) -> Div {
+        // It is closer to what is below.
+        let title = div().h(ROW_HEIGHT).w_full().px_4().pt_2().flex().items_center().gap_2();
+        let title = title.text_xs().text_color(theme.muted);
+        match &self.searching {
+            Some(Err(error)) => {
+                let text = format!("Couldn't search in the messages. {error}");
+                let short = div().id("search-error").min_w_0().truncate().child(text.clone());
+                title.text_color(theme.error).child(short.tooltip(title_tooltip(text.into())))
+            }
+            Some(Ok(_)) => title.child("In messages").child(loader(12., theme.accent)),
+            None => title.child("In messages"),
+        }
+    }
+
+    fn row(
+        &self,
+        index: usize,
+        row: &Row,
+        origin_width: Pixels,
+        now: f64,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let is_archive = self.archived.is_some();
         let source = self.sources.iter().find(|source| source.id == row.key.machine);
         let status = source.map_or(Status::Idle, |source| source.status(row));
         let is_missed = self.seen.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading)
+            && !is_archive
             && !self.in_view.contains(&row.key);
         let mark = Self::mark(status, is_missed, theme);
         let is_selected = self.selected.as_ref() == Some(&row.key);
@@ -867,17 +1196,61 @@ impl Sidebar {
             let color = theme.tag(tag.hue());
             match is_narrow {
                 true => status_dot(color),
-                false => badge(color).border_color(color.opacity(0.4)).child(tag.label()),
+                false => div()
+                    .flex_none()
+                    .px_1p5()
+                    .rounded_sm()
+                    .line_height(px(20.))
+                    .text_xs()
+                    .text_color(color)
+                    .bg(color.opacity(0.15))
+                    .child(tag.name()),
             }
         });
-        let machine = (self.sources.len() > 1)
-            .then(|| self.sources.iter().find(|source| source.id == row.key.machine))
-            .flatten()
-            .map(|source| source.name.clone());
-        let dragged = Dragged::Chat(ChatRef { key: row.key.clone(), title: row.title.clone() });
+        let has_machines = self.sources.len() > 1;
+        let machine = source.filter(|_| has_machines).map(|source| source.name.clone());
+        let origin = match is_narrow {
+            true => profile_dot(color),
+            false => div()
+                .flex()
+                .flex_none()
+                .w(origin_width)
+                .text_xs()
+                .children(
+                    machine
+                        .clone()
+                        .map(|name| div().min_w_0().truncate().text_color(theme.muted).child(name)),
+                )
+                .when(has_machines, |origin| {
+                    origin.child(div().flex_none().text_color(theme.muted).child(SEPARATOR))
+                })
+                // If there isn't enough space, both are cut off.
+                .child(div().min_w_0().truncate().text_color(color).child(row.key.profile.clone())),
+        };
+        let tooltip = match (is_narrow, machine) {
+            (false, _) => row.title.clone(),
+            // There is no space for the names.
+            (true, None) => format!("{}\n{}", row.title, row.key.profile).into(),
+            (true, Some(machine)) => format!("{}\n{machine}{SEPARATOR}{}", row.title, row.key.profile).into(),
+        };
+        let dragged = Dragged::Chat(row.chat());
         let title = row.title.clone();
-        let chat = ChatRef { key: row.key.clone(), title: row.title.clone() };
+        let chat = row.chat();
+        let old_name = if row.is_named { row.title.clone() } else { SharedString::default() };
+        let snippet = row.snippet.as_ref().map(|snippet| {
+            let hit = HighlightStyle {
+                color: Some(theme.text),
+                background_color: Some(theme.highlight.opacity(0.3)),
+                ..HighlightStyle::default()
+            };
+            let hits = snippet.hits.iter().map(|range| (range.clone(), hit));
+            let text = StyledText::new(snippet.text.clone()).with_highlights(hits);
+            div().truncate().text_xs().line_height(px(15.)).text_color(theme.muted).child(text)
+        });
+        let title_line = div().truncate().child(row.title.clone());
+        let title_line = if snippet.is_some() { title_line.line_height(px(17.)) } else { title_line };
         let is_leaving = self.leaving.contains(&row.key);
+        let is_pinned = row.is_pinned;
         let this = cx.weak_entity();
         let item = div()
             .id(index)
@@ -889,7 +1262,10 @@ impl Sidebar {
                 let key = row.key.clone();
                 move |this, is_hovered: &bool, _, cx| this.hover(is_hovered.then(|| key.clone()), cx)
             }))
-            .on_click(cx.listener(move |this, _, _, cx| this.open(index, false, cx)))
+            .on_click(cx.listener({
+                let chat = chat.clone();
+                move |_, _, _, cx| cx.emit(SidebarEvent::Open(chat.clone()))
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener({
@@ -900,11 +1276,6 @@ impl Sidebar {
                     }
                 }),
             )
-            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.is_middle_click() {
-                    this.open(index, true, cx);
-                }
-            }))
             .on_drag(dragged, move |_, _, _, cx| {
                 let title = title.clone();
                 cx.new(|_| DragLabel(title))
@@ -913,11 +1284,7 @@ impl Sidebar {
             div()
                 // Without an id, GPUI doesn't draw again when the pointer enters or leaves.
                 .id("row")
-                .when(self.menu.as_ref() != Some(&row.key), |it| it.tooltip(title_tooltip(row.title.clone())))
                 .size_full()
-                .flex()
-                .items_center()
-                .gap_2()
                 .px_2()
                 .rounded_md()
                 .when(is_leaving, |row| row.opacity(0.4))
@@ -925,36 +1292,46 @@ impl Sidebar {
                     true => row.bg(theme.accent.opacity(0.14)),
                     false => row.hover(|style| style.bg(theme.hover)),
                 })
-                .child(mark)
-                .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
-                .children(tag)
-                .children(machine.map(|name| {
-                    let name = div().max_w(px(90.)).truncate().child(name);
-                    div().flex_none().text_xs().text_color(theme.muted).child(name)
-                }))
                 .child(
-                    badge(color)
-                        .max_w(px(120.))
-                        .truncate()
-                        .bg(color.opacity(0.15))
-                        .child(row.key.profile.clone()),
-                )
-                .child(
-                    // One width for all times, so that the tags line up.
-                    div().flex().flex_none().justify_end().min_w(px(30.)).text_xs().map(|end| match status {
-                        Status::Working => end.text_color(theme.accent).child("Working"),
-                        Status::Waiting => end.text_color(theme.warning).child("Waiting"),
-                        Status::Idle => {
-                            end.text_color(theme.muted).children(row.updated_at.map(|then| ago(then, now)))
-                        }
-                    }),
+                    div()
+                        // The tooltip belongs to the chat, and must go when another one moves here.
+                        .id(gpui::ElementId::Name(row.key.id.clone()))
+                        .when(self.menu.as_ref() != Some(&row.key), |it| it.tooltip(title_tooltip(tooltip)))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(mark)
+                        .child(origin)
+                        .child(div().flex_1().min_w_0().child(title_line).children(snippet))
+                        .children(tag)
+                        .child(
+                            // One width for all times, so that the tags line up.
+                            div().flex().flex_none().justify_end().min_w(px(30.)).text_xs().map(|end| {
+                                match status {
+                                    Status::Working => end.text_color(theme.accent).child("Working"),
+                                    Status::Waiting => end.text_color(theme.warning).child("Waiting"),
+                                    Status::Idle => end
+                                        .text_color(theme.muted)
+                                        .children(row.updated_at.map(|then| ago(then, now))),
+                                }
+                            }),
+                        ),
                 ),
         )
         .context_menu(move |menu, _, _| {
-            let archive = PopupMenuItem::new("Archive").on_click({
+            let rename = PopupMenuItem::new("Rename…").on_click({
+                let (this, chat, name) = (this.clone(), chat.clone(), old_name.clone());
+                move |_, window, cx| ask_for_name(this.clone(), chat.clone(), name.clone(), window, cx)
+            });
+            let (label, action) = match is_archive {
+                true => ("Restore", Action::Restore),
+                false => ("Archive", Action::Archive),
+            };
+            let archive = PopupMenuItem::new(label).on_click({
                 let (this, chat) = (this.clone(), chat.clone());
                 move |_, _, cx| {
-                    this.update(cx, |this, cx| this.remove(chat.clone(), Removal::Archive, cx)).ok();
+                    this.update(cx, |this, cx| this.change(chat.clone(), action.clone(), cx)).ok();
                 }
             });
             let delete = PopupMenuItem::new("Delete…").danger().on_click({
@@ -963,8 +1340,16 @@ impl Sidebar {
                     ask_to_delete(this.clone(), chat.clone(), window, cx);
                 }
             });
+            let pin = PopupMenuItem::new(if is_pinned { "Unpin" } else { "Pin" }).on_click({
+                let (this, chat) = (this.clone(), chat.clone());
+                move |_, _, cx| {
+                    this.update(cx, |this, cx| this.change(chat.clone(), Action::Pin(!is_pinned), cx)).ok();
+                }
+            });
+            let menu = if is_archive { menu } else { menu.item(pin.disabled(is_leaving)) };
             // Hermes doesn't delete a chat that it works in.
-            menu.item(archive.disabled(is_leaving))
+            menu.item(rename.disabled(is_leaving))
+                .item(archive.disabled(is_leaving))
                 .item(delete.disabled(is_leaving || status != Status::Idle))
         })
     }
@@ -976,21 +1361,36 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
         let width = self.width(window);
+        let count = self.shown.len();
+        let hits = self.new_hits();
+        let origin_width = self.origin_width(window);
+        let has_title = self.searching.is_some() || !hits.is_empty();
+        let nothing = match (count, &self.archived) {
+            _ if count > 0 || has_title => None,
+            _ if self.is_searching => Some("No chat found"),
+            (_, Some(_)) if self.reading_archived.is_empty() => Some("No archived chats"),
+            _ => None,
+        };
+        let nothing = nothing.map(|text| div().flex_none().px_4().py_2().text_color(theme.muted).child(text));
         let rows = uniform_list(
             "chats",
-            self.found.as_ref().map_or(self.rows.len(), Vec::len),
+            count + usize::from(has_title) + hits.len(),
             cx.processor(move |this, range: Range<usize>, _, cx| {
                 let now = now();
-                let index = |index| this.found.as_ref().map_or(index, |found| found[index]);
-                let rows: Vec<_> = range.map(index).collect();
-                rows.into_iter().map(|index| this.row(index, now, theme, cx)).collect::<Vec<_>>()
+                let item = |index: usize| -> AnyElement {
+                    let row = match index.checked_sub(count) {
+                        None => this.shown.get(index).and_then(|index| this.listed().get(*index)),
+                        Some(0) => return this.hits_title(theme).into_any_element(),
+                        Some(place) => hits.get(place - 1).and_then(|index| this.hits.get(*index)),
+                    };
+                    row.map_or_else(
+                        || div().into_any_element(),
+                        |row| this.row(index, row, origin_width, now, theme, cx).into_any_element(),
+                    )
+                };
+                range.map(item).collect::<Vec<_>>()
             }),
         );
-        let nothing = self
-            .found
-            .as_ref()
-            .is_some_and(Vec::is_empty)
-            .then(|| div().flex_none().px_4().py_2().text_color(theme.muted).child("No chat found"));
         div()
             .relative()
             .flex()
@@ -1016,6 +1416,7 @@ impl Render for Sidebar {
                 };
                 Some(div().flex_none().px_4().pb_2().text_xs().text_color(theme.error).child(error))
             }))
+            .children(self.pinned(origin_width, window, theme, cx))
             .children(nothing)
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
             .children(self.notice(theme, cx))
@@ -1023,18 +1424,30 @@ impl Render for Sidebar {
     }
 }
 
-/// The shape of a chat's profile and tag.
-fn badge(color: Hsla) -> Div {
-    // Both have a border, which only the tag shows, so that their texts are at the same height.
-    let badge = div().flex_none().px_1p5().rounded_sm().border_1().border_color(gpui::transparent_black());
-    badge.line_height(px(18.)).text_xs().text_color(color)
-}
-
 fn ask_to_delete(sidebar: WeakEntity<Sidebar>, chat: ChatRef, window: &mut Window, cx: &mut App) {
     let text = format!("This will permanently delete “{}”. This cannot be undone.", chat.title);
     ask::confirm("Delete chat?", text, "Delete", window, cx, move |cx| {
-        sidebar.update(cx, |this, cx| this.remove(chat.clone(), Removal::Delete, cx)).ok();
+        sidebar.update(cx, |this, cx| this.change(chat.clone(), Action::Delete, cx)).ok();
     });
+}
+
+fn ask_for_name(
+    sidebar: WeakEntity<Sidebar>,
+    chat: ChatRef,
+    old: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    ask::name("Rename chat", old, "Rename", window, cx, move |name, cx| {
+        if *name != *chat.title {
+            sidebar.update(cx, |this, cx| this.change(chat.clone(), Action::Rename(name), cx)).ok();
+        }
+    });
+}
+
+/// The most recent first. Rows with the same time keep the order of the gateway.
+fn sort(rows: &mut [Row]) {
+    rows.sort_by(|a, b| b.updated_at.unwrap_or(0.).total_cmp(&a.updated_at.unwrap_or(0.)));
 }
 
 /// Why the gateway refuses to change a chat.
@@ -1044,6 +1457,10 @@ fn reason(refusal: &str) -> String {
         "revision_conflict" | "stale_generation" => "It just changed. Look at it, and then try again.".into(),
         "permission_denied" => "Another login owns it.".into(),
         "not_found" | "Not Found" => "Hermes can't find it, or is too old for this.".into(),
+        other if other.starts_with("Title too long") => {
+            "A name can have 100 characters at most, with its tag.".into()
+        }
+        other if other.contains("is already in use") => "Another chat has this name.".into(),
         other => format!("Hermes says: {other}"),
     }
 }
@@ -1055,7 +1472,14 @@ fn simplified(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::simplified;
+    use super::{reason, simplified};
+
+    #[test]
+    fn says_why_a_name_is_refused() {
+        let used = "Title 'A' is already in use by session 20261222_100000_abc0";
+        assert_eq!(reason(used), "Another chat has this name.");
+        assert!(reason("Title too long (101 chars, max 100)").contains("100 characters"));
+    }
 
     #[test]
     fn search_ignores_case_and_accents() {

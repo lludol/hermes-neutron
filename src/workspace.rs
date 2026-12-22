@@ -17,15 +17,35 @@ use anyhow::Result;
 use async_channel::{Receiver, Sender};
 use futures::{FutureExt, future::join_all, select_biased};
 use gpui::{
-    AnyWindowHandle, AsyncApp, Context, Entity, MouseButton, SharedString, StyleRefinement,
+    AnyWindowHandle, App, AsyncApp, Context, Entity, KeyBinding, MouseButton, SharedString, StyleRefinement,
     SystemNotification, Task, WeakEntity, Window, div, prelude::*,
 };
+use gpui_kit::component::WindowExt;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
     time::Duration,
 };
+
+gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat]);
+
+#[derive(Clone, Copy)]
+enum Shortcut {
+    Go { is_before: bool },
+    CloseTab,
+    NewChat,
+}
+
+pub fn bind_keys(cx: &mut App) {
+    let (close, new) = if cfg!(target_os = "macos") { ("cmd-w", "cmd-n") } else { ("ctrl-w", "ctrl-n") };
+    cx.bind_keys([
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new(close, CloseTab, None),
+        KeyBinding::new(new, NewChat, None),
+    ]);
+}
 
 /// The pauses before each new try to connect. The last one repeats.
 const PAUSES: [u64; 5] = [1, 2, 5, 10, 30];
@@ -125,6 +145,7 @@ impl Workspace {
             handle.update(cx, show).ok();
         });
 
+        Self::listen(window, cx);
         let mut this = Self {
             window: window.window_handle(),
             hosts: Vec::new(),
@@ -153,6 +174,62 @@ impl Workspace {
             this.open_settings(window, cx);
         }
         this
+    }
+
+    /// Listens to the shortcuts, wherever the cursor is.
+    fn listen(window: &mut Window, cx: &mut Context<Self>) {
+        let (this, handle) = (cx.weak_entity(), window.window_handle());
+        let run = move |shortcut, cx: &mut App| {
+            let this = this.clone();
+            // The window is still busy with the key.
+            cx.defer(move |cx| {
+                let run = |_, window: &mut Window, cx: &mut App| {
+                    this.update(cx, |this, cx| this.shortcut(shortcut, window, cx)).ok();
+                };
+                handle.update(cx, run).ok();
+            });
+        };
+        let (next, previous, close) = (run.clone(), run.clone(), run.clone());
+        let app: &mut App = cx;
+        app.on_action(move |_: &NextTab, cx| next(Shortcut::Go { is_before: false }, cx));
+        app.on_action(move |_: &PreviousTab, cx| previous(Shortcut::Go { is_before: true }, cx));
+        app.on_action(move |_: &CloseTab, cx| close(Shortcut::CloseTab, cx));
+        app.on_action(move |_: &NewChat, cx| run(Shortcut::NewChat, cx));
+    }
+
+    fn shortcut(&mut self, shortcut: Shortcut, window: &mut Window, cx: &mut Context<Self>) {
+        // A dialog waits for an answer, and the first machine has to be added before anything else.
+        if window.has_active_dialog(cx) || self.hosts.is_empty() {
+            return;
+        }
+        let active = self.tiles.read(cx).active().cloned();
+        let is_in_settings = self.settings.is_some();
+        self.close_settings(cx);
+        match (shortcut, active) {
+            (Shortcut::NewChat, active) => {
+                let current = active.map(|chat| {
+                    let key = &chat.read(cx).key;
+                    (key.machine.clone(), key.profile.clone())
+                });
+                let Some((machine, profile)) = current.or_else(|| self.sidebar.read(cx).usual_profile())
+                else {
+                    return;
+                };
+                let key = ChatKey { machine, profile, id: SharedString::default() };
+                self.open(&ChatRef { key, title: "New chat".into() }, window, cx);
+            }
+            // The settings were in front of the chat.
+            (_, Some(chat)) if is_in_settings => {
+                self.tiles.update(cx, |tiles, cx| tiles.show(&chat, window, cx));
+            }
+            (Shortcut::CloseTab, Some(chat)) => {
+                self.tiles.update(cx, |tiles, cx| tiles.close(&chat, window, cx));
+            }
+            (Shortcut::Go { is_before }, Some(_)) => {
+                self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
+            }
+            (_, None) => {}
+        }
     }
 
     /// Takes over the machine of the `.env` file, which earlier versions used.
@@ -233,17 +310,7 @@ impl Workspace {
                 }
                 self.read_recent_ahead(cx);
             }
-            SidebarEvent::Open { chat, in_new_tab } => {
-                self.wake_all();
-                self.close_settings(cx);
-                if let Some(open) = self.find(&chat.key, cx) {
-                    return self.tiles.update(cx, |tiles, cx| tiles.show(&open, window, cx));
-                }
-                let active = self.tiles.read(cx).active().cloned();
-                let is_blank = active.is_some_and(|active| active.read(cx).is_blank(cx));
-                let chat = self.new_chat(chat.clone(), window, cx);
-                self.tiles.update(cx, |tiles, cx| tiles.open(chat, *in_new_tab && !is_blank, window, cx));
-            }
+            SidebarEvent::Open(chat) => self.open(chat, window, cx),
             SidebarEvent::Hovered(key) => {
                 if let Some(reading) = self.read_ahead(key.clone(), cx) {
                     reading.detach();
@@ -267,6 +334,17 @@ impl Workspace {
         }
     }
 
+    /// Shows a chat, in a new tab if it isn't open.
+    fn open(&mut self, chat: &ChatRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.wake_all();
+        self.close_settings(cx);
+        if let Some(open) = self.find(&chat.key, cx) {
+            return self.tiles.update(cx, |tiles, cx| tiles.show(&open, window, cx));
+        }
+        let chat = self.new_chat(chat.clone(), window, cx);
+        self.tiles.update(cx, |tiles, cx| tiles.open(chat, window, cx));
+    }
+
     fn tiles_event(
         &mut self,
         _: &Entity<Tiles>,
@@ -286,6 +364,7 @@ impl Workspace {
                     let oldest = self.kept.remove(0);
                     self.leave(&oldest, cx);
                 }
+                self.update_followed(&chat.read(cx).key.machine.clone(), cx);
             }
             TilesEvent::Dropped(chat, tile, place) => {
                 let open = self.find(&chat.key, cx);
@@ -644,7 +723,7 @@ impl Workspace {
             let chat = chat.read(cx);
             let chat = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
             let Some(chat) = self.take_kept(&chat, cx) else { return };
-            self.tiles.update(cx, |tiles, cx| tiles.open(chat, true, window, cx));
+            self.tiles.update(cx, |tiles, cx| tiles.open(chat, window, cx));
         } else {
             return;
         }
@@ -788,7 +867,7 @@ impl Connection {
         let connecting = cx.background_spawn(async move { gateway::connect(&url).await });
         let (gateway, events, driver) = connecting.await?;
         cx.background_spawn(driver).detach();
-        // Without this, questions come as requests that this app would have to answer in another way.
+        // Questions come as events then. Passwords are asked for in requests in any case.
         gateway.call("client.capabilities", json!({"server_requests": false})).await?;
         *tries = 0;
         this.update(cx, |this, cx| this.connected(id, gateway, session.clone(), cx))?;

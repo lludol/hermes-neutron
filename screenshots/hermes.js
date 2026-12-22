@@ -3,6 +3,8 @@
 const now = () => Date.now() / 1000;
 const MINUTE = 60, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 
+const PINNED = ["Ideas for the garden", "Review the pricing page"];
+
 // Title, profile, age, tag, and what Hermes does in it.
 const CHATS = [
   ["Speed up the search page", "work", 2 * MINUTE, "doing"],
@@ -28,7 +30,7 @@ const CHATS = [
   ["Rename the holiday photos", "personal", 15 * DAY, "done"],
   ["Plan the database upgrade", "server", 20 * DAY, "later"],
 ].map(([title, profile, age, tag, status], index) =>
-  ({ id: `demo-${index}`, title, profile, last_active: now() - age, tag, status: status ?? "idle" }));
+  ({ id: `demo-${index}`, title, profile, last_active: now() - age, pinned: PINNED.includes(title), tag, status: status ?? "idle" }));
 const PROFILES = [...new Set(CHATS.map(chat => chat.profile))];
 
 const user = text => ({ role: "user", text, row_kind: "message" });

@@ -210,6 +210,17 @@ impl<T: PartialEq> Layout<T> {
         self.tiles().into_iter().find_map(|tile| Some((tile.id, tile.tabs.iter().position(|it| it == tab)?)))
     }
 
+    /// The tab after the one that is shown in the active tile, or before it. It goes through all tiles, and
+    /// from the last tab to the first.
+    pub fn neighbor(&self, is_before: bool) -> Option<&T> {
+        let tabs: Vec<_> = self.tabs().collect();
+        let (tile, index) = self.position(self.shown()?)?;
+        let before = self.tiles().into_iter().take_while(|it| it.id != tile).map(|it| it.tabs.len());
+        let index = before.sum::<usize>() + index;
+        let step = if is_before { tabs.len() - 1 } else { 1 };
+        tabs.get((index + step) % tabs.len()).copied()
+    }
+
     pub fn activate(&mut self, tile: TileId) {
         if self.tile(tile).is_some() {
             self.active = tile;
@@ -454,6 +465,22 @@ mod tests {
         assert_eq!(draw(&alone), "[a!|b]");
         put(&mut alone, 'a', Place::Side(Side::Bottom), 'b');
         assert_eq!(draw(&alone), "[b/a!]");
+    }
+
+    #[test]
+    fn goes_through_all_tabs() {
+        let mut layout = row("abc");
+        layout.show(&'b');
+        layout.add('d');
+        assert_eq!(draw(&layout), "[a|bd*!|c]");
+        let mut visited = String::new();
+        for is_before in [false, false, false, true, true] {
+            let next = *layout.neighbor(is_before).unwrap();
+            layout.show(&next);
+            visited.push(next);
+        }
+        assert_eq!(visited, "cabac");
+        assert_eq!(Layout::<char>::default().neighbor(false), None);
     }
 
     #[test]

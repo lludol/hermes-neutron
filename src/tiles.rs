@@ -7,9 +7,10 @@ use crate::{
 };
 use gpui::{
     Along, AnyElement, Axis, Context, CursorStyle, DragMoveEvent, Empty, Entity, EventEmitter, MouseButton,
-    Pixels, SharedString, Window, div, prelude::*, px, relative,
+    Pixels, ScrollHandle, SharedString, Window, div, prelude::*, px, relative,
 };
 use gpui_kit::component::{Icon, IconName, Sizable};
+use std::collections::HashMap;
 
 /// The smallest tile that dragging a border leaves.
 const MIN_TILE: Pixels = px(220.);
@@ -64,13 +65,26 @@ pub struct Tiles {
     layout: Layout<Entity<ChatView>>,
     /// Where the dragged tab would go.
     target: Option<(TileId, Place)>,
+    /// How far the tabs of each tile are scrolled.
+    scrolls: HashMap<TileId, ScrollHandle>,
 }
 
 impl EventEmitter<TilesEvent> for Tiles {}
 
 impl Tiles {
     pub fn new(layout: Layout<Entity<ChatView>>) -> Self {
-        Self { layout, target: None }
+        let mut this = Self { layout, ..Self::default() };
+        this.reveal_tabs();
+        this
+    }
+
+    /// Scrolls to the tabs that are shown, since there may be more than fit.
+    fn reveal_tabs(&mut self) {
+        let tiles = self.layout.tiles();
+        self.scrolls.retain(|id, _| tiles.iter().any(|tile| tile.id == *id));
+        for tile in tiles {
+            self.scrolls.entry(tile.id).or_default().scroll_to_item(tile.active);
+        }
     }
 
     pub fn layout(&self) -> &Layout<Entity<ChatView>> {
@@ -97,15 +111,16 @@ impl Tiles {
         self.changed(window, cx);
     }
 
-    /// Opens a chat in the active tile.
-    pub fn open(
-        &mut self,
-        chat: Entity<ChatView>,
-        in_new_tab: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if in_new_tab {
+    /// Shows the next tab, or the one before.
+    pub fn go(&mut self, is_before: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(chat) = self.layout.neighbor(is_before).cloned() {
+            self.show(&chat, window, cx);
+        }
+    }
+
+    /// Opens a chat in a new tab of the active tile. It takes the place of a new chat that is still empty.
+    pub fn open(&mut self, chat: Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active().is_some_and(|active| active.read(cx).is_blank(cx)) {
             self.layout.add(chat);
         } else if let Some(old) = self.layout.replace(chat) {
             cx.emit(TilesEvent::Closed(old));
@@ -138,6 +153,7 @@ impl Tiles {
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.target = None;
+        self.reveal_tabs();
         if let Some(chat) = self.layout.shown() {
             chat.update(cx, |chat, cx| chat.focus(window, cx));
         }
@@ -282,6 +298,7 @@ impl Tiles {
             .h(BAR_HEIGHT)
             .w_full()
             .overflow_x_scroll()
+            .when_some(self.scrolls.get(&id), |bar, scroll| bar.track_scroll(scroll))
             .bg(theme.panel)
             .children(tabs)
             .child(
@@ -360,7 +377,8 @@ impl Tiles {
             .gap_2()
             .h_full()
             .w(px(220.))
-            .min_w(px(90.))
+            // The title has to stay readable. If there are too many tabs, they scroll.
+            .min_w(px(140.))
             .pl_3()
             .pr_2()
             .border_r_1()

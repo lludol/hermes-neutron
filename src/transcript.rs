@@ -7,6 +7,9 @@ use std::collections::{HashSet, VecDeque};
 /// The most text that a tool call shows when it is open, in bytes.
 const MAX_DETAIL: usize = 16 * 1024;
 
+/// The kind of the event that a request of the gateway becomes.
+pub const REQUEST: &str = "server.request";
+
 /// One live event of the gateway.
 #[derive(Clone, Debug, Default)]
 pub struct Event {
@@ -31,6 +34,11 @@ impl Event {
             message: params["admission_id"].as_str().map(str::to_owned),
             payload: params["payload"].clone(),
         }
+    }
+
+    /// Requests and their ends aren't counted among a chat's events.
+    pub fn is_uncounted(&self) -> bool {
+        matches!(self.kind.as_str(), REQUEST | "request.cancel")
     }
 }
 
@@ -82,9 +90,40 @@ pub struct Prompt {
 pub enum PromptKind {
     Approval { command: String, description: String },
     Question { text: String, is_multiple: bool },
+    Secret(Secret),
+}
+
+/// What the user types for Hermes and not for its model.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Secret {
+    /// The password for a command that runs as the administrator.
+    Sudo { command: String },
+    /// A value that Hermes keeps under a name.
+    Variable { name: String, text: String },
+    /// The master password of a password manager.
+    Unlock { vault: String },
+    /// A code that a site has just sent.
+    Code { site: String, hint: String },
+    /// A login for a site.
+    Login { site: String, origin: String },
 }
 
 impl Prompt {
+    /// Reads a request of the gateway, unless it is one that this app leaves to others.
+    fn parse_request(request: &Value) -> Option<Self> {
+        let text = |key| string(&request["params"], key).to_owned();
+        let secret = match string(request, "method") {
+            "sudo" => Secret::Sudo { command: text("command") },
+            "secret" => Secret::Variable { name: text("env_var"), text: text("prompt") },
+            "vault.unlock_prompt" => Secret::Unlock { vault: text("display_name") },
+            "vault.code" => Secret::Code { site: text("site"), hint: text("hint") },
+            "vault.save_login" => Secret::Login { site: text("site"), origin: text("origin") },
+            _ => return None,
+        };
+        let id = request["id"].as_str()?.to_owned();
+        Some(Self { id, generation: 0, kind: PromptKind::Secret(secret), choices: Vec::new() })
+    }
+
     fn parse(value: &Value) -> Option<Self> {
         let kind = match string(value, "kind") {
             "approval" => PromptKind::Approval {
@@ -194,7 +233,14 @@ pub struct Transcript {
     pub is_stale: bool,
     segment: Option<Segment>,
     thinking: Option<usize>,
-    status: Option<String>,
+    status: Option<Note>,
+}
+
+/// What the gateway says about the work.
+enum Note {
+    /// Hermes writes what a tool, with this name, has to do.
+    Prepares(String),
+    Says(String),
 }
 
 impl Transcript {
@@ -238,6 +284,7 @@ impl Transcript {
     pub fn join(&mut self, snapshot: &Value, events: &[Event], last_user_message: Option<f64>) {
         self.generation = snapshot["execution_generation"].as_u64();
         self.prompts = list(&snapshot["prompts"]).filter_map(Prompt::parse).collect();
+        self.prompts.extend(list(&snapshot["open_requests"]).filter_map(Prompt::parse_request));
         self.sending = None;
         self.queued.clear();
         self.follow_queue(snapshot);
@@ -371,7 +418,7 @@ impl Transcript {
             "reasoning.delta" => self.think(string(payload, "text"), false),
             "reasoning.available" => self.think(string(payload, "text"), true),
             "tool.generating" => {
-                self.status = Some(format!("Preparing {}", string(payload, "name")));
+                self.status = Some(Note::Prepares(string(payload, "name").to_owned()));
                 Vec::new()
             }
             "tool.start" => {
@@ -397,15 +444,26 @@ impl Transcript {
                 if changes.is_empty() { vec![self.push(Item::Tool(done))] } else { changes }
             }
             "status.update" => {
-                self.status = Some(string(payload, "text").trim().to_owned()).filter(|text| !text.is_empty());
+                let text = string(payload, "text").trim();
+                self.status = (!text.is_empty()).then(|| Note::Says(text.to_owned()));
                 Vec::new()
             }
             "approval.request" | "clarify.request" => {
-                if let Some(prompt) = Prompt::parse(payload) {
-                    self.prompts.retain(|it| it.id != prompt.id);
-                    self.prompts.push(prompt);
-                }
+                self.ask(Prompt::parse(payload));
                 Vec::new()
+            }
+            REQUEST => {
+                self.ask(Prompt::parse_request(payload));
+                Vec::new()
+            }
+            "request.cancel" => {
+                let id = string(payload, "id");
+                let is_open = self.prompts.iter().any(|it| it.id == id);
+                self.settle(id);
+                match is_open && string(payload, "reason") == "timeout" {
+                    true => vec![self.push(Item::Notice("Hermes went on without your answer".into()))],
+                    false => Vec::new(),
+                }
             }
             "approval.settled" | "clarify.settled" => {
                 self.settle(string(payload, "prompt_id"));
@@ -429,12 +487,21 @@ impl Transcript {
         }
     }
 
+    /// A prompt can come twice.
+    fn ask(&mut self, prompt: Option<Prompt>) {
+        let Some(prompt) = prompt else { return };
+        match self.prompts.iter_mut().find(|it| it.id == prompt.id) {
+            Some(old) => *old = prompt,
+            None => self.prompts.push(prompt),
+        }
+    }
+
     pub fn settle(&mut self, prompt: &str) {
         self.prompts.retain(|it| it.id != prompt);
     }
 
-    /// What Hermes does now, or nothing if it is idle.
-    pub fn activity(&self) -> Option<String> {
+    /// What Hermes does now, or nothing if it is idle. It names the tools only if the user wants to see them.
+    pub fn activity(&self, names_tools: bool) -> Option<String> {
         if self.phase == Phase::Idle {
             return None;
         }
@@ -451,9 +518,11 @@ impl Transcript {
             })
             .collect();
         Some(match (running.as_slice(), &self.status) {
+            ([_, ..], _) | (_, Some(Note::Prepares(_))) if !names_tools => "Working".into(),
             ([tool], _) => format!("Running {}", tool.name),
             ([_, _, ..], _) => format!("Running {} tools", running.len()),
-            (_, Some(status)) => status.clone(),
+            (_, Some(Note::Prepares(name))) => format!("Preparing {name}"),
+            (_, Some(Note::Says(text))) => text.clone(),
             _ if self.phase == Phase::Sending => "Sending".into(),
             _ if self.segment.as_ref().is_some_and(|it| it.entry.is_some()) => "Writing".into(),
             _ => "Thinking".into(),
@@ -829,27 +898,28 @@ mod tests {
     #[test]
     fn follows_a_turn() {
         let mut chat = Transcript::default();
-        assert_eq!(chat.activity(), None);
+        assert_eq!(chat.activity(true), None);
         chat.send("hi", "hi".into(), 1.);
-        assert_eq!(chat.activity().unwrap(), "Sending");
+        assert_eq!(chat.activity(true).unwrap(), "Sending");
         chat.apply(&event("message.start", json!({"turn_id": "t"})));
-        assert_eq!(chat.activity().unwrap(), "Thinking");
+        assert_eq!(chat.activity(true).unwrap(), "Thinking");
         chat.apply(&event("reasoning.delta", json!({"text": "Let me "})));
         chat.apply(&event("reasoning.delta", json!({"text": "look."})));
         assert_eq!(chat.apply(&delta(0, 0, "I'll ")), [Change::Added]);
         assert_eq!(chat.apply(&delta(0, 5, "check.")), [Change::Updated(2)]);
-        assert_eq!(chat.activity().unwrap(), "Writing");
+        assert_eq!(chat.activity(true).unwrap(), "Writing");
         chat.apply(&event("message.interim", json!({"turn_id": "t", "segment": 0, "text": "I'll check."})));
         chat.apply(&event("tool.start", json!({"tool_id": "a", "name": "terminal", "context": "ls"})));
-        assert_eq!(chat.activity().unwrap(), "Running terminal");
+        assert_eq!(chat.activity(true).unwrap(), "Running terminal");
+        assert_eq!(chat.activity(false).unwrap(), "Working");
         chat.apply(&event("tool.start", json!({"tool_id": "b", "name": "patch"})));
-        assert_eq!(chat.activity().unwrap(), "Running 2 tools");
+        assert_eq!(chat.activity(true).unwrap(), "Running 2 tools");
         let done = json!({"tool_id": "a", "name": "terminal", "context": "ls", "args": {"command": "ls"}, "result": "x"});
         assert_eq!(chat.apply(&event("tool.complete", done)), [Change::Updated(3)]);
         chat.apply(&event("tool.complete", json!({"tool_id": "b", "name": "patch", "is_error": true})));
         chat.apply(&delta(1, 0, "Don"));
         chat.apply(&event("message.complete", json!({"text": "Done.", "status": "complete"})));
-        assert_eq!(chat.activity(), None);
+        assert_eq!(chat.activity(true), None);
         assert_eq!(chat.generation, Some(7));
         assert!(!chat.is_stale);
         let shown = items(&chat);
@@ -1016,9 +1086,43 @@ mod tests {
         chat.apply(&event("approval.request", ask));
         assert_eq!(chat.prompts.len(), 1);
         assert_eq!(chat.prompts[0].choices, ["once", "deny"]);
-        assert_eq!(chat.activity().unwrap(), "Waiting for your answer");
+        assert_eq!(chat.activity(true).unwrap(), "Waiting for your answer");
         chat.apply(&event("approval.settled", json!({"prompt_id": "p"})));
-        assert_eq!(chat.activity().unwrap(), "Thinking");
+        assert_eq!(chat.activity(true).unwrap(), "Thinking");
+    }
+
+    #[test]
+    fn asks_for_secrets() {
+        let request = |id: &str, method: &str, params: Value| Event {
+            kind: REQUEST.into(),
+            payload: json!({"id": id, "method": method, "params": params}),
+            ..Event::default()
+        };
+        let mut chat = working();
+        let sudo = request("srq-1", "sudo", json!({"command": "pacman -Syu"}));
+        chat.apply(&sudo);
+        chat.apply(&sudo);
+        chat.apply(&request("srq-2", "vault.save_login", json!({"site": "example.com"})));
+        // Another app may know what to do with this one.
+        chat.apply(&request("srq-3", "device.exec", json!({})));
+        let kinds: Vec<_> = chat.prompts.iter().map(|it| it.kind.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                PromptKind::Secret(Secret::Sudo { command: "pacman -Syu".into() }),
+                PromptKind::Secret(Secret::Login { site: "example.com".into(), origin: String::new() }),
+            ]
+        );
+        let cancel = |id: &str, reason: &str| event("request.cancel", json!({"id": id, "reason": reason}));
+        assert_eq!(chat.apply(&cancel("srq-1", "resolved")), []);
+        assert_eq!(chat.apply(&cancel("srq-2", "timeout")), [Change::Added]);
+        // It was answered here already.
+        assert_eq!(chat.apply(&cancel("srq-2", "timeout")), []);
+        assert!(chat.prompts.is_empty());
+        let open =
+            json!([{"id": "srq-4", "method": "secret", "params": {"env_var": "KEY", "prompt": "The key"}}]);
+        chat.join(&json!({"running": true, "open_requests": open}), &[], None);
+        assert_eq!(chat.prompts[0].id, "srq-4");
     }
 
     #[test]
@@ -1094,6 +1198,6 @@ mod tests {
         chat.apply(&delta(0, 3, "lo"));
         assert_eq!(items(&chat)[3], assistant("Hello"));
         assert_eq!((chat.started_at, chat.is_stale), (Some(5.5), true));
-        assert_eq!(chat.activity().unwrap(), "Running u");
+        assert_eq!(chat.activity(true).unwrap(), "Running u");
     }
 }

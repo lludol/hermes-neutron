@@ -9,7 +9,7 @@
 
 use gpui::{
     AnyView, App, Div, Hsla, Pixels, SharedString, Svg, TimedTransformation, Transformation, Window,
-    WindowAppearance, div, hsla, prelude::*, px, rgb, svg,
+    WindowAppearance, div, hsla, prelude::*, px, rems, rgb, svg,
 };
 use gpui_kit::component::{self as kit, Icon, tooltip::Tooltip};
 use std::time::Duration;
@@ -29,6 +29,21 @@ pub fn paperclip_icon() -> Icon {
 
 pub fn image_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/image.svg"))
+}
+
+pub fn archive_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/archive.svg"))
+}
+
+pub fn stop_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/stop.svg"))
+}
+
+/// How wide a text is in `text_xs`.
+pub fn small_text_width(text: SharedString, window: &Window) -> Pixels {
+    let size = rems(0.75).to_pixels(window.rem_size());
+    let run = window.text_style().to_run(text.len());
+    window.text_system().shape_line(text, size, &[run], None).width
 }
 
 /// Shows a chat's whole title, for where there isn't enough room for it.

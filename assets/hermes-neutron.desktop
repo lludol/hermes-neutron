@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Hermes Neutron
+Comment=Chat with your Hermes agents
+Exec=hermes-neutron
+Icon=hermes-neutron
+Terminal=false
+Categories=Network;Chat;
+Keywords=hermes;agent;chat;ai;
+StartupWMClass=hermes-neutron
+StartupNotify=true

@@ -19,8 +19,8 @@ const ONLY_IN: [(&str, &str, &str); 9] = [
     ("hsla(", "theme.rs", "a color of `Theme`"),
     ("gpui::white(", "theme.rs", "a color of `Theme`"),
     ("gpui::black(", "theme.rs", "a color of `Theme`"),
-    ("open_dialog(", "ask.rs", "`ask::confirm`"),
-    ("open_alert_dialog(", "ask.rs", "`ask::confirm`"),
+    ("open_dialog(", "ask.rs", "a function of `ask`"),
+    ("open_alert_dialog(", "ask.rs", "a function of `ask`"),
     ("Spinner", "theme.rs", "`loader`"),
     ("ShimmerText", "theme.rs", "`loader`"),
 ];
