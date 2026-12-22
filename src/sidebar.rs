@@ -3,14 +3,15 @@
 use crate::{
     ago::{ago, now},
     api::{Chat, Session},
-    chat::{ChatKey, ChatRef},
+    chat::{ChatKey, ChatRef, Status},
     config::Machine,
+    seen::{Reading, Seen},
     store,
-    theme::{Theme, profile_hue},
+    theme::{Theme, loader, profile_hue, title_tooltip},
     tiles::{DragLabel, Dragged},
 };
 use gpui::{
-    ClickEvent, Context, Entity, EventEmitter, FontWeight, MouseButton, MouseMoveEvent, Pixels,
+    ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, MouseButton, MouseMoveEvent, Pixels,
     ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use gpui_kit::component::{
@@ -19,7 +20,11 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
     menu::{DropdownMenu, PopupMenuItem},
 };
-use std::{collections::HashSet, ops::Range, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    time::Duration,
+};
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
 const DEFAULT_WIDTH: Pixels = px(380.);
@@ -39,7 +44,12 @@ const HOVER_DELAY: Duration = Duration::from_millis(60);
 /// How often the times of the last updates are drawn again.
 const TICK: Duration = Duration::from_secs(30);
 
+/// What Hermes does in the chats of one profile, by their ids.
+pub type Statuses = HashMap<String, Status>;
+
 pub enum SidebarEvent {
+    /// The chats of the list, or their titles, may have changed.
+    Listed,
     /// The user chose a chat, or the profile for a new one.
     Open {
         chat: ChatRef,
@@ -63,6 +73,21 @@ struct Source {
     is_loading: bool,
     /// An update of the most recent chats is on its way.
     is_updating: bool,
+    /// What Hermes last said about its chats, by their profile.
+    statuses: HashMap<SharedString, Statuses>,
+    /// The same for the chats that this app follows, which is always up to date.
+    followed: HashMap<ChatKey, Status>,
+}
+
+impl Source {
+    fn status(&self, row: &Row) -> Status {
+        if let Some(status) = self.followed.get(&row.key) {
+            return *status;
+        }
+        let Some(statuses) = self.statuses.get(&row.key.profile) else { return Status::Idle };
+        let ids = std::iter::once(row.key.id.as_str()).chain(row.other_ids.iter().map(String::as_str));
+        ids.filter_map(|id| statuses.get(id)).copied().find(|it| *it != Status::Idle).unwrap_or(Status::Idle)
+    }
 }
 
 /// A chat as it is drawn, so that scrolling makes no strings.
@@ -73,6 +98,8 @@ struct Row {
     text: String,
     hue: f32,
     updated_at: Option<f64>,
+    reading: Reading,
+    other_ids: Box<[String]>,
 }
 
 impl Row {
@@ -84,6 +111,8 @@ impl Row {
             text: simplified(&format!("{} {}", chat.title(), chat.profile())),
             hue: profile_hue(chat.profile()),
             updated_at: chat.updated_at(),
+            reading: chat.reading(),
+            other_ids: chat.other_ids().cloned().collect(),
         }
     }
 }
@@ -97,6 +126,9 @@ pub struct Sidebar {
     found: Option<Vec<usize>>,
     scroll: UniformListScrollHandle,
     selected: Option<ChatKey>,
+    /// The chats that the user sees now.
+    in_view: Vec<ChatKey>,
+    seen: Seen,
     width: Pixels,
     is_resizing: bool,
     hovering: Task<()>,
@@ -128,6 +160,8 @@ impl Sidebar {
             found: None,
             scroll: UniformListScrollHandle::new(),
             selected: None,
+            in_view: Vec::new(),
+            seen: store::seen().unwrap_or_default(),
             width: store::sidebar_width().map_or(DEFAULT_WIDTH, px).clamp(MIN_WIDTH, MAX_WIDTH),
             is_resizing: false,
             hovering: Task::ready(()),
@@ -136,6 +170,9 @@ impl Sidebar {
 
     /// Adds a machine, or takes over its new name. Its chats come when there is a session.
     pub fn set_machine(&mut self, machine: &Machine, cx: &mut Context<Self>) {
+        if self.seen.add_machine(&machine.id, now()) {
+            store::save_seen(self.seen.clone());
+        }
         match self.source(&machine.id) {
             Some(source) => source.name = machine.name.clone(),
             None => self.sources.push(Source {
@@ -146,6 +183,8 @@ impl Sidebar {
                 error: None,
                 is_loading: false,
                 is_updating: false,
+                statuses: HashMap::new(),
+                followed: HashMap::new(),
             }),
         }
         cx.notify();
@@ -154,6 +193,8 @@ impl Sidebar {
     pub fn remove_machine(&mut self, id: &SharedString, cx: &mut Context<Self>) {
         self.sources.retain(|source| source.id != *id);
         self.rows.retain(|row| row.key.machine != *id);
+        self.seen.remove_machine(id);
+        store::save_seen(self.seen.clone());
         self.find(cx);
     }
 
@@ -264,9 +305,12 @@ impl Sidebar {
         let known: HashSet<_> = new.iter().map(|row| row.key.clone()).collect();
         self.rows.retain(|row| !known.contains(&row.key));
         self.rows.splice(0..0, new);
+        // What happens in front of the user is no news later.
+        self.mark_seen(self.in_view.clone());
         // Rows with the same time keep the order of the gateway.
         self.rows.sort_by(|a, b| b.updated_at.unwrap_or(0.).total_cmp(&a.updated_at.unwrap_or(0.)));
         self.find(cx);
+        cx.emit(SidebarEvent::Listed);
     }
 
     /// Finds the chats that have all words of the search in their title, profile, or machine.
@@ -285,17 +329,104 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// Remembers that the user saw all there is in these chats.
+    fn mark_seen(&mut self, keys: Vec<ChatKey>) {
+        let keys: Vec<_> = keys.into_iter().filter(|key| !key.is_new()).collect();
+        if keys.is_empty() {
+            return;
+        }
+        let mut has_changed = false;
+        for row in self.rows.iter().filter(|row| keys.contains(&row.key)) {
+            let updated_at = row.updated_at.unwrap_or(0.);
+            if self.seen.is_missed(&row.key, updated_at, row.reading) {
+                self.seen.mark(&row.key, updated_at.max(now()));
+                has_changed = true;
+            }
+        }
+        if has_changed {
+            store::save_seen(self.seen.clone());
+        }
+    }
+
+    /// Takes over which chats the user sees now.
+    pub fn set_in_view(&mut self, keys: Vec<ChatKey>, cx: &mut Context<Self>) {
+        if self.in_view == keys {
+            return;
+        }
+        // The list can be a little behind, so a chat that the user leaves counts as seen up to now.
+        let left = std::mem::replace(&mut self.in_view, keys);
+        for key in left.iter().chain(&self.in_view) {
+            self.seen.mark(key, now());
+        }
+        store::save_seen(self.seen.clone());
+        self.mark_seen(self.in_view.clone());
+        cx.notify();
+    }
+
+    /// The profiles whose chats Hermes can be asked about.
+    pub fn profiles(&self, machine: &SharedString) -> Vec<SharedString> {
+        self.sources.iter().find(|it| it.id == *machine).map_or(Vec::new(), |it| self.profiles_of(it))
+    }
+
+    fn profiles_of(&self, source: &Source) -> Vec<SharedString> {
+        if !source.profiles.is_empty() {
+            return source.profiles.clone();
+        }
+        let mut seen = HashSet::new();
+        let keys = self.rows.iter().map(|row| &row.key).filter(|key| key.machine == source.id);
+        keys.map(|key| &key.profile).filter(|name| seen.insert(*name)).cloned().collect()
+    }
+
+    /// Takes over what Hermes says about the chats of some profiles.
+    pub fn set_statuses(
+        &mut self,
+        machine: &SharedString,
+        new: Vec<(SharedString, Statuses)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.source(machine) else { return };
+        let mut has_changed = false;
+        for (profile, statuses) in new {
+            has_changed |= source.statuses.get(&profile) != Some(&statuses);
+            source.statuses.insert(profile, statuses);
+        }
+        if has_changed {
+            cx.notify();
+        }
+    }
+
+    pub fn set_followed(
+        &mut self,
+        machine: &SharedString,
+        followed: HashMap<ChatKey, Status>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(source) = self.source(machine).filter(|source| source.followed != followed) {
+            source.followed = followed;
+            cx.notify();
+        }
+    }
+
+    /// Forgets what Hermes does, since nobody says when it ends.
+    pub fn clear_statuses(&mut self, machine: &SharedString, cx: &mut Context<Self>) {
+        if let Some(source) = self.source(machine) {
+            source.statuses.clear();
+            source.followed.clear();
+            cx.notify();
+        }
+    }
+
+    /// Whether Hermes works in any chat of a machine.
+    pub fn is_busy(&self, machine: &SharedString) -> bool {
+        self.sources.iter().filter(|source| source.id == *machine).any(|source| {
+            let mut all = source.statuses.values().flat_map(HashMap::values).chain(source.followed.values());
+            all.any(|status| *status != Status::Idle)
+        })
+    }
+
     /// The machines and the profiles that a new chat can have.
     fn choices(&self) -> Vec<(SharedString, SharedString, Vec<SharedString>)> {
-        let profiles = |source: &Source| {
-            if !source.profiles.is_empty() {
-                return source.profiles.clone();
-            }
-            let mut seen = HashSet::new();
-            let keys = self.rows.iter().map(|row| &row.key).filter(|key| key.machine == source.id);
-            keys.map(|key| &key.profile).filter(|name| seen.insert(*name)).cloned().collect()
-        };
-        let choices = self.sources.iter().map(|it| (it.id.clone(), it.name.clone(), profiles(it)));
+        let choices = self.sources.iter().map(|it| (it.id.clone(), it.name.clone(), self.profiles_of(it)));
         choices.filter(|(_, _, profiles)| !profiles.is_empty()).collect()
     }
 
@@ -471,8 +602,25 @@ impl Sidebar {
         })
     }
 
+    /// What the row shows before the title.
+    fn mark(status: Status, is_missed: bool, theme: Theme) -> Div {
+        let mark = div().flex().flex_none().items_center().justify_center().size(px(13.));
+        match status {
+            Status::Working => mark.child(loader(13., theme.accent)),
+            Status::Waiting => mark.child(Icon::new(IconName::Bell).xsmall().text_color(theme.warning)),
+            Status::Idle => {
+                mark.when(is_missed, |mark| mark.child(div().size(px(7.)).rounded_full().bg(theme.success)))
+            }
+        }
+    }
+
     fn row(&self, index: usize, now: f64, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let row = &self.rows[index];
+        let source = self.sources.iter().find(|source| source.id == row.key.machine);
+        let status = source.map_or(Status::Idle, |source| source.status(row));
+        let is_missed = self.seen.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading)
+            && !self.in_view.contains(&row.key);
+        let mark = Self::mark(status, is_missed, theme);
         let is_selected = self.selected.as_ref() == Some(&row.key);
         let color = theme.tag(row.hue);
         let machine = (self.sources.len() > 1)
@@ -505,16 +653,19 @@ impl Sidebar {
             div()
                 // Without an id, GPUI doesn't draw again when the pointer enters or leaves.
                 .id("row")
+                .tooltip(title_tooltip(row.title.clone()))
                 .size_full()
                 .flex()
                 .items_center()
                 .gap_2()
-                .px_2()
+                .pl_1()
+                .pr_2()
                 .rounded_md()
                 .map(|row| match is_selected {
                     true => row.bg(theme.accent.opacity(0.18)),
                     false => row.hover(|style| style.bg(theme.hover)),
                 })
+                .child(mark)
                 .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
                 .children(machine.map(|name| {
                     let name = div().max_w(px(90.)).truncate().child(name);
@@ -533,15 +684,14 @@ impl Sidebar {
                         .child(row.key.profile.clone()),
                 )
                 .child(
-                    // One width for all, so that the tags line up.
-                    div()
-                        .flex()
-                        .flex_none()
-                        .justify_end()
-                        .w(px(30.))
-                        .text_xs()
-                        .text_color(theme.muted)
-                        .children(row.updated_at.map(|then| ago(then, now))),
+                    // One width for all times, so that the tags line up.
+                    div().flex().flex_none().justify_end().min_w(px(30.)).text_xs().map(|end| match status {
+                        Status::Working => end.text_color(theme.accent).child("Working"),
+                        Status::Waiting => end.text_color(theme.warning).child("Waiting"),
+                        Status::Idle => {
+                            end.text_color(theme.muted).children(row.updated_at.map(|then| ago(then, now)))
+                        }
+                    }),
                 ),
         )
     }

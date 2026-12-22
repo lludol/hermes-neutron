@@ -3,14 +3,13 @@
 use crate::{
     api::{Client, Session, SignInError},
     config::{self, Machine},
-    theme::Theme,
+    theme::{Theme, loader},
 };
 use gpui::{Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    spinner::Spinner,
 };
 
 pub enum MachineState {
@@ -315,7 +314,7 @@ impl SettingsView {
                             cx.notify();
                         })))
                     })
-                    .when(form.is_saving, |row| row.child(Spinner::new().xsmall().color(theme.accent))),
+                    .when(form.is_saving, |row| row.child(loader(12., theme.accent))),
             )
     }
 }

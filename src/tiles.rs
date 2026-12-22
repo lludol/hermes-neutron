@@ -3,13 +3,13 @@
 use crate::{
     chat::{ChatRef, ChatView, Status},
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
-    theme::{Theme, profile_hue},
+    theme::{Theme, loader, profile_hue, title_tooltip},
 };
 use gpui::{
     Along, AnyElement, Axis, Context, CursorStyle, DragMoveEvent, Empty, Entity, EventEmitter, MouseButton,
     Pixels, SharedString, Window, div, prelude::*, px, relative,
 };
-use gpui_kit::component::{Icon, IconName, Sizable, spinner::Spinner};
+use gpui_kit::component::{Icon, IconName, Sizable};
 
 /// The smallest tile that dragging a border leaves.
 const MIN_TILE: Pixels = px(220.);
@@ -84,6 +84,11 @@ impl Tiles {
     /// The chat that is shown in the active tile.
     pub fn active(&self) -> Option<&Entity<ChatView>> {
         self.layout.shown()
+    }
+
+    /// The chats that are in view, one for each tile.
+    pub fn in_view(&self) -> Vec<Entity<ChatView>> {
+        self.layout.tiles().into_iter().filter_map(|tile| tile.shown().cloned()).collect()
     }
 
     /// Shows an open chat, and puts the cursor in it.
@@ -338,7 +343,7 @@ impl Tiles {
         let (title, status) = (view.title().clone(), view.status());
         let color = theme.tag(profile_hue(&view.key.profile));
         let icon = match status {
-            Status::Working => Spinner::new().xsmall().color(theme.accent).into_any_element(),
+            Status::Working => loader(12., theme.accent).into_any_element(),
             Status::Waiting => {
                 Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element()
             }
@@ -381,6 +386,7 @@ impl Tiles {
                 };
                 cx.new(|_| DragLabel(title))
             })
+            .tooltip(title_tooltip(title.clone()))
             .drag_over::<Dragged>(move |style, _, _, _| style.bg(theme.accent.opacity(0.25)))
             .on_drop(cx.listener(move |this, dragged, window, cx| {
                 this.drop(dragged, id, Place::Tab(index), window, cx);

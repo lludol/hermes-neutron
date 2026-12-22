@@ -11,6 +11,7 @@ mod lazy;
 mod models;
 mod picture;
 mod refs;
+mod seen;
 mod settings;
 mod sidebar;
 mod store;

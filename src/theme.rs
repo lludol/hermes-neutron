@@ -1,7 +1,16 @@
 //! Colors for the light and dark modes, from Catppuccin's Latte and Mocha.
 
-use gpui::{App, Hsla, WindowAppearance, hsla, rgb};
-use gpui_kit::component::{self as kit, Icon};
+use gpui::{
+    AnyView, App, Hsla, SharedString, Svg, TimedTransformation, Transformation, Window, WindowAppearance,
+    div, hsla, prelude::*, px, rgb, svg,
+};
+use gpui_kit::component::{self as kit, Icon, tooltip::Tooltip};
+use std::time::Duration;
+
+const LOADER_TURN: Duration = Duration::from_millis(900);
+
+/// Enough to look smooth. Each step still sends the picture to the screen again.
+const LOADER_FPS: f32 = 60.;
 
 /// Icons that GPUI Kit doesn't put into the app.
 pub fn paperclip_icon() -> Icon {
@@ -10,6 +19,28 @@ pub fn paperclip_icon() -> Icon {
 
 pub fn image_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/image.svg"))
+}
+
+/// Shows a chat's whole title, for where there isn't enough room for it.
+pub fn title_tooltip(title: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        let title = title.clone();
+        Tooltip::element(move |_, _| div().max_w(px(420.)).child(title.clone())).build(window, cx)
+    }
+}
+
+/// A turning circle that shows that something is going on.
+///
+/// GPUI turns it in the picture that it already has. The spinner of GPUI Kit draws its whole view again for
+/// every frame of the screen, which costs a lot while Hermes works.
+pub fn loader(size: f32, color: Hsla) -> Svg {
+    let turning = TimedTransformation::rotation(LOADER_TURN, Transformation::default());
+    svg()
+        .data(include_bytes!("../assets/loader-circle.svg"))
+        .flex_none()
+        .size(px(size))
+        .text_color(color)
+        .with_timed_transformation(turning.with_max_fps(LOADER_FPS))
 }
 
 #[derive(Clone, Copy)]

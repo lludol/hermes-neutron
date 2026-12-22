@@ -3,11 +3,11 @@
 
 use crate::{
     api::Session,
-    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page},
+    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status},
     config::{self, Machine},
     gateway::{self, Gateway},
     settings::{MachineState, SettingsEvent, SettingsView},
-    sidebar::{Sidebar, SidebarEvent},
+    sidebar::{Sidebar, SidebarEvent, Statuses},
     store,
     theme::Theme,
     tiles::{Tiles, TilesEvent},
@@ -15,12 +15,12 @@ use crate::{
 };
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
-use futures::{FutureExt, select_biased};
+use futures::{FutureExt, future::join_all, select_biased};
 use gpui::{
     AnyWindowHandle, AsyncApp, Context, Entity, MouseButton, SharedString, StyleRefinement,
     SystemNotification, Task, WeakEntity, Window, div, prelude::*,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -32,6 +32,13 @@ const PAUSES: [u64; 5] = [1, 2, 5, 10, 30];
 
 /// Many changes to the arrangement at nearly the same time are saved once.
 const SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// How often Hermes is asked what it does while it works, and otherwise. Changes of the list ask at once.
+const BUSY_PAUSE: Duration = Duration::from_secs(4);
+const IDLE_PAUSE: Duration = Duration::from_secs(20);
+
+/// Many changes of the list at nearly the same time ask once.
+const ASK_DELAY: Duration = Duration::from_millis(300);
 
 /// How many chats that aren't shown any more are kept, so that the user can come back to them at once.
 const MAX_KEPT: usize = 12;
@@ -84,6 +91,10 @@ struct Host {
     /// Ends a pause before the next try to connect.
     wake: Sender<()>,
     _connection: Task<()>,
+    /// Asks at once what Hermes does.
+    ask: Sender<()>,
+    /// Asks from time to time what Hermes does, as long as there is a connection.
+    asking: Task<()>,
 }
 
 impl Workspace {
@@ -94,16 +105,6 @@ impl Workspace {
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         cx.subscribe_in(&sidebar, window, Self::sidebar_event).detach();
-        cx.observe(&sidebar, |this, sidebar, cx| {
-            // A chat gets its title after its first turn.
-            for chat in this.tiles.read(cx).chats() {
-                if let Some(title) = sidebar.read(cx).title(&chat.read(cx).key) {
-                    chat.update(cx, |chat, cx| chat.set_title(title, cx));
-                }
-            }
-            this.read_recent_ahead(cx);
-        })
-        .detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -199,8 +200,16 @@ impl Workspace {
         let (wake, woken) = async_channel::bounded(1);
         let connection = Connection { machine: machine.clone(), woken };
         let task = cx.spawn(async move |this, cx| connection.keep(this, session, cx).await);
-        let host =
-            Host { machine, connection: None, problem: None, is_read_ahead: false, wake, _connection: task };
+        let host = Host {
+            machine,
+            connection: None,
+            problem: None,
+            is_read_ahead: false,
+            wake,
+            _connection: task,
+            ask: async_channel::bounded(1).0,
+            asking: Task::ready(()),
+        };
         match self.hosts.iter_mut().find(|it| it.machine.id == host.machine.id) {
             Some(old) => *old = host,
             None => self.hosts.push(host),
@@ -215,6 +224,15 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match event {
+            SidebarEvent::Listed => {
+                // A chat gets its title after its first turn.
+                for chat in self.tiles.read(cx).chats() {
+                    if let Some(title) = self.sidebar.read(cx).title(&chat.read(cx).key) {
+                        chat.update(cx, |chat, cx| chat.set_title(title, cx));
+                    }
+                }
+                self.read_recent_ahead(cx);
+            }
             SidebarEvent::Open { chat, in_new_tab } => {
                 self.wake_all();
                 self.close_settings(cx);
@@ -267,6 +285,7 @@ impl Workspace {
 
     fn leave(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
         let (key, draft) = chat.update(cx, |chat, cx| chat.leave(cx));
+        self.update_followed(&key.machine, cx);
         if !draft.is_empty() {
             self.drafts.insert(key, draft);
         }
@@ -374,7 +393,72 @@ impl Workspace {
 
     fn mark_active(&self, cx: &mut Context<Self>) {
         let key = self.tiles.read(cx).active().map(|chat| chat.read(cx).key.clone());
-        self.sidebar.update(cx, |sidebar, cx| sidebar.select(key, cx));
+        let in_view = self.tiles.read(cx).in_view().iter().map(|chat| chat.read(cx).key.clone()).collect();
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.select(key, cx);
+            sidebar.set_in_view(in_view, cx);
+        });
+        for host in &self.hosts {
+            self.update_followed(&host.machine.id, cx);
+        }
+    }
+
+    /// Asks Hermes what it does in all chats, also in those that aren't open here.
+    fn ask_statuses(&mut self, id: &SharedString, gateway: Arc<Gateway>, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) else { return };
+        let (ask, asked) = async_channel::bounded(1);
+        host.ask = ask;
+        let id = id.clone();
+        host.asking = cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(profiles) = this.read_with(cx, |this, cx| this.sidebar.read(cx).profiles(&id)) else {
+                    return;
+                };
+                if profiles.is_empty() {
+                    // The list is still being read.
+                    cx.background_executor().timer(ASK_DELAY).await;
+                    continue;
+                }
+                let answers = profiles.into_iter().map(async |profile| {
+                    // After a failure, the profile keeps what was known.
+                    let answer =
+                        gateway.call("session.active_list", json!({"profile": profile})).await.ok()?;
+                    Some((profile, statuses(&answer)))
+                });
+                let new = join_all(answers).await.into_iter().flatten().collect();
+                let is_busy = this.update(cx, |this, cx| {
+                    this.update_followed(&id, cx);
+                    this.sidebar.update(cx, |sidebar, cx| {
+                        sidebar.set_statuses(&id, new, cx);
+                        sidebar.is_busy(&id)
+                    })
+                });
+                let Ok(is_busy) = is_busy else { return };
+                let pause = if is_busy { BUSY_PAUSE } else { IDLE_PAUSE };
+                let mut timer = cx.background_executor().timer(pause).fuse();
+                select_biased! {
+                    _ = timer => {}
+                    result = asked.recv().fuse() => {
+                        if result.is_err() {
+                            return;
+                        }
+                        cx.background_executor().timer(ASK_DELAY).await;
+                        while asked.try_recv().is_ok() {}
+                    }
+                }
+            }
+        });
+    }
+
+    /// Tells the list what the chats say that this app follows.
+    fn update_followed(&self, id: &SharedString, cx: &mut Context<Self>) {
+        let chats = self.chats_of(id, cx).into_iter();
+        let followed = chats.filter_map(|chat| {
+            let chat = chat.read(cx);
+            Some((chat.key.clone(), chat.live_status()?))
+        });
+        let followed = followed.collect();
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_followed(id, followed, cx));
     }
 
     fn find(&self, key: &ChatKey, cx: &Context<Self>) -> Option<Entity<ChatView>> {
@@ -575,6 +659,7 @@ impl Workspace {
         for chat in self.open_chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
+        self.ask_statuses(id, gateway, cx);
         self.read_recent_ahead(cx);
         self.update_settings(cx);
     }
@@ -583,7 +668,9 @@ impl Workspace {
         if let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) {
             host.connection = None;
             host.problem = problem.clone();
+            host.asking = Task::ready(());
         }
+        self.sidebar.update(cx, |sidebar, cx| sidebar.clear_statuses(id, cx));
         for chat in self.chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.disconnected(problem.clone(), cx));
         }
@@ -595,11 +682,26 @@ impl Workspace {
             |kind: &str| matches!(kind, "sessions.changed" | "message.start" | "message.complete");
         if events.iter().any(|event| is_listed(&event.kind)) {
             self.sidebar.update(cx, |sidebar, cx| sidebar.update_soon(id, cx));
+            if let Some(host) = self.host(id) {
+                host.ask.try_send(()).ok();
+            }
         }
         for chat in self.chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.receive(&events, cx));
         }
+        self.update_followed(id, cx);
     }
+}
+
+/// What Hermes does in its chats, from the answer of `session.active_list`.
+fn statuses(answer: &Value) -> Statuses {
+    let chats = answer["sessions"].as_array().into_iter().flatten();
+    let status = |chat: &Value| match chat["status"].as_str()? {
+        "waiting" => Some(Status::Waiting),
+        "starting" | "working" | "streaming" => Some(Status::Working),
+        _ => None,
+    };
+    chats.filter_map(|chat| Some((chat["session_key"].as_str()?.to_owned(), status(chat)?))).collect()
 }
 
 /// Names a chat's notification.

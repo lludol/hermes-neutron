@@ -1,6 +1,6 @@
 //! The files that the app keeps between launches.
 
-use crate::{chat::ChatRef, config::Machine, layout::Layout};
+use crate::{chat::ChatRef, config::Machine, layout::Layout, seen::Seen};
 use anyhow::{Context, Result};
 use futures::channel::oneshot;
 use serde::{Serialize, de::DeserializeOwned};
@@ -55,6 +55,15 @@ pub fn layout() -> Option<Layout<ChatRef>> {
 
 pub fn save_layout(layout: Layout<ChatRef>) {
     save(state_file("layout.json"), layout);
+}
+
+/// When the user last saw which chat.
+pub fn seen() -> Option<Seen> {
+    read(&state_file("seen.json")?).ok()?
+}
+
+pub fn save_seen(seen: Seen) {
+    save(state_file("seen.json"), seen);
 }
 
 pub fn sidebar_width() -> Option<f32> {

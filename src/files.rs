@@ -5,11 +5,11 @@ use crate::{
     attachment::Attachment,
     picture::Picture,
     refs, store,
-    theme::{Theme, image_icon},
+    theme::{Theme, image_icon, loader},
 };
 use anyhow::{Context as _, Result};
 use gpui::{AnyElement, App, Context, Render, SharedString, Window, div, img, prelude::*, px};
-use gpui_kit::component::{Icon, IconName, Sizable, button::Button, spinner::Spinner};
+use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
@@ -187,7 +187,7 @@ impl Files {
         };
         let mut buttons = div().flex().flex_none().gap_1();
         if is_busy {
-            buttons = buttons.child(Spinner::new().xsmall().color(theme.accent));
+            buttons = buttons.child(loader(12., theme.accent));
         } else if is_remote {
             let show = on_click(path, |this, path, cx| this.fetch(path, Target::Message, cx));
             buttons = buttons.child(button("show", "Show").on_click(show));

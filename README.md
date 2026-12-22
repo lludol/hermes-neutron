@@ -13,6 +13,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 ## What it does
 
 - Lists the chats of all profiles of all your machines, the most recent first, each with its profile and its last update
+- Shows in that list where Hermes works, where it waits for you, and what it finished that you haven't opened yet
 - Searches that list by title, profile and machine
 - Opens a chat with its replies, thoughts and tool calls, and lets you write in it
 - Shows many chats at once, in tabs and tiles, and brings them back at the next launch
@@ -40,7 +41,7 @@ That's it for now. A feature gets in only if I use it.
 | Move a tab to another tile | Drag it to the middle of that tile, or between its tabs |
 | Resize tiles | Drag the border between them |
 
-A tab shows a spinner while Hermes works, and a bell when it waits for you.
+A tab shows a spinner while Hermes works, and a bell when it waits for you. The list shows the same for all chats, also those that you started in another app. A green dot in the list marks a chat that changed since you last had it in view here.
 
 ## Files
 
@@ -66,6 +67,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Machines**, without their passwords, are in `~/.config/hermes-gpui/machines.json`.
 - **Favorite models** are in `~/.config/hermes-gpui/favorite-models.json`.
 - **Files that you open** are copied to `~/.cache/hermes-gpui/files`, and deleted at the first launch after a day. Files that you save go to your downloads.
+- **When you last saw which chat** is in `~/.local/state/hermes-gpui/seen.json`. Hermes and its other apps don't get to know it.
 - **Open chats** (their ids and titles) and the width of the sidebar are in `~/.local/state/hermes-gpui`.
 
 Earlier versions used a `.env` file. If there is one and no machine is saved yet, the app takes it over at launch. You can delete the file after that.

@@ -10,7 +10,7 @@ use crate::{
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
     refs::{self, Part},
-    theme::{Theme, paperclip_icon},
+    theme::{Theme, loader, paperclip_icon},
     transcript::{self, Change, Event, Item, Phase, Prompt, PromptKind, Tool, ToolState, Transcript},
 };
 use anyhow::Result;
@@ -29,8 +29,6 @@ use gpui_kit::{
         input::{InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
         popover::Popover,
-        shimmer::ShimmerText,
-        spinner::Spinner,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -81,7 +79,7 @@ pub struct ChatRef {
     pub title: SharedString,
 }
 
-/// What a chat's tab shows.
+/// What Hermes does in a chat.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Status {
     Idle,
@@ -319,6 +317,11 @@ impl ChatView {
             _ if self.transcript.prompts.is_empty() => Status::Working,
             _ => Status::Waiting,
         }
+    }
+
+    /// The status, unless the chat isn't connected and so may miss a change.
+    pub fn live_status(&self) -> Option<Status> {
+        (self.subscription.is_some() && self.loading == Loading::Done).then(|| self.status())
     }
 
     /// A new chat that nobody has written in.
@@ -635,7 +638,11 @@ impl ChatView {
                         this.older = page.older;
                         this.shown = None;
                         let count = this.transcript.prepend(&page.rows);
-                        this.scroller.update(cx, |scroller, cx| scroller.prepend(count, cx));
+                        this.scroller.update(cx, |scroller, cx| {
+                            scroller.prepend(count, cx);
+                            // The space above it depends on the entry before.
+                            scroller.remeasure_items(count..count + 1, cx);
+                        });
                     }
                     // The rest of the chat can still be used, so only its start says so.
                     Err(error) => this.set_older_error(Some(error.to_string().into()), cx),
@@ -1182,7 +1189,18 @@ impl ChatView {
                 .into_any_element(),
         };
         let older = if index == 0 { self.older_failure(theme, cx) } else { None };
-        column().children(older).child(content).into_any_element()
+        // Tools and thoughts that follow each other are lines of one list. The space depends on what is
+        // above and not below, so that a new entry doesn't move the one before it.
+        let entries = self.transcript.entries();
+        let is_line_here = is_line(&entries[index].item);
+        let is_after_line = index > 0 && is_line(&entries[index - 1].item);
+        column()
+            .when(!is_line_here, |it| it.pb_3())
+            .when(!is_line_here && is_after_line, |it| it.pt_3())
+            .when(is_line_here && self.expanded.contains(&key), |it| it.pb_2())
+            .children(older)
+            .child(content)
+            .into_any_element()
     }
 
     /// A row that shows more when it is clicked.
@@ -1202,7 +1220,7 @@ impl ChatView {
             .items_center()
             .gap_2()
             .px_2()
-            .py_1()
+            .py_0p5()
             .rounded_md()
             .text_xs()
             .cursor_pointer()
@@ -1253,7 +1271,7 @@ impl ChatView {
     fn tool(&self, index: usize, key: u64, tool: &Tool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let icon = |name, color: Hsla| Icon::new(name).xsmall().text_color(color).into_any_element();
         let icon = match tool.state {
-            ToolState::Running => Spinner::new().xsmall().color(theme.accent).into_any_element(),
+            ToolState::Running => loader(12., theme.accent).into_any_element(),
             ToolState::Done => icon(IconName::Check, theme.success),
             ToolState::Failed => icon(IconName::CircleX, theme.error),
             ToolState::Stopped => icon(IconName::Minus, theme.muted),
@@ -1317,8 +1335,8 @@ impl ChatView {
             .h(px(28.))
             .text_xs()
             .text_color(theme.muted)
-            .child(Spinner::new().xsmall().color(if is_offline { theme.warning } else { theme.accent }))
-            .child(ShimmerText::new(activity).id("activity").min_w_0().truncate())
+            .child(loader(12., if is_offline { theme.warning } else { theme.accent }))
+            .child(div().min_w_0().truncate().child(activity))
             .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)))
             .child(div().flex_1())
             .when(can_stop, |row| {
@@ -1473,7 +1491,7 @@ impl ChatView {
                 .when(self.model.is_deferred && self.model.wanted.is_some(), |it| {
                     it.child(div().flex_none().text_color(theme.warning).child("from the next turn"))
                 })
-                .when(is_changing, |it| it.child(Spinner::new().xsmall().color(theme.accent)))
+                .when(is_changing, |it| it.child(loader(12., theme.accent)))
                 .child(Icon::new(IconName::ChevronDown).xsmall().text_color(theme.muted)),
         );
         let this = cx.weak_entity();
@@ -1537,7 +1555,7 @@ impl ChatView {
                         })),
                 )
         });
-        let spinner = (self.attaching > 0).then(|| Spinner::new().small().color(theme.muted));
+        let spinner = (self.attaching > 0).then(|| loader(14., theme.muted));
         Some(div().flex().flex_wrap().items_center().gap_2().children(chips).children(spinner))
     }
 
@@ -1606,7 +1624,7 @@ impl Render for Messages {
         let scroller = MessageScroller::new("messages", scroller, move |index, _, cx| {
             chat.update(cx, |chat, cx| chat.entry(index, theme, cx))
         })
-        .with_row_style(StyleRefinement::default().px_5().pb_3())
+        .with_row_style(StyleRefinement::default().px_5().pb_0())
         .with_bottom_fade(theme.background);
         div().size_full().child(scroller)
     }
@@ -1626,7 +1644,7 @@ impl Render for ChatView {
                 .child(self.retry(cx))
                 .into_any_element(),
             _ if is_formatting || self.loading == Loading::Busy && !has_entries => {
-                center().child(Spinner::new().color(theme.muted)).into_any_element()
+                center().child(loader(16., theme.muted)).into_any_element()
             }
             _ if !has_entries => {
                 let hint = if self.key.is_new() { "Write the first message" } else { "No messages yet" };
@@ -1785,6 +1803,11 @@ async fn read_page(gateway: &Gateway, params: Value) -> Result<Page> {
         _ => Vec::new(),
     };
     Ok(Page { rows, older: answer["next_cursor"].as_str().map(str::to_owned) })
+}
+
+/// Whether an entry is drawn as one line that can be unfolded.
+fn is_line(item: &Item) -> bool {
+    matches!(item, Item::Tool(_) | Item::Thinking(_))
 }
 
 /// The centered column that everything in the chat keeps to.

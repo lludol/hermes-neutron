@@ -3,6 +3,7 @@
 use crate::{
     config::{Config, is_local},
     refs,
+    seen::Reading,
 };
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,11 @@ pub struct Chat {
     profile: Option<String>,
     last_active: Option<f64>,
     started_at: Option<f64>,
+    unread: Option<bool>,
+    last_read_at: Option<f64>,
+    /// The ids that the chat had before Hermes shortened its history.
+    #[serde(rename = "_lineage_ids")]
+    lineage: Option<Vec<String>>,
 }
 
 impl Chat {
@@ -57,6 +63,15 @@ impl Chat {
     /// When the chat last changed, in seconds since the Unix epoch.
     pub fn updated_at(&self) -> Option<f64> {
         self.last_active.or(self.started_at).filter(|time| *time > 0.)
+    }
+
+    pub fn reading(&self) -> Reading {
+        Reading { is_unread: self.unread == Some(true), read_at: self.last_read_at.unwrap_or(0.) }
+    }
+
+    /// The other ids that Hermes may use for this chat.
+    pub fn other_ids(&self) -> impl Iterator<Item = &String> {
+        self.lineage.iter().flatten().filter(|id| **id != self.id)
     }
 }
 

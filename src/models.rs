@@ -1,6 +1,10 @@
 //! The models that a chat can use, and the list that the user picks one from.
 
-use crate::{store, theme::Theme, transcript::Event};
+use crate::{
+    store,
+    theme::{Theme, loader},
+    transcript::Event,
+};
 use gpui::{
     App, Context, Entity, EventEmitter, FontWeight, Global, ScrollStrategy, SharedString,
     UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
@@ -9,7 +13,6 @@ use gpui_kit::component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    spinner::Spinner,
 };
 use serde_json::Value;
 use std::{ops::Range, sync::Arc};
@@ -408,7 +411,7 @@ impl Render for ModelPicker {
             )
             .map(|view| match (&self.catalog, self.rows.is_empty()) {
                 (None, _) if self.error.is_some() => view,
-                (None, _) => view.child(note("".into()).child(Spinner::new().color(theme.muted))),
+                (None, _) => view.child(note("".into()).child(loader(16., theme.muted))),
                 (Some(_), true) => view.child(note("No model found".into())),
                 (Some(_), false) => view.child(list.track_scroll(&self.scroll).flex_1().min_h_0()),
             })
