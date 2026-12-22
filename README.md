@@ -4,6 +4,10 @@ A small, fast, native desktop client for [Hermes Agent](https://github.com/NousR
 
 This is an unofficial client. It is not made or endorsed by Nous Research.
 
+| Light | Dark |
+|---|---|
+| ![The app in light mode](screenshots/light.png) | ![The app in dark mode](screenshots/dark.png) |
+
 ## Why
 
 Because I am pissed off by slow and buggy Electron web apps.

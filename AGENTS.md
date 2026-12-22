@@ -16,6 +16,8 @@ cargo test
 
 After a change that can be seen, look at it in the running app: light and dark mode, a narrow list, a narrow tile, a long title, and the loading, empty and error states. Compare it with what is next to it.
 
+If the app looks different after your change, run `screenshots/take.sh`, which makes the two pictures of the README again with a fake Hermes. Keep it at these two, and look at them before you commit.
+
 Don't try things out on somebody's real Hermes. Messages cost money, and a deleted chat is gone.
 
 ## How the app looks
