@@ -141,6 +141,10 @@ impl Theme {
             for text in [&mut colors.primary_foreground, &mut colors.button_primary_foreground] {
                 *text = self.background;
             }
+            colors.button_danger = self.error;
+            colors.button_danger_hover = self.error.opacity(0.9);
+            colors.button_danger_active = self.error.opacity(0.8);
+            colors.button_danger_foreground = self.background;
             colors.button_foreground = self.text;
             colors.selection = self.accent.opacity(0.3);
         });

@@ -8,20 +8,27 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     io::{self, Write},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
 };
-use ureq::{Agent, http::Uri};
+use ureq::{
+    Agent, Body,
+    http::{Response, Uri},
+};
 
 /// The most rows that the gateway returns at once.
 const PAGE_SIZE: usize = 500;
 
 /// How many chats an update of the list reads.
 const RECENT: usize = 50;
+
+/// Runs that nobody chats in: editors, scheduled and scripted runs, and workers. The official app leaves
+/// them out of its list too.
+const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
 
 /// Files can be large, and connections slow.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -113,6 +120,44 @@ pub struct Upload {
     pub mime_type: String,
 }
 
+/// What the gateway says to a change of a chat, or why it refuses.
+pub type Change = Result<(), String>;
+
+struct Version {
+    /// Names the change, so that the gateway makes it only once.
+    request: String,
+    revision: u64,
+    generation: Option<u64>,
+}
+
+fn chat_url(gateway: &str, chat: &str) -> String {
+    let mut url = format!("{gateway}/api/sessions/");
+    for byte in chat.bytes() {
+        match byte {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => url.push(byte.into()),
+            _ => url.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    url
+}
+
+/// The answer to a request, or the gateway's reason to refuse it. An ended login stays an error.
+fn outcome(mut answer: Response<Body>) -> Result<Result<Value, String>, ureq::Error> {
+    let status = answer.status();
+    if status == 401 {
+        return Err(ureq::Error::StatusCode(401));
+    }
+    if status.is_success() {
+        return answer.body_mut().read_json().map(Ok);
+    }
+    let answer: Value = answer.body_mut().read_json().unwrap_or_default();
+    Ok(Err(answer["detail"].as_str().map_or_else(|| format!("error {}", status.as_u16()), str::to_owned)))
+}
+
+fn is_outdated(refusal: &str) -> bool {
+    matches!(refusal, "revision_conflict" | "stale_generation")
+}
+
 /// Reads an address on the web, which gets no cookies.
 pub fn fetch_public(url: &str, max_size: u64) -> Result<Vec<u8>> {
     let agent: Agent = Agent::config_builder()
@@ -169,7 +214,7 @@ impl Client {
         Ok(Self { agent, url: config.url.clone() })
     }
 
-    /// All chats of all profiles, without scheduled runs and chats that have no message.
+    /// All chats of all profiles, without `HIDDEN_SOURCES` and chats that have no message.
     pub fn chats(&self) -> Result<ChatList, ureq::Error> {
         let mut list = ChatList::default();
         let mut seen = HashSet::new();
@@ -234,13 +279,74 @@ impl Client {
             .query("profile", "all")
             .query("order", "recent")
             .query("archived", "exclude")
-            .query("exclude_sources", "cron")
+            .query("exclude_sources", HIDDEN_SOURCES)
             .query("min_messages", "1")
             .query("limit", limit.to_string())
             .query("offset", offset.to_string())
             .call()?
             .body_mut()
             .read_json()
+    }
+
+    /// Takes a chat out of the list, or puts it back.
+    pub fn archive(&self, profile: &str, chat: &str, is_archived: bool) -> Result<Change, ureq::Error> {
+        let mut tries = 0;
+        loop {
+            let version = match self.version(profile, chat)? {
+                Ok(version) => version,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let mut body = json!({"archived": is_archived, "profile": profile,
+                "request_id": version.request, "expected_revision": version.revision});
+            if is_archived {
+                body["pinned"] = false.into();
+            }
+            if let Some(generation) = version.generation {
+                body["expected_generation"] = generation.into();
+            }
+            let request = self.agent.patch(chat_url(&self.url, chat));
+            let answer = request.config().http_status_as_error(false).build().send_json(body)?;
+            tries += 1;
+            match outcome(answer)? {
+                // The chat changed meanwhile, which doesn't matter here.
+                Err(refusal) if is_outdated(&refusal) && tries < 3 => {}
+                outcome => return Ok(outcome.map(drop)),
+            }
+        }
+    }
+
+    /// Deletes a chat for good. It is refused if the chat changes at the same time.
+    pub fn delete(&self, profile: &str, chat: &str) -> Result<Change, ureq::Error> {
+        let version = match self.version(profile, chat)? {
+            Ok(version) => version,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let mut request = self
+            .agent
+            .delete(chat_url(&self.url, chat))
+            .query("profile", profile)
+            .query("request_id", &version.request)
+            .query("expected_revision", version.revision.to_string());
+        if let Some(generation) = version.generation {
+            request = request.query("expected_generation", generation.to_string());
+        }
+        let answer = request.config().http_status_as_error(false).build().call()?;
+        Ok(outcome(answer)?.map(drop))
+    }
+
+    /// The version of a chat that a change is for.
+    fn version(&self, profile: &str, chat: &str) -> Result<Result<Version, String>, ureq::Error> {
+        let url = format!("{}/mutation-snapshot", chat_url(&self.url, chat));
+        let request = self.agent.get(url).query("profile", profile);
+        let answer = outcome(request.config().http_status_as_error(false).build().call()?)?;
+        Ok(answer.and_then(|answer| {
+            let revision = answer["runtime_revision"].as_u64().filter(|_| answer["exists"] == true);
+            Ok(Version {
+                request: uuid::Uuid::new_v4().to_string(),
+                revision: revision.ok_or("not_found")?,
+                generation: answer["runtime_generation"].as_u64(),
+            })
+        }))
     }
 
     /// Reads a file of the machine that a message of `chat` names.
@@ -405,6 +511,24 @@ mod tests {
         assert_eq!(chat(r#"{"id":"1","title":"  ","preview":"p"}"#).title(), "p");
         assert_eq!(chat(r#"{"id":"1","title":null}"#).title(), "Untitled");
         assert_eq!(chat(r#"{"id":"1","preview":"@image:/a/b.png\n\nHi you"}"#).title(), "b.png Hi you");
+    }
+
+    #[test]
+    fn an_id_stays_one_part_of_the_address() {
+        assert_eq!(chat_url("https://h", "2026_a-1"), "https://h/api/sessions/2026_a-1");
+        assert_eq!(chat_url("https://h", "../é?x#y"), "https://h/api/sessions/..%2F%C3%A9%3Fx%23y");
+    }
+
+    #[test]
+    fn reads_why_a_change_is_refused() {
+        let answer = |status: u16, body: &str| {
+            outcome(Response::builder().status(status).body(Body::builder().data(body.to_owned())).unwrap())
+        };
+        assert_eq!(answer(200, r#"{"ok":true}"#).unwrap(), Ok(json!({"ok": true})));
+        assert_eq!(answer(409, r#"{"detail":"session_busy"}"#).unwrap(), Err("session_busy".into()));
+        assert_eq!(answer(502, "<html>").unwrap(), Err("error 502".into()));
+        // The app signs in again.
+        assert!(matches!(answer(401, "{}"), Err(ureq::Error::StatusCode(401))));
     }
 
     #[test]

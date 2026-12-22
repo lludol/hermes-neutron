@@ -14,11 +14,12 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 ## What it does
 
-- Lists the chats of all profiles of all your machines, the most recent first, each with its profile and its last update
+- Lists the chats of all profiles of all your machines, the most recent first, each with its profile and its last update. Like the official app, it leaves out runs that are no chats, such as scheduled ones and `hermes -z`
 - Shows in that list where Hermes works, where it waits for you, and what it finished that you haven't opened yet
 - Searches that list by title, profile, machine and tag
 - Shows the tags of the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags)
 - Opens a chat with its replies, thoughts and tool calls, and lets you write in it
+- Archives and deletes chats with a right-click in the list
 - Shows many chats at once, in tabs and tiles, and brings them back at the next launch
 - Starts a new chat with the profile that you pick
 - Sends files and images, and shows, opens or saves the ones that Hermes sends

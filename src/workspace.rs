@@ -249,6 +249,18 @@ impl Workspace {
                     reading.detach();
                 }
             }
+            SidebarEvent::Removed(key) => {
+                if let Some(chat) = self.find(key, cx) {
+                    chat.update(cx, |chat, cx| chat.leave(cx));
+                    self.tiles.update(cx, |tiles, cx| tiles.remove(&chat, window, cx));
+                }
+                if let Some(index) = self.kept.iter().position(|chat| chat.read(cx).key == *key) {
+                    self.kept.remove(index).update(cx, |chat, cx| chat.leave(cx));
+                }
+                self.ahead.retain(|ahead| ahead.key != *key);
+                self.drafts.remove(key);
+                self.update_followed(&key.machine, cx);
+            }
             SidebarEvent::OpenSettings if self.settings.is_some() => self.close_settings(cx),
             SidebarEvent::OpenSettings => self.open_settings(window, cx),
             SidebarEvent::Refresh => self.wake_all(),

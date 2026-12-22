@@ -12,19 +12,20 @@ use crate::{
     tiles::{DragLabel, Dragged},
 };
 use gpui::{
-    ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, MouseButton, MouseMoveEvent, Pixels,
-    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, MouseButton, MouseMoveEvent, Pixels,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
+    uniform_list,
 };
 use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
+    Disableable, Icon, IconName, Sizable, WindowExt,
+    button::{Button, ButtonVariant, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    menu::{DropdownMenu, PopupMenuItem},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 
@@ -51,6 +52,12 @@ const TAG_WIDTH: Pixels = px(330.);
 /// How often the times of the last updates are drawn again, and the tags are read.
 const TICK: Duration = Duration::from_secs(30);
 
+/// How long an archived chat can be taken back.
+const UNDO_TIME: Duration = Duration::from_secs(10);
+
+/// Lists that were on their way when a chat was removed may still have it.
+const GONE_TIME: Duration = Duration::from_secs(30);
+
 /// What Hermes does in the chats of one profile, by their ids.
 pub type Statuses = HashMap<String, Status>;
 
@@ -64,9 +71,26 @@ pub enum SidebarEvent {
     },
     /// The pointer rests on a chat, which the user may open next.
     Hovered(ChatKey),
+    /// The chat was archived or deleted.
+    Removed(ChatKey),
     OpenSettings,
     /// The user wants everything to be tried again now.
     Refresh,
+}
+
+/// What the user does with a chat.
+#[derive(Clone, Copy, PartialEq)]
+enum Removal {
+    Archive,
+    /// Takes an archived chat back.
+    Restore,
+    Delete,
+}
+
+/// What is said below the list.
+enum Notice {
+    Archived(ChatRef),
+    Failed(SharedString),
 }
 
 /// The part of the list that comes from one machine.
@@ -155,6 +179,15 @@ pub struct Sidebar {
     width: Pixels,
     is_resizing: bool,
     hovering: Task<()>,
+    /// The chat whose menu was opened last. Its tooltip would cover the menu.
+    menu: Option<ChatKey>,
+    notice: Option<Notice>,
+    /// Ends the time to take an archived chat back.
+    forgetting: Task<()>,
+    /// Chats that Hermes archives or deletes now.
+    leaving: HashSet<ChatKey>,
+    /// Chats that are archived or deleted, and since when.
+    gone: HashMap<ChatKey, Instant>,
 }
 
 impl Sidebar {
@@ -193,6 +226,11 @@ impl Sidebar {
             width: store::sidebar_width().map_or(DEFAULT_WIDTH, px).clamp(MIN_WIDTH, MAX_WIDTH),
             is_resizing: false,
             hovering: Task::ready(()),
+            menu: None,
+            notice: None,
+            forgetting: Task::ready(()),
+            leaving: HashSet::new(),
+            gone: HashMap::new(),
         }
     }
 
@@ -386,7 +424,9 @@ impl Sidebar {
     }
 
     /// Adds chats, which replace their older versions.
-    fn merge(&mut self, new: Vec<Row>, cx: &mut Context<Self>) {
+    fn merge(&mut self, mut new: Vec<Row>, cx: &mut Context<Self>) {
+        self.gone.retain(|_, since| since.elapsed() < GONE_TIME);
+        new.retain(|row| !self.gone.contains_key(&row.key));
         let known: HashSet<_> = new.iter().map(|row| row.key.clone()).collect();
         self.rows.retain(|row| !known.contains(&row.key));
         self.rows.splice(0..0, new);
@@ -533,6 +573,9 @@ impl Sidebar {
     }
 
     fn hover(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
+        if key.is_some() && self.menu.take().is_some() {
+            cx.notify();
+        }
         self.hovering = match key {
             Some(key) => cx.spawn(async move |this, cx| {
                 // A pointer that only passes over a chat doesn't mean it.
@@ -555,6 +598,116 @@ impl Sidebar {
         let Some(row) = self.rows.get(index) else { return };
         let chat = ChatRef { key: row.key.clone(), title: row.title.clone() };
         cx.emit(SidebarEvent::Open { chat, in_new_tab });
+    }
+
+    /// Asks Hermes to archive or delete a chat, or to take it back.
+    fn remove(&mut self, chat: ChatRef, removal: Removal, cx: &mut Context<Self>) {
+        self.notice = None;
+        cx.notify();
+        let Some(session) = self.source(&chat.key.machine).and_then(|source| source.session.clone()) else {
+            return;
+        };
+        if !self.leaving.insert(chat.key.clone()) {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let key = chat.key.clone();
+            let request = cx.background_spawn(async move {
+                session.run(|client| match removal {
+                    Removal::Archive => client.archive(&key.profile, &key.id, true),
+                    Removal::Restore => client.archive(&key.profile, &key.id, false),
+                    Removal::Delete => client.delete(&key.profile, &key.id),
+                })
+            });
+            let result = request.await;
+            this.update(cx, |this, cx| {
+                this.leaving.remove(&chat.key);
+                let problem = match result {
+                    Ok(Ok(())) => return this.removed(chat, removal, cx),
+                    Ok(Err(refusal)) => reason(&refusal),
+                    Err(error) => error.to_string(),
+                };
+                let what = match removal {
+                    Removal::Archive => "archive",
+                    Removal::Restore => "take back",
+                    Removal::Delete => "delete",
+                };
+                let text = format!("Couldn't {what} “{}”. {problem}", chat.title);
+                this.notice = Some(Notice::Failed(text.into()));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn removed(&mut self, chat: ChatRef, removal: Removal, cx: &mut Context<Self>) {
+        if removal == Removal::Restore {
+            self.gone.remove(&chat.key);
+            // An older chat isn't among the most recent ones.
+            return self.load(&chat.key.machine, cx);
+        }
+        self.gone.insert(chat.key.clone(), Instant::now());
+        self.rows.retain(|row| row.key != chat.key);
+        self.find(cx);
+        cx.emit(SidebarEvent::Removed(chat.key.clone()));
+        if removal == Removal::Archive {
+            self.notice = Some(Notice::Archived(chat));
+            self.forgetting = cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(UNDO_TIME).await;
+                this.update(cx, |this, cx| {
+                    if let Some(Notice::Archived(_)) = this.notice {
+                        this.notice = None;
+                        cx.notify();
+                    }
+                })
+                .ok();
+            });
+        }
+    }
+
+    /// The question or the message below the list.
+    fn notice(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let button = |id: &'static str, label: &'static str| Button::new(id).small().label(label);
+        let close = |label| {
+            button("close-notice", label).outline().on_click(cx.listener(|this, _, _, cx| {
+                this.notice = None;
+                cx.notify();
+            }))
+        };
+        let act = |id, label, chat: &ChatRef, removal| {
+            let chat = chat.clone();
+            button(id, label)
+                .on_click(cx.listener(move |this, _, _, cx| this.remove(chat.clone(), removal, cx)))
+        };
+        let (text, buttons): (SharedString, _) = match self.notice.as_ref()? {
+            Notice::Archived(chat) => (
+                format!("Archived “{}”", chat.title).into(),
+                vec![act("undo", "Undo", chat, Removal::Restore).outline()],
+            ),
+            Notice::Failed(text) => (text.clone(), vec![close("OK")]),
+        };
+        let is_failure = matches!(self.notice, Some(Notice::Failed(_)));
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .flex_col()
+                .gap_2()
+                .px_4()
+                .py_3()
+                .border_t_1()
+                .border_color(theme.border)
+                .text_xs()
+                .child(
+                    div()
+                        .line_clamp(4)
+                        .text_ellipsis()
+                        .when(is_failure, |text| text.text_color(theme.error))
+                        .child(text),
+                )
+                .child(div().flex().justify_end().gap_2().children(buttons)),
+        )
     }
 
     /// Marks the active chat.
@@ -730,6 +883,9 @@ impl Sidebar {
             .map(|source| source.name.clone());
         let dragged = Dragged::Chat(ChatRef { key: row.key.clone(), title: row.title.clone() });
         let title = row.title.clone();
+        let chat = ChatRef { key: row.key.clone(), title: row.title.clone() };
+        let is_leaving = self.leaving.contains(&row.key);
+        let this = cx.weak_entity();
         let item = div()
             .id(index)
             .h(ROW_HEIGHT)
@@ -741,6 +897,16 @@ impl Sidebar {
                 move |this, is_hovered: &bool, _, cx| this.hover(is_hovered.then(|| key.clone()), cx)
             }))
             .on_click(cx.listener(move |this, _, _, cx| this.open(index, false, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener({
+                    let key = row.key.clone();
+                    move |this, _, _, cx| {
+                        this.menu = Some(key.clone());
+                        cx.notify();
+                    }
+                }),
+            )
             .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                 if event.is_middle_click() {
                     this.open(index, true, cx);
@@ -754,7 +920,7 @@ impl Sidebar {
             div()
                 // Without an id, GPUI doesn't draw again when the pointer enters or leaves.
                 .id("row")
-                .tooltip(title_tooltip(row.title.clone()))
+                .when(self.menu.as_ref() != Some(&row.key), |it| it.tooltip(title_tooltip(row.title.clone())))
                 .size_full()
                 .flex()
                 .items_center()
@@ -762,6 +928,7 @@ impl Sidebar {
                 .pl_1()
                 .pr_2()
                 .rounded_md()
+                .when(is_leaving, |row| row.opacity(0.4))
                 .map(|row| match is_selected {
                     true => row.bg(theme.accent.opacity(0.18)),
                     false => row.hover(|style| style.bg(theme.hover)),
@@ -796,6 +963,23 @@ impl Sidebar {
                     }),
                 ),
         )
+        .context_menu(move |menu, _, _| {
+            let archive = PopupMenuItem::new("Archive").on_click({
+                let (this, chat) = (this.clone(), chat.clone());
+                move |_, _, cx| {
+                    this.update(cx, |this, cx| this.remove(chat.clone(), Removal::Archive, cx)).ok();
+                }
+            });
+            let delete = PopupMenuItem::new("Delete…").danger().on_click({
+                let (this, chat) = (this.clone(), chat.clone());
+                move |_, window, cx| {
+                    ask_to_delete(this.clone(), chat.clone(), window, cx);
+                }
+            });
+            // Hermes doesn't delete a chat that it works in.
+            menu.item(archive.disabled(is_leaving))
+                .item(delete.disabled(is_leaving || status != Status::Idle))
+        })
     }
 }
 
@@ -847,7 +1031,37 @@ impl Render for Sidebar {
             }))
             .children(nothing)
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
+            .children(self.notice(theme, cx))
             .child(self.edge(theme, cx))
+    }
+}
+
+fn ask_to_delete(sidebar: WeakEntity<Sidebar>, chat: ChatRef, window: &mut Window, cx: &mut App) {
+    window.open_alert_dialog(cx, move |dialog, _, _| {
+        let (sidebar, chat) = (sidebar.clone(), chat.clone());
+        dialog
+            .confirm()
+            .centered()
+            .p_6()
+            .title(div().text_xl().child("Delete chat?"))
+            .description(format!("This will permanently delete “{}”. This cannot be undone.", chat.title))
+            .ok_text("Delete")
+            .ok_variant(ButtonVariant::Danger)
+            .on_ok(move |_, _, cx| {
+                sidebar.update(cx, |this, cx| this.remove(chat.clone(), Removal::Delete, cx)).ok();
+                true
+            })
+    });
+}
+
+/// Why the gateway refuses to change a chat.
+fn reason(refusal: &str) -> String {
+    match refusal {
+        "session_busy" => "Hermes works in it. Stop it first.".into(),
+        "revision_conflict" | "stale_generation" => "It just changed. Look at it, and then try again.".into(),
+        "permission_denied" => "Another login owns it.".into(),
+        "not_found" | "Not Found" => "Hermes can't find it, or is too old for this.".into(),
+        other => format!("Hermes says: {other}"),
     }
 }
 
