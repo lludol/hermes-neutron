@@ -4,12 +4,13 @@ use crate::{
     config::{Config, is_local},
     refs,
     seen::Reading,
+    tags::Tag,
 };
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io::{self, Write},
     sync::{Arc, Mutex, PoisonError},
     time::Duration,
@@ -208,6 +209,23 @@ impl Client {
         let answer: Profiles =
             self.agent.get(format!("{}/api/profiles", self.url)).call()?.body_mut().read_json()?;
         Ok(answer.profiles.into_iter().map(|profile| profile.name).collect())
+    }
+
+    /// The tags of all chats by their ids, if `profile` has the plugin Chat Tags. Without a profile, the
+    /// gateway takes its own.
+    pub fn tags(&self, profile: Option<&str>) -> Result<Option<HashMap<String, Tag>>, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Tags {
+            tags: HashMap<String, String>,
+        }
+        let request = self.agent.get(format!("{}/api/plugins/chat-tags/tags", self.url));
+        let answer = request.query_pairs(profile.map(|name| ("profile", name))).call();
+        let answer: Tags = match answer {
+            Err(ureq::Error::StatusCode(403 | 404)) => return Ok(None),
+            answer => answer?.body_mut().read_json()?,
+        };
+        let tags = answer.tags.into_iter().filter_map(|(id, name)| Some((id, Tag::parse(&name)?)));
+        Ok(Some(tags.collect()))
     }
 
     fn page(&self, limit: usize, offset: usize) -> Result<Page, ureq::Error> {

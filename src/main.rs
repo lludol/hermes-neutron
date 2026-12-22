@@ -15,6 +15,7 @@ mod seen;
 mod settings;
 mod sidebar;
 mod store;
+mod tags;
 mod theme;
 mod tiles;
 mod transcript;

@@ -7,6 +7,7 @@ use crate::{
     config::Machine,
     seen::{Reading, Seen},
     store,
+    tags::{self, Tag},
     theme::{Theme, loader, profile_hue, title_tooltip},
     tiles::{DragLabel, Dragged},
 };
@@ -41,7 +42,13 @@ const UPDATE_DELAY: Duration = Duration::from_secs(1);
 /// How long the pointer rests on a chat before its messages are read ahead.
 const HOVER_DELAY: Duration = Duration::from_millis(60);
 
-/// How often the times of the last updates are drawn again.
+/// When the tags are read after a chat changed. The plugin that sets them asks a model first.
+const TAG_DELAYS: [Duration; 2] = [Duration::from_secs(6), Duration::from_secs(14)];
+
+/// In a narrower list, a tag is only a dot, to leave room for the title.
+const TAG_WIDTH: Pixels = px(330.);
+
+/// How often the times of the last updates are drawn again, and the tags are read.
 const TICK: Duration = Duration::from_secs(30);
 
 /// What Hermes does in the chats of one profile, by their ids.
@@ -77,9 +84,20 @@ struct Source {
     statuses: HashMap<SharedString, Statuses>,
     /// The same for the chats that this app follows, which is always up to date.
     followed: HashMap<ChatKey, Status>,
+    /// The tags of its chats, by their ids.
+    tags: HashMap<String, Tag>,
+    /// The profile that is asked for them, once one is found that has the plugin.
+    tagger: Option<Option<SharedString>>,
+    tagging: Task<()>,
 }
 
 impl Source {
+    /// The tag in the title is newer if both have one, since the user may have just typed it.
+    fn tag(&self, row: &Row) -> Option<Tag> {
+        let mut ids = std::iter::once(row.key.id.as_str()).chain(row.other_ids.iter().map(String::as_str));
+        row.tag.or_else(|| ids.find_map(|id| self.tags.get(id)).copied())
+    }
+
     fn status(&self, row: &Row) -> Status {
         if let Some(status) = self.followed.get(&row.key) {
             return *status;
@@ -93,7 +111,9 @@ impl Source {
 /// A chat as it is drawn, so that scrolling makes no strings.
 struct Row {
     key: ChatKey,
+    /// Without its tag.
     title: SharedString,
+    tag: Option<Tag>,
     /// What a search looks in.
     text: String,
     hue: f32,
@@ -105,10 +125,13 @@ struct Row {
 impl Row {
     fn new(machine: &SharedString, chat: &Chat) -> Self {
         let profile = chat.profile().to_owned().into();
+        let title = chat.title();
+        let (title, tag) = tags::split(&title);
         Self {
             key: ChatKey { machine: machine.clone(), profile, id: chat.id.clone().into() },
-            title: chat.title().into(),
-            text: simplified(&format!("{} {}", chat.title(), chat.profile())),
+            title: title.to_owned().into(),
+            tag,
+            text: simplified(&format!("{title} {}", chat.profile())),
             hue: profile_hue(chat.profile()),
             updated_at: chat.updated_at(),
             reading: chat.reading(),
@@ -147,7 +170,12 @@ impl Sidebar {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                let ticked = this.update(cx, |this, cx| {
+                    let ids: Vec<_> = this.sources.iter().map(|source| source.id.clone()).collect();
+                    ids.iter().for_each(|id| this.read_tags(id, false, cx).detach());
+                    cx.notify();
+                });
+                if ticked.is_err() {
                     return;
                 }
             }
@@ -185,6 +213,9 @@ impl Sidebar {
                 is_updating: false,
                 statuses: HashMap::new(),
                 followed: HashMap::new(),
+                tags: HashMap::new(),
+                tagger: None,
+                tagging: Task::ready(()),
             }),
         }
         cx.notify();
@@ -257,17 +288,59 @@ impl Sidebar {
                 cx.notify();
             })
             .ok();
-            // After a failure, the profiles that have chats can still be chosen.
-            let Ok(profiles) = profiles.await else { return };
+            let profiles = profiles.await;
             this.update(cx, |this, cx| {
-                if let Some(source) = this.source(&id) {
+                // After a failure, the profiles that have chats can still be chosen.
+                if let Ok(profiles) = profiles
+                    && let Some(source) = this.source(&id)
+                {
                     source.profiles = profiles.into_iter().map(SharedString::from).collect();
                     cx.notify();
                 }
+                this.read_tags(&id, true, cx).detach();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Reads the tags of a machine's chats. One profile that has the plugin knows those of all, and
+    /// `is_search` looks for one.
+    fn read_tags(&mut self, id: &SharedString, is_search: bool, cx: &mut Context<Self>) -> Task<()> {
+        let Some(source) = self.sources.iter().find(|source| source.id == *id) else {
+            return Task::ready(());
+        };
+        let Some(session) = source.session.clone() else { return Task::ready(()) };
+        let mut taggers: Vec<_> = source.tagger.iter().cloned().collect();
+        if is_search {
+            taggers.push(None);
+            taggers.extend(self.profiles_of(source).into_iter().map(Some));
+        }
+        if taggers.is_empty() {
+            return Task::ready(());
+        }
+        let id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let reading = cx.background_spawn(async move {
+                for tagger in taggers {
+                    // After a failure, the tags stay as they are.
+                    if let Some(tags) = session.run(|client| client.tags(tagger.as_deref())).ok()? {
+                        return Some((Some(tagger), tags));
+                    }
+                }
+                Some((None, HashMap::new()))
+            });
+            let Some((tagger, tags)) = reading.await else { return };
+            this.update(cx, |this, cx| {
+                let Some(source) = this.source(&id) else { return };
+                source.tagger = tagger;
+                if source.tags != tags {
+                    source.tags = tags;
+                    this.find(cx);
+                }
+            })
+            .ok();
+        })
     }
 
     /// Reads the most recent chats of a machine again after a short while.
@@ -276,6 +349,18 @@ impl Sidebar {
         let Some(session) = source.session.clone() else { return };
         source.is_updating = true;
         let id = id.clone();
+        source.tagging = cx.spawn({
+            let id = id.clone();
+            async move |this, cx| {
+                for delay in TAG_DELAYS {
+                    cx.background_executor().timer(delay).await;
+                    let Ok(reading) = this.update(cx, |this, cx| this.read_tags(&id, false, cx)) else {
+                        return;
+                    };
+                    reading.await;
+                }
+            }
+        });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UPDATE_DELAY).await;
             this.update(cx, |this, _| {
@@ -313,7 +398,8 @@ impl Sidebar {
         cx.emit(SidebarEvent::Listed);
     }
 
-    /// Finds the chats that have all words of the search in their title, profile, or machine.
+    /// Finds the chats that have all words of the search in their title, profile, or machine. A word like
+    /// "#waiting" finds the chats with that tag.
     fn find(&mut self, cx: &mut Context<Self>) {
         let search = simplified(&self.search.read(cx).value());
         let words: Vec<_> = search.split_whitespace().collect();
@@ -322,11 +408,17 @@ impl Sidebar {
             // With one machine, its name is not shown, so it would only confuse.
             let machine = machines.iter().find(|(id, _)| machines.len() > 1 && **id == row.key.machine);
             let machine = machine.map_or("", |(_, name)| name);
-            words.iter().all(|word| row.text.contains(word) || machine.contains(word))
+            let tag = self.tag(row).map_or("", Tag::label);
+            let has_tag = |word: &str| word.starts_with('#') && tag.starts_with(word);
+            words.iter().all(|word| row.text.contains(word) || machine.contains(word) || has_tag(word))
         };
         self.found = (!words.is_empty())
             .then(|| (0..self.rows.len()).filter(|index| is_found(&self.rows[*index])).collect());
         cx.notify();
+    }
+
+    fn tag(&self, row: &Row) -> Option<Tag> {
+        self.sources.iter().find(|source| source.id == row.key.machine)?.tag(row)
     }
 
     /// Remembers that the user saw all there is in these chats.
@@ -623,6 +715,15 @@ impl Sidebar {
         let mark = Self::mark(status, is_missed, theme);
         let is_selected = self.selected.as_ref() == Some(&row.key);
         let color = theme.tag(row.hue);
+        let is_narrow = self.width < TAG_WIDTH;
+        let tag = self.tag(row).map(|tag| {
+            let color = theme.tag(tag.hue());
+            let badge = div().flex_none().border_1().border_color(color.opacity(0.4)).text_color(color);
+            match is_narrow {
+                true => badge.size(px(8.)).rounded_full().bg(color),
+                false => badge.px_1().rounded_md().text_xs().child(tag.label()),
+            }
+        });
         let machine = (self.sources.len() > 1)
             .then(|| self.sources.iter().find(|source| source.id == row.key.machine))
             .flatten()
@@ -667,6 +768,7 @@ impl Sidebar {
                 })
                 .child(mark)
                 .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
+                .children(tag)
                 .children(machine.map(|name| {
                     let name = div().max_w(px(90.)).truncate().child(name);
                     div().flex_none().text_xs().text_color(theme.muted).child(name)

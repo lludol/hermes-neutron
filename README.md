@@ -16,7 +16,8 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 - Lists the chats of all profiles of all your machines, the most recent first, each with its profile and its last update
 - Shows in that list where Hermes works, where it waits for you, and what it finished that you haven't opened yet
-- Searches that list by title, profile and machine
+- Searches that list by title, profile, machine and tag
+- Shows the tags of the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags)
 - Opens a chat with its replies, thoughts and tool calls, and lets you write in it
 - Shows many chats at once, in tabs and tiles, and brings them back at the next launch
 - Starts a new chat with the profile that you pick
@@ -45,6 +46,12 @@ That's it for now. A feature gets in only if I use it.
 | Resize tiles | Drag the border between them |
 
 A tab shows a spinner while Hermes works, and a bell when it waits for you. The list shows the same for all chats, also those that you started in another app. A green dot in the list marks a chat that changed since you last had it in view here.
+
+## Tags
+
+If the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) is installed on a gateway, each chat in the list shows its tag: `#doing`, `#waiting`, `#later`, `#done` or `#ref`. Search for `#waiting` to see only those chats.
+
+The plugin sets the tags on the gateway, and this app only reads them. It works with tags in titles and without. In a narrow list, a tag is a dot in its color.
 
 ## Files
 
