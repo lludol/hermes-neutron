@@ -3,7 +3,7 @@
 use crate::{
     chat::{ChatRef, ChatView, Status},
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
-    theme::{Theme, loader, profile_hue, title_tooltip},
+    theme::{BAR_HEIGHT, Theme, icon_slot, loader, profile_dot, profile_hue, title_tooltip},
 };
 use gpui::{
     Along, AnyElement, Axis, Context, CursorStyle, DragMoveEvent, Empty, Entity, EventEmitter, MouseButton,
@@ -279,12 +279,10 @@ impl Tiles {
             .id("tabs")
             .flex()
             .flex_none()
-            .h(px(37.))
+            .h(BAR_HEIGHT)
             .w_full()
             .overflow_x_scroll()
             .bg(theme.panel)
-            .border_b_1()
-            .border_color(theme.border)
             .children(tabs)
             .child(
                 div()
@@ -292,6 +290,8 @@ impl Tiles {
                     .flex_1()
                     .min_w(px(24.))
                     .h_full()
+                    .border_b_1()
+                    .border_color(theme.border)
                     .drag_over::<Dragged>(move |style, _, _, _| style.bg(theme.accent.opacity(0.15)))
                     .on_drop(cx.listener(move |this, dragged, window, cx| {
                         this.drop(dragged, id, Place::Tab(count), window, cx);
@@ -347,7 +347,7 @@ impl Tiles {
             Status::Waiting => {
                 Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element()
             }
-            Status::Idle => div().size(px(8.)).rounded_full().bg(color).into_any_element(),
+            Status::Idle => profile_dot(color).into_any_element(),
         };
         let (shown, middle, closed) = (chat.clone(), chat.clone(), chat.clone());
         div()
@@ -362,13 +362,14 @@ impl Tiles {
             .w(px(220.))
             .min_w(px(90.))
             .pl_3()
-            .pr_1()
+            .pr_2()
             .border_r_1()
             .border_color(theme.border)
             .cursor_pointer()
             .map(|tab| match is_shown {
+                // Without a line below, it is one with its chat.
                 true => tab.bg(theme.background),
-                false => tab.text_color(theme.muted).hover(|style| style.bg(theme.hover)),
+                false => tab.border_b_1().text_color(theme.muted).hover(|style| style.bg(theme.hover)),
             })
             .when(is_shown && is_active, |tab| {
                 tab.child(div().absolute().top_0().left_0().w_full().h(px(2.)).bg(theme.accent))
@@ -391,7 +392,7 @@ impl Tiles {
             .on_drop(cx.listener(move |this, dragged, window, cx| {
                 this.drop(dragged, id, Place::Tab(index), window, cx);
             }))
-            .child(div().flex().flex_none().justify_center().w(px(14.)).child(icon))
+            .child(icon_slot().child(icon))
             .child(div().flex_1().min_w_0().truncate().child(title))
             .child(
                 div()

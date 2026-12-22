@@ -3,22 +3,23 @@
 use crate::{
     ago::{ago, now},
     api::{Chat, Session},
+    ask,
     chat::{ChatKey, ChatRef, Status},
     config::Machine,
     seen::{Reading, Seen},
     store,
     tags::{self, Tag},
-    theme::{Theme, loader, profile_hue, title_tooltip},
+    theme::{BAR_HEIGHT, Theme, icon_slot, loader, profile_dot, profile_hue, status_dot, title_tooltip},
     tiles::{DragLabel, Dragged},
 };
 use gpui::{
-    App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, MouseButton, MouseMoveEvent, Pixels,
-    ScrollStrategy, SharedString, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px,
-    uniform_list,
+    App, ClickEvent, Context, Div, Entity, EventEmitter, FontWeight, Hsla, MouseButton, MouseMoveEvent,
+    Pixels, ScrollStrategy, SharedString, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*,
+    px, uniform_list,
 };
 use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable, WindowExt,
-    button::{Button, ButtonVariant, ButtonVariants},
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
@@ -791,8 +792,8 @@ impl Sidebar {
             .items_center()
             .gap_1()
             .pl_4()
-            .pr_3()
-            .h(px(45.))
+            .pr_2()
+            .h(BAR_HEIGHT)
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Chats"))
             .child(div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).child(status))
             .child(
@@ -822,12 +823,7 @@ impl Sidebar {
                     let label = profile.clone();
                     let color = theme.tag(profile_hue(profile));
                     let item = PopupMenuItem::element(move |_, _| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().size(px(8.)).flex_none().rounded_full().bg(color))
-                            .child(label.clone())
+                        div().flex().items_center().gap_2().child(profile_dot(color)).child(label.clone())
                     });
                     let this = this.clone();
                     let (machine, profile) = (machine.clone(), profile.clone());
@@ -849,13 +845,11 @@ impl Sidebar {
 
     /// What the row shows before the title.
     fn mark(status: Status, is_missed: bool, theme: Theme) -> Div {
-        let mark = div().flex().flex_none().items_center().justify_center().size(px(13.));
+        let mark = icon_slot();
         match status {
-            Status::Working => mark.child(loader(13., theme.accent)),
+            Status::Working => mark.child(loader(12., theme.accent)),
             Status::Waiting => mark.child(Icon::new(IconName::Bell).xsmall().text_color(theme.warning)),
-            Status::Idle => {
-                mark.when(is_missed, |mark| mark.child(div().size(px(7.)).rounded_full().bg(theme.success)))
-            }
+            Status::Idle => mark.when(is_missed, |mark| mark.child(status_dot(theme.success))),
         }
     }
 
@@ -871,10 +865,9 @@ impl Sidebar {
         let is_narrow = self.width < TAG_WIDTH;
         let tag = self.tag(row).map(|tag| {
             let color = theme.tag(tag.hue());
-            let badge = div().flex_none().border_1().border_color(color.opacity(0.4)).text_color(color);
             match is_narrow {
-                true => badge.size(px(8.)).rounded_full().bg(color),
-                false => badge.px_1().rounded_md().text_xs().child(tag.label()),
+                true => status_dot(color),
+                false => badge(color).border_color(color.opacity(0.4)).child(tag.label()),
             }
         });
         let machine = (self.sources.len() > 1)
@@ -925,12 +918,11 @@ impl Sidebar {
                 .flex()
                 .items_center()
                 .gap_2()
-                .pl_1()
-                .pr_2()
+                .px_2()
                 .rounded_md()
                 .when(is_leaving, |row| row.opacity(0.4))
                 .map(|row| match is_selected {
-                    true => row.bg(theme.accent.opacity(0.18)),
+                    true => row.bg(theme.accent.opacity(0.14)),
                     false => row.hover(|style| style.bg(theme.hover)),
                 })
                 .child(mark)
@@ -941,14 +933,9 @@ impl Sidebar {
                     div().flex_none().text_xs().text_color(theme.muted).child(name)
                 }))
                 .child(
-                    div()
-                        .flex_none()
+                    badge(color)
                         .max_w(px(120.))
                         .truncate()
-                        .px_2()
-                        .rounded_full()
-                        .text_xs()
-                        .text_color(color)
                         .bg(color.opacity(0.15))
                         .child(row.key.profile.clone()),
                 )
@@ -1014,7 +1001,7 @@ impl Render for Sidebar {
             .bg(theme.panel)
             .child(self.header(theme, cx))
             .child(
-                div().flex_none().px_3().pb_2().child(
+                div().flex_none().px_2().pb_2().child(
                     Input::new(&self.search)
                         .small()
                         .cleanable(true)
@@ -1027,7 +1014,7 @@ impl Render for Sidebar {
                     1 => error.clone(),
                     _ => format!("{}: {error}", source.name).into(),
                 };
-                Some(div().flex_none().px_4().pb_3().text_xs().text_color(theme.error).child(error))
+                Some(div().flex_none().px_4().pb_2().text_xs().text_color(theme.error).child(error))
             }))
             .children(nothing)
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
@@ -1036,21 +1023,17 @@ impl Render for Sidebar {
     }
 }
 
+/// The shape of a chat's profile and tag.
+fn badge(color: Hsla) -> Div {
+    // Both have a border, which only the tag shows, so that their texts are at the same height.
+    let badge = div().flex_none().px_1p5().rounded_sm().border_1().border_color(gpui::transparent_black());
+    badge.line_height(px(18.)).text_xs().text_color(color)
+}
+
 fn ask_to_delete(sidebar: WeakEntity<Sidebar>, chat: ChatRef, window: &mut Window, cx: &mut App) {
-    window.open_alert_dialog(cx, move |dialog, _, _| {
-        let (sidebar, chat) = (sidebar.clone(), chat.clone());
-        dialog
-            .confirm()
-            .centered()
-            .p_6()
-            .title(div().text_xl().child("Delete chat?"))
-            .description(format!("This will permanently delete “{}”. This cannot be undone.", chat.title))
-            .ok_text("Delete")
-            .ok_variant(ButtonVariant::Danger)
-            .on_ok(move |_, _, cx| {
-                sidebar.update(cx, |this, cx| this.remove(chat.clone(), Removal::Delete, cx)).ok();
-                true
-            })
+    let text = format!("This will permanently delete “{}”. This cannot be undone.", chat.title);
+    ask::confirm("Delete chat?", text, "Delete", window, cx, move |cx| {
+        sidebar.update(cx, |this, cx| this.remove(chat.clone(), Removal::Delete, cx)).ok();
     });
 }
 

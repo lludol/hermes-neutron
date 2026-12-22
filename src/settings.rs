@@ -2,8 +2,9 @@
 
 use crate::{
     api::{Client, Session, SignInError},
+    ask,
     config::{self, Machine},
-    theme::{Theme, loader},
+    theme::{Theme, loader, status_dot},
 };
 use gpui::{Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, px};
 use gpui_kit::component::{
@@ -35,8 +36,6 @@ pub struct SettingsView {
     /// Changes can't be saved.
     is_locked: bool,
     form: Option<Form>,
-    /// The machine that the user is asked about before it is removed.
-    removing: Option<SharedString>,
 }
 
 struct Form {
@@ -56,8 +55,7 @@ impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
     pub fn new(is_first_machine: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this =
-            Self { machines: Vec::new(), problem: None, is_locked: false, form: None, removing: None };
+        let mut this = Self { machines: Vec::new(), problem: None, is_locked: false, form: None };
         if is_first_machine {
             this.edit(None, window, cx);
         }
@@ -107,7 +105,6 @@ impl SettingsView {
         };
         form.name.update(cx, |name, cx| name.focus(window, cx));
         self.form = Some(form);
-        self.removing = None;
         cx.notify();
     }
 
@@ -199,46 +196,24 @@ impl SettingsView {
             MachineState::Connected => (theme.success, "Connected".into()),
             MachineState::Failed(problem) => (theme.error, problem.clone()),
         };
-        let is_removing = self.removing.as_ref() == Some(&machine.id);
         let is_busy = self.is_locked || self.form.as_ref().is_some_and(|form| form.is_saving);
-        let (edited, id, removed) = (machine.clone(), machine.id.clone(), machine.id.clone());
+        let (edited, removed) = (machine.clone(), machine.clone());
         let button = |name: &'static str| {
             Button::new(SharedString::from(format!("{name}-{}", machine.id))).small().disabled(is_busy)
         };
-        let buttons = div().flex().flex_none().gap_2().map(|buttons| match is_removing {
-            false => buttons
-                .child(button("edit").outline().label("Edit").on_click(
-                    cx.listener(move |this, _, window, cx| this.edit(Some(edited.clone()), window, cx)),
-                ))
-                .child(button("remove").outline().label("Remove").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.removing = Some(id.clone());
-                        cx.notify();
-                    },
-                ))),
-            true => buttons
-                .child(button("keep").outline().label("Keep").on_click(cx.listener(|this, _, _, cx| {
-                    this.removing = None;
-                    cx.notify();
-                })))
-                .child(button("confirm").danger().label("Remove").on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        this.removing = None;
-                        if this
-                            .form
-                            .as_ref()
-                            .is_some_and(|it| it.old.as_ref().is_some_and(|it| it.id == removed))
-                        {
-                            this.form = None;
-                        }
-                        cx.emit(SettingsEvent::Removed(removed.clone()));
-                    },
-                ))),
-        });
-        let about = match is_removing {
-            true => "Remove it from this app? Its chats stay on the machine.".into(),
-            false => format!("{} · {}", config::host(&machine.url), machine.username),
-        };
+        let edit = button("edit")
+            .on_click(cx.listener(move |this, _, window, cx| this.edit(Some(edited.clone()), window, cx)));
+        let remove = button("remove").on_click(cx.listener(move |_, _, window, cx| {
+            let (this, id) = (cx.weak_entity(), removed.id.clone());
+            let text =
+                format!("This will remove “{}” from this app. Its chats stay on the machine.", removed.name);
+            ask::confirm("Remove machine?", text, "Remove", window, cx, move |cx| {
+                this.update(cx, |this, cx| this.remove(&id, cx)).ok();
+            });
+        }));
+        let buttons = div().flex().flex_none().gap_2();
+        let buttons = buttons.child(edit.outline().label("Edit")).child(remove.outline().label("Remove"));
+        let about = format!("{} · {}", config::host(&machine.url), machine.username);
         card(theme)
             .flex()
             .items_center()
@@ -258,11 +233,18 @@ impl SettingsView {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .child(div().flex_none().size(px(7.)).rounded_full().bg(color))
+                            .child(status_dot(color))
                             .child(div().min_w_0().child(status)),
                     ),
             )
             .child(buttons)
+    }
+
+    fn remove(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        // Its form has nothing left to edit.
+        self.form.take_if(|form| form.old.as_ref().is_some_and(|old| old.id == *id));
+        cx.emit(SettingsEvent::Removed(id.clone()));
+        cx.notify();
     }
 
     fn form(&self, form: &Form, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -339,7 +321,7 @@ impl Render for SettingsView {
                     div()
                         .flex()
                         .items_center()
-                        .child(div().flex_1().text_lg().font_weight(FontWeight::SEMIBOLD).child("Machines"))
+                        .child(div().flex_1().text_xl().font_weight(FontWeight::SEMIBOLD).child("Machines"))
                         .when(!self.machines.is_empty(), |row| {
                             row.child(
                                 Button::new("close-settings")
@@ -380,5 +362,5 @@ impl Render for SettingsView {
 }
 
 fn card(theme: Theme) -> Div {
-    div().p_4().rounded_lg().border_1().border_color(theme.border).bg(theme.panel)
+    div().p_4().rounded_md().border_1().border_color(theme.border).bg(theme.panel)
 }

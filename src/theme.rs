@@ -1,11 +1,21 @@
-//! Colors for the light and dark modes, from Catppuccin's Latte and Mocha.
+//! What the whole app looks like.
+//!
+//! Colors come from Catppuccin's Latte and Mocha. Latte's are darker here where they color text, which is too
+//! pale to read otherwise.
+//!
+//! Corners: `rounded_sm` for what is inside of something else, such as badges, `rounded_md` for everything
+//! else, and GPUI Kit's larger ones for what floats above the window. A round dot is a status, and a square
+//! one is a profile.
 
 use gpui::{
-    AnyView, App, Hsla, SharedString, Svg, TimedTransformation, Transformation, Window, WindowAppearance,
-    div, hsla, prelude::*, px, rgb, svg,
+    AnyView, App, Div, Hsla, Pixels, SharedString, Svg, TimedTransformation, Transformation, Window,
+    WindowAppearance, div, hsla, prelude::*, px, rgb, svg,
 };
 use gpui_kit::component::{self as kit, Icon, tooltip::Tooltip};
 use std::time::Duration;
+
+/// The bars at the top of the list and of the chats, which form one line.
+pub const BAR_HEIGHT: Pixels = px(40.);
 
 const LOADER_TURN: Duration = Duration::from_millis(900);
 
@@ -27,6 +37,21 @@ pub fn title_tooltip(title: SharedString) -> impl Fn(&mut Window, &mut App) -> A
         let title = title.clone();
         Tooltip::element(move |_, _| div().max_w(px(420.)).child(title.clone())).build(window, cx)
     }
+}
+
+/// A round dot for a status.
+pub fn status_dot(color: Hsla) -> Div {
+    div().flex_none().size(px(8.)).rounded_full().bg(color)
+}
+
+/// A square dot for a profile.
+pub fn profile_dot(color: Hsla) -> Div {
+    div().flex_none().size(px(8.)).rounded(px(2.)).bg(color)
+}
+
+/// The place of a small icon before a line of text, so that such lines start at the same place.
+pub fn icon_slot() -> Div {
+    div().flex().flex_none().items_center().justify_center().w(px(16.))
 }
 
 /// A turning circle that shows that something is going on.
@@ -54,6 +79,8 @@ pub struct Theme {
     pub muted: Hsla,
     pub error: Hsla,
     pub warning: Hsla,
+    /// Like `warning`, for areas and stars. Text in it is hard to read.
+    pub highlight: Hsla,
     pub success: Hsla,
     /// Code between words.
     pub code: Hsla,
@@ -72,12 +99,13 @@ impl Theme {
                 panel: color(0xe6e9ef),
                 hover: color(0xccd0da),
                 border: color(0xccd0da),
-                accent: color(0x1e66f5),
+                accent: color(0x1a5ae0),
                 text: color(0x4c4f69),
-                muted: color(0x6c6f85),
+                muted: color(0x5c5f77),
                 error: color(0xd20f39),
-                warning: color(0xdf8e1d),
-                success: color(0x40a02b),
+                warning: color(0x8f5100),
+                highlight: color(0xdf8e1d),
+                success: color(0x2c7a1d),
                 raised: color(0xdce0e8),
                 code: color(0x8839ef),
                 is_dark: false,
@@ -89,9 +117,10 @@ impl Theme {
                 border: color(0x313244),
                 accent: color(0x89b4fa),
                 text: color(0xcdd6f4),
-                muted: color(0x7f849c),
+                muted: color(0x9399b2),
                 error: color(0xf38ba8),
                 warning: color(0xf9e2af),
+                highlight: color(0xf9e2af),
                 success: color(0xa6e3a1),
                 raised: color(0x1e1e2e),
                 code: color(0xcba6f7),
@@ -102,7 +131,12 @@ impl Theme {
 
     /// The text color of a profile's tag.
     pub fn tag(&self, hue: f32) -> Hsla {
-        if self.is_dark { hsla(hue, 0.7, 0.75, 1.) } else { hsla(hue, 0.75, 0.33, 1.) }
+        match self.is_dark {
+            true => hsla(hue, 0.7, 0.75, 1.),
+            // Yellow, green, and cyan look brighter than other hues.
+            false if (0.08..0.58).contains(&hue) => hsla(hue, 0.75, 0.22, 1.),
+            false => hsla(hue, 0.75, 0.33, 1.),
+        }
     }
 
     /// Gives these colors to GPUI Kit's widgets.
@@ -141,6 +175,12 @@ impl Theme {
             for text in [&mut colors.primary_foreground, &mut colors.button_primary_foreground] {
                 *text = self.background;
             }
+            // Otherwise, icons and flat buttons are black or white, and gray under the pointer.
+            colors.secondary = self.raised;
+            colors.secondary_foreground = self.text;
+            colors.secondary_hover = self.hover;
+            colors.secondary_active = self.hover;
+            colors.danger = self.error;
             colors.button_danger = self.error;
             colors.button_danger_hover = self.error.opacity(0.9);
             colors.button_danger_active = self.error.opacity(0.8);

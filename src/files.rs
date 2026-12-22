@@ -165,7 +165,7 @@ impl Files {
             cx.listener(move |this, _, _, cx| act(this, &path, cx))
         };
         if let Some(picture) = &file.picture {
-            let image = img(picture.image.clone()).w(picture.size.width).h(picture.size.height).rounded_lg();
+            let image = img(picture.image.clone()).w(picture.size.width).h(picture.size.height).rounded_md();
             let open = on_click(path, if is_remote { |_, path, cx| cx.open_url(path) } else { Self::open });
             return div()
                 .id(id)
@@ -185,7 +185,7 @@ impl Files {
         let button = |name: &str, label: &str| {
             Button::new(SharedString::from(format!("{name}-{id}"))).xsmall().outline().label(label.to_owned())
         };
-        let mut buttons = div().flex().flex_none().gap_1();
+        let mut buttons = div().flex().flex_none().gap_2();
         if is_busy {
             buttons = buttons.child(loader(12., theme.accent));
         } else if is_remote {
@@ -220,7 +220,7 @@ impl Files {
             .max_w_full()
             .px_3()
             .py_2()
-            .rounded_lg()
+            .rounded_md()
             .border_1()
             .border_color(theme.border)
             .bg(theme.panel)

@@ -10,7 +10,7 @@ use crate::{
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
     refs::{self, Part},
-    theme::{Theme, loader, paperclip_icon},
+    theme::{Theme, icon_slot, loader, paperclip_icon},
     transcript::{self, Change, Event, Item, Phase, Prompt, PromptKind, Queued, Tool, ToolState, Transcript},
 };
 use anyhow::Result;
@@ -1263,8 +1263,11 @@ impl ChatView {
         let entries = self.transcript.entries();
         let is_line_here = is_line(&entries[index].item);
         let is_after_line = index > 0 && is_line(&entries[index - 1].item);
+        let is_question = matches!(entries[index].item, Item::User(_));
         column()
             .when(!is_line_here, |it| it.pb_3())
+            // Each question starts a new part of the chat.
+            .when(is_question && !is_after_line, |it| it.pt_3())
             .when(!is_line_here && is_after_line, |it| it.pt_3())
             .when(is_line_here && self.expanded.contains(&key), |it| it.pb_2())
             .children(older)
@@ -1295,7 +1298,7 @@ impl ChatView {
             .cursor_pointer()
             .hover(|style| style.bg(theme.hover))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, key, cx)))
-            .child(div().flex().flex_none().justify_center().w(px(16.)).child(icon))
+            .child(icon_slot().child(icon))
             .child(div().flex_none().max_w(px(260.)).truncate().font_weight(FontWeight::MEDIUM).child(name))
             .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
             .child(
@@ -1404,7 +1407,14 @@ impl ChatView {
             .h(px(28.))
             .text_xs()
             .text_color(theme.muted)
-            .child(loader(12., if is_offline { theme.warning } else { theme.accent }))
+            .child(icon_slot().child(match is_offline {
+                true => loader(12., theme.warning).into_any_element(),
+                // Hermes does nothing until the user answers.
+                false if !self.transcript.prompts.is_empty() => {
+                    Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element()
+                }
+                false => loader(12., theme.accent).into_any_element(),
+            }))
             .child(div().min_w_0().truncate().child(activity))
             .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)))
             .child(div().flex_1())
@@ -1434,9 +1444,9 @@ impl ChatView {
             .flex()
             .items_center()
             .gap_2()
-            .px_2()
+            .px_1()
             .h(px(24.))
-            .child(Icon::new(IconName::Inbox).xsmall())
+            .child(icon_slot().child(Icon::new(IconName::Inbox).xsmall()))
             .child(if is_paused { format!("{count} queued, paused") } else { format!("{count} queued") })
             .child(div().flex_1())
             .when(is_paused, |title| {
@@ -1454,7 +1464,7 @@ impl ChatView {
         });
         let rows = rows.collect::<Vec<_>>();
         let list = div().id("queue").flex().flex_col().max_h(px(220.)).overflow_y_scroll().children(rows);
-        let card = div().p_1().rounded_lg().border_1().border_color(theme.border).text_xs();
+        let card = div().p_1().rounded_md().border_1().border_color(theme.border).bg(theme.panel).text_xs();
         Some(card.text_color(theme.muted).child(title).child(list).into_any_element())
     }
 
@@ -1476,7 +1486,7 @@ impl ChatView {
         let cancel = Button::new(SharedString::from(format!("cancel-{submission}")))
             .xsmall()
             .ghost()
-            .icon(IconName::Close)
+            .icon(Icon::new(IconName::Close).text_color(theme.muted))
             .tooltip("Cancel this message")
             .disabled(!can_cancel)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1491,9 +1501,9 @@ impl ChatView {
             .flex_none()
             .items_start()
             .gap_2()
-            .px_2()
+            .px_1()
             .py_1()
-            .rounded_md()
+            .rounded_sm()
             .hover(|style| style.bg(theme.hover))
             .when(is_long, |row| {
                 row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
@@ -1523,10 +1533,13 @@ impl ChatView {
         let prompt = self.transcript.prompts.first()?;
         let is_busy = self.answering.is_some() || !self.is_ready();
         let mut buttons = div().flex().flex_wrap().gap_2();
-        let card = card(theme.warning).flex().flex_col().gap_3();
+        let card = card(theme.highlight).flex().flex_col().gap_3();
         Some(match &prompt.kind {
             PromptKind::Approval { command, description } => {
-                for (index, choice) in prompt.choices.iter().enumerate() {
+                // To refuse comes last, and not between two ways to agree.
+                let mut choices = prompt.choices.iter().enumerate().collect::<Vec<_>>();
+                choices.sort_by_key(|(_, choice)| *choice == "deny");
+                for (index, choice) in choices {
                     let label = match choice.as_str() {
                         "once" => "Allow once",
                         "session" => "Allow in this chat",
@@ -1588,7 +1601,7 @@ impl ChatView {
         let title = format!("Use {}?", question.choice.model);
         let (choice, token) = (question.choice, question.token);
         Some(
-            card(theme.warning)
+            card(theme.highlight)
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -1680,7 +1693,7 @@ impl ChatView {
                 .gap_2()
                 .max_w(px(260.))
                 .p_1()
-                .rounded_md()
+                .rounded_sm()
                 .border_1()
                 .border_color(theme.border)
                 .bg(theme.background)
@@ -1722,12 +1735,14 @@ impl ChatView {
             .flex_col()
             .gap_2()
             .p_2()
-            .rounded_lg()
+            .rounded_md()
             .border_1()
             .border_color(theme.border)
             .bg(theme.panel)
             .children(self.attachments(theme, cx))
-            .child(Textarea::new(&self.composer).appearance(false).bordered(false).on_paste(paste))
+            .child(
+                Textarea::new(&self.composer).appearance(false).bordered(false).ml(px(-4.)).on_paste(paste),
+            )
             .child(self.toolbar(theme, cx))
     }
 
@@ -1979,7 +1994,7 @@ fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
 }
 
 fn card(color: Hsla) -> Div {
-    div().p_3().rounded_lg().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
+    div().p_3().rounded_md().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
 }
 
 fn formatted(view: TextView, theme: Theme) -> TextView {
@@ -1994,7 +2009,7 @@ fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::A
     div()
         .id((id.clone(), "box"))
         .p_2()
-        .rounded_md()
+        .rounded_sm()
         .bg(theme.raised)
         .overflow_y_scroll()
         .font_family(cx.theme().mono_font_family.clone())
@@ -2007,9 +2022,9 @@ fn user_message(key: u64, files: Vec<AnyElement>, text: SharedString, theme: The
         div()
             .min_w_0()
             .max_w(px(620.))
-            .px_4()
+            .px_3()
             .py_2()
-            .rounded_xl()
+            .rounded_md()
             .bg(theme.raised)
             .child(SelectableText::new(("message", key), text))
     });

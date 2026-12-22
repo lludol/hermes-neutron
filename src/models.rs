@@ -2,7 +2,7 @@
 
 use crate::{
     store,
-    theme::{Theme, loader},
+    theme::{Theme, icon_slot, loader},
     transcript::Event,
 };
 use gpui::{
@@ -334,7 +334,7 @@ impl ModelPicker {
         };
         let is_current = self.current.as_ref() == Some(&choice);
         let star = Icon::new(if is_favorite { IconName::StarFill } else { IconName::Star })
-            .text_color(if is_favorite { theme.warning } else { theme.muted.opacity(0.6) });
+            .text_color(if is_favorite { theme.highlight } else { theme.muted.opacity(0.6) });
         let starred = choice.clone();
         let star = Button::new(("star", index))
             .ghost()
@@ -356,7 +356,7 @@ impl ModelPicker {
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(Picked(choice.clone())))),
                 false => line.opacity(0.45),
             })
-            .child(div().flex().flex_none().w(px(14.)).when(is_current, |it| {
+            .child(icon_slot().when(is_current, |it| {
                 it.child(Icon::new(IconName::Check).xsmall().text_color(theme.accent))
             }))
             .child(div().flex_1().min_w_0().truncate().child(match &self.rows[index] {
