@@ -1,0 +1,80 @@
+# Working on hermes-neutron
+
+A small and fast desktop client for Hermes, in Rust with GPUI. It exists because the official app is slow and does far more than its user needs. So a new feature has to earn its place: when in doubt, leave it out, or put it behind a right-click or in the settings.
+
+## Checks
+
+Run these before you call something done:
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+`tests/style.rs` and the tests in `src/theme.rs` enforce the rules below that can be measured. If one fails, change your code and not the test. A new color, corner or text size needs a reason that holds for the whole app, and then goes into `src/theme.rs` and into this file.
+
+After a change that can be seen, look at it in the running app: light and dark mode, a narrow list, a narrow tile, a long title, and the loading, empty and error states. Compare it with what is next to it.
+
+Don't try things out on somebody's real Hermes. Messages cost money, and a deleted chat is gone.
+
+## How the app looks
+
+Before you draw something new, find the thing in the app that is most like it, and use the same code. Two things that do the same look the same.
+
+### Colors
+
+- Take every color from `Theme` in `src/theme.rs`. No hex values anywhere else.
+- `text` is for what the user reads, `muted` for what goes with it, `accent` for what is active or running, `success`, `warning` and `error` only for these meanings.
+- `highlight` is for areas and stars, never for text, since it can't be read in light mode.
+- Text needs a contrast of at least 4.5 to what is behind it.
+- `background` is behind the chat, `panel` behind the list, bars and boxes, `raised` behind the user's messages and code, `hover` under the pointer.
+- GPUI Kit's widgets get their colors in `Theme::install`. If one of them has a strange color, fix it there.
+
+### Corners
+
+- `rounded_sm`: what is inside of something else, such as badges and code in a box.
+- `rounded_md`: everything else, such as boxes, rows, messages and pictures.
+- Menus and dialogs float, and keep the corners of GPUI Kit.
+
+### Text
+
+- `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog.
+- Titles are `SEMIBOLD`. The name in a tool row is `MEDIUM`. Nothing else is bold.
+- Text that may not fit is cut off with `truncate` and shown whole in a tooltip.
+
+### Space
+
+- Steps are 4, 8, 12, 16, 20 and 24 pixels. Between things in a row: `gap_2`. Between parts of a box: `gap_3`. In a box: `p_3`.
+- Things below each other start and end at the same place. In the list, rows and the search box have 8 pixels around them, and their content starts at 16.
+- An icon before a line of text goes into `icon_slot()`, so that the texts line up.
+- The bars at the top are all `BAR_HEIGHT` high, and form one line.
+- The chat keeps to `column()`.
+
+### Signs
+
+- A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.
+- A badge with an outline is a tag, and a filled one is a profile. Both come from `badge()`.
+- `loader()` means that Hermes or the app is working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
+
+### Buttons and questions
+
+- One `primary` button at most in a box, for what the user most likely wants. The others are `outline`, and those in a toolbar are `ghost`.
+- Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
+- To refuse or cancel never stands between two ways to agree.
+- What can't be undone asks first, with `ask::confirm`. What can be undone happens at once, and offers to undo it.
+- Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
+- Labels are short and in plain words: a verb for a button, no exclamation marks.
+
+## How it stays fast
+
+- Never block the UI thread. Requests, files and images go to `cx.background_spawn`.
+- Don't use GPUI Kit's `Spinner` or `ShimmerText`, which draw their view again for every frame. Use `loader()`.
+- Lists draw only the rows that can be seen (`uniform_list`, `MessageScroller`).
+- The list and the messages are cached views. Call `cx.notify` on the view that changed, and only when something did change.
+
+## Security
+
+- Passwords are only in the keyring of the system. Never write one to a file, a log or an error, and neither the address of the socket, which has a ticket in it.
+- Only HTTPS, except for this computer.
+- This repository is public: no real addresses, names, chats or logins in code, tests, pictures or commits.

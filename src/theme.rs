@@ -102,10 +102,10 @@ impl Theme {
                 accent: color(0x1a5ae0),
                 text: color(0x4c4f69),
                 muted: color(0x5c5f77),
-                error: color(0xd20f39),
+                error: color(0xcb0e36),
                 warning: color(0x8f5100),
                 highlight: color(0xdf8e1d),
-                success: color(0x2c7a1d),
+                success: color(0x2a751b),
                 raised: color(0xdce0e8),
                 code: color(0x8839ef),
                 is_dark: false,
@@ -134,7 +134,7 @@ impl Theme {
         match self.is_dark {
             true => hsla(hue, 0.7, 0.75, 1.),
             // Yellow, green, and cyan look brighter than other hues.
-            false if (0.08..0.58).contains(&hue) => hsla(hue, 0.75, 0.22, 1.),
+            false if (0.06..0.575).contains(&hue) => hsla(hue, 0.75, 0.21, 1.),
             false => hsla(hue, 0.75, 0.33, 1.),
         }
     }
@@ -196,4 +196,50 @@ pub fn profile_hue(name: &str) -> f32 {
     let hash =
         name.bytes().fold(0x811c9dc5_u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193));
     (hash % 360) as f32 / 360.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::Rgba;
+
+    /// How well one color can be read on another, from 1 to 21, as WCAG defines it.
+    fn contrast(one: Hsla, other: Hsla) -> f32 {
+        let light = |color: Hsla| {
+            let Rgba { r, g, b, .. } = color.to_rgb();
+            let linear = |part: f32| match part <= 0.03928 {
+                true => part / 12.92,
+                false => ((part + 0.055) / 1.055).powf(2.4),
+            };
+            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+        };
+        let (one, other) = (light(one), light(other));
+        (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    #[test]
+    fn text_can_be_read() {
+        for (mode, appearance) in [("light", WindowAppearance::Light), ("dark", WindowAppearance::Dark)] {
+            let theme = Theme::of(appearance);
+            let texts = [
+                ("text", theme.text),
+                ("muted", theme.muted),
+                ("accent", theme.accent),
+                ("error", theme.error),
+                ("warning", theme.warning),
+                ("success", theme.success),
+            ];
+            for (name, color) in texts {
+                for behind in [theme.background, theme.panel] {
+                    let contrast = contrast(color, behind);
+                    assert!(contrast >= 4.5, "{name} in {mode} mode has only {contrast:.2}");
+                }
+            }
+            for hue in 0..360 {
+                let color = theme.tag(hue as f32 / 360.);
+                let contrast = contrast(color, theme.panel.blend(color.opacity(0.15)));
+                assert!(contrast >= 4.5, "A tag of hue {hue} in {mode} mode has only {contrast:.2}");
+            }
+        }
+    }
 }

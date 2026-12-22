@@ -1721,7 +1721,7 @@ impl ChatView {
                         })),
                 )
         });
-        let spinner = (self.attaching > 0).then(|| loader(14., theme.muted));
+        let spinner = (self.attaching > 0).then(|| loader(12., theme.muted));
         Some(div().flex().flex_wrap().items_center().gap_2().children(chips).children(spinner))
     }
 
