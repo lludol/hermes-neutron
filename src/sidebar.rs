@@ -1,0 +1,615 @@
+//! The list of chats.
+
+use crate::{
+    ago::{ago, now},
+    api::{Chat, Session},
+    chat::{ChatKey, ChatRef},
+    config::Machine,
+    store,
+    theme::{Theme, profile_hue},
+    tiles::{DragLabel, Dragged},
+};
+use gpui::{
+    ClickEvent, Context, Entity, EventEmitter, FontWeight, MouseButton, MouseMoveEvent, Pixels,
+    ScrollStrategy, SharedString, Task, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+};
+use gpui_kit::component::{
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
+};
+use std::{collections::HashSet, ops::Range, time::Duration};
+use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+
+const DEFAULT_WIDTH: Pixels = px(380.);
+const MIN_WIDTH: Pixels = px(220.);
+const MAX_WIDTH: Pixels = px(800.);
+const ROW_HEIGHT: Pixels = px(36.);
+
+/// The room that the chat keeps in a narrow window.
+const CHAT_WIDTH: Pixels = px(340.);
+
+/// Chats that change at nearly the same time cause one update of the list.
+const UPDATE_DELAY: Duration = Duration::from_secs(1);
+
+/// How long the pointer rests on a chat before its messages are read ahead.
+const HOVER_DELAY: Duration = Duration::from_millis(60);
+
+/// How often the times of the last updates are drawn again.
+const TICK: Duration = Duration::from_secs(30);
+
+pub enum SidebarEvent {
+    /// The user chose a chat, or the profile for a new one.
+    Open {
+        chat: ChatRef,
+        in_new_tab: bool,
+    },
+    /// The pointer rests on a chat, which the user may open next.
+    Hovered(ChatKey),
+    OpenSettings,
+    /// The user wants everything to be tried again now.
+    Refresh,
+}
+
+/// The part of the list that comes from one machine.
+struct Source {
+    id: SharedString,
+    name: SharedString,
+    session: Option<Session>,
+    profiles: Vec<SharedString>,
+    /// What went wrong with the last load.
+    error: Option<SharedString>,
+    is_loading: bool,
+    /// An update of the most recent chats is on its way.
+    is_updating: bool,
+}
+
+/// A chat as it is drawn, so that scrolling makes no strings.
+struct Row {
+    key: ChatKey,
+    title: SharedString,
+    /// What a search looks in.
+    text: String,
+    hue: f32,
+    updated_at: Option<f64>,
+}
+
+impl Row {
+    fn new(machine: &SharedString, chat: &Chat) -> Self {
+        let profile = chat.profile().to_owned().into();
+        Self {
+            key: ChatKey { machine: machine.clone(), profile, id: chat.id.clone().into() },
+            title: chat.title().into(),
+            text: simplified(&format!("{} {}", chat.title(), chat.profile())),
+            hue: profile_hue(chat.profile()),
+            updated_at: chat.updated_at(),
+        }
+    }
+}
+
+pub struct Sidebar {
+    sources: Vec<Source>,
+    /// The chats of all machines, the most recent first.
+    rows: Vec<Row>,
+    search: Entity<InputState>,
+    /// The indices of the rows that the search finds, unless there is no search.
+    found: Option<Vec<usize>>,
+    scroll: UniformListScrollHandle,
+    selected: Option<ChatKey>,
+    width: Pixels,
+    is_resizing: bool,
+    hovering: Task<()>,
+}
+
+impl Sidebar {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        cx.subscribe(&search, |this, _, event, cx| {
+            if let InputEvent::Change = event {
+                this.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                this.find(cx);
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
+        Self {
+            sources: Vec::new(),
+            rows: Vec::new(),
+            search,
+            found: None,
+            scroll: UniformListScrollHandle::new(),
+            selected: None,
+            width: store::sidebar_width().map_or(DEFAULT_WIDTH, px).clamp(MIN_WIDTH, MAX_WIDTH),
+            is_resizing: false,
+            hovering: Task::ready(()),
+        }
+    }
+
+    /// Adds a machine, or takes over its new name. Its chats come when there is a session.
+    pub fn set_machine(&mut self, machine: &Machine, cx: &mut Context<Self>) {
+        match self.source(&machine.id) {
+            Some(source) => source.name = machine.name.clone(),
+            None => self.sources.push(Source {
+                id: machine.id.clone(),
+                name: machine.name.clone(),
+                session: None,
+                profiles: Vec::new(),
+                error: None,
+                is_loading: false,
+                is_updating: false,
+            }),
+        }
+        cx.notify();
+    }
+
+    pub fn remove_machine(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        self.sources.retain(|source| source.id != *id);
+        self.rows.retain(|row| row.key.machine != *id);
+        self.find(cx);
+    }
+
+    pub fn set_session(&mut self, id: &SharedString, session: Session, cx: &mut Context<Self>) {
+        if let Some(source) = self.source(id) {
+            source.session = Some(session);
+            source.is_loading = false;
+            self.load(id, cx);
+        }
+    }
+
+    pub fn set_error(&mut self, id: &SharedString, error: SharedString, cx: &mut Context<Self>) {
+        if let Some(source) = self.source(id) {
+            source.error = Some(error);
+            cx.notify();
+        }
+    }
+
+    fn source(&mut self, id: &SharedString) -> Option<&mut Source> {
+        self.sources.iter_mut().find(|source| source.id == *id)
+    }
+
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        let ids: Vec<_> = self.sources.iter().map(|source| source.id.clone()).collect();
+        for id in ids {
+            self.load(&id, cx);
+        }
+        cx.emit(SidebarEvent::Refresh);
+    }
+
+    /// Reads all chats and profiles of a machine.
+    fn load(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        let Some(source) = self.source(id).filter(|source| !source.is_loading) else { return };
+        let Some(session) = source.session.clone() else { return };
+        source.is_loading = true;
+        cx.notify();
+        session.retry();
+        let id = id.clone();
+        cx.spawn(async move |this, cx| {
+            let (chats, profiles) = (session.clone(), session.clone());
+            let chats = cx.background_spawn(async move { chats.run(|client| client.chats()) });
+            let profiles = cx.background_spawn(async move { profiles.run(|client| client.profiles()) });
+            let chats = chats.await;
+            this.update(cx, |this, cx| {
+                // The machine may have got another session meanwhile.
+                let Some(source) = this.source(&id).filter(|it| it.session.as_ref() == Some(&session)) else {
+                    return;
+                };
+                source.is_loading = false;
+                match chats {
+                    Ok(list) => {
+                        let failed = list.failed_profiles.join(", ");
+                        source.error =
+                            (!failed.is_empty()).then(|| format!("Hermes couldn't read: {failed}").into());
+                        this.rows.retain(|row| row.key.machine != id);
+                        this.merge(list.chats.iter().map(|chat| Row::new(&id, chat)).collect(), cx);
+                    }
+                    Err(error) => source.error = Some(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+            // After a failure, the profiles that have chats can still be chosen.
+            let Ok(profiles) = profiles.await else { return };
+            this.update(cx, |this, cx| {
+                if let Some(source) = this.source(&id) {
+                    source.profiles = profiles.into_iter().map(SharedString::from).collect();
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the most recent chats of a machine again after a short while.
+    pub fn update_soon(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        let Some(source) = self.source(id).filter(|source| !source.is_updating) else { return };
+        let Some(session) = source.session.clone() else { return };
+        source.is_updating = true;
+        let id = id.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UPDATE_DELAY).await;
+            this.update(cx, |this, _| {
+                // What changes from here on needs another update.
+                if let Some(source) = this.source(&id) {
+                    source.is_updating = false;
+                }
+            })
+            .ok();
+            let recent =
+                cx.background_spawn(async move { session.run(|client| client.recent_chats()) }).await;
+            this.update(cx, |this, cx| {
+                // A failure leaves the list as it is, and the chat says when the connection is lost.
+                if let Ok(recent) = recent
+                    && this.source(&id).is_some()
+                {
+                    this.merge(recent.iter().map(|chat| Row::new(&id, chat)).collect(), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Adds chats, which replace their older versions.
+    fn merge(&mut self, new: Vec<Row>, cx: &mut Context<Self>) {
+        let known: HashSet<_> = new.iter().map(|row| row.key.clone()).collect();
+        self.rows.retain(|row| !known.contains(&row.key));
+        self.rows.splice(0..0, new);
+        // Rows with the same time keep the order of the gateway.
+        self.rows.sort_by(|a, b| b.updated_at.unwrap_or(0.).total_cmp(&a.updated_at.unwrap_or(0.)));
+        self.find(cx);
+    }
+
+    /// Finds the chats that have all words of the search in their title, profile, or machine.
+    fn find(&mut self, cx: &mut Context<Self>) {
+        let search = simplified(&self.search.read(cx).value());
+        let words: Vec<_> = search.split_whitespace().collect();
+        let machines: Vec<_> = self.sources.iter().map(|it| (&it.id, simplified(&it.name))).collect();
+        let is_found = |row: &Row| {
+            // With one machine, its name is not shown, so it would only confuse.
+            let machine = machines.iter().find(|(id, _)| machines.len() > 1 && **id == row.key.machine);
+            let machine = machine.map_or("", |(_, name)| name);
+            words.iter().all(|word| row.text.contains(word) || machine.contains(word))
+        };
+        self.found = (!words.is_empty())
+            .then(|| (0..self.rows.len()).filter(|index| is_found(&self.rows[*index])).collect());
+        cx.notify();
+    }
+
+    /// The machines and the profiles that a new chat can have.
+    fn choices(&self) -> Vec<(SharedString, SharedString, Vec<SharedString>)> {
+        let profiles = |source: &Source| {
+            if !source.profiles.is_empty() {
+                return source.profiles.clone();
+            }
+            let mut seen = HashSet::new();
+            let keys = self.rows.iter().map(|row| &row.key).filter(|key| key.machine == source.id);
+            keys.map(|key| &key.profile).filter(|name| seen.insert(*name)).cloned().collect()
+        };
+        let choices = self.sources.iter().map(|it| (it.id.clone(), it.name.clone(), profiles(it)));
+        choices.filter(|(_, _, profiles)| !profiles.is_empty()).collect()
+    }
+
+    /// The chats of a machine that changed last.
+    pub fn recent(&self, machine: &SharedString, count: usize) -> Vec<ChatKey> {
+        let keys = self.rows.iter().map(|row| &row.key).filter(|key| key.machine == *machine);
+        keys.take(count).cloned().collect()
+    }
+
+    pub fn updated_at(&self, key: &ChatKey) -> Option<f64> {
+        self.rows.iter().find(|row| row.key == *key)?.updated_at
+    }
+
+    fn hover(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
+        self.hovering = match key {
+            Some(key) => cx.spawn(async move |this, cx| {
+                // A pointer that only passes over a chat doesn't mean it.
+                cx.background_executor().timer(HOVER_DELAY).await;
+                this.update(cx, |_, cx| cx.emit(SidebarEvent::Hovered(key))).ok();
+            }),
+            None => Task::ready(()),
+        };
+    }
+
+    pub fn title(&self, key: &ChatKey) -> Option<SharedString> {
+        self.rows.iter().find(|row| row.key == *key).map(|row| row.title.clone())
+    }
+
+    pub fn is_resizing(&self) -> bool {
+        self.is_resizing
+    }
+
+    fn open(&mut self, index: usize, in_new_tab: bool, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(index) else { return };
+        let chat = ChatRef { key: row.key.clone(), title: row.title.clone() };
+        cx.emit(SidebarEvent::Open { chat, in_new_tab });
+    }
+
+    /// Marks the active chat.
+    pub fn select(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
+        if self.selected != key {
+            self.selected = key;
+            cx.notify();
+        }
+    }
+
+    pub fn width(&self, window: &Window) -> Pixels {
+        self.width.min(window.viewport_size().width - CHAT_WIDTH).max(MIN_WIDTH)
+    }
+
+    /// Follows the pointer while the edge is held.
+    pub fn resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if !self.is_resizing {
+            return;
+        }
+        if event.pressed_button == Some(MouseButton::Left) {
+            // The sidebar starts at the window's left side.
+            self.width = event.position.x.clamp(MIN_WIDTH, MAX_WIDTH);
+        } else {
+            // The button was released where we got no event.
+            self.is_resizing = false;
+        }
+        cx.notify();
+    }
+
+    pub fn stop_resizing(&mut self, cx: &mut Context<Self>) {
+        if self.is_resizing {
+            self.is_resizing = false;
+            store::save_sidebar_width(self.width.into());
+            cx.notify();
+        }
+    }
+
+    /// The sidebar's right edge, which is wider to grab than it looks.
+    fn edge(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("edge")
+            .group("edge")
+            .absolute()
+            .top_0()
+            .right_0()
+            .h_full()
+            .w(px(7.))
+            .flex()
+            .justify_end()
+            .cursor_col_resize()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.is_resizing = true;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("line")
+                    .h_full()
+                    .w(px(if self.is_resizing { 2. } else { 1. }))
+                    .bg(if self.is_resizing { theme.accent } else { theme.border })
+                    .group_hover("edge", |style| style.w(px(2.)).bg(theme.accent)),
+            )
+    }
+
+    fn header(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let is_loading = self.sources.iter().any(|source| source.is_loading);
+        let status = match (is_loading, &self.found, self.rows.len()) {
+            (true, ..) => "Loading…".to_owned(),
+            (false, Some(found), count) => format!("{} of {count}", found.len()),
+            (false, None, 0) => String::new(),
+            (false, None, count) => count.to_string(),
+        };
+        let button = |id, icon, tooltip| Button::new(id).ghost().small().icon(icon).tooltip(tooltip);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .pl_4()
+            .pr_3()
+            .h(px(45.))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Chats"))
+            .child(div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).child(status))
+            .child(
+                button("settings", IconName::Settings, "Settings")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenSettings))),
+            )
+            .child(
+                button("refresh", IconName::RefreshCw, "Refresh")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            )
+            .child(self.new_chat_button(theme, cx))
+    }
+
+    /// A button that opens a list of profiles, where a click starts a new chat.
+    fn new_chat_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let choices = self.choices();
+        let this = cx.weak_entity();
+        let button = Button::new("new-chat").ghost().small().icon(IconName::Plus).tooltip("New chat");
+        button.disabled(choices.is_empty()).dropdown_menu(move |menu, _, _| {
+            let mut menu = menu.min_w(px(180.)).max_h(px(420.)).scrollable(true);
+            for (machine, machine_name, profiles) in &choices {
+                menu = menu.label(match choices.len() {
+                    1 => "New chat with".into(),
+                    _ => machine_name.clone(),
+                });
+                for profile in profiles {
+                    let label = profile.clone();
+                    let color = theme.tag(profile_hue(profile));
+                    let item = PopupMenuItem::element(move |_, _| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().size(px(8.)).flex_none().rounded_full().bg(color))
+                            .child(label.clone())
+                    });
+                    let this = this.clone();
+                    let (machine, profile) = (machine.clone(), profile.clone());
+                    menu = menu.item(item.on_click(move |_, _, cx| {
+                        let key = ChatKey {
+                            machine: machine.clone(),
+                            profile: profile.clone(),
+                            id: SharedString::default(),
+                        };
+                        let chat = ChatRef { key, title: "New chat".into() };
+                        // A new chat doesn't take the place of the one that is shown.
+                        this.update(cx, |_, cx| cx.emit(SidebarEvent::Open { chat, in_new_tab: true })).ok();
+                    }));
+                }
+            }
+            menu
+        })
+    }
+
+    fn row(&self, index: usize, now: f64, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let row = &self.rows[index];
+        let is_selected = self.selected.as_ref() == Some(&row.key);
+        let color = theme.tag(row.hue);
+        let machine = (self.sources.len() > 1)
+            .then(|| self.sources.iter().find(|source| source.id == row.key.machine))
+            .flatten()
+            .map(|source| source.name.clone());
+        let dragged = Dragged::Chat(ChatRef { key: row.key.clone(), title: row.title.clone() });
+        let title = row.title.clone();
+        let item = div()
+            .id(index)
+            .h(ROW_HEIGHT)
+            .w_full()
+            .px_2()
+            .cursor_pointer()
+            .on_hover(cx.listener({
+                let key = row.key.clone();
+                move |this, is_hovered: &bool, _, cx| this.hover(is_hovered.then(|| key.clone()), cx)
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| this.open(index, false, cx)))
+            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                if event.is_middle_click() {
+                    this.open(index, true, cx);
+                }
+            }))
+            .on_drag(dragged, move |_, _, _, cx| {
+                let title = title.clone();
+                cx.new(|_| DragLabel(title))
+            });
+        item.child(
+            div()
+                // Without an id, GPUI doesn't draw again when the pointer enters or leaves.
+                .id("row")
+                .size_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .rounded_md()
+                .map(|row| match is_selected {
+                    true => row.bg(theme.accent.opacity(0.18)),
+                    false => row.hover(|style| style.bg(theme.hover)),
+                })
+                .child(div().flex_1().min_w_0().truncate().child(row.title.clone()))
+                .children(machine.map(|name| {
+                    let name = div().max_w(px(90.)).truncate().child(name);
+                    div().flex_none().text_xs().text_color(theme.muted).child(name)
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .max_w(px(120.))
+                        .truncate()
+                        .px_2()
+                        .rounded_full()
+                        .text_xs()
+                        .text_color(color)
+                        .bg(color.opacity(0.15))
+                        .child(row.key.profile.clone()),
+                )
+                .child(
+                    // One width for all, so that the tags line up.
+                    div()
+                        .flex()
+                        .flex_none()
+                        .justify_end()
+                        .w(px(30.))
+                        .text_xs()
+                        .text_color(theme.muted)
+                        .children(row.updated_at.map(|then| ago(then, now))),
+                ),
+        )
+    }
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
+
+impl Render for Sidebar {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window.appearance());
+        let width = self.width(window);
+        let rows = uniform_list(
+            "chats",
+            self.found.as_ref().map_or(self.rows.len(), Vec::len),
+            cx.processor(move |this, range: Range<usize>, _, cx| {
+                let now = now();
+                let index = |index| this.found.as_ref().map_or(index, |found| found[index]);
+                let rows: Vec<_> = range.map(index).collect();
+                rows.into_iter().map(|index| this.row(index, now, theme, cx)).collect::<Vec<_>>()
+            }),
+        );
+        let nothing = self
+            .found
+            .as_ref()
+            .is_some_and(Vec::is_empty)
+            .then(|| div().flex_none().px_4().py_2().text_color(theme.muted).child("No chat found"));
+        div()
+            .relative()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .h_full()
+            .w(width)
+            .bg(theme.panel)
+            .child(self.header(theme, cx))
+            .child(
+                div().flex_none().px_3().pb_2().child(
+                    Input::new(&self.search)
+                        .small()
+                        .cleanable(true)
+                        .prefix(Icon::new(IconName::Search).small().text_color(theme.muted)),
+                ),
+            )
+            .children(self.sources.iter().filter_map(|source| {
+                let error = source.error.as_ref()?;
+                let error = match self.sources.len() {
+                    1 => error.clone(),
+                    _ => format!("{}: {error}", source.name).into(),
+                };
+                Some(div().flex_none().px_4().pb_3().text_xs().text_color(theme.error).child(error))
+            }))
+            .children(nothing)
+            .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
+            .child(self.edge(theme, cx))
+    }
+}
+
+/// Text without case and accents, so that "asuncion" finds "Asunción".
+fn simplified(text: &str) -> String {
+    text.nfd().filter(|it| !is_combining_mark(*it)).flat_map(char::to_lowercase).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::simplified;
+
+    #[test]
+    fn search_ignores_case_and_accents() {
+        assert_eq!(simplified("Déjà ASUNCIÓN 日本"), "deja asuncion 日本");
+    }
+}

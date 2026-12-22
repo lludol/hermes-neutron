@@ -1,0 +1,725 @@
+//! The window's content: the list of chats, the open chats or the settings, and a live connection to each
+//! machine.
+
+use crate::{
+    api::Session,
+    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page},
+    config::{self, Machine},
+    gateway::{self, Gateway},
+    settings::{MachineState, SettingsEvent, SettingsView},
+    sidebar::{Sidebar, SidebarEvent},
+    store,
+    theme::Theme,
+    tiles::{Tiles, TilesEvent},
+    transcript::Event,
+};
+use anyhow::Result;
+use async_channel::{Receiver, Sender};
+use futures::{FutureExt, select_biased};
+use gpui::{
+    AnyWindowHandle, AsyncApp, Context, Entity, MouseButton, SharedString, StyleRefinement,
+    SystemNotification, Task, WeakEntity, Window, div, prelude::*,
+};
+use serde_json::json;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+/// The pauses before each new try to connect. The last one repeats.
+const PAUSES: [u64; 5] = [1, 2, 5, 10, 30];
+
+/// Many changes to the arrangement at nearly the same time are saved once.
+const SAVE_DELAY: Duration = Duration::from_millis(300);
+
+/// How many chats that aren't shown any more are kept, so that the user can come back to them at once.
+const MAX_KEPT: usize = 12;
+
+/// How many of the most recent chats of a machine are read ahead when it is connected.
+const READ_AHEAD: usize = 20;
+
+/// How many chats that were read ahead are kept.
+const MAX_AHEAD: usize = 40;
+
+pub struct Workspace {
+    window: AnyWindowHandle,
+    hosts: Vec<Host>,
+    sidebar: Entity<Sidebar>,
+    tiles: Entity<Tiles>,
+    /// It is shown instead of the tiles.
+    settings: Option<Entity<SettingsView>>,
+    /// Why the machines can't be saved or read.
+    problem: Option<SharedString>,
+    /// The file of machines can't be read, so it must not be replaced.
+    is_file_broken: bool,
+    /// Chats that the user left, the latest last. They still follow what happens.
+    kept: Vec<Entity<ChatView>>,
+    /// Chats that the user may open next, the latest last.
+    ahead: Vec<Ahead>,
+    /// Text that wasn't sent, for the chats that aren't open.
+    drafts: HashMap<ChatKey, SharedString>,
+    /// The notifications that may still be there.
+    notified: HashSet<SharedString>,
+    saving: Task<()>,
+}
+
+struct Ahead {
+    key: ChatKey,
+    /// The chat's last change when it was read.
+    updated_at: Option<f64>,
+    /// The chat with its newest messages, ready to be shown but not connected. It is missing while they
+    /// are being read.
+    chat: Option<Entity<ChatView>>,
+}
+
+/// A machine and its connection.
+struct Host {
+    machine: Machine,
+    connection: Option<(Arc<Gateway>, Session)>,
+    /// Why there is no connection.
+    problem: Option<SharedString>,
+    /// Its most recent chats were read ahead.
+    is_read_ahead: bool,
+    /// Ends a pause before the next try to connect.
+    wake: Sender<()>,
+    _connection: Task<()>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Theme::of(window.appearance()).install(cx);
+        cx.observe_window_appearance(window, |_, window, cx| Theme::of(window.appearance()).install(cx))
+            .detach();
+
+        let sidebar = cx.new(|cx| Sidebar::new(window, cx));
+        cx.subscribe_in(&sidebar, window, Self::sidebar_event).detach();
+        cx.observe(&sidebar, |this, sidebar, cx| {
+            // A chat gets its title after its first turn.
+            for chat in this.tiles.read(cx).chats() {
+                if let Some(title) = sidebar.read(cx).title(&chat.read(cx).key) {
+                    chat.update(cx, |chat, cx| chat.set_title(title, cx));
+                }
+            }
+            this.read_recent_ahead(cx);
+        })
+        .detach();
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                // The user is here, so nothing has to be announced any more.
+                for tag in this.notified.drain() {
+                    cx.dismiss_system_notification(&tag).detach();
+                }
+            }
+        })
+        .detach();
+        let (this, handle) = (cx.weak_entity(), window.window_handle());
+        cx.on_system_notification_response(move |response, cx| {
+            let this = this.clone();
+            let show = |_, window: &mut Window, cx: &mut gpui::App| {
+                window.activate_window();
+                this.update(cx, |this, cx| this.show_notified(&response.tag, window, cx)).ok();
+            };
+            handle.update(cx, show).ok();
+        });
+
+        let mut this = Self {
+            window: window.window_handle(),
+            hosts: Vec::new(),
+            sidebar,
+            tiles: cx.new(|_| Tiles::default()),
+            settings: None,
+            problem: None,
+            is_file_broken: false,
+            kept: Vec::new(),
+            ahead: Vec::new(),
+            drafts: HashMap::new(),
+            notified: HashSet::new(),
+            saving: Task::ready(()),
+        };
+        match store::machines() {
+            Ok(Some(machines)) => machines.into_iter().for_each(|machine| this.connect(machine, None, cx)),
+            Ok(None) => this.import(cx),
+            Err(error) => {
+                this.problem = Some(format!("{error:#}").into());
+                this.is_file_broken = true;
+            }
+        }
+        this.restore_chats(window, cx);
+        cx.subscribe_in(&this.tiles, window, Self::tiles_event).detach();
+        if this.hosts.is_empty() {
+            this.open_settings(window, cx);
+        }
+        this
+    }
+
+    /// Takes over the machine of the `.env` file, which earlier versions used.
+    fn import(&mut self, cx: &mut Context<Self>) {
+        let Some(config) = config::from_env_file() else { return };
+        let machine = Machine {
+            id: config::new_id(),
+            name: config::host(&config.url).into(),
+            url: config.url.clone(),
+            username: config.username.clone(),
+        };
+        let saving = machine.save_password(&config.password, cx);
+        self.connect(machine, Some(Session::new(config, None)), cx);
+        cx.spawn(async move |this, cx| {
+            let result = saving.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => this.save_machines(cx),
+                    // The next launch tries again.
+                    Err(error) => this.problem = Some(format!("{error:#}").into()),
+                }
+                this.update_settings(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens the chats of the last time.
+    fn restore_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = store::layout() else { return };
+        let layout = layout.filter_map(|chat: ChatRef| {
+            let is_known = self.hosts.iter().any(|host| host.machine.id == chat.key.machine);
+            is_known.then(|| self.new_chat(chat, window, cx))
+        });
+        self.tiles = cx.new(|_| Tiles::new(layout));
+        self.mark_active(cx);
+    }
+
+    /// Starts to connect to a machine, or connects again after a change. Without a session, the password
+    /// comes from the keyring.
+    fn connect(&mut self, machine: Machine, session: Option<Session>, cx: &mut Context<Self>) {
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_machine(&machine, cx));
+        self.disconnected(&machine.id, None, cx);
+        let (wake, woken) = async_channel::bounded(1);
+        let connection = Connection { machine: machine.clone(), woken };
+        let task = cx.spawn(async move |this, cx| connection.keep(this, session, cx).await);
+        let host =
+            Host { machine, connection: None, problem: None, is_read_ahead: false, wake, _connection: task };
+        match self.hosts.iter_mut().find(|it| it.machine.id == host.machine.id) {
+            Some(old) => *old = host,
+            None => self.hosts.push(host),
+        }
+    }
+
+    fn sidebar_event(
+        &mut self,
+        _: &Entity<Sidebar>,
+        event: &SidebarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SidebarEvent::Open { chat, in_new_tab } => {
+                self.wake_all();
+                self.close_settings(cx);
+                if let Some(open) = self.find(&chat.key, cx) {
+                    return self.tiles.update(cx, |tiles, cx| tiles.show(&open, window, cx));
+                }
+                let active = self.tiles.read(cx).active().cloned();
+                let is_blank = active.is_some_and(|active| active.read(cx).is_blank(cx));
+                let chat = self.new_chat(chat.clone(), window, cx);
+                self.tiles.update(cx, |tiles, cx| tiles.open(chat, *in_new_tab && !is_blank, window, cx));
+            }
+            SidebarEvent::Hovered(key) => {
+                if let Some(reading) = self.read_ahead(key.clone(), cx) {
+                    reading.detach();
+                }
+            }
+            SidebarEvent::OpenSettings if self.settings.is_some() => self.close_settings(cx),
+            SidebarEvent::OpenSettings => self.open_settings(window, cx),
+            SidebarEvent::Refresh => self.wake_all(),
+        }
+    }
+
+    fn tiles_event(
+        &mut self,
+        _: &Entity<Tiles>,
+        event: &TilesEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TilesEvent::Changed => {
+                self.mark_active(cx);
+                self.save_chats(cx);
+            }
+            TilesEvent::Closed(chat) if !chat.read(cx).can_be_kept() => self.leave(chat, cx),
+            TilesEvent::Closed(chat) => {
+                self.kept.push(chat.clone());
+                if self.kept.len() > MAX_KEPT {
+                    let oldest = self.kept.remove(0);
+                    self.leave(&oldest, cx);
+                }
+            }
+            TilesEvent::Dropped(chat, tile, place) => {
+                let open = self.find(&chat.key, cx);
+                let chat = open.unwrap_or_else(|| self.new_chat(chat.clone(), window, cx));
+                self.tiles.update(cx, |tiles, cx| tiles.place(chat, *tile, *place, window, cx));
+            }
+        }
+    }
+
+    fn leave(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
+        let (key, draft) = chat.update(cx, |chat, cx| chat.leave(cx));
+        if !draft.is_empty() {
+            self.drafts.insert(key, draft);
+        }
+    }
+
+    fn settings_event(
+        &mut self,
+        _: &Entity<SettingsView>,
+        event: &SettingsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SettingsEvent::Saved { machine, session } => {
+                self.connect(machine.clone(), Some(session.clone()), cx);
+                self.save_machines(cx);
+            }
+            SettingsEvent::Removed(id) => {
+                let Some(index) = self.hosts.iter().position(|host| host.machine.id == *id) else { return };
+                let host = self.hosts.remove(index);
+                self.save_machines(cx);
+                let deleting = host.machine.delete_password(cx);
+                cx.spawn(async move |this, cx| {
+                    let Err(error) = deleting.await else { return };
+                    let name = &host.machine.name;
+                    let problem = format!("The password of {name} is still in the keyring: {error:#}");
+                    this.update(cx, |this, cx| {
+                        this.problem = Some(problem.into());
+                        this.update_settings(cx);
+                    })
+                    .ok();
+                })
+                .detach();
+                for chat in self.open_chats_of(id, cx) {
+                    chat.update(cx, |chat, cx| chat.leave(cx));
+                    self.tiles.update(cx, |tiles, cx| tiles.remove(&chat, window, cx));
+                }
+                self.kept.retain(|chat| chat.read(cx).key.machine != *id);
+                self.ahead.retain(|ahead| ahead.key.machine != *id);
+                self.drafts.retain(|key, _| key.machine != *id);
+                self.sidebar.update(cx, |sidebar, cx| sidebar.remove_machine(id, cx));
+            }
+            SettingsEvent::Closed => self.close_settings(cx),
+        }
+        self.update_settings(cx);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = cx.new(|cx| SettingsView::new(self.hosts.is_empty(), window, cx));
+        cx.subscribe_in(&settings, window, Self::settings_event).detach();
+        self.settings = Some(settings);
+        self.update_settings(cx);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = None;
+        cx.notify();
+    }
+
+    fn update_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(settings) = &self.settings else { return };
+        let state = |host: &Host| match (&host.connection, &host.problem) {
+            (Some(_), _) => MachineState::Connected,
+            (None, None) => MachineState::Connecting,
+            (None, Some(problem)) => MachineState::Failed(problem.clone()),
+        };
+        let machines = self.hosts.iter().map(|host| (host.machine.clone(), state(host))).collect();
+        let problem = self.problem.clone();
+        settings.update(cx, |settings, cx| settings.set_machines(machines, problem, self.is_file_broken, cx));
+    }
+
+    fn save_machines(&mut self, cx: &mut Context<Self>) {
+        if self.is_file_broken {
+            return;
+        }
+        self.problem = None;
+        let saving = store::save_machines(self.hosts.iter().map(|host| host.machine.clone()).collect());
+        cx.spawn(async move |this, cx| {
+            let Err(error) = saving.await else { return };
+            this.update(cx, |this, cx| {
+                this.problem = Some(format!("{error:#}").into());
+                this.update_settings(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn save_chats(&mut self, cx: &mut Context<Self>) {
+        self.saving = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_DELAY).await;
+            let layout = this.read_with(cx, |this, cx| {
+                this.tiles.read(cx).layout().clone().filter_map(|chat| {
+                    let chat = chat.read(cx);
+                    let saved = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
+                    (!saved.key.is_new()).then_some(saved)
+                })
+            });
+            if let Ok(layout) = layout {
+                store::save_layout(layout);
+            }
+        });
+    }
+
+    fn mark_active(&self, cx: &mut Context<Self>) {
+        let key = self.tiles.read(cx).active().map(|chat| chat.read(cx).key.clone());
+        self.sidebar.update(cx, |sidebar, cx| sidebar.select(key, cx));
+    }
+
+    fn find(&self, key: &ChatKey, cx: &Context<Self>) -> Option<Entity<ChatView>> {
+        self.tiles.read(cx).chats().into_iter().find(|chat| chat.read(cx).key == *key)
+    }
+
+    fn open_chats_of(&self, machine: &SharedString, cx: &Context<Self>) -> Vec<Entity<ChatView>> {
+        let chats = self.tiles.read(cx).chats().into_iter();
+        chats.filter(|chat| chat.read(cx).key.machine == *machine).collect()
+    }
+
+    /// The chats of a machine, with those that are only kept.
+    fn chats_of(&self, machine: &SharedString, cx: &Context<Self>) -> Vec<Entity<ChatView>> {
+        let mut chats = self.open_chats_of(machine, cx);
+        chats.extend(self.kept.iter().filter(|chat| chat.read(cx).key.machine == *machine).cloned());
+        chats
+    }
+
+    /// Takes a kept chat back, to show it again.
+    fn take_kept(&mut self, chat: &ChatRef, cx: &mut Context<Self>) -> Option<Entity<ChatView>> {
+        let index = self.kept.iter().position(|it| it.read(cx).key == chat.key)?;
+        let kept = self.kept.remove(index);
+        let connection = self.host(&chat.key.machine).and_then(|host| host.connection.clone());
+        kept.update(cx, |kept, cx| {
+            kept.set_title(chat.title.clone(), cx);
+            // Kept chats don't come back on their own after a lost connection.
+            if let Some((gateway, session)) = connection.filter(|_| !kept.is_connected()) {
+                kept.connected(gateway, session, cx);
+            }
+        });
+        Some(kept)
+    }
+
+    fn host(&self, id: &SharedString) -> Option<&Host> {
+        self.hosts.iter().find(|host| host.machine.id == *id)
+    }
+
+    /// Reads the newest messages of a chat that the user may open next, unless they are here already.
+    fn read_ahead(&mut self, key: ChatKey, cx: &mut Context<Self>) -> Option<Task<()>> {
+        let is_here = |chat: &Entity<ChatView>| chat.read(cx).key == key;
+        if self.kept.iter().any(is_here) || self.tiles.read(cx).chats().iter().any(is_here) {
+            return None;
+        }
+        let updated_at = self.sidebar.read(cx).updated_at(&key);
+        if self.ahead.iter().any(|ahead| ahead.key == key && ahead.updated_at == updated_at) {
+            return None;
+        }
+        let (gateway, _) = self.host(&key.machine)?.connection.clone()?;
+        self.ahead.retain(|ahead| ahead.key != key);
+        self.ahead.push(Ahead { key: key.clone(), updated_at, chat: None });
+        if self.ahead.len() > MAX_AHEAD {
+            self.ahead.remove(0);
+        }
+        let window = self.window;
+        Some(cx.spawn(async move |this, cx| {
+            let page = Page::read_ahead(&gateway, &key).await;
+            let finish = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                let Some(index) = this.ahead.iter().position(|ahead| ahead.key == key) else { return };
+                let Ok(page) = page else {
+                    // Opening the chat says what is wrong.
+                    this.ahead.remove(index);
+                    return;
+                };
+                // The user may have opened it meanwhile.
+                let kept = this.kept.iter().find(|chat| chat.read(cx).key == key).cloned();
+                if let Some(chat) = this.find(&key, cx).or(kept) {
+                    this.ahead.remove(index);
+                    return chat.update(cx, |chat, cx| chat.preview(page, cx));
+                }
+                // Its title is set when it is opened.
+                let chat = this.make_chat(ChatRef { key, title: SharedString::default() }, window, cx);
+                chat.update(cx, |chat, cx| chat.preview(page, cx));
+                this.ahead[index].chat = Some(chat);
+            };
+            window.update(cx, |_, window, cx| this.update(cx, |this, cx| finish(this, window, cx)).ok()).ok();
+        }))
+    }
+
+    /// Reads the most recent chats ahead, one after another, once for each connection.
+    fn read_recent_ahead(&mut self, cx: &mut Context<Self>) {
+        let mut keys = Vec::new();
+        for host in &mut self.hosts {
+            if host.is_read_ahead || host.connection.is_none() {
+                continue;
+            }
+            let recent = self.sidebar.read(cx).recent(&host.machine.id, READ_AHEAD);
+            host.is_read_ahead = !recent.is_empty();
+            keys.push(recent);
+        }
+        for keys in keys.into_iter().filter(|keys| !keys.is_empty()) {
+            cx.spawn(async move |this, cx| {
+                for key in keys {
+                    match this.update(cx, |this, cx| this.read_ahead(key, cx)) {
+                        Ok(Some(reading)) => reading.await,
+                        Ok(None) => {}
+                        Err(_) => return,
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn new_chat(&mut self, chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Entity<ChatView> {
+        if let Some(kept) = self.take_kept(&chat, cx) {
+            return kept;
+        }
+        let draft = self.drafts.remove(&chat.key);
+        let ahead = self.ahead.iter().position(|ahead| ahead.key == chat.key && ahead.chat.is_some());
+        let host = self.hosts.iter().find(|host| host.machine.id == chat.key.machine);
+        let connection = host.and_then(|host| host.connection.clone());
+        let problem = host.and_then(|host| host.problem.clone());
+        let title = chat.title.clone();
+        let chat = match ahead.and_then(|index| self.ahead.remove(index).chat) {
+            Some(ready) => ready,
+            None => self.make_chat(chat, window, cx),
+        };
+        chat.update(cx, |chat, cx| {
+            chat.set_title(title, cx);
+            if let Some(draft) = draft {
+                chat.set_draft(draft, window, cx);
+            }
+            match connection {
+                Some((gateway, session)) => chat.connected(gateway, session, cx),
+                None => chat.disconnected(problem, cx),
+            }
+        });
+        chat
+    }
+
+    fn make_chat(&mut self, chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Entity<ChatView> {
+        let chat = cx.new(|cx| ChatView::new(chat, window, cx));
+        cx.subscribe_in(&chat, window, |this, chat, event, window, cx| {
+            let text = match event {
+                ChatEvent::Created => {
+                    this.mark_active(cx);
+                    return this.save_chats(cx);
+                }
+                ChatEvent::Finished => "Hermes is done.",
+                ChatEvent::Failed => "Hermes ran into an error.",
+                ChatEvent::Asks => "Hermes needs your answer.",
+            };
+            if !window.is_window_active() {
+                this.notify(chat, text, cx);
+            }
+        })
+        .detach();
+        chat
+    }
+
+    /// Tells the user about a chat while the window isn't in use. The lock screen may show it, so it says
+    /// nothing of what Hermes wrote.
+    fn notify(&mut self, chat: &Entity<ChatView>, text: &str, cx: &mut Context<Self>) {
+        let chat = chat.read(cx);
+        let tag = tag(&chat.key);
+        cx.show_system_notification(SystemNotification {
+            tag: tag.clone(),
+            title: chat.title().clone(),
+            body: text.to_owned().into(),
+            actions: Vec::new(),
+        });
+        self.notified.insert(tag);
+    }
+
+    /// Shows the chat whose notification the user clicked, if it is still open.
+    fn show_notified(&mut self, notified: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        let is_notified = |chat: &&Entity<ChatView>| tag(&chat.read(cx).key) == *notified;
+        if let Some(chat) = self.tiles.read(cx).chats().iter().find(is_notified) {
+            self.tiles.update(cx, |tiles, cx| tiles.show(chat, window, cx));
+        } else if let Some(chat) = self.kept.iter().find(is_notified) {
+            let chat = chat.read(cx);
+            let chat = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
+            let Some(chat) = self.take_kept(&chat, cx) else { return };
+            self.tiles.update(cx, |tiles, cx| tiles.open(chat, true, window, cx));
+        } else {
+            return;
+        }
+        self.close_settings(cx);
+    }
+
+    fn wake_all(&self) {
+        for host in &self.hosts {
+            host.wake.try_send(()).ok();
+        }
+    }
+
+    fn connected(
+        &mut self,
+        id: &SharedString,
+        gateway: Arc<Gateway>,
+        session: Session,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) {
+            host.problem = None;
+            host.connection = Some((gateway.clone(), session.clone()));
+        }
+        for chat in self.open_chats_of(id, cx) {
+            chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
+        }
+        self.read_recent_ahead(cx);
+        self.update_settings(cx);
+    }
+
+    fn disconnected(&mut self, id: &SharedString, problem: Option<SharedString>, cx: &mut Context<Self>) {
+        if let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) {
+            host.connection = None;
+            host.problem = problem.clone();
+        }
+        for chat in self.chats_of(id, cx) {
+            chat.update(cx, |chat, cx| chat.disconnected(problem.clone(), cx));
+        }
+        self.update_settings(cx);
+    }
+
+    fn receive(&mut self, id: &SharedString, events: Vec<Event>, cx: &mut Context<Self>) {
+        let is_listed =
+            |kind: &str| matches!(kind, "sessions.changed" | "message.start" | "message.complete");
+        if events.iter().any(|event| is_listed(&event.kind)) {
+            self.sidebar.update(cx, |sidebar, cx| sidebar.update_soon(id, cx));
+        }
+        for chat in self.chats_of(id, cx) {
+            chat.update(cx, |chat, cx| chat.receive(&events, cx));
+        }
+    }
+}
+
+/// Names a chat's notification.
+fn tag(key: &ChatKey) -> SharedString {
+    format!("{}/{}/{}", key.machine, key.profile, key.id).into()
+}
+
+/// What the task needs that keeps one machine connected. The task ends when the machine is removed.
+struct Connection {
+    machine: Machine,
+    woken: Receiver<()>,
+}
+
+impl Connection {
+    async fn keep(self, this: WeakEntity<Workspace>, session: Option<Session>, cx: &mut AsyncApp) {
+        let id = &self.machine.id;
+        let session = match session {
+            Some(session) => session,
+            None => loop {
+                let password = cx.update(|cx| self.machine.read_password(cx)).await;
+                match password {
+                    Ok(password) => break Session::new(self.machine.config(password), None),
+                    Err(error) => {
+                        let problem = SharedString::from(format!("{error:#}"));
+                        let show = |this: &mut Workspace, cx: &mut Context<Workspace>| {
+                            this.sidebar.update(cx, |it, cx| it.set_error(id, problem.clone(), cx));
+                            this.disconnected(id, Some(problem), cx);
+                        };
+                        // The user may have to unlock the keyring, so only the user tries again.
+                        if this.update(cx, show).is_err() || self.woken.recv().await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            },
+        };
+        let show = |this: &mut Workspace, cx: &mut Context<Workspace>| {
+            this.sidebar.update(cx, |sidebar, cx| sidebar.set_session(id, session.clone(), cx));
+        };
+        if this.update(cx, show).is_err() {
+            return;
+        }
+        let mut tries = 0;
+        loop {
+            let result = self.follow(&this, &session, &mut tries, cx).await;
+            let problem = result.err().map(|error| SharedString::from(error.to_string()));
+            if this.update(cx, |this, cx| this.disconnected(id, problem, cx)).is_err() {
+                return;
+            }
+            let pause = Duration::from_secs(PAUSES[tries.min(PAUSES.len() - 1)]);
+            tries += 1;
+            while self.woken.try_recv().is_ok() {}
+            let mut timer = cx.background_executor().timer(pause).fuse();
+            select_biased! {
+                _ = timer => {}
+                result = self.woken.recv().fuse() => if result.is_err() { return },
+            }
+        }
+    }
+
+    /// Connects, and returns when the connection ends.
+    async fn follow(
+        &self,
+        this: &WeakEntity<Workspace>,
+        session: &Session,
+        tries: &mut usize,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
+        let id = &self.machine.id;
+        let login = session.clone();
+        let url = cx.background_spawn(async move { login.run(|client| client.socket_url()) }).await?;
+        let connecting = cx.background_spawn(async move { gateway::connect(&url).await });
+        let (gateway, events, driver) = connecting.await?;
+        cx.background_spawn(driver).detach();
+        // Without this, questions come as requests that this app would have to answer in another way.
+        gateway.call("client.capabilities", json!({"server_requests": false})).await?;
+        *tries = 0;
+        this.update(cx, |this, cx| this.connected(id, gateway, session.clone(), cx))?;
+        while let Ok(event) = events.recv().await {
+            // Text arrives in many small events, and one update draws all that are here.
+            let mut batch = vec![event];
+            while let Ok(event) = events.try_recv() {
+                batch.push(event);
+            }
+            this.update(cx, |this, cx| this.receive(id, batch, cx))?;
+        }
+        Ok(())
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window.appearance());
+        let sidebar = self.sidebar.read(cx);
+        let is_resizing = sidebar.is_resizing();
+        // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
+        let sidebar_style = StyleRefinement::default().flex_none().h_full().w(sidebar.width(window));
+        div()
+            .size_full()
+            .flex()
+            .bg(theme.background)
+            .text_sm()
+            .text_color(theme.text)
+            .when(is_resizing, |root| root.cursor_col_resize())
+            // The pointer leaves the sidebar while its edge is dragged, so the whole window listens.
+            .on_mouse_move(cx.listener(|this, event, _, cx| {
+                this.sidebar.update(cx, |sidebar, cx| sidebar.resize(event, cx));
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.sidebar.update(cx, |it, cx| it.stop_resizing(cx))),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.sidebar.update(cx, |it, cx| it.stop_resizing(cx))),
+            )
+            .child(self.sidebar.clone().cached(sidebar_style))
+            .child(div().flex_1().min_w_0().h_full().map(|side| match &self.settings {
+                Some(settings) => side.child(settings.clone()),
+                None => side.child(self.tiles.clone()),
+            }))
+    }
+}

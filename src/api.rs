@@ -1,0 +1,449 @@
+//! The Hermes gateway's HTTP API. Every call blocks, so run it off the UI thread.
+
+use crate::{
+    config::{Config, is_local},
+    refs,
+};
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    collections::HashSet,
+    io::{self, Write},
+    sync::{Arc, Mutex, PoisonError},
+    time::Duration,
+};
+use ureq::{Agent, http::Uri};
+
+/// The most rows that the gateway returns at once.
+const PAGE_SIZE: usize = 500;
+
+/// How many chats an update of the list reads.
+const RECENT: usize = 50;
+
+/// Files can be large, and connections slow.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The gateway's username and password login.
+const PASSWORD_PROVIDER: &str = "basic";
+
+#[derive(Debug, Deserialize)]
+pub struct Chat {
+    pub id: String,
+    title: Option<String>,
+    preview: Option<String>,
+    profile: Option<String>,
+    last_active: Option<f64>,
+    started_at: Option<f64>,
+}
+
+impl Chat {
+    /// The title on one line, or else the start of the first message.
+    pub fn title(&self) -> String {
+        // The first message may start with the paths of its files.
+        let preview = self.preview.as_deref().map(refs::summary);
+        let title = self.title.as_ref().map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
+        [title, preview]
+            .into_iter()
+            .flatten()
+            .find(|text| !text.is_empty())
+            .unwrap_or_else(|| "Untitled".into())
+    }
+
+    pub fn profile(&self) -> &str {
+        self.profile.as_deref().unwrap_or("default")
+    }
+
+    /// When the chat last changed, in seconds since the Unix epoch.
+    pub fn updated_at(&self) -> Option<f64> {
+        self.last_active.or(self.started_at).filter(|time| *time > 0.)
+    }
+}
+
+#[derive(Default)]
+pub struct ChatList {
+    /// The most recent first.
+    pub chats: Vec<Chat>,
+    /// Profiles that the gateway couldn't read.
+    pub failed_profiles: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    sessions: Vec<Chat>,
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    errors: Vec<ProfileError>,
+}
+
+#[derive(Deserialize)]
+struct ProfileError {
+    #[serde(default)]
+    profile: String,
+}
+
+#[derive(Serialize)]
+struct Login<'a> {
+    provider: &'a str,
+    username: &'a str,
+    password: &'a str,
+}
+
+/// Where the gateway has stored an image.
+#[derive(Deserialize)]
+pub struct Upload {
+    pub path: String,
+    pub mime_type: String,
+}
+
+/// Reads an address on the web, which gets no cookies.
+pub fn fetch_public(url: &str, max_size: u64) -> Result<Vec<u8>> {
+    let agent: Agent = Agent::config_builder()
+        .https_only(true)
+        .max_redirects(3)
+        .timeout_global(Some(Duration::from_secs(60)))
+        .build()
+        .into();
+    let mut answer = agent.get(url).call().map_err(|error| anyhow!("Can't get the image: {error}"))?;
+    let body = answer.body_mut().with_config().limit(max_size).read_to_vec();
+    body.map_err(|error| anyhow!("Can't get the image: {error}"))
+}
+
+/// A signed-in client, which holds the session's cookies in memory only. Clones share them.
+#[derive(Clone)]
+pub struct Client {
+    agent: Agent,
+    url: String,
+}
+
+impl Client {
+    pub fn sign_in(config: &Config) -> Result<Self, SignInError> {
+        let uri: Uri = config
+            .url
+            .parse()
+            .map_err(|_| SignInError::Refused(anyhow!("The machine's address is not valid.")))?;
+        let agent: Agent = Agent::config_builder()
+            .https_only(!uri.host().is_some_and(is_local))
+            // The password must not follow a redirect to another host.
+            .max_redirects(0)
+            .timeout_global(Some(Duration::from_secs(30)))
+            .build()
+            .into();
+        agent
+            .post(format!("{}/auth/password-login", config.url))
+            .send_json(Login {
+                provider: PASSWORD_PROVIDER,
+                username: &config.username,
+                password: &config.password,
+            })
+            .map_err(|error| match error {
+                ureq::Error::StatusCode(401) => {
+                    SignInError::Refused(anyhow!("Hermes refused the username or password."))
+                }
+                ureq::Error::StatusCode(429) => {
+                    SignInError::Refused(anyhow!("Too many login attempts. Wait a minute."))
+                }
+                other => SignInError::Failed(anyhow!("Can't sign in to Hermes: {other}")),
+            })?
+            // Reading the answer to its end lets the next request reuse the connection.
+            .body_mut()
+            .read_to_vec()
+            .map_err(|error| SignInError::Failed(anyhow!("Can't sign in to Hermes: {error}")))?;
+        Ok(Self { agent, url: config.url.clone() })
+    }
+
+    /// All chats of all profiles, without scheduled runs and chats that have no message.
+    pub fn chats(&self) -> Result<ChatList, ureq::Error> {
+        let mut list = ChatList::default();
+        let mut seen = HashSet::new();
+        let mut offset = 0;
+        loop {
+            let page = self.page(PAGE_SIZE, offset)?;
+            let is_empty = page.sessions.is_empty();
+            // Pinned chats can come again with a later page.
+            list.chats.extend(
+                page.sessions
+                    .into_iter()
+                    .filter(|chat| seen.insert((chat.profile().to_owned(), chat.id.clone()))),
+            );
+            list.failed_profiles = page.errors.into_iter().map(|error| error.profile).collect();
+            offset += PAGE_SIZE;
+            if is_empty || offset >= page.total {
+                return Ok(list);
+            }
+        }
+    }
+
+    /// The chats that changed last.
+    pub fn recent_chats(&self) -> Result<Vec<Chat>, ureq::Error> {
+        Ok(self.page(RECENT, 0)?.sessions)
+    }
+
+    /// The names of all profiles.
+    pub fn profiles(&self) -> Result<Vec<String>, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Profiles {
+            profiles: Vec<Profile>,
+        }
+        #[derive(Deserialize)]
+        struct Profile {
+            name: String,
+        }
+        let answer: Profiles =
+            self.agent.get(format!("{}/api/profiles", self.url)).call()?.body_mut().read_json()?;
+        Ok(answer.profiles.into_iter().map(|profile| profile.name).collect())
+    }
+
+    fn page(&self, limit: usize, offset: usize) -> Result<Page, ureq::Error> {
+        self.agent
+            .get(format!("{}/api/profiles/sessions", self.url))
+            .query("profile", "all")
+            .query("order", "recent")
+            .query("archived", "exclude")
+            .query("exclude_sources", "cron")
+            .query("min_messages", "1")
+            .query("limit", limit.to_string())
+            .query("offset", offset.to_string())
+            .call()?
+            .body_mut()
+            .read_json()
+    }
+
+    /// Reads a file of the machine that a message of `chat` names.
+    pub fn download(
+        &self,
+        profile: &str,
+        chat: &str,
+        path: &str,
+        max_size: u64,
+        output: &mut impl Write,
+    ) -> Result<(), ureq::Error> {
+        let mut answer = self
+            .agent
+            .get(format!("{}/api/fs/download", self.url))
+            .query("path", path)
+            .query("profile", profile)
+            .query("session_id", chat)
+            .config()
+            .timeout_global(Some(TRANSFER_TIMEOUT))
+            .build()
+            .call()?;
+        io::copy(&mut answer.body_mut().with_config().limit(max_size).reader(), output)?;
+        Ok(())
+    }
+
+    /// Stores an image for a message.
+    pub fn upload_image(&self, profile: &str, name: &str, data_url: &str) -> Result<Upload, ureq::Error> {
+        self.agent
+            .post(format!("{}/api/chat/image-upload", self.url))
+            .query("profile", profile)
+            .config()
+            .timeout_global(Some(TRANSFER_TIMEOUT))
+            .build()
+            .send_json(json!({"data_url": data_url, "filename": name}))?
+            .body_mut()
+            .read_json()
+    }
+
+    /// An address for one live connection. It holds a ticket that works once and for 30 seconds.
+    pub fn socket_url(&self) -> Result<String, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Ticket {
+            ticket: String,
+        }
+        let url = format!("{}/api/auth/ws-ticket", self.url);
+        let answer: Ticket = self.agent.post(url).send_empty()?.body_mut().read_json()?;
+        // `http` becomes `ws`, and `https` becomes `wss`.
+        Ok(format!("{}/api/ws?ticket={}", self.url.replacen("http", "ws", 1), answer.ticket))
+    }
+}
+
+/// The login of one machine, which clones share. It signs in when it has to.
+#[derive(Clone)]
+pub struct Session(Arc<Mutex<State>>);
+
+struct State {
+    config: Config,
+    client: Option<Client>,
+    /// Counts the logins, to tell an ended one from the one that already replaced it.
+    count: usize,
+    /// Why signing in can't work until the user changes something. Trying again on its own would only
+    /// lock the account.
+    refusal: Option<String>,
+}
+
+/// Two sessions are equal if they share one login.
+impl PartialEq for Session {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Session {
+    /// `client` is there if the app signed in with this config already.
+    pub fn new(config: Config, client: Option<Client>) -> Self {
+        Self(Arc::new(Mutex::new(State { config, client, count: 0, refusal: None })))
+    }
+
+    /// Runs `call`, and once more after a new login if the session has ended.
+    pub fn run<T>(&self, call: impl Fn(&Client) -> Result<T, ureq::Error>) -> Result<T> {
+        let (client, count) = self.client(None)?;
+        let result = match call(&client) {
+            Err(ureq::Error::StatusCode(401)) => call(&self.client(Some(count))?.0),
+            other => other,
+        };
+        result.map_err(|error| anyhow!("Can't reach Hermes: {error}"))
+    }
+
+    /// Like `run`, for a request that the gateway may refuse because of the file.
+    pub fn run_on_file<T>(&self, call: impl Fn(&Client) -> Result<T, ureq::Error>) -> Result<T> {
+        self.run(|client| match call(client) {
+            Err(ureq::Error::StatusCode(code)) if code != 401 => Ok(Err(anyhow!(match code {
+                403 => "Hermes doesn't hand out files from this folder.".to_owned(),
+                404 => "Hermes doesn't have this file any more.".to_owned(),
+                413 => "The file is too large for Hermes.".to_owned(),
+                400 | 415 => "Hermes can't use this file.".to_owned(),
+                _ => format!("Hermes failed with the error {code}."),
+            }))),
+            other => other.map(Ok),
+        })?
+    }
+
+    /// Lets a refused login be tried again.
+    pub fn retry(&self) {
+        self.lock().refusal = None;
+    }
+
+    /// A client from another login than the one that has `ended`.
+    fn client(&self, ended: Option<usize>) -> Result<(Client, usize)> {
+        let mut login = self.lock();
+        if let Some(refusal) = &login.refusal {
+            return Err(anyhow!("{refusal}"));
+        }
+        if let Some(client) = &login.client
+            && ended != Some(login.count)
+        {
+            return Ok((client.clone(), login.count));
+        }
+        login.client = None;
+        match Client::sign_in(&login.config) {
+            Ok(client) => {
+                login.count += 1;
+                login.client = Some(client.clone());
+                Ok((client, login.count))
+            }
+            Err(SignInError::Refused(error)) => {
+                login.refusal = Some(error.to_string());
+                Err(error)
+            }
+            Err(SignInError::Failed(error)) => Err(error),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug)]
+pub enum SignInError {
+    /// It can't work until the user changes something.
+    Refused(anyhow::Error),
+    Failed(anyhow::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read},
+        net::TcpListener,
+        thread,
+    };
+
+    fn chat(json: &str) -> Chat {
+        serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn title_falls_back_to_the_preview() {
+        assert_eq!(chat(r#"{"id":"1","title":"A\n b","preview":"p"}"#).title(), "A b");
+        assert_eq!(chat(r#"{"id":"1","title":"  ","preview":"p"}"#).title(), "p");
+        assert_eq!(chat(r#"{"id":"1","title":null}"#).title(), "Untitled");
+        assert_eq!(chat(r#"{"id":"1","preview":"@image:/a/b.png\n\nHi you"}"#).title(), "b.png Hi you");
+    }
+
+    #[test]
+    fn update_time_falls_back_to_the_start() {
+        assert_eq!(chat(r#"{"id":"1","last_active":20.5,"started_at":10}"#).updated_at(), Some(20.5));
+        assert_eq!(chat(r#"{"id":"1","last_active":null,"started_at":10}"#).updated_at(), Some(10.));
+        assert_eq!(chat(r#"{"id":"1"}"#).updated_at(), None);
+    }
+
+    /// The gateway names its cookies like this over HTTPS.
+    #[test]
+    fn keeps_the_gateways_secure_cookies() {
+        let agent = Agent::new_with_defaults();
+        let uri: Uri = "https://hermes.example/auth/password-login".parse().unwrap();
+        let text = "__Host-hermes_session_at=abc; HttpOnly; Path=/; SameSite=lax; Secure";
+        let mut jar = agent.cookie_jar_lock();
+        jar.insert(ureq::Cookie::parse(text, &uri).unwrap(), &uri).unwrap();
+        assert!(jar.get("hermes.example", "/", "__Host-hermes_session_at").is_some());
+    }
+
+    /// A gateway of 501 chats, whose second page repeats a pinned one.
+    #[test]
+    fn signs_in_and_reads_every_page() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            while requests.len() < 3 {
+                let mut stream = listener.accept().unwrap().0;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let length = head
+                    .lines()
+                    .find_map(|line| line.to_lowercase().strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let row = |id: usize| format!(r#"{{"id":"{id}","title":"T{id}","profile":"work"}}"#);
+                let rows: Vec<_> = match requests.len() {
+                    0 => vec![],
+                    1 => (0..500).map(row).collect(),
+                    _ => vec![row(0), row(500)],
+                };
+                let answer = format!(r#"{{"sessions":[{}],"total":501,"errors":[]}}"#, rows.join(","));
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nSet-Cookie: s=1; Path=/\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+                requests.push(head + &String::from_utf8(body).unwrap());
+            }
+            requests
+        });
+        let config = Config { url, username: "admin".into(), password: "secret".into() };
+        let list = Client::sign_in(&config).unwrap().chats().unwrap();
+        assert_eq!(list.chats.len(), 501);
+        assert_eq!(list.chats[500].title(), "T500");
+        assert_eq!(list.chats[0].profile(), "work");
+
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("POST /auth/password-login"));
+        let login: serde_json::Value =
+            serde_json::from_str(requests[0].split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(
+            login,
+            serde_json::json!({"provider": "basic", "username": "admin", "password": "secret"})
+        );
+        assert!(requests[1].contains("offset=0") && requests[1].to_lowercase().contains("cookie: s=1"));
+        assert!(requests[2].contains("offset=500"));
+    }
+}

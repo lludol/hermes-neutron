@@ -1,0 +1,1861 @@
+//! The open chat: its messages, what Hermes does now, its questions, and the composer.
+
+use crate::{
+    ago::now,
+    api::Session,
+    attachment::{Attachment, readable_size},
+    files::Files,
+    gateway::{Gateway, Refusal},
+    highlight::{self, Colors},
+    lazy::{Heights, LazyColumn},
+    models::{Catalog, Choice, ModelPicker, Picked, Selection},
+    refs::{self, Part},
+    theme::{Theme, paperclip_icon},
+    transcript::{self, Change, Event, Item, Phase, Prompt, PromptKind, Tool, ToolState, Transcript},
+};
+use anyhow::Result;
+use futures::channel::oneshot;
+use gpui::{
+    Anchor, AnyElement, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths,
+    FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement, Task, WeakEntity, Window,
+    div, img, prelude::*, px,
+};
+use gpui_kit::{
+    base::{SelectableText, TextView, TextViewState},
+    component::{
+        ActiveTheme, Disableable, Icon, IconName, Sizable,
+        button::{Button, ButtonVariants},
+        clipboard::Clipboard,
+        input::{InputEvent, Textarea, TextareaState},
+        message_scroller::{MessageScroller, MessageScrollerState},
+        popover::Popover,
+        shimmer::ShimmerText,
+        spinner::Spinner,
+    },
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    collections::{BTreeSet, HashMap, HashSet},
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// How many stored rows are read at once.
+const PAGE: usize = 60;
+
+/// Older rows are read when the user is this close to the oldest entry.
+const NEAR_START: usize = 3;
+
+/// How many entries above the drawn ones have their replies formatted already, for a user who scrolls up.
+const FORMATTED_ABOVE: usize = 30;
+
+/// How much text of the newest replies is formatted before a chat is drawn. It fills a tall window.
+const FORMATTED_FIRST: usize = 12_000;
+
+/// How long a chat waits for that at most.
+const MAX_FORMATTING: Duration = Duration::from_millis(200);
+
+/// Two machines or two profiles can have a chat with the same id.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ChatKey {
+    pub machine: SharedString,
+    pub profile: SharedString,
+    /// It is empty for a chat that Hermes doesn't have yet.
+    pub id: SharedString,
+}
+
+impl ChatKey {
+    pub fn is_new(&self) -> bool {
+        self.id.is_empty()
+    }
+}
+
+/// A chat that can be opened.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatRef {
+    pub key: ChatKey,
+    pub title: SharedString,
+}
+
+/// What a chat's tab shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Status {
+    Idle,
+    Working,
+    /// Hermes waits for the user.
+    Waiting,
+}
+
+pub enum ChatEvent {
+    /// Hermes made the new chat, which now has a key.
+    Created,
+    /// The turn is over, and nothing waits to be sent.
+    Finished,
+    Failed,
+    /// Hermes waits for the user.
+    Asks,
+}
+
+/// What the text of a message is if the user only adds images.
+const IMAGE_QUESTION: &str = "What do you see in this image?";
+
+pub struct ChatView {
+    pub key: ChatKey,
+    title: SharedString,
+    gateway: Option<Arc<Gateway>>,
+    /// Why there is no connection.
+    problem: Option<SharedString>,
+    /// The gateway's name for the chat, which can differ from the one in the list.
+    session_id: String,
+    subscription: Option<Subscription>,
+    /// Names the request that makes a new chat, so that a second try doesn't make another one.
+    creation: String,
+    /// A message is on its way whose chat has to be made or whose files have to be uploaded first.
+    is_preparing: bool,
+    transcript: Transcript,
+    /// Formatted replies, by their entry's key.
+    replies: HashMap<u64, Reply>,
+    /// The user's messages as they are drawn, by their entry's key.
+    questions: HashMap<u64, Question>,
+    /// The entry that was drawn last.
+    drawn: usize,
+    /// Formats the replies above the drawn ones.
+    formatting_above: Option<Task<()>>,
+    /// The reply that Hermes writes in now.
+    open_reply: Option<u64>,
+    files: Entity<Files>,
+    session: Option<Session>,
+    /// What goes with the next message.
+    attachments: Vec<Attachment>,
+    /// How many times files are being read to be attached.
+    attaching: usize,
+    /// Why files couldn't be attached.
+    attach_error: Option<SharedString>,
+    model: Selection,
+    catalog: Option<Arc<Catalog>>,
+    picker: Option<Entity<ModelPicker>>,
+    /// Entries whose details are shown.
+    expanded: HashSet<u64>,
+    scroller: Entity<MessageScrollerState>,
+    messages: Entity<Messages>,
+    /// Since when the first messages wait until their text is formatted.
+    formatting: Option<Instant>,
+    ticking: Option<Task<()>>,
+    loading: Loading,
+    /// The stored rows that are shown, as long as nothing else is.
+    shown: Option<Page>,
+    /// Events that came while the chat was being read.
+    early: Vec<Event>,
+    older: Option<String>,
+    /// Why older rows couldn't be read.
+    older_error: Option<SharedString>,
+    is_reading: bool,
+    reading: Task<()>,
+    composer: Entity<TextareaState>,
+    /// Choices picked for a question that takes more than one.
+    picks: BTreeSet<usize>,
+    /// The prompt whose answer is on its way.
+    answering: Option<String>,
+    is_stopping: bool,
+}
+
+/// A reply as it is drawn.
+#[derive(Default)]
+struct Reply {
+    /// Long text is split, so that only what is in view has to be laid out.
+    parts: Rc<[ReplyPart]>,
+    heights: Rc<RefCell<Heights>>,
+}
+
+enum ReplyPart {
+    Text { text: String, state: Entity<TextViewState>, colors: Rc<Colors> },
+    File(String),
+    Remote(String),
+}
+
+/// A message of the user as it is drawn.
+#[derive(Clone)]
+struct Question {
+    files: Rc<[String]>,
+    text: SharedString,
+}
+
+/// Lets a chat's events come until it is dropped.
+struct Subscription {
+    gateway: Arc<Gateway>,
+    params: Value,
+}
+
+impl Subscription {
+    /// Takes the subscription that a chat's snapshot came with.
+    fn new(gateway: &Arc<Gateway>, snapshot: &Value, profile: &Value) -> Option<Self> {
+        let id = snapshot["subscription_id"].as_str()?;
+        let params = json!({"session_id": snapshot["session_id"], "profile": profile, "subscription_id": id});
+        Some(Self { gateway: gateway.clone(), params })
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.gateway.tell("session.detach", self.params.take());
+    }
+}
+
+#[derive(PartialEq)]
+enum Loading {
+    Busy,
+    Done,
+    Failed(SharedString),
+}
+
+/// What is read when a chat opens.
+struct Opened {
+    snapshot: Value,
+    subscription: Option<Subscription>,
+    page: Page,
+    events: Vec<Event>,
+    last_seq: u64,
+}
+
+#[derive(PartialEq)]
+pub struct Page {
+    rows: Vec<Value>,
+    older: Option<String>,
+}
+
+impl Page {
+    /// Reads the newest messages of a chat, without following it.
+    pub async fn read_ahead(gateway: &Gateway, key: &ChatKey) -> Result<Self> {
+        read_page(
+            gateway,
+            newest_page(json!({"session_id": key.id.as_str(), "profile": key.profile.as_str()})),
+        )
+        .await
+    }
+}
+
+fn newest_page(mut params: Value) -> Value {
+    params["order"] = "latest".into();
+    params["limit"] = PAGE.into();
+    params["inline_images"] = false.into();
+    params
+}
+
+impl ChatView {
+    pub fn new(chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let ChatRef { key, title } = chat;
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 10)
+                .submit_on_enter(true)
+                .placeholder(format!("Message {}", key.profile))
+        });
+        cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
+            _ => {}
+        })
+        .detach();
+        let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
+        // The user may have come back to the end, where stale rows can be replaced.
+        cx.observe(&scroller, |this, _, cx| this.repair(cx)).detach();
+        let this = cx.weak_entity();
+        let messages = cx.new(|_| Messages { chat: this });
+        let files = cx.new(|cx| Files::new(key.profile.clone(), cx));
+        files.update(cx, |files, _| files.set_chat(&key.id));
+        cx.observe(&files, |_, _, cx| cx.notify()).detach();
+        Self {
+            session_id: key.id.to_string(),
+            key,
+            title,
+            gateway: None,
+            problem: None,
+            subscription: None,
+            creation: uuid::Uuid::new_v4().to_string(),
+            is_preparing: false,
+            transcript: Transcript::default(),
+            replies: HashMap::new(),
+            questions: HashMap::new(),
+            drawn: 0,
+            formatting_above: None,
+            open_reply: None,
+            files,
+            session: None,
+            attachments: Vec::new(),
+            attaching: 0,
+            attach_error: None,
+            model: Selection::default(),
+            catalog: None,
+            picker: None,
+            expanded: HashSet::new(),
+            scroller,
+            messages,
+            formatting: None,
+            ticking: None,
+            loading: Loading::Busy,
+            shown: None,
+            early: Vec::new(),
+            older: None,
+            older_error: None,
+            is_reading: false,
+            reading: Task::ready(()),
+            composer,
+            picks: BTreeSet::new(),
+            answering: None,
+            is_stopping: false,
+        }
+    }
+
+    pub fn title(&self) -> &SharedString {
+        &self.title
+    }
+
+    pub fn status(&self) -> Status {
+        match self.transcript.phase {
+            Phase::Idle => Status::Idle,
+            _ if self.transcript.prompts.is_empty() => Status::Working,
+            _ => Status::Waiting,
+        }
+    }
+
+    /// A new chat that nobody has written in.
+    pub fn is_blank(&self, cx: &gpui::App) -> bool {
+        self.key.is_new()
+            && self.transcript.entries().is_empty()
+            && self.attachments.is_empty()
+            && self.composer.read(cx).value().is_empty()
+    }
+
+    pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        if self.title != title {
+            self.title = title;
+            cx.notify();
+        }
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.focus(window, cx));
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.gateway.is_some()
+    }
+
+    /// Whether there is something to come back to after the user leaves the chat.
+    pub fn can_be_kept(&self) -> bool {
+        !self.key.is_new() && !matches!(self.loading, Loading::Failed(_))
+    }
+
+    /// Takes text that wasn't sent the last time.
+    pub fn set_draft(&mut self, draft: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |composer, cx| composer.set_value(draft, window, cx));
+    }
+
+    /// Shows messages that were read ahead, until the chat itself is read.
+    pub fn preview(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.loading == Loading::Busy && self.transcript.entries().is_empty() {
+            self.replace_rows(page, cx);
+        }
+    }
+
+    pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
+        self.gateway = Some(gateway);
+        self.session = Some(session.clone());
+        self.files.update(cx, |files, cx| files.connected(session, cx));
+        self.problem = None;
+        self.open(cx);
+    }
+
+    /// Keeps the elapsed time right while Hermes works.
+    fn tick(&mut self, cx: &mut Context<Self>) {
+        if self.ticking.is_some() || self.transcript.phase == Phase::Idle {
+            return;
+        }
+        self.ticking = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let is_working = this.update(cx, |this, cx| {
+                    let is_working = this.transcript.phase != Phase::Idle && this.is_connected();
+                    if is_working {
+                        cx.notify();
+                    } else {
+                        this.ticking = None;
+                    }
+                    is_working
+                });
+                if !matches!(is_working, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub fn disconnected(&mut self, problem: Option<SharedString>, cx: &mut Context<Self>) {
+        self.gateway = None;
+        self.subscription = None;
+        self.problem = problem;
+        // The next connection reads the chat again.
+        self.loading = Loading::Busy;
+        self.reading = Task::ready(());
+        self.is_reading = false;
+        cx.notify();
+    }
+
+    /// Stops the chat's events, and returns the text that wasn't sent.
+    pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, SharedString) {
+        self.gateway = None;
+        self.subscription = None;
+        (self.key.clone(), self.composer.read(cx).value())
+    }
+
+    /// The parameters that name this chat, and `more`.
+    fn params(&self, mut more: Value) -> Value {
+        more["session_id"] = self.session_id.as_str().into();
+        more["profile"] = self.key.profile.as_str().into();
+        more
+    }
+
+    /// Reads the chat and follows its events. This also catches up after a lost connection.
+    fn open(&mut self, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
+        if self.key.is_new() {
+            self.loading = Loading::Done;
+            // The chat says which model it will use.
+            self.load_catalog(cx);
+            return cx.notify();
+        }
+        self.loading = Loading::Busy;
+        self.early.clear();
+        self.is_reading = true;
+        let resume = self.params(json!({"omit_messages": true}));
+        let page = self.page_params(None);
+        let since = self.params(json!({"last_sequence": 0}));
+        self.set_older_error(None, cx);
+        let (sender, opened) = oneshot::channel();
+        // It goes on if nobody waits any more, or else the subscription that it gets would never end.
+        let reading = async move { sender.send(read_chat(&gateway, resume, page, since).await).ok() };
+        cx.background_spawn(reading).detach();
+        self.reading = cx.spawn(async move |this, cx| {
+            let Ok(opened) = opened.await else { return };
+            this.update(cx, |this, cx| {
+                this.is_reading = false;
+                match opened {
+                    Ok(opened) => this.show(opened, cx),
+                    Err(error) => this.loading = Loading::Failed(error.to_string().into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        cx.notify();
+    }
+
+    fn show(&mut self, opened: Opened, cx: &mut Context<Self>) {
+        let Opened { snapshot, subscription, page, events, last_seq } = opened;
+        self.loading = Loading::Done;
+        if let Some(id) = snapshot["session_id"].as_str() {
+            self.session_id = id.to_owned();
+            self.files.update(cx, |files, _| files.set_chat(id));
+        }
+        self.model.open(&snapshot);
+        self.subscription = subscription;
+        self.answering = None;
+        self.is_stopping = false;
+        // What is right already stays as it is, with the user's place in it.
+        let last_user_message = transcript::last_user_message(&page.rows);
+        let is_same = self.shown.as_ref() == Some(&page) && !page.rows.is_empty();
+        if !is_same {
+            self.replace_rows(page, cx);
+        }
+        let shown = self.transcript.entries().len();
+        self.transcript.join(&snapshot, &events, last_user_message);
+        for event in std::mem::take(&mut self.early) {
+            if event.session_id == self.session_id && event.seq > last_seq {
+                self.transcript.apply(&event);
+                self.model.follow(&event);
+            }
+        }
+        self.open_reply = self.transcript.open_reply();
+        let count = self.transcript.entries().len();
+        if !is_same || count != shown || self.transcript.phase != Phase::Idle {
+            self.shown = None;
+            self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
+        }
+        self.tick(cx);
+    }
+
+    fn replace_rows(&mut self, page: Page, cx: &mut Context<Self>) {
+        // Replies that stay keep their formatted text, so that they don't flicker.
+        let mut formatted = HashMap::new();
+        for entry in self.transcript.entries().iter().filter(|entry| Some(entry.key) != self.open_reply) {
+            if let Item::Assistant(text) = &entry.item
+                && let Some(reply) = self.replies.remove(&entry.key)
+            {
+                formatted.insert(text.clone(), reply);
+            }
+        }
+        let is_first = self.transcript.entries().is_empty();
+        self.transcript.replace(&page.rows);
+        self.older = page.older.clone();
+        self.shown = Some(page);
+        self.open_reply = None;
+        self.replies.clear();
+        self.questions.clear();
+        for entry in self.transcript.entries() {
+            if let Item::Assistant(text) = &entry.item
+                && let Some(reply) = formatted.remove(text)
+            {
+                self.replies.insert(entry.key, reply);
+            }
+        }
+        if is_first {
+            self.format_first(cx);
+        }
+        self.expanded.clear();
+        let count = self.transcript.entries().len();
+        self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
+    }
+
+    /// Starts to format the replies that are seen first. Long ones are formatted in the background, and
+    /// would make the messages jump if they were drawn before.
+    fn format_first(&mut self, cx: &mut Context<Self>) {
+        let mut length = 0;
+        let replies = self.transcript.entries().iter().rev().filter_map(|entry| match &entry.item {
+            Item::Assistant(text) => Some((entry.key, text.clone())),
+            _ => None,
+        });
+        let replies = replies.take_while(|(_, text)| {
+            let is_needed = length < FORMATTED_FIRST;
+            length += text.len();
+            is_needed
+        });
+        let replies: Vec<_> = replies.collect();
+        if !self.is_connected() {
+            // Nobody waits for a chat that was read ahead, so it doesn't hold up the window.
+            self.reading = cx.spawn(async move |this, cx| {
+                for (key, text) in replies {
+                    cx.background_executor().timer(Duration::from_millis(5)).await;
+                    this.update(cx, |this, cx| this.format(key, &text, cx)).ok();
+                }
+            });
+            return;
+        }
+        for (key, text) in replies {
+            self.format(key, &text, cx);
+        }
+        self.formatting = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MAX_FORMATTING).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+    }
+
+    /// Formats the replies above an entry that is drawn, one after another.
+    fn format_above(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.drawn = index;
+        if self.formatting_above.is_some() || self.unformatted_above().is_none() {
+            return;
+        }
+        self.formatting_above = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(5)).await;
+                let has_more = this.update(cx, |this, cx| match this.unformatted_above() {
+                    Some((key, text)) => {
+                        this.format(key, &text, cx);
+                        true
+                    }
+                    None => {
+                        this.formatting_above = None;
+                        false
+                    }
+                });
+                if !matches!(has_more, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// The closest one, since the user gets there first.
+    fn unformatted_above(&self) -> Option<(u64, String)> {
+        let entries = self.transcript.entries();
+        let end = self.drawn.min(entries.len());
+        let above = &entries[end.saturating_sub(FORMATTED_ABOVE)..end];
+        above.iter().rev().find_map(|entry| match &entry.item {
+            Item::Assistant(text) if !self.replies.contains_key(&entry.key) => {
+                Some((entry.key, text.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    fn format(&mut self, key: u64, text: &str, cx: &mut Context<Self>) {
+        highlight::prepare(text, cx);
+        self.replies.entry(key).or_default().update(text, false, cx);
+    }
+
+    fn is_formatting(&mut self, cx: &gpui::App) -> bool {
+        let Some(since) = self.formatting else { return false };
+        let is_parsing =
+            |part: &ReplyPart| matches!(part, ReplyPart::Text { state, .. } if state.read(cx).is_parsing());
+        if since.elapsed() < MAX_FORMATTING
+            && self.replies.values().flat_map(|reply| reply.parts.iter()).any(is_parsing)
+        {
+            return true;
+        }
+        self.formatting = None;
+        false
+    }
+
+    fn page_params(&self, cursor: Option<&str>) -> Value {
+        let mut params = newest_page(self.params(json!({})));
+        if let Some(cursor) = cursor {
+            params["cursor"] = cursor.into();
+        }
+        params
+    }
+
+    fn load_older(&mut self, cx: &mut Context<Self>) {
+        let (Some(gateway), Some(cursor)) = (self.gateway.clone(), self.older.clone()) else { return };
+        if self.is_reading || self.loading != Loading::Done || self.older_error.is_some() {
+            return;
+        }
+        self.is_reading = true;
+        let params = self.page_params(Some(&cursor));
+        self.reading = cx.spawn(async move |this, cx| {
+            let page = read_page(&gateway, params).await;
+            this.update(cx, |this, cx| {
+                this.is_reading = false;
+                match page {
+                    Ok(page) => {
+                        this.older = page.older;
+                        this.shown = None;
+                        let count = this.transcript.prepend(&page.rows);
+                        this.scroller.update(cx, |scroller, cx| scroller.prepend(count, cx));
+                    }
+                    // The rest of the chat can still be used, so only its start says so.
+                    Err(error) => this.set_older_error(Some(error.to_string().into()), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    fn set_older_error(&mut self, error: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.older_error != error {
+            self.older_error = error;
+            self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(0..1, cx));
+        }
+    }
+
+    /// Reads the stored rows again if live events were missed. It waits for the end of the turn, and
+    /// leaves a user alone who reads further up.
+    fn repair(&mut self, cx: &mut Context<Self>) {
+        let is_ready = self.transcript.is_stale
+            && self.transcript.phase == Phase::Idle
+            && self.loading == Loading::Done
+            && !self.is_reading
+            && !self.scroller.read(cx).is_scrolled_up();
+        let Some(gateway) = self.gateway.clone().filter(|_| is_ready) else { return };
+        self.is_reading = true;
+        let params = self.page_params(None);
+        self.reading = cx.spawn(async move |this, cx| {
+            let page = read_page(&gateway, params).await;
+            this.update(cx, |this, cx| {
+                this.is_reading = false;
+                // A new turn's text isn't stored yet, so its end tries again.
+                if this.transcript.phase == Phase::Idle {
+                    this.transcript.is_stale = false;
+                    match page {
+                        Ok(page) => this.replace_rows(page, cx),
+                        Err(error) => this.loading = Loading::Failed(error.to_string().into()),
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+    }
+
+    pub fn receive(&mut self, events: &[Event], cx: &mut Context<Self>) {
+        if self.loading == Loading::Busy {
+            self.early.extend(events.iter().filter(|event| !event.session_id.is_empty()).cloned());
+            return;
+        }
+        let mut changes = Vec::new();
+        let mut is_ours = false;
+        let before = self.status();
+        let was_stopping = self.is_stopping;
+        let mut has_failed = false;
+        for event in events.iter().filter(|event| event.session_id == self.session_id) {
+            is_ours = true;
+            if event.kind == "session.replay_gap" {
+                // The gateway gave up on us, so events are missing.
+                return self.open(cx);
+            }
+            has_failed |= event.kind == "error" || event.payload["status"] == "error";
+            changes.extend(self.transcript.apply(event));
+            self.model.follow(event);
+        }
+        if is_ours {
+            self.changed(changes, cx);
+        }
+        match (before, self.status()) {
+            (Status::Idle | Status::Working, Status::Waiting) => cx.emit(ChatEvent::Asks),
+            (Status::Working | Status::Waiting, Status::Idle) if has_failed => cx.emit(ChatEvent::Failed),
+            // The user knows about a stop, and a message that waits starts the next turn at once.
+            (Status::Working | Status::Waiting, Status::Idle)
+                if !was_stopping && self.transcript.queued.is_empty() =>
+            {
+                cx.emit(ChatEvent::Finished);
+            }
+            _ => {}
+        }
+    }
+
+    fn changed(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
+        if !changes.is_empty() {
+            self.shown = None;
+        }
+        let mut added = 0;
+        let mut updated = BTreeSet::new();
+        for change in changes {
+            match change {
+                Change::Added => added += 1,
+                Change::Updated(index) => {
+                    updated.insert(index);
+                }
+            }
+        }
+        let open_reply = self.transcript.open_reply();
+        if let Some(key) = self.open_reply.filter(|key| Some(*key) != open_reply) {
+            // A path at its end is complete now.
+            updated.extend(self.transcript.entries().iter().rposition(|entry| entry.key == key));
+        }
+        self.open_reply = open_reply;
+        for index in &updated {
+            let entry = &self.transcript.entries()[*index];
+            if let Item::Assistant(text) = &entry.item
+                && let Some(reply) = self.replies.get_mut(&entry.key)
+            {
+                reply.update(text, open_reply == Some(entry.key), cx);
+            }
+        }
+        self.scroller.update(cx, |scroller, cx| {
+            if added > 0 {
+                scroller.append(added, cx);
+            }
+            for index in updated {
+                scroller.remeasure_items(index..index + 1, cx);
+            }
+        });
+        if self.transcript.phase != Phase::Working {
+            self.is_stopping = false;
+        }
+        let first = self.transcript.prompts.first().map(|prompt| &prompt.id);
+        if self.answering.as_ref().is_some_and(|id| first != Some(id)) {
+            self.answering = None;
+            self.picks.clear();
+        }
+        self.repair(cx);
+        self.tick(cx);
+        cx.notify();
+    }
+
+    fn is_ready(&self) -> bool {
+        self.gateway.is_some() && self.loading == Loading::Done && !self.is_preparing && self.attaching == 0
+    }
+
+    /// Sends the composer's text, as an answer if Hermes waits for one.
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().trim().to_owned();
+        let question = self.question().cloned();
+        let has_more = if question.is_some() { !self.picks.is_empty() } else { !self.attachments.is_empty() };
+        if !self.is_ready() || (text.is_empty() && !has_more) {
+            return;
+        }
+        if let Some(prompt) = question {
+            if self.answering.is_some() {
+                return;
+            }
+            self.answer_question(&prompt, text, cx);
+        } else {
+            self.send(text, window, cx);
+        }
+        self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
+    }
+
+    fn send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
+        let attachments = std::mem::take(&mut self.attachments);
+        self.attach_error = None;
+        let mut params = self.params(json!({"submission_id": uuid::Uuid::new_v4().to_string()}));
+        let creation = self.key.is_new().then(|| {
+            let mut creation =
+                json!({"request_id": self.creation, "source": "gui", "profile": self.key.profile.as_str()});
+            if let Some(choice) = &self.model.wanted {
+                creation["model"] = choice.model.as_str().into();
+                creation["provider"] = choice.provider.as_str().into();
+            }
+            creation
+        });
+        self.is_preparing = creation.is_some() || !attachments.is_empty();
+        self.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
+        let references = attachments.iter().map(Attachment::reference).collect::<Vec<_>>();
+        let shown = with_references(&references, &text);
+        let changes = self.transcript.send(shown.clone(), now());
+        self.changed(changes, cx);
+        self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        cx.spawn_in(window, async move |this, cx| {
+            // The message is sent even if the user goes to another chat meanwhile.
+            let sending = async {
+                let mut unseen = None;
+                if let Some(creation) = creation {
+                    let snapshot = gateway.call("session.create", creation).await?;
+                    params["session_id"] = snapshot["session_id"].clone();
+                    // It stays here, until the message is sent, if the chat is closed already.
+                    unseen = Subscription::new(&gateway, &snapshot, &params["profile"]);
+                    this.update(cx, |this, cx| this.created(&snapshot, unseen.take(), cx)).ok();
+                }
+                let upload = Upload { gateway: &gateway, session: &session, message: &mut params };
+                upload.run(&attachments, &text, cx).await?;
+                let result = gateway.call("prompt.submit", params).await;
+                drop(unseen);
+                result
+            };
+            let result = sending.await;
+            this.update_in(cx, |this, window, cx| {
+                this.is_preparing = false;
+                cx.notify();
+                let Err(error) = result else { return };
+                let error = format!("Your message may not have been sent. {error}");
+                let changes = this.transcript.send_failed(&shown, error);
+                this.changed(changes, cx);
+                this.attachments.splice(0..0, attachments);
+                this.composer.update(cx, |composer, cx| {
+                    if composer.value().is_empty() {
+                        composer.set_value(text, window, cx);
+                    }
+                });
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Hermes has the chat now, and its events come from here on.
+    fn created(&mut self, snapshot: &Value, subscription: Option<Subscription>, cx: &mut Context<Self>) {
+        self.session_id = snapshot["session_id"].as_str().unwrap_or_default().to_owned();
+        self.files.update(cx, |files, _| files.set_chat(&self.session_id));
+        self.model.open(snapshot);
+        self.subscription = subscription;
+        self.key.id = self.session_id.clone().into();
+        cx.emit(ChatEvent::Created);
+        cx.notify();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        let (Some(gateway), Some(generation)) = (self.gateway.clone(), self.transcript.generation) else {
+            return;
+        };
+        self.is_stopping = true;
+        cx.notify();
+        let params = self.params(json!({"execution_generation": generation}));
+        cx.spawn(async move |this, cx| {
+            if gateway.call("session.interrupt", params).await.is_err() {
+                // The turn may have ended meanwhile, so look at what is true now.
+                this.update(cx, |this, cx| this.open(cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn question(&self) -> Option<&Prompt> {
+        self.transcript.prompts.first().filter(|prompt| matches!(prompt.kind, PromptKind::Question { .. }))
+    }
+
+    fn answer_question(&mut self, prompt: &Prompt, typed: String, cx: &mut Context<Self>) {
+        let answer = match &prompt.kind {
+            PromptKind::Question { is_multiple: true, .. } => {
+                let picked = self.picks.iter().filter_map(|index| prompt.choices.get(*index));
+                let all: Vec<_> = picked.chain((!typed.is_empty()).then_some(&typed)).collect();
+                json!(all).to_string()
+            }
+            _ => typed,
+        };
+        self.answer(prompt, "clarify.respond", json!({"answer": answer}), cx);
+    }
+
+    fn answer(&mut self, prompt: &Prompt, method: &'static str, answer: Value, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
+        self.answering = Some(prompt.id.clone());
+        cx.notify();
+        let mut params = self.params(answer);
+        params["prompt_id"] = prompt.id.as_str().into();
+        params["execution_generation"] = prompt.generation.into();
+        let id = prompt.id.clone();
+        cx.spawn(async move |this, cx| {
+            let result = gateway.call(method, params).await;
+            this.update(cx, |this, cx| match result {
+                Ok(_) => {
+                    this.transcript.settle(&id);
+                    this.changed(Vec::new(), cx);
+                }
+                // It may be answered elsewhere or too late, so look at what is true now.
+                Err(_) => this.open(cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn pick_files(&mut self, cx: &mut Context<Self>) {
+        let options = PathPromptOptions { files: true, directories: false, multiple: true, prompt: None };
+        let paths = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            let paths = paths.await;
+            this.update(cx, |this, cx| match paths {
+                Ok(Ok(Some(paths))) => this.attach_paths(paths, cx),
+                Ok(Err(error)) => {
+                    this.attach_error = Some(format!("Can't show the file picker: {error:#}").into());
+                    cx.notify();
+                }
+                // The user closed the picker.
+                Ok(Ok(None)) | Err(_) => {}
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let read = move || paths.iter().map(|path| Attachment::read(path)).collect();
+        self.attach(read, cx);
+    }
+
+    /// Takes images and files from the clipboard. If there are none, the composer pastes the text.
+    fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
+        let has_text = item.text().is_some_and(|text| !text.trim().is_empty());
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
+                    self.attach_paths(paths.paths().to_vec(), cx);
+                    return true;
+                }
+                // Programs that copy text often add a picture of it.
+                ClipboardEntry::Image(image) if !has_text => {
+                    let image = image.clone();
+                    let name = format!("Pasted image.{}", image.format.extension());
+                    self.attach(move || vec![Attachment::new(name, image.bytes, None)], cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn attach(
+        &mut self,
+        read: impl FnOnce() -> Vec<Result<Attachment>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.attaching += 1;
+        self.attach_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let results = cx.background_spawn(async move { read() }).await;
+            this.update(cx, |this, cx| {
+                this.attaching -= 1;
+                for result in results {
+                    match result {
+                        Ok(attachment) => this.attachments.push(attachment),
+                        Err(error) => this.attach_error = Some(format!("{error:#}").into()),
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads which models there are.
+    fn load_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
+        let params = match self.key.is_new() {
+            true => json!({"profile": self.key.profile.as_str()}),
+            false => self.params(json!({})),
+        };
+        cx.spawn(async move |this, cx| {
+            let answer = gateway.call("model.options", params).await;
+            this.update(cx, |this, cx| {
+                let catalog = match answer {
+                    Ok(answer) => Ok(Arc::new(Catalog::parse(&answer))),
+                    Err(error) => Err(format!("Can't read the models: {error}").into()),
+                };
+                if let Ok(catalog) = &catalog {
+                    this.catalog = Some(catalog.clone());
+                    if this.key.is_new() {
+                        this.model.use_default(catalog);
+                    }
+                }
+                if let Some(picker) = &this.picker {
+                    picker.update(cx, |picker, cx| picker.set_catalog(catalog, cx));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.model.wanted.clone().or(self.model.current.clone());
+        let catalog = self.catalog.clone();
+        let picker = cx.new(|cx| ModelPicker::new(catalog, current, window, cx));
+        cx.subscribe_in(&picker, window, |this, _, Picked(choice), window, cx| {
+            this.picker = None;
+            this.focus(window, cx);
+            this.set_model(choice.clone(), None, cx);
+        })
+        .detach();
+        self.picker = Some(picker);
+        // The models may have changed since they were read.
+        self.load_catalog(cx);
+    }
+
+    /// Changes the model of this chat only. `token` is there if the user confirmed the change.
+    fn set_model(&mut self, choice: Choice, token: Option<String>, cx: &mut Context<Self>) {
+        cx.notify();
+        self.model.error = None;
+        self.model.question = None;
+        self.model.is_deferred = false;
+        if self.model.wanted.is_none() && self.model.current.as_ref() == Some(&choice) {
+            return;
+        }
+        self.model.wanted = Some(choice.clone());
+        if self.key.is_new() {
+            return;
+        }
+        let Some(gateway) = self.gateway.clone() else { return };
+        cx.spawn(async move |this, cx| {
+            let mut tries = 0;
+            let result = loop {
+                let Ok(params) = this.read_with(cx, |this, _| this.model_params(&choice, token.as_deref()))
+                else {
+                    return;
+                };
+                let result = gateway.call("session.mutate", params).await;
+                tries += 1;
+                let refusal = result.as_ref().err().and_then(|error| error.downcast_ref::<Refusal>());
+                let is_outdated = refusal
+                    .filter(|it| matches!(it.message.as_str(), "revision_conflict" | "stale_generation"))
+                    .map(|it| it.data.clone());
+                match is_outdated {
+                    // The chat changed meanwhile, and the refusal says what its state is now.
+                    Some(data) if tries < 3 => {
+                        this.update(cx, |this, _| this.model.fence(&data)).ok();
+                    }
+                    _ => break result,
+                }
+            };
+            this.update(cx, |this, cx| {
+                // The user may have picked another one since.
+                let is_latest = this.model.wanted.as_ref() == Some(&choice);
+                match result {
+                    Ok(answer) if is_latest => this.model.answer(choice, &answer),
+                    Ok(answer) => this.model.fence(&answer),
+                    Err(error) if is_latest => {
+                        this.model.wanted = None;
+                        let reason = match error.to_string().as_str() {
+                            "model_resolution_failed" => "Hermes can't use it.".to_owned(),
+                            other => other.to_owned(),
+                        };
+                        this.model.error = Some(
+                            format!("The model is still the old one. {}: {reason}", choice.model).into(),
+                        );
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn model_params(&self, choice: &Choice, token: Option<&str>) -> Value {
+        let mut payload = json!({"model": choice.model.as_str(), "provider": choice.provider.as_str()});
+        if let Some(token) = token {
+            payload["confirm"] = token.into();
+        }
+        self.params(json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "expected_revision": self.model.revision,
+            "expected_generation": self.model.generation,
+            "operation": "model",
+            "payload": payload,
+        }))
+    }
+
+    fn toggle(&mut self, index: usize, key: u64, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(index..index + 1, cx));
+        cx.notify();
+    }
+
+    fn entry(&mut self, index: usize, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        if index < NEAR_START {
+            self.load_older(cx);
+        }
+        self.format_above(index, cx);
+        let Some(entry) = self.transcript.entries().get(index) else { return div().into_any_element() };
+        let key = entry.key;
+        let content = match &entry.item {
+            Item::User(text) => {
+                let question = self.questions.entry(key).or_insert_with(|| {
+                    let (files, text) = refs::split_message(text);
+                    Question { files: files.into(), text: text.into() }
+                });
+                let Question { files: paths, text } = question.clone();
+                let files = self.files.update(cx, |files, cx| {
+                    let paths = paths.iter().enumerate();
+                    paths.map(|(index, path)| files.element((key, index), path, false, theme, cx)).collect()
+                });
+                user_message(key, files, text, theme).into_any_element()
+            }
+            Item::Assistant(text) => {
+                let is_open = self.open_reply == Some(key);
+                if !self.replies.contains_key(&key) {
+                    let text = text.clone();
+                    self.replies.entry(key).or_default().update(&text, is_open, cx);
+                }
+                let reply = &self.replies[&key];
+                let parts = reply.parts.clone();
+                let files = self.files.clone();
+                let block = move |index: usize, _: &mut Window, cx: &mut gpui::App| {
+                    let mut file = |path: &str, is_remote| {
+                        files.update(cx, |files, cx| files.element((key, index), path, is_remote, theme, cx))
+                    };
+                    let is_text = |index: usize| matches!(parts[index], ReplyPart::Text { .. });
+                    let block = match &parts[index] {
+                        ReplyPart::Text { state, colors, .. } => formatted(TextView::new(state), theme)
+                            .shared_code_block_highlighter(colors.painter(cx))
+                            .code_block_actions(|block, _, _| Clipboard::new("copy").value(block.code()))
+                            .into_any_element(),
+                        ReplyPart::File(path) => file(path, false),
+                        ReplyPart::Remote(url) => file(url, true),
+                    };
+                    div()
+                        .w_full()
+                        .when(index > 0, |it| match is_text(index) && is_text(index - 1) {
+                            // As much as between the paragraphs of one text.
+                            true => it.pt(gpui::rems(0.75)),
+                            false => it.pt_2(),
+                        })
+                        .child(block)
+                        .into_any_element()
+                };
+                LazyColumn::new(reply.heights.clone(), block).into_any_element()
+            }
+            Item::Thinking(text) => self.thought(index, key, text, theme, cx),
+            Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
+            Item::Notice(text) => div()
+                .flex()
+                .justify_center()
+                .text_center()
+                .text_xs()
+                .text_color(theme.muted)
+                .child(text.clone())
+                .into_any_element(),
+            Item::Error(text) => card(theme.error)
+                .text_color(theme.error)
+                .child(SelectableText::new(("error", key), text.clone()))
+                .into_any_element(),
+        };
+        let older = if index == 0 { self.older_failure(theme, cx) } else { None };
+        column().children(older).child(content).into_any_element()
+    }
+
+    /// A row that shows more when it is clicked.
+    fn fold(
+        &self,
+        (index, key): (usize, u64),
+        icon: AnyElement,
+        name: SharedString,
+        summary: SharedString,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_open = self.expanded.contains(&key);
+        div()
+            .id(("fold", key))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .text_xs()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, key, cx)))
+            .child(div().flex().flex_none().justify_center().w(px(16.)).child(icon))
+            .child(div().flex_none().max_w(px(260.)).truncate().font_weight(FontWeight::MEDIUM).child(name))
+            .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
+            .child(
+                Icon::new(if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                    .xsmall()
+                    .text_color(theme.muted),
+            )
+    }
+
+    fn thought(
+        &self,
+        index: usize,
+        key: u64,
+        text: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The newest line, which moves while Hermes thinks.
+        let last_line = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+        let last_line = last_line.trim().trim_matches('*').to_owned();
+        let icon = Icon::new(IconName::Asterisk).xsmall().text_color(theme.muted).into_any_element();
+        div()
+            .child(self.fold((index, key), icon, "Thought".into(), last_line.into(), theme, cx))
+            .when(self.expanded.contains(&key), |thought| {
+                thought.child(
+                    div()
+                        .ml(px(15.))
+                        .mt_1()
+                        .pl_4()
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .text_color(theme.muted)
+                        .child(formatted(
+                            TextView::markdown(("thought", key), text.trim().to_owned()),
+                            theme,
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn tool(&self, index: usize, key: u64, tool: &Tool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let icon = |name, color: Hsla| Icon::new(name).xsmall().text_color(color).into_any_element();
+        let icon = match tool.state {
+            ToolState::Running => Spinner::new().xsmall().color(theme.accent).into_any_element(),
+            ToolState::Done => icon(IconName::Check, theme.success),
+            ToolState::Failed => icon(IconName::CircleX, theme.error),
+            ToolState::Stopped => icon(IconName::Minus, theme.muted),
+        };
+        let (name, summary) = (tool.name.clone().into(), tool.summary.clone().into());
+        div()
+            .child(self.fold((index, key), icon, name, summary, theme, cx))
+            .when(self.expanded.contains(&key), |row| {
+                let detail = if tool.detail.is_empty() { "No details" } else { &tool.detail };
+                row.child(
+                    code(("detail", key), detail.to_owned(), theme, cx).ml(px(15.)).mt_1().max_h(px(320.)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn retry(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("retry")
+            .small()
+            .outline()
+            .label("Try again")
+            .on_click(cx.listener(|this, _, _, cx| this.open(cx)))
+    }
+
+    /// Why messages that are shown may be out of date.
+    fn failure(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let Loading::Failed(error) = &self.loading else { return None };
+        let has_entries = !self.transcript.entries().is_empty();
+        has_entries.then(|| failure(error.clone(), self.retry(cx), theme))
+    }
+
+    /// Why the messages don't start with the first one.
+    fn older_failure(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let error = format!("The older messages are missing. {}", self.older_error.as_ref()?);
+        let retry = Button::new("retry-older").small().outline().label("Try again");
+        let retry = retry.on_click(cx.listener(|this, _, _, cx| {
+            this.set_older_error(None, cx);
+            this.load_older(cx);
+        }));
+        Some(failure(error.into(), retry, theme).mb_3())
+    }
+
+    /// What Hermes does now, for how long, and the button that stops it.
+    fn activity(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let is_offline = self.gateway.is_none();
+        let activity = if is_offline {
+            Some(match &self.problem {
+                Some(problem) => format!("{problem} · Reconnecting…"),
+                None => "Connecting…".into(),
+            })
+        } else {
+            self.transcript.activity()
+        }?;
+        let elapsed = self.transcript.started_at.filter(|_| !is_offline).map(|start| elapsed(now() - start));
+        let can_stop = !is_offline && self.transcript.phase == Phase::Working;
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .h(px(28.))
+            .text_xs()
+            .text_color(theme.muted)
+            .child(Spinner::new().xsmall().color(if is_offline { theme.warning } else { theme.accent }))
+            .child(ShimmerText::new(activity).id("activity").min_w_0().truncate())
+            .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)))
+            .child(div().flex_1())
+            .when(can_stop, |row| {
+                row.child(
+                    Button::new("stop")
+                        .xsmall()
+                        .outline()
+                        .icon(IconName::Square)
+                        .label(if self.is_stopping { "Stopping…" } else { "Stop" })
+                        .disabled(self.is_stopping)
+                        .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                )
+            });
+        Some(row.into_any_element())
+    }
+
+    fn queued(&self, theme: Theme) -> impl Iterator<Item = Div> {
+        self.transcript.queued.iter().map(move |text| {
+            div()
+                .flex()
+                .gap_2()
+                .px_2()
+                .text_xs()
+                .text_color(theme.muted)
+                .child(div().flex_none().child("Next:"))
+                .child(div().min_w_0().truncate().child(SharedString::from(refs::summary(text))))
+        })
+    }
+
+    fn prompt(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let prompt = self.transcript.prompts.first()?;
+        let is_busy = self.answering.is_some() || !self.is_ready();
+        let mut buttons = div().flex().flex_wrap().gap_2();
+        let card = card(theme.warning).flex().flex_col().gap_3();
+        Some(match &prompt.kind {
+            PromptKind::Approval { command, description } => {
+                for (index, choice) in prompt.choices.iter().enumerate() {
+                    let label = match choice.as_str() {
+                        "once" => "Allow once",
+                        "session" => "Allow in this chat",
+                        "always" => "Always allow",
+                        "deny" => "Deny",
+                        other => other,
+                    };
+                    let (prompt, choice) = (prompt.clone(), choice.clone());
+                    let button =
+                        Button::new(("choice", index)).small().label(label.to_owned()).disabled(is_busy);
+                    let button = if choice == "once" { button.primary() } else { button.outline() };
+                    buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.answer(&prompt, "approval.respond", json!({"choice": choice}), cx);
+                    })));
+                }
+                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes asks for permission"))
+                    .when(!description.is_empty(), |card| card.child(description.clone()))
+                    .when(!command.is_empty(), |card| {
+                        card.child(code("command", command.clone(), theme, cx).max_h(px(200.)))
+                    })
+                    .child(buttons)
+                    .into_any_element()
+            }
+            PromptKind::Question { text, is_multiple } => {
+                let is_multiple = *is_multiple;
+                for (index, choice) in prompt.choices.iter().enumerate() {
+                    let is_picked = self.picks.contains(&index);
+                    let (prompt, answer) = (prompt.clone(), choice.clone());
+                    let button =
+                        Button::new(("choice", index)).small().label(choice.clone()).disabled(is_busy);
+                    let button = if is_picked { button.primary() } else { button.outline() };
+                    buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                        if !is_multiple {
+                            return this.answer_question(&prompt, answer.clone(), cx);
+                        }
+                        if !this.picks.remove(&index) {
+                            this.picks.insert(index);
+                        }
+                        cx.notify();
+                    })));
+                }
+                let hint = match (is_multiple, prompt.choices.is_empty()) {
+                    (true, _) => "Pick one or more, or type an answer, and then send.",
+                    (false, false) => "Pick one, or type an answer below.",
+                    (false, true) => "Type your answer below.",
+                };
+                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes has a question"))
+                    .child(SelectableText::new("question", text.clone()))
+                    .when(!prompt.choices.is_empty(), |card| card.child(buttons))
+                    .child(div().text_xs().text_color(theme.muted).child(hint))
+                    .into_any_element()
+            }
+        })
+    }
+
+    /// Hermes wants to be sure before it uses a model.
+    fn model_question(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let question = self.model.question.clone()?;
+        let title = format!("Use {}?", question.choice.model);
+        let (choice, token) = (question.choice, question.token);
+        Some(
+            card(theme.warning)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(question.text)
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(Button::new("use-model").small().primary().label("Use it").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_model(choice.clone(), Some(token.clone()), cx);
+                            }),
+                        ))
+                        .child(
+                            Button::new("keep-model").small().outline().label("Keep the old one").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.model.question = None;
+                                    cx.notify();
+                                }),
+                            ),
+                        ),
+                ),
+        )
+    }
+
+    fn model_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let is_changing = self.model.wanted.is_some() && !self.key.is_new() && !self.model.is_deferred;
+        let label = match self.model.wanted.as_ref().or(self.model.current.as_ref()) {
+            Some(choice) => {
+                let provider = match &self.catalog {
+                    Some(catalog) => catalog.provider_name(&choice.provider),
+                    None => choice.provider.clone(),
+                };
+                let provider = (!provider.is_empty()).then(|| {
+                    let provider = div().max_w(px(140.)).truncate().child(provider);
+                    div().flex_none().text_color(theme.muted).child(provider)
+                });
+                let model = div().min_w_0().max_w(px(260.)).truncate().child(choice.model.clone());
+                div().flex().min_w_0().items_center().gap_2().child(model).children(provider)
+            }
+            None => div().text_color(theme.muted).child("Model"),
+        };
+        let can_change = self.is_ready() && !is_changing;
+        let button = Button::new("model").ghost().small().disabled(!can_change).child(
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_1()
+                .text_xs()
+                .child(label)
+                .when(self.model.is_deferred && self.model.wanted.is_some(), |it| {
+                    it.child(div().flex_none().text_color(theme.warning).child("from the next turn"))
+                })
+                .when(is_changing, |it| it.child(Spinner::new().xsmall().color(theme.accent)))
+                .child(Icon::new(IconName::ChevronDown).xsmall().text_color(theme.muted)),
+        );
+        let this = cx.weak_entity();
+        let picker = self.picker.clone();
+        Popover::new("models")
+            .anchor(Anchor::BottomLeft)
+            .trigger(button)
+            .open(picker.is_some())
+            .on_open_change(move |is_open, window, cx| {
+                this.update(cx, |this, cx| {
+                    if *is_open && this.picker.is_none() {
+                        this.open_picker(window, cx);
+                    } else if !*is_open {
+                        this.picker = None;
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .content(move |_, _, _| div().children(picker.clone()))
+    }
+
+    /// The files that go with the next message.
+    fn attachments(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        if self.attachments.is_empty() && self.attaching == 0 {
+            return None;
+        }
+        let chips = self.attachments.iter().enumerate().map(|(index, attachment)| {
+            let key = attachment.key.clone();
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .max_w(px(260.))
+                .p_1()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .text_xs()
+                .child(match &attachment.picture {
+                    Some(picture) => img(picture.image.clone())
+                        .size(px(32.))
+                        .flex_none()
+                        .rounded_sm()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .into_any_element(),
+                    None => Icon::new(IconName::File).small().text_color(theme.muted).into_any_element(),
+                })
+                .child(div().min_w_0().truncate().child(SharedString::from(attachment.name.clone())))
+                .child(div().flex_none().text_color(theme.muted).child(readable_size(attachment.bytes.len())))
+                .child(
+                    Button::new(("detach", index))
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::Close)
+                        .tooltip("Remove")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.attachments.retain(|it| it.key != key);
+                            cx.notify();
+                        })),
+                )
+        });
+        let spinner = (self.attaching > 0).then(|| Spinner::new().small().color(theme.muted));
+        Some(div().flex().flex_wrap().items_center().gap_2().children(chips).children(spinner))
+    }
+
+    fn composer(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        let paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
+            this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.panel)
+            .children(self.attachments(theme, cx))
+            .child(Textarea::new(&self.composer).appearance(false).bordered(false).on_paste(paste))
+            .child(self.toolbar(theme, cx))
+    }
+
+    /// The buttons below the text that the user writes.
+    fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let is_question = self.question().is_some();
+        let has_more = if is_question { !self.picks.is_empty() } else { !self.attachments.is_empty() };
+        let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("attach")
+                    .ghost()
+                    .small()
+                    .icon(paperclip_icon())
+                    .tooltip("Attach files")
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
+            )
+            .child(div().flex_1().min_w_0().flex().child(self.model_button(theme, cx)))
+            .child(
+                Button::new("send")
+                    .primary()
+                    .small()
+                    .icon(IconName::ArrowUp)
+                    .tooltip("Send (Enter)")
+                    .disabled(is_empty || !self.is_ready())
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+            )
+    }
+}
+
+impl EventEmitter<ChatEvent> for ChatView {}
+
+/// The messages of a chat. They are a cached view of their own, so that they are drawn again only when they
+/// change, and not for every key press or animation around them.
+struct Messages {
+    chat: WeakEntity<ChatView>,
+}
+
+impl Render for Messages {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window.appearance());
+        let Some(chat) = self.chat.upgrade() else { return div() };
+        let scroller = chat.read(cx).scroller.clone();
+        let scroller = MessageScroller::new("messages", scroller, move |index, _, cx| {
+            chat.update(cx, |chat, cx| chat.entry(index, theme, cx))
+        })
+        .with_row_style(StyleRefinement::default().px_5().pb_3())
+        .with_bottom_fade(theme.background);
+        div().size_full().child(scroller)
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(window.appearance());
+        let has_entries = !self.transcript.entries().is_empty();
+        let is_formatting = self.is_formatting(cx);
+        let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
+        let body = match &self.loading {
+            Loading::Failed(error) if !has_entries => center()
+                .px_5()
+                .text_center()
+                .child(div().text_color(theme.error).child(error.clone()))
+                .child(self.retry(cx))
+                .into_any_element(),
+            _ if is_formatting || self.loading == Loading::Busy && !has_entries => {
+                center().child(Spinner::new().color(theme.muted)).into_any_element()
+            }
+            _ if !has_entries => {
+                let hint = if self.key.is_new() { "Write the first message" } else { "No messages yet" };
+                center().text_color(theme.muted).child(hint).into_any_element()
+            }
+            _ => {
+                let messages = self.messages.clone().cached(StyleRefinement::default().size_full());
+                div().flex_1().min_h_0().child(messages).into_any_element()
+            }
+        };
+        let problems = [&self.attach_error, &self.model.error].into_iter().flatten().cloned();
+        let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.background)
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(theme.accent.opacity(0.12)))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.attach_paths(paths.paths().to_vec(), cx);
+                this.focus(window, cx);
+            }))
+            .child(body)
+            .child(
+                div().flex_none().px_5().pb_4().pt_1().child(
+                    column()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .children(self.failure(theme, cx))
+                        .children(self.prompt(theme, cx))
+                        .children(self.model_question(theme, cx))
+                        .children(self.activity(theme, cx))
+                        .children(self.queued(theme))
+                        .children(problems)
+                        .child(self.composer(theme, cx)),
+                ),
+            )
+    }
+}
+
+/// Hands the files of a message to Hermes, and completes the message with what they are called there.
+struct Upload<'a> {
+    gateway: &'a Gateway,
+    session: &'a Session,
+    message: &'a mut Value,
+}
+
+impl Upload<'_> {
+    async fn run(self, attachments: &[Attachment], text: &str, cx: &gpui::AsyncApp) -> Result<()> {
+        let mut references = Vec::new();
+        let mut images = Vec::new();
+        for file in attachments.iter().cloned() {
+            if file.image_type.is_some() {
+                let session = self.session.clone();
+                let profile = self.message["profile"].as_str().unwrap_or_default().to_owned();
+                let upload = cx.background_spawn(async move {
+                    let data = file.data_url();
+                    session.run_on_file(|client| client.upload_image(&profile, &file.name, &data))
+                });
+                let image = upload.await?;
+                images.push(json!({"path": image.path, "mime": image.mime_type}));
+            } else {
+                let mut params = json!({"name": file.name});
+                params["session_id"] = self.message["session_id"].clone();
+                params["profile"] = self.message["profile"].clone();
+                params["data_url"] = cx.background_spawn(async move { file.data_url() }).await.into();
+                let answer = self.gateway.transfer("file.attach", params).await?;
+                references.push(answer["ref_text"].as_str().unwrap_or_default().to_owned());
+            }
+        }
+        let is_only_images = text.is_empty() && references.is_empty();
+        let text = if is_only_images { IMAGE_QUESTION } else { text };
+        self.message["text"] = with_references(&references, text).into();
+        if !images.is_empty() {
+            self.message["attachments"] = images.into();
+        }
+        Ok(())
+    }
+}
+
+/// A message with the names of its files before the user's words.
+fn with_references(references: &[String], text: &str) -> String {
+    if references.is_empty() {
+        return text.to_owned();
+    }
+    format!("{}\n\n{text}", references.join("\n")).trim_end().to_owned()
+}
+
+impl Reply {
+    /// Shows another text. What is drawn already keeps its state, so that nothing flickers.
+    fn update(&mut self, text: &str, is_open: bool, cx: &mut Context<ChatView>) {
+        let mut parts = Vec::new();
+        for part in refs::split_reply(text, is_open) {
+            match part {
+                Part::Text(text) => {
+                    parts.extend(refs::split_blocks(&text).into_iter().map(|it| Part::Text(it.to_owned())))
+                }
+                file => parts.push(file),
+            }
+        }
+        let old = std::mem::take(&mut self.parts);
+        let mut heights = self.heights.borrow_mut();
+        heights.resize(parts.len());
+        let parts = parts.into_iter().enumerate().map(|(index, part)| match (part, old.get(index)) {
+            (Part::Text(text), Some(ReplyPart::Text { text: old, state, colors })) => {
+                if text != *old {
+                    state.update(cx, |state, cx| state.set_text(&text, cx));
+                    heights.forget(index);
+                }
+                ReplyPart::Text { text, state: state.clone(), colors: colors.clone() }
+            }
+            (part, _) => {
+                heights.forget(index);
+                match part {
+                    Part::Text(text) => {
+                        let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                        // Long code is formatted in the background, and then has another height.
+                        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                        let colors = Rc::new(Colors::new(&state));
+                        ReplyPart::Text { text, state, colors }
+                    }
+                    Part::File(path) => ReplyPart::File(path),
+                    Part::Remote(url) => ReplyPart::Remote(url),
+                }
+            }
+        });
+        self.parts = parts.collect::<Vec<_>>().into();
+    }
+}
+
+async fn read_chat(gateway: &Arc<Gateway>, resume: Value, page: Value, mut since: Value) -> Result<Opened> {
+    let profile = resume["profile"].clone();
+    // Both have to end even if one fails, since the first one subscribes.
+    let (snapshot, page) = futures::join!(gateway.call("session.resume", resume), read_page(gateway, page));
+    let snapshot = snapshot?;
+    let subscription = Subscription::new(gateway, &snapshot, &profile);
+    let page = page?;
+    let mut last_seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
+    let mut events = Vec::new();
+    if snapshot["running"].as_bool().unwrap_or(false) {
+        since["replay_epoch"] = snapshot["replay_epoch"].clone();
+        // Without them, the text that is being written shows up when its turn ends.
+        if let Ok(replay) = gateway.call("session.events.since", since).await {
+            events = replay["events"].as_array().into_iter().flatten().map(Event::parse).collect();
+            last_seq = events.iter().map(|event| event.seq).fold(last_seq, u64::max);
+        }
+    }
+    Ok(Opened { snapshot, subscription, page, events, last_seq })
+}
+
+async fn read_page(gateway: &Gateway, params: Value) -> Result<Page> {
+    let mut answer = gateway.call("session.transcript", params).await?;
+    let rows = match answer["rows"].take() {
+        Value::Array(rows) => rows,
+        _ => Vec::new(),
+    };
+    Ok(Page { rows, older: answer["next_cursor"].as_str().map(str::to_owned) })
+}
+
+/// The centered column that everything in the chat keeps to.
+fn column() -> Div {
+    div().w_full().max_w(px(780.)).mx_auto()
+}
+
+fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
+    card(theme.error)
+        .flex()
+        .items_center()
+        .gap_3()
+        .child(div().flex_1().min_w_0().text_color(theme.error).child(error))
+        .child(retry)
+}
+
+fn card(color: Hsla) -> Div {
+    div().p_3().rounded_lg().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
+}
+
+fn formatted(view: TextView, theme: Theme) -> TextView {
+    // GPUI Kit draws the background of code between words too low, so it has none.
+    let code = StyleRefinement::default().bg(gpui::transparent_black()).text_color(theme.code);
+    view.selectable(true).inline_code_style(code)
+}
+
+/// Text as it is, in a box that scrolls.
+fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::App) -> Stateful<Div> {
+    let id = id.into();
+    div()
+        .id((id.clone(), "box"))
+        .p_2()
+        .rounded_md()
+        .bg(theme.raised)
+        .overflow_y_scroll()
+        .font_family(cx.theme().mono_font_family.clone())
+        .text_xs()
+        .child(SelectableText::new(id, text))
+}
+
+fn user_message(key: u64, files: Vec<AnyElement>, text: SharedString, theme: Theme) -> impl IntoElement {
+    let bubble = (!text.is_empty()).then(|| {
+        div()
+            .min_w_0()
+            .max_w(px(620.))
+            .px_4()
+            .py_2()
+            .rounded_xl()
+            .bg(theme.raised)
+            .child(SelectableText::new(("message", key), text))
+    });
+    // A row of its own keeps the text from being cut off in a narrow tile.
+    let bubble = bubble.map(|bubble| div().flex().w_full().justify_end().child(bubble));
+    div().flex().flex_col().items_end().gap_2().children(files).children(bubble)
+}
+
+fn elapsed(seconds: f64) -> String {
+    let seconds = seconds.max(0.) as u64;
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds}s"),
+        (0, minutes, seconds) => format!("{minutes}m {seconds:02}s"),
+        (hours, minutes, _) => format!("{hours}h {minutes:02}m"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::elapsed;
+
+    #[test]
+    fn elapsed_time_is_short() {
+        assert_eq!([-1., 59.9, 61., 7260.].map(elapsed), ["0s", "59s", "1m 01s", "2h 01m"]);
+    }
+}

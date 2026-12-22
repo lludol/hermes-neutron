@@ -1,0 +1,220 @@
+//! The live connection to the Hermes gateway: JSON-RPC over one WebSocket.
+
+use crate::transcript::Event;
+use anyhow::{Context, Result, anyhow, bail};
+use async_channel::{Receiver, Sender};
+use async_io::Timer;
+use async_tungstenite::{smol::connect_async, tungstenite::Message};
+use futures::{FutureExt, StreamExt, channel::oneshot, select_biased};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const PING: Duration = Duration::from_secs(15);
+/// The gateway answers each ping, so a longer silence means that the connection is gone.
+const MAX_SILENCE: Duration = Duration::from_secs(45);
+const TIMEOUT: Duration = Duration::from_secs(60);
+/// Calls that carry a file take longer.
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The gateway's answer to a call that it doesn't do.
+#[derive(Debug)]
+pub struct Refusal {
+    pub message: String,
+    pub data: Value,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, output: &mut fmt::Formatter<'_>) -> fmt::Result {
+        output.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+type Answer = oneshot::Sender<Result<Value>>;
+
+/// Calls the gateway. The connection ends when its driver does.
+pub struct Gateway {
+    outgoing: Sender<String>,
+    waiting: Arc<Mutex<HashMap<u64, Answer>>>,
+    next_id: AtomicU64,
+}
+
+/// Connects to a `wss` address. The returned future drives the connection until it ends, which also ends
+/// the events.
+pub async fn connect(
+    url: &str,
+) -> Result<(Arc<Gateway>, Receiver<Event>, impl Future<Output = ()> + Send + use<>)> {
+    // The address holds a login ticket, so errors must not repeat it.
+    let handshake = connect_async(url.to_owned()).fuse();
+    let mut timeout = FutureExt::fuse(Timer::after(TIMEOUT));
+    futures::pin_mut!(handshake);
+    let (mut socket, _) = select_biased! {
+        result = handshake => result.context("Can't connect to Hermes.")?,
+        _ = timeout => bail!("Hermes doesn't answer."),
+    };
+    let (outgoing, to_send) = async_channel::unbounded::<String>();
+    let (events, receiver) = async_channel::unbounded();
+    let waiting = Arc::new(Mutex::new(HashMap::new()));
+    let gateway = Arc::new(Gateway { outgoing, waiting: waiting.clone(), next_id: AtomicU64::new(1) });
+
+    let driver = async move {
+        let mut last_heard = Instant::now();
+        let mut last_ping = Instant::now();
+        loop {
+            let mut tick = FutureExt::fuse(Timer::at(last_ping + PING));
+            let message = select_biased! {
+                message = socket.next().fuse() => match message {
+                    Some(Ok(Message::Text(text))) => {
+                        last_heard = Instant::now();
+                        if let Ok(frame) = serde_json::from_str(&text) {
+                            receive(frame, &waiting, &events);
+                        }
+                        continue;
+                    }
+                    Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                    Some(Ok(_)) => continue,
+                },
+                text = to_send.recv().fuse() => match text {
+                    Ok(text) => text,
+                    Err(_) => break,
+                },
+                _ = tick => {
+                    if last_heard.elapsed() > MAX_SILENCE {
+                        break;
+                    }
+                    last_ping = Instant::now();
+                    // Zero is no call's id, so nothing waits for the answer.
+                    json!({"jsonrpc": "2.0", "id": 0, "method": "gateway.ping", "params": {}}).to_string()
+                }
+            };
+            let start = Instant::now();
+            if socket.send(Message::text(message)).await.is_err() {
+                break;
+            }
+            // Nothing is read while a large message goes out, so that time is no silence.
+            last_heard += start.elapsed();
+        }
+        to_send.close();
+        // Dropping the senders fails the calls that still wait.
+        waiting.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        socket.close(None).await.ok();
+    };
+    Ok((gateway, receiver, driver))
+}
+
+fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<Event>) {
+    if frame["method"] == "event" {
+        events.try_send(Event::parse(&frame["params"])).ok();
+        return;
+    }
+    let answer = frame["id"]
+        .as_u64()
+        .and_then(|id| waiting.lock().unwrap_or_else(PoisonError::into_inner).remove(&id));
+    if let Some(answer) = answer {
+        let result = match &frame["error"] {
+            Value::Null => Ok(frame["result"].clone()),
+            error => Err(Refusal {
+                message: error["message"].as_str().unwrap_or("Hermes refused the request.").to_owned(),
+                data: error["data"].clone(),
+            }
+            .into()),
+        };
+        answer.send(result).ok();
+    }
+}
+
+impl Gateway {
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_within(TIMEOUT, method, params).await
+    }
+
+    /// Makes a call whose answer doesn't matter.
+    pub fn tell(&self, method: &str, params: Value) {
+        // Zero is no call's id, so nothing waits for the answer.
+        let request = json!({"jsonrpc": "2.0", "id": 0, "method": method, "params": params});
+        self.outgoing.try_send(request.to_string()).ok();
+    }
+
+    /// Like `call`, for parameters that hold a file.
+    pub async fn transfer(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_within(TRANSFER_TIMEOUT, method, params).await
+    }
+
+    async fn call_within(&self, timeout: Duration, method: &str, params: Value) -> Result<Value> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, answer) = oneshot::channel();
+        self.waiting().insert(id, sender);
+        let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        if self.outgoing.send(request.to_string()).await.is_err() {
+            self.waiting().remove(&id);
+            bail!("The connection to Hermes was lost.");
+        }
+        let mut answer = answer.fuse();
+        select_biased! {
+            result = answer => result.unwrap_or_else(|_| Err(anyhow!("The connection to Hermes was lost."))),
+            _ = FutureExt::fuse(Timer::after(timeout)) => {
+                self.waiting().remove(&id);
+                Err(anyhow!("Hermes doesn't answer."))
+            }
+        }
+    }
+
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Answer>> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_tungstenite::tungstenite::accept;
+    use std::{net::TcpListener, thread};
+
+    #[test]
+    fn calls_and_receives_events() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("ws://{}/api/ws", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let mut socket = accept(listener.accept().unwrap().0).unwrap();
+            let event = json!({"jsonrpc": "2.0", "method": "event",
+                "params": {"type": "message.start", "session_id": "s", "seq": 4, "payload": {}}});
+            socket.send(Message::text(event.to_string())).unwrap();
+            for _ in 0..2 {
+                let request: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+                let answer = match request["method"].as_str().unwrap() {
+                    "good" => json!({"id": request["id"], "result": request["params"]}),
+                    _ => json!({"id": request["id"], "error": {"code": 1, "message": "Nope"}}),
+                };
+                socket.send(Message::text(answer.to_string())).unwrap();
+            }
+            // The third call is never answered.
+            socket.read().unwrap();
+        });
+        futures::executor::block_on(async {
+            let (gateway, events, driver) = connect(&url).await.unwrap();
+            let calls = async {
+                assert_eq!(gateway.call("good", json!({"a": 1})).await.unwrap(), json!({"a": 1}));
+                assert_eq!(gateway.call("bad", json!({})).await.unwrap_err().to_string(), "Nope");
+                let lost = gateway.call("good", json!({})).await.unwrap_err();
+                assert_eq!(lost.to_string(), "The connection to Hermes was lost.");
+            };
+            futures::join!(driver, calls);
+            let event = events.recv().await.unwrap();
+            assert_eq!(
+                (event.kind.as_str(), event.session_id.as_str(), event.seq),
+                ("message.start", "s", 4)
+            );
+            assert!(events.recv().await.is_err());
+        });
+        server.join().unwrap();
+    }
+}

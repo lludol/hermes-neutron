@@ -1,0 +1,915 @@
+//! What a chat shows, built from stored rows and then kept up to date by the gateway's live events.
+//! It knows nothing of the UI or of the connection.
+
+use serde_json::Value;
+use std::collections::{HashSet, VecDeque};
+
+/// The most text that a tool call shows when it is open, in bytes.
+const MAX_DETAIL: usize = 16 * 1024;
+
+/// One live event of the gateway.
+#[derive(Clone, Debug, Default)]
+pub struct Event {
+    pub kind: String,
+    pub session_id: String,
+    /// Counts a chat's events.
+    pub seq: u64,
+    /// The turn that a stop or an answer is for.
+    pub generation: Option<u64>,
+    pub payload: Value,
+}
+
+impl Event {
+    pub fn parse(params: &Value) -> Self {
+        Self {
+            kind: string(params, "type").to_owned(),
+            session_id: string(params, "session_id").to_owned(),
+            seq: params["seq"].as_u64().unwrap_or(0),
+            generation: params["execution_generation"].as_u64(),
+            payload: params["payload"].clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Item {
+    User(String),
+    Assistant(String),
+    Thinking(String),
+    Tool(Tool),
+    Notice(String),
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tool {
+    id: String,
+    pub name: String,
+    /// What it works on, such as a command or a path.
+    pub summary: String,
+    /// The arguments and the result.
+    pub detail: String,
+    pub state: ToolState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+    Stopped,
+}
+
+pub struct Entry {
+    /// Names the entry for as long as it is shown, since its index can change.
+    pub key: u64,
+    pub item: Item,
+}
+
+/// Something that Hermes waits for the user to decide.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prompt {
+    pub id: String,
+    pub generation: u64,
+    pub kind: PromptKind,
+    pub choices: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum PromptKind {
+    Approval { command: String, description: String },
+    Question { text: String, is_multiple: bool },
+}
+
+impl Prompt {
+    fn parse(value: &Value) -> Option<Self> {
+        let kind = match string(value, "kind") {
+            "approval" => PromptKind::Approval {
+                command: string(value, "command").to_owned(),
+                description: string(value, "description").to_owned(),
+            },
+            "clarify" => PromptKind::Question {
+                text: string(value, "question").to_owned(),
+                is_multiple: value["multi_select"].as_bool().unwrap_or(false),
+            },
+            _ => return None,
+        };
+        Some(Self {
+            id: value["prompt_id"].as_str()?.to_owned(),
+            generation: value["execution_generation"].as_u64()?,
+            kind,
+            choices: list(&value["choices"]).filter_map(|it| Some(it.as_str()?.to_owned())).collect(),
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Phase {
+    #[default]
+    Idle,
+    /// A message is sent, and its turn hasn't started.
+    Sending,
+    Working,
+}
+
+/// What an event changed in the entries.
+#[derive(Debug, PartialEq)]
+pub enum Change {
+    /// There is one more at the end.
+    Added,
+    /// The entry at this index has another text or state.
+    Updated(usize),
+}
+
+/// The part of the reply that is being written. The gateway numbers the parts and says where in one
+/// each chunk goes, so a chunk that comes twice is dropped.
+#[derive(Debug)]
+struct Segment {
+    id: (String, u64),
+    /// How much of it has come, in UTF-16 units as the gateway counts.
+    received: u64,
+    /// The entry that grows, unless something else came after it.
+    entry: Option<usize>,
+    /// It is spread over more than one entry.
+    is_split: bool,
+}
+
+#[derive(Default)]
+pub struct Transcript {
+    entries: Vec<Entry>,
+    next_key: u64,
+    pub phase: Phase,
+    pub prompts: Vec<Prompt>,
+    /// Messages that wait for the current turn to end.
+    pub queued: VecDeque<String>,
+    pub generation: Option<u64>,
+    /// When the turn started, in seconds since the Unix epoch.
+    pub started_at: Option<f64>,
+    /// Some of the turn wasn't seen, so the stored rows have to be read again when it ends.
+    pub is_stale: bool,
+    segment: Option<Segment>,
+    thinking: Option<usize>,
+    status: Option<String>,
+}
+
+impl Transcript {
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The entry that Hermes writes in now, whose text can end anywhere.
+    pub fn open_reply(&self) -> Option<u64> {
+        let index = self.segment.as_ref()?.entry?;
+        Some(self.entries.get(index)?.key)
+    }
+
+    /// Shows stored rows instead of the current entries.
+    pub fn replace(&mut self, rows: &[Value]) {
+        self.entries.clear();
+        self.segment = None;
+        self.thinking = None;
+        self.is_stale = false;
+        for item in rows.iter().flat_map(items_of) {
+            self.push(item);
+        }
+    }
+
+    /// Adds older rows at the start, and returns the number of new entries.
+    pub fn prepend(&mut self, rows: &[Value]) -> usize {
+        let older: Vec<_> = rows.iter().flat_map(items_of).map(|item| self.entry(item)).collect();
+        let count = older.len();
+        self.entries.splice(0..0, older);
+        for index in [self.segment.as_mut().and_then(|it| it.entry.as_mut()), self.thinking.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            *index += count;
+        }
+        count
+    }
+
+    /// Takes the state of a chat that was just opened. `events` are those of its running turn, as far as
+    /// the gateway still has them.
+    pub fn join(&mut self, snapshot: &Value, events: &[Event], last_user_message: Option<f64>) {
+        self.generation = snapshot["execution_generation"].as_u64();
+        self.prompts = list(&snapshot["prompts"]).filter_map(Prompt::parse).collect();
+        self.queued = list(&snapshot["pending"])
+            .filter(|row| string(row, "status") == "queued")
+            .map(|row| string(row, "text").to_owned())
+            .collect();
+        self.status = None;
+        if !snapshot["running"].as_bool().unwrap_or(false) {
+            self.phase = Phase::Idle;
+            self.started_at = None;
+            return;
+        }
+        self.phase = Phase::Working;
+        self.started_at = last_user_message;
+        // Finished parts of the turn are among the stored rows, so only what is still open is missing.
+        // The two are read at different times, so the turn's end reads the rows again.
+        self.is_stale = true;
+        let start = events.iter().rposition(|event| event.kind == "message.start").unwrap_or(0);
+        let mut turn = Transcript::default();
+        for event in &events[start..] {
+            turn.apply(event);
+        }
+        let known: HashSet<String> = self
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.item {
+                Item::Tool(tool) => Some(tool.id.clone()),
+                _ => None,
+            })
+            .collect();
+        let open_text = turn.segment.as_ref().and_then(|segment| segment.entry);
+        for (index, entry) in turn.entries.into_iter().enumerate() {
+            match &entry.item {
+                Item::Tool(tool) if tool.state == ToolState::Running && !known.contains(&tool.id) => {
+                    self.push(entry.item);
+                }
+                Item::Assistant(text) if open_text == Some(index) && self.last_reply() != Some(text) => {
+                    self.push(entry.item);
+                    self.segment = turn
+                        .segment
+                        .take()
+                        .map(|segment| Segment { entry: Some(self.entries.len() - 1), ..segment });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Shows a message that the user sends. It waits if a turn is running.
+    pub fn send(&mut self, text: String, now: f64) -> Vec<Change> {
+        if self.phase != Phase::Idle {
+            self.queued.push_back(text);
+            return Vec::new();
+        }
+        self.phase = Phase::Sending;
+        self.started_at = Some(now);
+        vec![self.push(Item::User(text))]
+    }
+
+    /// Takes back a message that the gateway didn't accept.
+    pub fn send_failed(&mut self, text: &str, error: String) -> Vec<Change> {
+        if let Some(index) = self.queued.iter().rposition(|it| it == text) {
+            self.queued.remove(index);
+        } else if self.phase == Phase::Sending {
+            self.phase = Phase::Idle;
+            self.started_at = None;
+        }
+        vec![self.push(Item::Error(error))]
+    }
+
+    /// Follows a live event, and returns what it changed in the entries.
+    pub fn apply(&mut self, event: &Event) -> Vec<Change> {
+        let payload = &event.payload;
+        if let Some(generation) = event.generation {
+            self.generation = Some(generation);
+        }
+        match event.kind.as_str() {
+            "message.start" => self.start(),
+            "message.delta" => self.reply_delta(payload),
+            "message.interim" => self.reply_part_ends(payload),
+            "message.complete" => self.complete(payload),
+            "reasoning.delta" => self.think(string(payload, "text"), false),
+            "reasoning.available" => self.think(string(payload, "text"), true),
+            "tool.generating" => {
+                self.status = Some(format!("Preparing {}", string(payload, "name")));
+                Vec::new()
+            }
+            "tool.start" => {
+                self.close_text();
+                self.status = None;
+                self.phase = Phase::Working;
+                vec![self.push(Item::Tool(Tool::parse(payload, "tool_id", ToolState::Running)))]
+            }
+            "tool.progress" => {
+                let message = string(payload, "message").to_owned();
+                self.update_tool(string(payload, "tool_id"), |tool| {
+                    if !message.is_empty() {
+                        tool.summary = message;
+                    }
+                })
+            }
+            "tool.complete" => {
+                let is_error = payload["is_error"].as_bool().unwrap_or(false);
+                let state = if is_error { ToolState::Failed } else { ToolState::Done };
+                let done = Tool::parse(payload, "tool_id", state);
+                let id = done.id.clone();
+                let changes = self.update_tool(&id, |tool| *tool = done.clone());
+                if changes.is_empty() { vec![self.push(Item::Tool(done))] } else { changes }
+            }
+            "status.update" => {
+                self.status = Some(string(payload, "text").trim().to_owned()).filter(|text| !text.is_empty());
+                Vec::new()
+            }
+            "approval.request" | "clarify.request" => {
+                if let Some(prompt) = Prompt::parse(payload) {
+                    self.prompts.retain(|it| it.id != prompt.id);
+                    self.prompts.push(prompt);
+                }
+                Vec::new()
+            }
+            "approval.settled" | "clarify.settled" => {
+                self.settle(string(payload, "prompt_id"));
+                Vec::new()
+            }
+            "error" => {
+                let message = string(payload, "message").to_owned();
+                self.finish(ToolState::Failed);
+                vec![self.push(Item::Error(message))]
+            }
+            "session.info" => {
+                // The end of a turn whose last event was lost.
+                if payload["running"] == Value::Bool(false) && self.phase == Phase::Working {
+                    self.is_stale = true;
+                    return self.finish(ToolState::Done);
+                }
+                Vec::new()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn settle(&mut self, prompt: &str) {
+        self.prompts.retain(|it| it.id != prompt);
+    }
+
+    /// What Hermes does now, or nothing if it is idle.
+    pub fn activity(&self) -> Option<String> {
+        if self.phase == Phase::Idle {
+            return None;
+        }
+        if !self.prompts.is_empty() {
+            return Some("Waiting for your answer".into());
+        }
+        let running: Vec<_> = self
+            .entries
+            .iter()
+            .rev()
+            .filter_map(|entry| match &entry.item {
+                Item::Tool(tool) if tool.state == ToolState::Running => Some(tool),
+                _ => None,
+            })
+            .collect();
+        Some(match (running.as_slice(), &self.status) {
+            ([tool], _) => format!("Running {}", tool.name),
+            ([_, _, ..], _) => format!("Running {} tools", running.len()),
+            (_, Some(status)) => status.clone(),
+            _ if self.phase == Phase::Sending => "Sending".into(),
+            _ if self.segment.as_ref().is_some_and(|it| it.entry.is_some()) => "Writing".into(),
+            _ => "Thinking".into(),
+        })
+    }
+
+    fn start(&mut self) -> Vec<Change> {
+        let was_sending = self.phase == Phase::Sending;
+        self.phase = Phase::Working;
+        self.segment = None;
+        self.thinking = None;
+        self.status = None;
+        if was_sending {
+            return Vec::new();
+        }
+        self.started_at = Some(crate::ago::now());
+        match self.queued.pop_front() {
+            Some(text) => vec![self.push(Item::User(text))],
+            None => {
+                // The turn came from somewhere else, and its message is only in the stored rows.
+                self.is_stale = true;
+                Vec::new()
+            }
+        }
+    }
+
+    fn reply_delta(&mut self, payload: &Value) -> Vec<Change> {
+        let text = string(payload, "text");
+        if text.is_empty() {
+            return Vec::new();
+        }
+        self.phase = Phase::Working;
+        self.status = None;
+        self.thinking = None;
+        let id = segment_id(payload);
+        if self.segment.as_ref().is_none_or(|segment| segment.id != id) {
+            self.segment = Some(Segment { id, received: 0, entry: None, is_split: false });
+        }
+        let Some(segment) = &mut self.segment else { return Vec::new() };
+        let start = payload["offset"].as_u64().unwrap_or(segment.received);
+        if start > segment.received {
+            self.is_stale = true;
+        }
+        let fresh = skip_utf16(text, segment.received.saturating_sub(start));
+        segment.received = segment.received.max(start + text.encode_utf16().count() as u64);
+        if fresh.is_empty() {
+            return Vec::new();
+        }
+        if let Some(index) = segment.entry
+            && let Item::Assistant(reply) = &mut self.entries[index].item
+        {
+            reply.push_str(fresh);
+            return vec![Change::Updated(index)];
+        }
+        let index = self.entries.len();
+        segment.entry = Some(index);
+        let item = Item::Assistant(fresh.to_owned());
+        vec![self.push(item)]
+    }
+
+    /// A part of the reply is complete, and tool calls or another part follow.
+    fn reply_part_ends(&mut self, payload: &Value) -> Vec<Change> {
+        let text = string(payload, "text");
+        let changes = self.settle_reply(segment_id(payload), text);
+        self.segment = None;
+        self.thinking = None;
+        changes
+    }
+
+    /// Makes the shown part of a reply equal to its final text.
+    fn settle_reply(&mut self, id: (String, u64), text: &str) -> Vec<Change> {
+        if text.trim().is_empty() {
+            return Vec::new();
+        }
+        let segment = self.segment.as_ref().filter(|segment| id.0.is_empty() || segment.id == id);
+        match segment {
+            Some(Segment { entry: Some(index), is_split: false, .. }) => {
+                let index = *index;
+                self.entries[index].item = Item::Assistant(text.to_owned());
+                vec![Change::Updated(index)]
+            }
+            Some(segment) if segment.received > 0 => Vec::new(),
+            _ if self.last_reply().is_some_and(|reply| reply.trim() == text.trim()) => Vec::new(),
+            _ => vec![self.push(Item::Assistant(text.to_owned()))],
+        }
+    }
+
+    fn complete(&mut self, payload: &Value) -> Vec<Change> {
+        let text = string(payload, "text").to_owned();
+        let mut changes = Vec::new();
+        let status = string(payload, "status");
+        if status != "error" && !payload["response_previewed"].as_bool().unwrap_or(false) {
+            changes = self.settle_reply(Default::default(), &text);
+        }
+        let interrupted = status == "interrupted";
+        changes.extend(self.finish(if interrupted { ToolState::Stopped } else { ToolState::Done }));
+        if status == "error" {
+            let text = if text.trim().is_empty() { "The turn failed.".into() } else { text };
+            changes.push(self.push(Item::Error(text)));
+        }
+        if interrupted {
+            changes.push(self.push(Item::Notice("Stopped".into())));
+        }
+        let warning = string(payload, "warning");
+        if !warning.is_empty() {
+            changes.push(self.push(Item::Notice(warning.to_owned())));
+        }
+        changes
+    }
+
+    /// Ends the turn, and gives `state` to the tools that never reported their end.
+    fn finish(&mut self, state: ToolState) -> Vec<Change> {
+        self.phase = Phase::Idle;
+        self.started_at = None;
+        self.prompts.clear();
+        self.segment = None;
+        self.thinking = None;
+        self.status = None;
+        let mut changes = Vec::new();
+        for (index, entry) in self.entries.iter_mut().enumerate() {
+            if let Item::Tool(tool) = &mut entry.item
+                && tool.state == ToolState::Running
+            {
+                tool.state = state;
+                changes.push(Change::Updated(index));
+            }
+        }
+        changes
+    }
+
+    fn think(&mut self, text: &str, is_whole: bool) -> Vec<Change> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        self.phase = Phase::Working;
+        self.status = None;
+        if let Some(index) = self.thinking
+            && let Item::Thinking(thought) = &mut self.entries[index].item
+        {
+            if is_whole {
+                *thought = text.to_owned();
+            } else {
+                thought.push_str(text);
+            }
+            return vec![Change::Updated(index)];
+        }
+        self.close_text();
+        self.thinking = Some(self.entries.len());
+        vec![self.push(Item::Thinking(text.to_owned()))]
+    }
+
+    /// What comes next is shown below the current text, and not in it.
+    fn close_text(&mut self) {
+        self.thinking = None;
+        if let Some(segment) = &mut self.segment
+            && segment.entry.take().is_some()
+        {
+            segment.is_split = true;
+        }
+    }
+
+    fn update_tool(&mut self, id: &str, update: impl FnOnce(&mut Tool)) -> Vec<Change> {
+        for (index, entry) in self.entries.iter_mut().enumerate().rev() {
+            if let Item::Tool(tool) = &mut entry.item
+                && tool.id == id
+            {
+                update(tool);
+                return vec![Change::Updated(index)];
+            }
+        }
+        Vec::new()
+    }
+
+    fn last_reply(&self) -> Option<&String> {
+        self.entries.iter().rev().find_map(|entry| match &entry.item {
+            Item::Assistant(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    fn push(&mut self, item: Item) -> Change {
+        let entry = self.entry(item);
+        self.entries.push(entry);
+        Change::Added
+    }
+
+    fn entry(&mut self, item: Item) -> Entry {
+        self.next_key += 1;
+        Entry { key: self.next_key, item }
+    }
+}
+
+impl Tool {
+    fn parse(value: &Value, id: &str, state: ToolState) -> Self {
+        let label = &value["labels"][0];
+        let name = [string(label, "text"), string(value, "name"), "tool"];
+        let mut detail = String::new();
+        for (key, value) in value["args"].as_object().into_iter().flatten() {
+            detail.push_str(&format!("{key}: {}\n", plain(value)));
+        }
+        let result = [&value["result_text"], &value["result"], &value["content"]]
+            .into_iter()
+            .map(readable_result)
+            .find(|text| !text.is_empty());
+        if let Some(result) = result {
+            detail.push_str(&format!("\n{result}"));
+        }
+        if detail.len() > MAX_DETAIL {
+            detail.truncate(detail.floor_char_boundary(MAX_DETAIL));
+            detail.push('…');
+        }
+        Self {
+            id: string(value, id).to_owned(),
+            name: name.into_iter().find(|text| !text.is_empty()).unwrap_or_default().to_owned(),
+            summary: one_line(string(value, "context")),
+            detail: detail.trim().to_owned(),
+            state,
+        }
+    }
+}
+
+/// The time of the last message of the user among stored rows.
+pub fn last_user_message(rows: &[Value]) -> Option<f64> {
+    rows.iter().rev().find(|row| string(row, "role") == "user")?["timestamp"].as_f64()
+}
+
+/// The entries of one stored row.
+fn items_of(row: &Value) -> Vec<Item> {
+    let text = match &row["text"] {
+        Value::Null => plain(&row["content"]),
+        text => plain(text),
+    };
+    let text = text.trim().to_owned();
+    if string(row, "row_kind") == "compaction" {
+        return vec![Item::Notice("Earlier messages were summarized".into())];
+    }
+    match string(row, "display_kind") {
+        "" => {}
+        "hidden" => return Vec::new(),
+        _ => {
+            let shown = string(&row["display_metadata"], "display_text");
+            let shown = one_line(if shown.is_empty() { &text } else { shown });
+            return vec![Item::Notice(shown)];
+        }
+    }
+    let mut items = Vec::new();
+    match string(row, "role") {
+        "tool" => {
+            let state = if has_failed(&row["content"]) { ToolState::Failed } else { ToolState::Done };
+            items.push(Item::Tool(Tool::parse(row, "tool_call_id", state)));
+        }
+        "assistant" => {
+            let reasoning = string(row, "reasoning").trim();
+            if !reasoning.is_empty() {
+                items.push(Item::Thinking(reasoning.to_owned()));
+            }
+            if !text.is_empty() {
+                items.push(Item::Assistant(text));
+            }
+        }
+        _ if text.is_empty() => {}
+        "user" => items.push(Item::User(text)),
+        _ => items.push(Item::Notice(one_line(&text))),
+    }
+    items
+}
+
+fn segment_id(payload: &Value) -> (String, u64) {
+    (string(payload, "turn_id").to_owned(), payload["segment"].as_u64().unwrap_or(0))
+}
+
+/// The text after its first `count` UTF-16 units.
+fn skip_utf16(text: &str, count: u64) -> &str {
+    let mut passed = 0;
+    for (index, char) in text.char_indices() {
+        if passed >= count {
+            return &text[index..];
+        }
+        passed += char.len_utf16() as u64;
+    }
+    ""
+}
+
+fn string<'a>(value: &'a Value, key: &str) -> &'a str {
+    value[key].as_str().unwrap_or_default()
+}
+
+fn list(value: &Value) -> impl Iterator<Item = &Value> {
+    value.as_array().into_iter().flatten()
+}
+
+fn plain(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// Tools return an object, mostly as JSON text.
+fn result_object(result: &Value) -> Option<Value> {
+    match result {
+        Value::Object(_) => Some(result.clone()),
+        Value::String(text) => serde_json::from_str(text).ok().filter(Value::is_object),
+        _ => None,
+    }
+}
+
+/// Stored tool calls don't say whether they failed, but their results do. Live ones come with Hermes'
+/// own verdict, which this follows for the common cases.
+fn has_failed(result: &Value) -> bool {
+    let Some(result) = result_object(result) else { return false };
+    match result["exit_code"].as_i64() {
+        Some(code) => code != 0,
+        None => result["success"] == Value::Bool(false) || !plain(&result["error"]).is_empty(),
+    }
+}
+
+/// A command's output as it was printed, and any other object with one value on each line.
+fn readable_result(result: &Value) -> String {
+    let Some(object) = result_object(result) else { return plain(result) };
+    let mut text = string(&object, "output").trim_end().to_owned();
+    for (key, value) in object.as_object().into_iter().flatten() {
+        let is_noise = value.is_null() || (key == "output" && value.is_string());
+        if !is_noise && !(key == "exit_code" && *value == 0) {
+            text.push_str(&format!("\n{key}: {}", plain(value)));
+        }
+    }
+    text.trim().to_owned()
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(kind: &str, payload: Value) -> Event {
+        Event { kind: kind.into(), generation: Some(7), payload, ..Default::default() }
+    }
+
+    fn delta(segment: u64, offset: u64, text: &str) -> Event {
+        event("message.delta", json!({"turn_id": "t", "segment": segment, "offset": offset, "text": text}))
+    }
+
+    fn items(transcript: &Transcript) -> Vec<Item> {
+        transcript.entries().iter().map(|entry| entry.item.clone()).collect()
+    }
+
+    fn assistant(text: &str) -> Item {
+        Item::Assistant(text.into())
+    }
+
+    /// A turn with a thought, a tool call between two parts of the reply, and its end.
+    #[test]
+    fn follows_a_turn() {
+        let mut chat = Transcript::default();
+        assert_eq!(chat.activity(), None);
+        chat.send("hi".into(), 1.);
+        assert_eq!(chat.activity().unwrap(), "Sending");
+        chat.apply(&event("message.start", json!({"turn_id": "t"})));
+        assert_eq!(chat.activity().unwrap(), "Thinking");
+        chat.apply(&event("reasoning.delta", json!({"text": "Let me "})));
+        chat.apply(&event("reasoning.delta", json!({"text": "look."})));
+        assert_eq!(chat.apply(&delta(0, 0, "I'll ")), [Change::Added]);
+        assert_eq!(chat.apply(&delta(0, 5, "check.")), [Change::Updated(2)]);
+        assert_eq!(chat.activity().unwrap(), "Writing");
+        chat.apply(&event("message.interim", json!({"turn_id": "t", "segment": 0, "text": "I'll check."})));
+        chat.apply(&event("tool.start", json!({"tool_id": "a", "name": "terminal", "context": "ls"})));
+        assert_eq!(chat.activity().unwrap(), "Running terminal");
+        chat.apply(&event("tool.start", json!({"tool_id": "b", "name": "patch"})));
+        assert_eq!(chat.activity().unwrap(), "Running 2 tools");
+        let done = json!({"tool_id": "a", "name": "terminal", "context": "ls", "args": {"command": "ls"}, "result": "x"});
+        assert_eq!(chat.apply(&event("tool.complete", done)), [Change::Updated(3)]);
+        chat.apply(&event("tool.complete", json!({"tool_id": "b", "name": "patch", "is_error": true})));
+        chat.apply(&delta(1, 0, "Don"));
+        chat.apply(&event("message.complete", json!({"text": "Done.", "status": "complete"})));
+        assert_eq!(chat.activity(), None);
+        assert_eq!(chat.generation, Some(7));
+        assert!(!chat.is_stale);
+        let shown = items(&chat);
+        assert_eq!(
+            shown[..3],
+            [Item::User("hi".into()), Item::Thinking("Let me look.".into()), assistant("I'll check.")]
+        );
+        let Item::Tool(tool) = &shown[3] else { panic!() };
+        assert_eq!((tool.state, tool.detail.as_str()), (ToolState::Done, "command: ls\n\nx"));
+        assert!(matches!(&shown[4], Item::Tool(tool) if tool.state == ToolState::Failed));
+        assert_eq!(shown[5..], [assistant("Done.")]);
+    }
+
+    #[test]
+    fn drops_chunks_that_come_twice() {
+        let mut chat = Transcript::default();
+        chat.send("hi".into(), 1.);
+        chat.apply(&event("message.start", json!({})));
+        chat.apply(&delta(0, 0, "🌴 a"));
+        // The palm is two units, so this repeats all of it and adds one letter.
+        chat.apply(&delta(0, 0, "🌴 ab"));
+        assert_eq!(chat.apply(&delta(0, 2, " a")), []);
+        chat.apply(&delta(0, 5, "c"));
+        assert_eq!(items(&chat)[1], assistant("🌴 abc"));
+        assert!(!chat.is_stale);
+        chat.apply(&delta(0, 60, "z"));
+        assert!(chat.is_stale);
+    }
+
+    #[test]
+    fn text_goes_on_below_a_tool_call() {
+        let mut chat = Transcript::default();
+        chat.send("hi".into(), 1.);
+        chat.apply(&event("message.start", json!({})));
+        chat.apply(&delta(0, 0, "one "));
+        chat.apply(&event("tool.start", json!({"tool_id": "a", "name": "x"})));
+        chat.apply(&delta(0, 4, "two"));
+        chat.apply(&event("message.complete", json!({"text": "one two", "status": "interrupted"})));
+        let shown = items(&chat);
+        assert_eq!((&shown[1], &shown[3]), (&assistant("one "), &assistant("two")));
+        assert!(matches!(&shown[2], Item::Tool(tool) if tool.state == ToolState::Stopped));
+        assert_eq!(shown[4..], [Item::Notice("Stopped".into())]);
+    }
+
+    #[test]
+    fn a_reply_without_chunks_is_shown_once() {
+        let mut chat = Transcript::default();
+        chat.send("hi".into(), 1.);
+        chat.apply(&event("message.start", json!({})));
+        chat.apply(&event("message.interim", json!({"turn_id": "t", "segment": 0, "text": "Hello"})));
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        assert_eq!(items(&chat), [Item::User("hi".into()), assistant("Hello")]);
+    }
+
+    #[test]
+    fn queued_messages_come_after_the_turn() {
+        let mut chat = Transcript::default();
+        chat.send("one".into(), 1.);
+        chat.apply(&event("message.start", json!({})));
+        assert_eq!(chat.send("two".into(), 2.), []);
+        chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+        assert_eq!(items(&chat).len(), 2);
+        chat.apply(&event("message.start", json!({})));
+        assert_eq!(items(&chat)[2], Item::User("two".into()));
+        assert!(chat.queued.is_empty() && !chat.is_stale);
+        chat.apply(&event("message.complete", json!({"text": "2", "status": "complete"})));
+        // Nobody here sent this one.
+        chat.apply(&event("message.start", json!({})));
+        assert!(chat.is_stale);
+    }
+
+    #[test]
+    fn failures_are_shown() {
+        let mut chat = Transcript::default();
+        chat.send("one".into(), 1.);
+        chat.send_failed("one", "No.".into());
+        assert_eq!((chat.phase, &items(&chat)[1]), (Phase::Idle, &Item::Error("No.".into())));
+        chat.send("two".into(), 1.);
+        chat.apply(&event("message.start", json!({})));
+        chat.apply(&event("message.complete", json!({"text": "Out of credits", "status": "error"})));
+        assert_eq!(items(&chat)[3], Item::Error("Out of credits".into()));
+    }
+
+    #[test]
+    fn asks_and_settles() {
+        let mut chat = Transcript::default();
+        chat.send("hi".into(), 1.);
+        chat.apply(&event("message.start", json!({})));
+        let ask = json!({"kind": "approval", "prompt_id": "p", "execution_generation": 7, "command": "rm x",
+            "description": "deletes", "choices": ["once", "deny"]});
+        chat.apply(&event("approval.request", ask.clone()));
+        chat.apply(&event("approval.request", ask));
+        assert_eq!(chat.prompts.len(), 1);
+        assert_eq!(chat.prompts[0].choices, ["once", "deny"]);
+        assert_eq!(chat.activity().unwrap(), "Waiting for your answer");
+        chat.apply(&event("approval.settled", json!({"prompt_id": "p"})));
+        assert_eq!(chat.activity().unwrap(), "Thinking");
+    }
+
+    #[test]
+    fn reads_stored_rows() {
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            json!({"role": "user", "text": "hi", "timestamp": 5.5}),
+            json!({"role": "user", "text": "secret", "display_kind": "hidden"}),
+            json!({"role": "assistant", "text": "", "reasoning": "hm"}),
+            json!({"role": "tool", "name": "t", "context": "a\nb", "args": {"n": 1}, "tool_call_id": "a",
+                "labels": [{"text": "Look up"}]}),
+            json!({"role": "user", "text": "raw", "display_kind": "async", "display_metadata": {"display_text": "Job done"}}),
+            json!({"role": "system", "text": "long", "row_kind": "compaction"}),
+        ]);
+        let shown = items(&chat);
+        assert_eq!(shown[..2], [Item::User("hi".into()), Item::Thinking("hm".into())]);
+        let Item::Tool(tool) = &shown[2] else { panic!() };
+        assert_eq!(
+            (tool.name.as_str(), tool.summary.as_str(), tool.detail.as_str()),
+            ("Look up", "a b", "n: 1")
+        );
+        assert_eq!(shown[3], Item::Notice("Job done".into()));
+        assert_eq!(shown.len(), 5);
+        let first = chat.entries()[0].key;
+        assert_eq!(chat.prepend(&[json!({"role": "user", "text": "older"})]), 1);
+        assert_eq!(chat.entries()[1].key, first);
+    }
+
+    #[test]
+    fn reads_tool_results() {
+        let row = |content: Value| json!({"role": "tool", "name": "terminal", "tool_call_id": "a", "content": content});
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            row(json!("{\"output\": \"a\\nb\\n\", \"exit_code\": 0, \"error\": null}")),
+            row(json!("{\"output\": \"\", \"exit_code\": 2, \"error\": \"no file\"}")),
+            row(json!("{\"success\": false}")),
+            row(json!("error: plain text")),
+        ]);
+        let tools: Vec<_> = chat
+            .entries()
+            .iter()
+            .map(|entry| match &entry.item {
+                Item::Tool(tool) => (tool.state, tool.detail.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(tools[0], (ToolState::Done, "a\nb"));
+        assert_eq!(tools[1].0, ToolState::Failed);
+        assert!(tools[1].1.contains("error: no file") && tools[1].1.contains("exit_code: 2"));
+        assert_eq!(tools[2], (ToolState::Failed, "success: false"));
+        assert_eq!(tools[3], (ToolState::Done, "error: plain text"));
+    }
+
+    /// The chat is opened while Hermes writes, and the finished tool call is already stored.
+    #[test]
+    fn joins_a_running_turn() {
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            json!({"role": "user", "text": "hi", "timestamp": 5.5}),
+            json!({"role": "tool", "name": "t", "tool_call_id": "a"}),
+        ]);
+        let events = [
+            event("message.complete", json!({"text": "old", "status": "complete"})),
+            event("message.start", json!({"turn_id": "t"})),
+            event("tool.start", json!({"tool_id": "a", "name": "t"})),
+            event("tool.complete", json!({"tool_id": "a", "name": "t"})),
+            event("tool.start", json!({"tool_id": "b", "name": "u"})),
+            delta(0, 0, "Hel"),
+        ];
+        let snapshot = json!({"running": true, "execution_generation": 3, "prompts": [], "pending": []});
+        chat.join(&snapshot, &events, Some(5.5));
+        assert_eq!(items(&chat).len(), 4);
+        chat.apply(&delta(0, 3, "lo"));
+        assert_eq!(items(&chat)[3], assistant("Hello"));
+        assert_eq!((chat.started_at, chat.is_stale), (Some(5.5), true));
+        assert_eq!(chat.activity().unwrap(), "Running u");
+    }
+}

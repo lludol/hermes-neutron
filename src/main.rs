@@ -1,0 +1,52 @@
+mod ago;
+mod api;
+mod attachment;
+mod chat;
+mod config;
+mod files;
+mod gateway;
+mod highlight;
+mod layout;
+mod lazy;
+mod models;
+mod picture;
+mod refs;
+mod settings;
+mod sidebar;
+mod store;
+mod theme;
+mod tiles;
+mod transcript;
+mod workspace;
+
+use gpui::{
+    App, AppContext, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+use workspace::Workspace;
+
+// Every frame makes many small allocations.
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() {
+    gpui_platform::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(|cx: &mut App| {
+            gpui_kit::init(cx);
+            highlight::init(cx);
+            cx.on_app_quit(|_| store::finish()).detach();
+            cx.set_app_identity("hermes-gpui", "Hermes");
+            cx.background_spawn(async { store::delete_old_copies() }).detach();
+            let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions { title: Some("Hermes".into()), ..Default::default() }),
+                app_id: Some("hermes-gpui".into()),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx)))
+                .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+}

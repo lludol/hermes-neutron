@@ -1,0 +1,422 @@
+//! Finds the files that messages name. Hermes sends a file as a `MEDIA:/path` line, and a message of the
+//! user names its files as `@file:path` and `@image:path`.
+
+/// Without a line for each of these, a stored message says that an image was there.
+const PLACEHOLDERS: [&str; 2] = ["[image]", "[screenshot]"];
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Part {
+    Text(String),
+    /// A file on the machine of Hermes.
+    File(String),
+    /// An image on the web.
+    Remote(String),
+}
+
+/// Splits a reply of Hermes. While it `is_open`, more text may come, so a path that isn't complete yet is
+/// left out.
+pub fn split_reply(text: &str, is_open: bool) -> Vec<Part> {
+    if !text.contains("MEDIA:") && !text.contains("![") {
+        return vec![Part::Text(text.to_owned())];
+    }
+    let mut parts = Parts::default();
+    let mut fence = Fence::default();
+    for line in text.split_inclusive('\n') {
+        if fence.covers(line) {
+            parts.text(line);
+        } else if let Some(part) = lone_image(line) {
+            parts.0.push(part);
+        } else {
+            split_line(line, is_open && !line.ends_with('\n'), &mut parts);
+        }
+    }
+    parts.finish()
+}
+
+/// How long a block is at least.
+const MIN_BLOCK: usize = 700;
+
+/// Splits Markdown between paragraphs, where the blocks look the same on their own as together.
+pub fn split_blocks(text: &str) -> Vec<&str> {
+    // These can mean something for the text in other blocks.
+    let is_linked = |line: &str| line.starts_with('[') && line.contains("]:") || line.starts_with('<');
+    if text.len() < 2 * MIN_BLOCK || text.lines().any(|line| is_linked(line.trim_start())) {
+        return vec![text];
+    }
+    let mut blocks = Vec::new();
+    let mut fence = Fence::default();
+    let (mut start, mut end) = (0, 0);
+    let (mut is_after_blank, mut is_after_title) = (false, false);
+    for line in text.split_inclusive('\n') {
+        let is_code = fence.0.is_some();
+        fence.covers(line);
+        if line.trim().is_empty() {
+            is_after_blank = !is_code;
+        } else {
+            let is_long = end - start >= MIN_BLOCK;
+            if is_after_blank && is_long && !is_code && !is_after_title && starts_block(line) {
+                blocks.push(&text[start..end]);
+                start = end;
+            }
+            is_after_blank = false;
+            is_after_title = !is_code && is_title(line);
+        }
+        end += line.len();
+    }
+    blocks.push(&text[start..]);
+    blocks
+}
+
+/// Whether a line is a heading or a rule. The space around them depends on what is next to them.
+fn is_title(line: &str) -> bool {
+    let line = line.trim();
+    let is_rule = ['-', '*', '_'].iter().any(|mark| line.len() >= 3 && line.chars().all(|it| it == *mark));
+    line.starts_with('#') || is_rule
+}
+
+/// Whether a line after an empty one can't belong to what is before it, like a list.
+fn starts_block(line: &str) -> bool {
+    let marker = line.trim_start_matches(|it: char| it.is_ascii_digit());
+    let is_numbered = marker.len() < line.len() && marker.starts_with(['.', ')']);
+    let is_bullet = ["- ", "* ", "+ "].iter().any(|it| line.starts_with(it));
+    !line.starts_with([' ', '\t', '>']) && !is_numbered && !is_bullet && !is_title(line)
+}
+
+/// The language and the text of each block of code that names its language. Blocks within lists and quotes
+/// are left out.
+pub fn code_blocks(text: &str) -> Vec<(String, String)> {
+    let mut blocks = Vec::new();
+    let mut fence = Fence::default();
+    let mut current: Option<(String, Vec<&str>)> = None;
+    let mut finish = |(language, lines): (String, Vec<&str>)| blocks.push((language, lines.join("\n")));
+    for line in text.lines() {
+        let was_open = fence.0.is_some();
+        fence.covers(line);
+        match (was_open, fence.0.is_some()) {
+            (false, true) => {
+                let language = line.trim_start_matches(['`', '~']).split_whitespace().next();
+                current = language.filter(|_| line.starts_with(['`', '~'])).map(|it| (it.to_owned(), vec![]));
+            }
+            (true, true) => current.iter_mut().for_each(|(_, lines)| lines.push(line)),
+            _ => current.take().into_iter().for_each(&mut finish),
+        }
+    }
+    current.into_iter().for_each(finish);
+    blocks
+}
+
+fn split_line(line: &str, is_open: bool, parts: &mut Parts) {
+    let mut rest = line;
+    while let Some(start) = find_tag(rest) {
+        let (before, tag) = rest.split_at(start);
+        let value = tag["MEDIA:".len()..].trim_start_matches(' ');
+        // A list marker or a quote before the tag means nothing without the path.
+        let lead = before.trim_matches([' ', '\t', '`', '*', '-', '"', '\'']);
+        if is_open {
+            return parts.text(if lead.is_empty() { "" } else { before });
+        }
+        let Some((path, after)) = media_path(value, lead.is_empty()) else { break };
+        if !lead.is_empty() {
+            parts.text(before);
+        }
+        parts.0.push(Part::File(path.to_owned()));
+        rest = after.trim_start_matches(['`', '*', '"', '\'']);
+        if rest.trim().is_empty() {
+            return;
+        }
+    }
+    parts.text(rest);
+}
+
+/// Where a tag starts that isn't the end of another word.
+fn find_tag(line: &str) -> Option<usize> {
+    line.match_indices("MEDIA:").map(|(index, _)| index).find(|index| {
+        line[..*index].chars().next_back().is_none_or(|it| it.is_whitespace() || "`*\"'([".contains(it))
+    })
+}
+
+/// The path at the start of `value`, and what comes after it.
+fn media_path(value: &str, is_alone: bool) -> Option<(&str, &str)> {
+    let line = value.trim_end();
+    if let Some((path, after)) = quoted(line) {
+        return is_absolute(path).then_some((path, after));
+    }
+    if !is_absolute(line) {
+        return None;
+    }
+    let trim = |path: &'_ str| path.trim_end_matches(|it| ".,;:!?)]}*`\"'".contains(it)).len();
+    let token = trim(line.split_whitespace().next()?);
+    let whole = trim(line);
+    // A path can have spaces, and then its first word has no extension.
+    let is_spaced = is_alone && !has_extension(&line[..token]) && has_extension(&line[..whole]);
+    let end = if is_spaced { whole } else { token };
+    Some((&line[..end], &line[end..]))
+}
+
+/// A line that is only a Markdown image.
+fn lone_image(line: &str) -> Option<Part> {
+    let (_, target) = line.trim().strip_prefix("![")?.split_once("](")?;
+    let target = target.strip_suffix(')')?;
+    if target.contains([')', ' ', '"']) {
+        return None;
+    }
+    if target.starts_with("https://") {
+        return Some(Part::Remote(target.to_owned()));
+    }
+    let path = target.strip_prefix("file://").unwrap_or(target);
+    is_absolute(path).then(|| Part::File(path.to_owned()))
+}
+
+/// Splits a message of the user into the paths of its files and its own words.
+pub fn split_message(text: &str) -> (Vec<String>, String) {
+    let mut files = Vec::new();
+    let mut lines = Vec::new();
+    let mut fence = Fence::default();
+    for line in text.lines() {
+        if fence.covers(line) {
+            lines.push(line);
+            continue;
+        }
+        let mut rest = line.trim();
+        let count = files.len();
+        if let Some(path) = rest.strip_prefix("[Image attached at: ").and_then(|it| it.strip_suffix(']')) {
+            files.push(path.to_owned());
+            continue;
+        }
+        while let Some((path, after)) = reference(rest) {
+            files.push(path.to_owned());
+            rest = after.trim_start();
+        }
+        if files.len() == count {
+            lines.push(line);
+        } else if !rest.is_empty() {
+            lines.push(rest);
+        }
+    }
+    if files.iter().any(|path| is_image(path)) {
+        lines.retain(|line| !PLACEHOLDERS.contains(&line.trim()));
+    }
+    (files, lines.join("\n").trim().to_owned())
+}
+
+/// The path of a reference at the start of `text`, and what comes after it.
+fn reference(text: &str) -> Option<(&str, &str)> {
+    let value = text.strip_prefix("@file:").or_else(|| text.strip_prefix("@image:"))?;
+    let end = value.find(char::is_whitespace).unwrap_or(value.len());
+    quoted(value).or(Some(value.split_at(end))).filter(|(path, _)| !path.is_empty())
+}
+
+/// Names an image in a message, as `split_message` reads it.
+pub fn image_reference(path: &str) -> String {
+    format!("@image:`{path}`")
+}
+
+/// Names another file in a message, as `split_message` reads it.
+pub fn file_reference(path: &str) -> String {
+    format!("@file:`{path}`")
+}
+
+/// A message on one line, with the names of its files first.
+pub fn summary(text: &str) -> String {
+    let (files, text) = split_message(text);
+    let names = files.iter().map(|path| name(path).to_owned());
+    let words = text.split_whitespace().map(str::to_owned);
+    names.chain(words).collect::<Vec<_>>().join(" ")
+}
+
+pub fn name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).find(|part| !part.is_empty()).unwrap_or("file")
+}
+
+/// The part of the name after the last dot, in lower case.
+pub fn extension(path: &str) -> String {
+    let extension = name(path).rsplit_once('.').map(|(_, extension)| extension);
+    extension.unwrap_or_default().to_ascii_lowercase()
+}
+
+/// An image that the app can show.
+pub fn is_image(path: &str) -> bool {
+    matches!(extension(path).as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+}
+
+/// Documents and media, which only show something when they are opened. Everything else might run.
+pub fn can_open(path: &str) -> bool {
+    #[rustfmt::skip]
+    const TYPES: &[&str] = &[
+        "pdf", "txt", "md", "csv", "tsv", "json", "yaml", "yml", "toml", "xml", "log", "rtf", "doc", "docx",
+        "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "epub", "html", "htm", "svg", "tif", "tiff", "heic",
+        "avif", "mp3", "wav", "ogg", "flac", "m4a", "opus", "mp4", "webm", "mov", "mkv", "avi", "zip", "tar",
+        "gz", "7z", "ics", "eml",
+    ];
+    is_image(path) || TYPES.contains(&extension(path).as_str())
+}
+
+/// The path between quotes at the start of `text`, and what comes after them.
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let quote = text.chars().next().filter(|it| "`\"'".contains(*it))?;
+    text[1..].split_once(quote)
+}
+
+fn is_absolute(path: &str) -> bool {
+    let is_drive = matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic());
+    // The path has to go on: a lone slash is no file.
+    path.trim_end().len() > 1 && path.starts_with('/') || path.starts_with("~/") || is_drive
+}
+
+fn has_extension(path: &str) -> bool {
+    let extension = extension(path);
+    (1..=8).contains(&extension.len()) && extension.chars().all(|it| it.is_ascii_alphanumeric())
+}
+
+/// Follows whether a line is in a block of code, where nothing is a reference.
+#[derive(Default)]
+struct Fence(Option<(char, usize)>);
+
+impl Fence {
+    /// Whether the next line belongs to a block of code.
+    fn covers(&mut self, line: &str) -> bool {
+        let line = line.trim();
+        let mark = line.chars().next().filter(|it| "`~".contains(*it)).and_then(|mark| {
+            let rest = line.trim_start_matches(mark);
+            let length = line.len() - rest.len();
+            // Three of them around words are code within the line.
+            (length >= 3 && !(mark == '`' && rest.contains('`'))).then_some((mark, length, rest))
+        });
+        match (self.0, mark) {
+            (None, None) => return false,
+            (None, Some((mark, length, _))) => self.0 = Some((mark, length)),
+            (Some((open, least)), Some((mark, length, ""))) if mark == open && length >= least => {
+                self.0 = None
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+#[derive(Default)]
+struct Parts(Vec<Part>);
+
+impl Parts {
+    fn text(&mut self, text: &str) {
+        match self.0.last_mut() {
+            _ if text.is_empty() => {}
+            Some(Part::Text(last)) => last.push_str(text),
+            _ => self.0.push(Part::Text(text.to_owned())),
+        }
+    }
+
+    fn finish(mut self) -> Vec<Part> {
+        self.0.retain(|part| !matches!(part, Part::Text(text) if text.trim().is_empty()));
+        self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_blocks_of_code() {
+        let text = "Hi\n\n```rust ignore\nfn a() {\n\n}\n```\n```\nplain\n```\n- x\n  ```js\n  1\n  ```\n~~~sh\nls\n```";
+        let blocks = [("rust", "fn a() {\n\n}"), ("sh", "ls\n```")];
+        assert_eq!(code_blocks(text), blocks.map(|(language, text)| (language.into(), text.into())));
+        assert_eq!(code_blocks("```rust\n```"), [("rust".into(), String::new())]);
+    }
+
+    fn text(text: &str) -> Part {
+        Part::Text(text.into())
+    }
+
+    fn file(path: &str) -> Part {
+        Part::File(path.into())
+    }
+
+    #[test]
+    fn splits_long_text_between_paragraphs() {
+        let words = "word ".repeat(200);
+        let text = format!(
+            "{words}\n\n## Title\n\n{words}\n\n```\na\n\nb\n```\n\n- one {words}\n\n- two\n\n  more\n\nEnd"
+        );
+        let blocks = split_blocks(&text);
+        assert_eq!(blocks.concat(), text);
+        let starts: Vec<_> = blocks.iter().map(|block| &block[..3]).collect();
+        assert_eq!(starts, ["wor", "```", "End"]);
+        // The end of the text changes only the last block.
+        assert_eq!(split_blocks(&text[..text.len() - 3])[..2], blocks[..2]);
+        assert_eq!(split_blocks(&format!("{text}\n\n[a]: https://example.com")).len(), 1);
+        assert_eq!(split_blocks("Short\n\ntext"), ["Short\n\ntext"]);
+    }
+
+    #[test]
+    fn code_can_hold_shorter_fences() {
+        let words = "word ".repeat(200);
+        let text = format!("````md\n```\n{words}\n```\n\n{words}\n````\n\nEnd");
+        assert_eq!(split_blocks(&text).last(), Some(&"End"));
+        assert_eq!(split_blocks(&text).len(), 2);
+    }
+
+    #[test]
+    fn finds_the_files_of_a_reply() {
+        let split = |text| split_reply(text, false);
+        assert_eq!(split("Just text"), [text("Just text")]);
+        assert_eq!(
+            split("Here:\nMEDIA:/tmp/a.png\nDone"),
+            [text("Here:\n"), file("/tmp/a.png"), text("Done")]
+        );
+        assert_eq!(split("- `MEDIA:/tmp/a.pdf`\n"), [file("/tmp/a.pdf")]);
+        assert_eq!(split("MEDIA:/tmp/My report v1.2.pdf"), [file("/tmp/My report v1.2.pdf")]);
+        assert_eq!(split("MEDIA:\"/tmp/My file\""), [file("/tmp/My file")]);
+        assert_eq!(split("See MEDIA:/tmp/a.csv."), [text("See "), file("/tmp/a.csv"), text(".")]);
+        assert_eq!(split("MEDIA:/a.png MEDIA:~/b.png"), [file("/a.png"), file("~/b.png")]);
+        assert_eq!(split(r"MEDIA:C:\x\a.png"), [file(r"C:\x\a.png")]);
+    }
+
+    #[test]
+    fn leaves_other_text_alone() {
+        for same in [
+            "Use MEDIA:path here",
+            "MULTIMEDIA:/a.png",
+            "```\nMEDIA:/tmp/a.png\n```\n",
+            "Hi ![a](b)",
+            "MEDIA:/",
+        ] {
+            assert_eq!(split_reply(same, false), [text(same)], "{same}");
+        }
+    }
+
+    #[test]
+    fn waits_for_the_end_of_a_path() {
+        assert_eq!(split_reply("Here:\nMEDIA:/tmp/a.p", true), [text("Here:\n")]);
+        assert_eq!(split_reply("MEDIA:/tmp/a.png\nMore", true), [file("/tmp/a.png"), text("More")]);
+        assert_eq!(split_reply("MEDIA:/tmp/a", true), []);
+    }
+
+    #[test]
+    fn finds_markdown_images() {
+        let remote = Part::Remote("https://example.com/a.png".into());
+        assert_eq!(split_reply("A\n![x](https://example.com/a.png)\n", false), [text("A\n"), remote]);
+        assert_eq!(split_reply("![x](/tmp/a.png)", false), [file("/tmp/a.png")]);
+        assert_eq!(split_reply("![x](http://example.com/a.png)", false).len(), 1);
+    }
+
+    #[test]
+    fn splits_a_message() {
+        let (files, words) =
+            split_message("@file:`my docs/a b.pdf`\n@image:/x/c.png\n[image]\n\nWhat is it?");
+        assert_eq!(files, ["my docs/a b.pdf", "/x/c.png"]);
+        assert_eq!(words, "What is it?");
+        assert_eq!(split_message("[Image attached at: /x/c.png]").0, ["/x/c.png"]);
+        assert_eq!(split_message("mail me@file:x or [image]"), (vec![], "mail me@file:x or [image]".into()));
+        let own = format!("{}\n{}\n\nHi\nyou", image_reference("a/b c.png"), file_reference("d.txt"));
+        assert_eq!(split_message(&own), (vec!["a/b c.png".into(), "d.txt".into()], "Hi\nyou".into()));
+        assert_eq!(summary(&own), "b c.png d.txt Hi you");
+    }
+
+    #[test]
+    fn opens_only_documents() {
+        assert!(["/a/b.PDF", "c.jpg", "d.docx"].into_iter().all(can_open));
+        assert!(!["a.sh", "b.desktop", "c.exe", "d", "e.pdf.js", ".pdf/x"].into_iter().any(can_open));
+        assert_eq!((name("/a/b.txt"), name(r"C:\x\y.z"), name("/")), ("b.txt", "y.z", "file"));
+    }
+}

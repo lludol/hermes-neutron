@@ -1,0 +1,177 @@
+//! The files that the app keeps between launches.
+
+use crate::{chat::ChatRef, config::Machine, layout::Layout};
+use anyhow::{Context, Result};
+use futures::channel::oneshot;
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::{
+    env, fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    sync::{LazyLock, mpsc},
+    thread,
+    time::Duration,
+};
+
+type Work = Box<dyn FnOnce() + Send>;
+
+/// Does `work` after all that was given before, in a thread of its own. It is done even if nobody waits for
+/// the result.
+fn in_order<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> oneshot::Receiver<T> {
+    static QUEUE: LazyLock<mpsc::Sender<Work>> = LazyLock::new(|| {
+        let (sender, queue) = mpsc::channel::<Work>();
+        thread::spawn(move || queue.into_iter().for_each(|work| work()));
+        sender
+    });
+    let (sender, result) = oneshot::channel();
+    QUEUE.send(Box::new(move || _ = sender.send(work()))).ok();
+    result
+}
+
+/// Waits until everything is saved.
+pub async fn finish() {
+    in_order(|| ()).await.ok();
+}
+
+/// The user's machines.
+pub fn machines() -> Result<Option<Vec<Machine>>> {
+    let file = machines_file()?;
+    read(&file).with_context(|| format!("Can't read {}", file.display()))
+}
+
+pub fn save_machines(machines: Vec<Machine>) -> impl Future<Output = Result<()>> {
+    let saving = in_order(move || {
+        let file = machines_file()?;
+        write(&file, &machines).with_context(|| format!("Can't write {}", file.display()))
+    });
+    async { saving.await.context("Can't save the machines.")? }
+}
+
+/// The arrangement of the open chats. The app can do without it, and so without its errors.
+pub fn layout() -> Option<Layout<ChatRef>> {
+    read(&state_file("layout.json")?).ok()?
+}
+
+pub fn save_layout(layout: Layout<ChatRef>) {
+    save(state_file("layout.json"), layout);
+}
+
+pub fn sidebar_width() -> Option<f32> {
+    read(&state_file("sidebar-width")?).ok()?
+}
+
+pub fn save_sidebar_width(width: f32) {
+    save(state_file("sidebar-width"), width);
+}
+
+/// The keys of the user's favorite models. Until the user changes them here, they are those of the official
+/// app on this computer.
+pub fn favorite_models() -> Vec<String> {
+    let own = config_file("favorite-models.json").and_then(|file| read(&file).ok().flatten());
+    own.or_else(official_favorites).unwrap_or_default()
+}
+
+pub fn save_favorite_models(favorites: Vec<String>) {
+    save(config_file("favorite-models.json"), favorites);
+}
+
+fn official_favorites() -> Option<Vec<String>> {
+    let preferences: Value = read(&env::home_dir()?.join(".hermes/ui-preferences.json")).ok()??;
+    // The list is itself a text of JSON.
+    serde_json::from_str(preferences["values"]["hermes.desktop.favorite-models"].as_str()?).ok()
+}
+
+/// Where the copies are of files that another program opens.
+pub fn copies_folder() -> Result<PathBuf> {
+    Ok(folder("XDG_CACHE_HOME", ".cache").context("There is no home folder.")?.join("files"))
+}
+
+/// Deletes copies of files that were opened more than a day ago.
+pub fn delete_old_copies() {
+    let Ok(folder) = copies_folder() else { return };
+    for copy in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let age = copy.metadata().and_then(|it| it.modified()).ok().and_then(|it| it.elapsed().ok());
+        if age.is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+            fs::remove_dir_all(copy.path()).ok();
+        }
+    }
+}
+
+/// Makes a folder that only the user can look into.
+pub fn create_private_folder(folder: &Path) -> Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    Ok(builder.create(folder)?)
+}
+
+fn machines_file() -> Result<PathBuf> {
+    config_file("machines.json").context("There is no home folder.")
+}
+
+fn config_file(name: &str) -> Option<PathBuf> {
+    Some(folder("XDG_CONFIG_HOME", ".config")?.join(name))
+}
+
+fn state_file(name: &str) -> Option<PathBuf> {
+    Some(folder("XDG_STATE_HOME", ".local/state")?.join(name))
+}
+
+fn folder(variable: &str, default: &str) -> Option<PathBuf> {
+    let base = env::var_os(variable).map(PathBuf::from).filter(|path| path.is_absolute());
+    Some(base.or_else(|| Some(env::home_dir()?.join(default)))?.join("hermes-gpui"))
+}
+
+fn read<T: DeserializeOwned>(file: &Path) -> Result<Option<T>> {
+    match fs::read(file) {
+        Ok(text) => Ok(Some(serde_json::from_slice(&text)?)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Saves what the app can do without, and so without its errors.
+fn save(file: Option<PathBuf>, value: impl Serialize + Send + 'static) {
+    if let Some(file) = file {
+        drop(in_order(move || write(&file, &value).ok()));
+    }
+}
+
+/// Writes a file that only the user can read. A crash leaves either the old or the new content.
+fn write(file: &Path, value: &impl Serialize) -> Result<()> {
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    let new = file.with_extension("new");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut output = options.open(&new)?;
+    output.write_all(&serde_json::to_vec_pretty(value)?)?;
+    output.sync_all()?;
+    fs::rename(new, file)?;
+    Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn writes_private_files() {
+        let folder = env::temp_dir().join(format!("hermes-gpui-test-{}", uuid::Uuid::new_v4()));
+        let file = folder.join("a/list.json");
+        assert_eq!(read::<Vec<u8>>(&file).unwrap(), None);
+        write(&file, &[1, 2]).unwrap();
+        write(&file, &[3]).unwrap();
+        assert_eq!(read::<Vec<u8>>(&file).unwrap(), Some(vec![3]));
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::write(&file, "not json").unwrap();
+        assert!(read::<Vec<u8>>(&file).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+}
