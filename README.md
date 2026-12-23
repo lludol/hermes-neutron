@@ -40,6 +40,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `projects.list` | The projects, and where a new chat in one starts |
 | `session.interrupt` | Stopping Hermes |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |
+| `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
 | `model.options`, `session.mutate` | Changing the model of a chat |
 | `session.mutate` | Editing your last message, or sending it again |
 | `approval.respond`, `clarify.respond` | Permissions and questions |

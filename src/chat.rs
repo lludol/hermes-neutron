@@ -20,7 +20,8 @@ use crate::{
     secret::{self, Fields, SecretEvent},
     theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon},
     transcript::{
-        self, Change, Event, Item, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState, Transcript,
+        self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
+        Transcript,
     },
 };
 use anyhow::{Result, anyhow, bail};
@@ -167,6 +168,8 @@ pub struct ChatView {
     /// Why the last message couldn't be changed.
     rewrite_error: Option<SharedString>,
     queue_error: Option<SharedString>,
+    /// Hermes is being told that the user has seen the lost turn.
+    is_dismissing: bool,
     /// The messages in the queue that show their whole text, by their submission.
     open_queued: HashSet<String>,
     /// The messages in the queue that are being cancelled, by their id.
@@ -181,7 +184,8 @@ pub struct ChatView {
     /// Since when the first messages wait until their text is formatted.
     formatting: Option<Instant>,
     ticking: Option<Task<()>>,
-    last_phase: Phase,
+    /// What Hermes did when the messages were drawn last, and whether a turn was lost.
+    last_phase: (Phase, bool),
     loading: Loading,
     /// The stored rows that are shown, as long as nothing else is.
     shown: Option<Page>,
@@ -347,6 +351,7 @@ impl ChatView {
             access_error: None,
             rewrite_error: None,
             queue_error: None,
+            is_dismissing: false,
             open_queued: HashSet::new(),
             cancelling: HashSet::new(),
             model: Selection::default(),
@@ -357,7 +362,7 @@ impl ChatView {
             messages,
             formatting: None,
             ticking: None,
-            last_phase: Phase::Idle,
+            last_phase: (Phase::Idle, false),
             loading: Loading::Busy,
             shown: None,
             early: Vec::new(),
@@ -378,9 +383,10 @@ impl ChatView {
     }
 
     pub fn status(&self) -> Status {
-        match self.transcript.phase {
+        match (&self.transcript.lost, self.transcript.phase) {
             _ if !self.transcript.prompts.is_empty() => Status::Waiting,
-            Phase::Idle => Status::Idle,
+            (Some(lost), _) if !lost.is_held => Status::Waiting,
+            (Some(_), _) | (None, Phase::Idle) => Status::Idle,
             _ => Status::Working,
         }
     }
@@ -585,6 +591,7 @@ impl ChatView {
             self.shown = None;
             self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         }
+        self.last_phase = (self.transcript.phase, self.transcript.lost.is_some());
         self.tick(cx);
     }
 
@@ -822,7 +829,10 @@ impl ChatView {
             (Status::Working | Status::Waiting, Status::Idle) if has_failed => cx.emit(ChatEvent::Failed),
             // The user knows about a stop, and a message that waits starts the next turn at once.
             (Status::Working | Status::Waiting, Status::Idle)
-                if !was_idle && !was_stopping && !self.transcript.has_next() =>
+                if !was_idle
+                    && !was_stopping
+                    && !self.transcript.has_next()
+                    && self.transcript.lost.is_none() =>
             {
                 cx.emit(ChatEvent::Finished);
             }
@@ -882,7 +892,8 @@ impl ChatView {
         self.tick(cx);
         self.search_again(cx);
         // The buttons of the last message depend on what Hermes does.
-        if std::mem::replace(&mut self.last_phase, self.transcript.phase) != self.transcript.phase {
+        let phase = (self.transcript.phase, self.transcript.lost.is_some());
+        if std::mem::replace(&mut self.last_phase, phase) != phase {
             self.redraw(cx);
         }
         cx.notify();
@@ -1058,6 +1069,40 @@ impl ChatView {
             this.update(cx, |this, cx| {
                 this.queue_error = Some(format!("Can't resume the queue. {error}").into());
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Tells Hermes that the user has seen the lost turn, so that it goes on with what waits.
+    fn dismiss_lost(&mut self, lost: &Lost, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
+        self.is_dismissing = true;
+        if let Some(lost) = &mut self.transcript.lost {
+            lost.error = None;
+        }
+        cx.notify();
+        let id = lost.id.clone();
+        let params = self.params(json!({"admission_id": id, "execution_generation": lost.generation}));
+        cx.spawn(async move |this, cx| {
+            let result = gateway.call("prompt.resolve_unknown", params).await;
+            this.update(cx, |this, cx| {
+                this.is_dismissing = false;
+                match result {
+                    Ok(_) => {
+                        this.transcript.dismissed(&id);
+                        this.changed(Vec::new(), cx);
+                    }
+                    Err(error) => {
+                        // It may be dismissed elsewhere or held by now, so look at what is true. If the user
+                        // still can dismiss it, the card says why it didn't work.
+                        let error = format!("Can't dismiss this. Try again. {error}");
+                        this.transcript.dismiss_failed(&id, error);
+                        this.open(cx);
+                        cx.notify();
+                    }
+                }
             })
             .ok();
         })
@@ -1555,7 +1600,8 @@ impl ChatView {
         } else {
             self.transcript.activity(Preferences::of(cx).shows_steps)
         }?;
-        let elapsed = self.transcript.started_at.filter(|_| !is_offline).map(|start| elapsed(now() - start));
+        let is_timed = !is_offline && self.transcript.lost.is_none();
+        let elapsed = self.transcript.started_at.filter(|_| is_timed).map(|start| elapsed(now() - start));
         let row = div()
             .flex()
             .items_center()
@@ -1564,13 +1610,14 @@ impl ChatView {
             .h(rems(1.75))
             .text_xs()
             .text_color(theme.muted)
-            .child(icon_slot().child(match is_offline {
-                true => loader(12., theme.warning).into_any_element(),
+            .child(icon_slot().children(match self.status() {
+                _ if is_offline => Some(loader(12., theme.warning).into_any_element()),
                 // Hermes does nothing until the user answers.
-                false if !self.transcript.prompts.is_empty() => {
-                    Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element()
+                Status::Waiting => {
+                    Some(Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element())
                 }
-                false => loader(12., theme.accent).into_any_element(),
+                Status::Working => Some(loader(12., theme.accent).into_any_element()),
+                Status::Idle => None,
             }))
             .child(div().min_w_0().truncate().child(activity))
             .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)));
@@ -1751,6 +1798,35 @@ impl ChatView {
                     .into_any_element()
             }
         })
+    }
+
+    /// Says that Hermes lost a turn, and why new messages wait.
+    fn lost_card(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let lost = self.transcript.lost.clone()?;
+        let title = |text| div().font_weight(FontWeight::SEMIBOLD).child(text);
+        let card = card(theme.highlight).flex().flex_col().gap_3();
+        if lost.is_held {
+            // Hermes stops looking after a while, and doesn't say so.
+            let text = "It can't tell yet. New messages wait until it can. If this stays, restart Hermes.";
+            return Some(card.child(title("Hermes may still work on the last answer")).child(text));
+        }
+        let text = "It won't go on with it. New messages wait until you dismiss this.";
+        // Hermes takes back what this turn asked.
+        let is_asking = self.transcript.prompts.iter().any(|it| Some(it.generation) == lost.generation);
+        let error = lost.error.clone();
+        let button = Button::new("dismiss-lost")
+            .small()
+            .primary()
+            .label("Dismiss")
+            .disabled(self.is_dismissing || !self.is_ready())
+            .on_click(cx.listener(move |this, _, _, cx| this.dismiss_lost(&lost, cx)));
+        Some(
+            card.child(title("Hermes may not have finished the last answer"))
+                .child(text)
+                .when(is_asking, |card| card.child("Answer the question first, or it is dismissed too."))
+                .children(error.map(|error| div().text_xs().text_color(theme.error).child(error)))
+                .child(div().flex().child(button)),
+        )
     }
 
     /// Hermes wants to be sure before it uses a model.
@@ -2025,6 +2101,7 @@ impl Render for ChatView {
                         .gap_2()
                         .children(self.failure(theme, cx))
                         .children(self.prompt(theme, cx))
+                        .children(self.lost_card(theme, cx))
                         .children(self.model_question(theme, cx))
                         .children(self.activity(theme, cx))
                         .children(self.queue(theme, cx))
