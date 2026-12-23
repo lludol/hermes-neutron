@@ -26,6 +26,7 @@ use crate::{
     },
     work,
 };
+pub use access::{Shown, is_hidden, visible};
 use anyhow::{Result, anyhow, bail};
 use background::Background;
 use find::Finder;
@@ -218,13 +219,13 @@ pub struct ChatView {
 
 /// A reply as it is drawn.
 #[derive(Default)]
-struct Reply {
+pub struct Reply {
     /// Long text is split, so that only what is in view has to be laid out.
-    parts: Rc<[ReplyPart]>,
-    heights: Rc<RefCell<Heights>>,
+    pub parts: Rc<[ReplyPart]>,
+    pub heights: Rc<RefCell<Heights>>,
 }
 
-enum ReplyPart {
+pub enum ReplyPart {
     Text { text: String, state: Entity<TextViewState>, colors: Rc<Colors> },
     File(String),
     Remote(String),
@@ -1490,11 +1491,9 @@ impl ChatView {
                     };
                     let is_text = |index: usize| matches!(parts[index], ReplyPart::Text { .. });
                     let block = match &parts[index] {
-                        ReplyPart::Text { state, colors, .. } => TextView::new(state)
-                            .style(theme.markdown(theme.text))
-                            .shared_code_block_highlighter(colors.painter(cx))
-                            .code_block_actions(|block, _, _| Clipboard::new("copy").value(block.code()))
-                            .into_any_element(),
+                        ReplyPart::Text { state, colors, .. } => {
+                            reply_text(state, colors, theme, cx).into_any_element()
+                        }
                         ReplyPart::File(path) => file(path, false),
                         ReplyPart::Remote(url) => file(url, true),
                     };
@@ -2245,11 +2244,24 @@ fn with_references(references: &[String], text: &str) -> String {
     format!("{}\n\n{text}", references.join("\n")).trim_end().to_owned()
 }
 
+/// Draws a part of a reply.
+pub fn reply_text(state: &Entity<TextViewState>, colors: &Colors, theme: Theme, cx: &gpui::App) -> TextView {
+    TextView::new(state)
+        .style(theme.markdown(theme.text))
+        .shared_code_block_highlighter(colors.painter(cx))
+        .code_block_actions(|block, _, _| Clipboard::new("copy").value(block.code()))
+}
+
 impl Reply {
-    /// Shows another text. What is drawn already keeps its state, so that nothing flickers.
+    /// Shows another text, with the files that it names.
     fn update(&mut self, text: &str, is_open: bool, cx: &mut Context<ChatView>) {
+        self.set(refs::split_reply(text, is_open), cx);
+    }
+
+    /// Shows other parts. What is drawn already keeps its state, so that nothing flickers.
+    pub fn set<V: 'static>(&mut self, new: Vec<Part>, cx: &mut Context<V>) {
         let mut parts = Vec::new();
-        for part in refs::split_reply(text, is_open) {
+        for part in new {
             match part {
                 Part::Text(text) => {
                     parts.extend(refs::split_blocks(&text).into_iter().map(|it| Part::Text(it.to_owned())))
@@ -2398,7 +2410,7 @@ async fn read_page(gateway: &Gateway, params: Value) -> Result<Page> {
 }
 
 /// A file that goes with the next message.
-fn chip(icon: impl IntoElement, name: SharedString, size: Option<SharedString>, theme: Theme) -> Div {
+pub fn chip(icon: impl IntoElement, name: SharedString, size: Option<SharedString>, theme: Theme) -> Div {
     div()
         .flex()
         .items_center()
@@ -2415,7 +2427,7 @@ fn chip(icon: impl IntoElement, name: SharedString, size: Option<SharedString>, 
         .children(size.map(|size| div().flex_none().text_color(theme.muted).child(size)))
 }
 
-fn remove(id: impl Into<gpui::ElementId>) -> Button {
+pub fn remove(id: impl Into<gpui::ElementId>) -> Button {
     Button::new(id).ghost().xsmall().icon(IconName::Close).tooltip("Remove")
 }
 
@@ -2425,11 +2437,11 @@ fn is_step(item: &Item) -> bool {
 }
 
 /// The centered column that everything in the chat keeps to.
-fn column() -> Div {
+pub fn column() -> Div {
     div().w_full().max_w(rems(57.)).mx_auto()
 }
 
-fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
+pub fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
     card(theme.error)
         .flex()
         .items_center()
@@ -2438,12 +2450,12 @@ fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
         .child(retry)
 }
 
-fn card(color: Hsla) -> Div {
+pub fn card(color: Hsla) -> Div {
     div().p_3().rounded_md().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
 }
 
 /// Text as it is, in a box that scrolls.
-fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::App) -> Stateful<Div> {
+pub fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::App) -> Stateful<Div> {
     let id = id.into();
     div()
         .id((id.clone(), "box"))
@@ -2456,7 +2468,7 @@ fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::A
         .child(SelectableText::new(id, text))
 }
 
-fn user_message(
+pub fn user_message(
     files: Vec<AnyElement>,
     text: Option<SelectableText>,
     buttons: Option<Div>,
@@ -2472,7 +2484,7 @@ fn user_message(
     div().flex().flex_col().items_end().gap_2().children(files).children(bubble)
 }
 
-fn elapsed(seconds: f64) -> String {
+pub fn elapsed(seconds: f64) -> String {
     let seconds = seconds.max(0.) as u64;
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
         (0, 0, seconds) => format!("{seconds}s"),

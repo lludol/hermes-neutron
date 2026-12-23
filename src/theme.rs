@@ -81,6 +81,14 @@ pub fn subagent_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/bot.svg"))
 }
 
+pub fn groups_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/users.svg"))
+}
+
+pub fn mention_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/at-sign.svg"))
+}
+
 /// How wide a text is in `text_xs`, and in a weight if it has its own.
 pub fn small_text_width(text: SharedString, weight: Option<FontWeight>, window: &Window) -> Pixels {
     let size = rems(0.75).to_pixels(window.rem_size());

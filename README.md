@@ -41,6 +41,9 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `subagent.interrupt`, `process.kill` | Stopping one of them |
 | `projects.list` | The projects, and where a new chat in one starts |
 | `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read |
+| `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, and following them |
+| `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails |
+| `groups.send`, `groups.stop`, `groups.continue`, `groups.approve`, `groups.retry`, `groups.attachment.*` | Talking with a group |
 | `session.interrupt` | Stopping Hermes |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
@@ -49,6 +52,16 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `approval.respond`, `clarify.respond` | Permissions and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |
+
+## Group chats
+
+In a group, you talk with two to six agents, and they see what the others say. This needs a Hermes with groups, such as 1.0.8. The page of the groups is only there if one of your machines knows them.
+
+- Every agent that is asked answers, and each answer costs money. The line below your message says who will be asked. Mention an agent, such as `@work`, to ask only this one.
+- The agents can be on different machines, if all of these are connected in the app when you make the group. One machine keeps the group and asks the others, so it must be able to reach them, and they need a public address and their API server for that. If a part of this fails, the app takes back what is there already.
+- For each agent of another machine, that machine gives the one with the group a permission to ask it. The app hands it over and keeps it nowhere. It works for a day, and the machines renew it for up to 30 days. The app renews it too when you write.
+- Agents in a group can't use your computer.
+- Renaming a group, changing its agents and ending it are left to the official app.
 
 ## Commands on your computer
 
@@ -97,8 +110,9 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
 - **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes and its other apps don't get to know it.
+- **When you last saw which group** is in `seen-groups.json` in the same folder. A message to a group that wasn't sent or may not have arrived, and groups of several machines that aren't complete yet, are in `groups.json` there, until that is settled.
 - **Fonts, text size**, whether steps are shown and whether Hermes may ask for your computer are in `~/.config/hermes-neutron/preferences.json`.
-- **Open chats** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
+- **Open chats and groups** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 
 `cargo test` runs the tests, which need no gateway. Only Linux is tested.

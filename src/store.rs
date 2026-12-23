@@ -1,6 +1,13 @@
 //! The files that the app keeps between launches.
 
-use crate::{chat::ChatRef, config::Machine, layout::Layout, preferences::Preferences, seen::Seen};
+use crate::{
+    config::Machine,
+    groups,
+    layout::Layout,
+    preferences::Preferences,
+    seen::Seen,
+    tiles::{TabRef, with_groups},
+};
 use anyhow::{Context, Result};
 use futures::channel::oneshot;
 use gpui::SharedString;
@@ -58,12 +65,16 @@ pub fn save_preferences(preferences: Preferences) {
 }
 
 /// The arrangement of the open chats. The app can do without it, and so without its errors.
-pub fn layout() -> Option<Layout<ChatRef>> {
-    read(&state_file("layout.json")?).ok()?
+pub fn layout() -> Option<Layout<TabRef>> {
+    let chats = read(&state_file("layout.json")?).ok()??;
+    let whole = state_file("layout-groups.json").and_then(|file| read(&file).ok().flatten());
+    Some(with_groups(chats, whole))
 }
 
-pub fn save_layout(layout: Layout<ChatRef>) {
-    save(state_file("layout.json"), layout);
+pub fn save_layout(layout: Layout<TabRef>) {
+    // A version that doesn't know groups would lose all tabs if there was one in its file.
+    save(state_file("layout-groups.json"), layout.clone());
+    save(state_file("layout.json"), layout.filter_map(TabRef::into_chat));
 }
 
 /// When the user last saw which chat.
@@ -73,6 +84,24 @@ pub fn seen() -> Option<Seen> {
 
 pub fn save_seen(seen: Seen) {
     save(state_file("seen.json"), seen);
+}
+
+/// The same for the group chats.
+pub fn seen_groups() -> Option<Seen> {
+    read(&state_file("seen-groups.json")?).ok()?
+}
+
+pub fn save_seen_groups(seen: Seen) {
+    save(state_file("seen-groups.json"), seen);
+}
+
+/// What the app has begun with group chats, and not finished.
+pub fn unfinished_groups() -> Option<groups::Unfinished> {
+    read(&state_file("groups.json")?).ok()?
+}
+
+pub fn save_unfinished_groups(unfinished: groups::Unfinished) {
+    save(state_file("groups.json"), unfinished);
 }
 
 pub fn sidebar_width() -> Option<f32> {

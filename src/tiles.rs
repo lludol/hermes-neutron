@@ -1,18 +1,21 @@
-//! The open chats, as tabs in tiles that can be dragged, split and resized.
+//! The open chats and groups, as tabs in tiles that can be dragged, split and resized.
 
 use crate::{
-    chat::{ChatRef, ChatView, Status},
+    chat::{ChatKey, ChatRef, ChatView, Status},
+    groups::rooms::RoomRef,
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
+    room::RoomView,
     theme::{
-        BAR_HEIGHT, Theme, icon_slot, loader, monitor_icon, profile_dot, profile_hue, terminal_icon,
-        title_tooltip,
+        BAR_HEIGHT, Theme, groups_icon, icon_slot, loader, monitor_icon, profile_dot, profile_hue,
+        terminal_icon, title_tooltip,
     },
 };
 use gpui::{
-    Along, AnyElement, Axis, Context, CursorStyle, DragMoveEvent, Empty, Entity, EventEmitter, MouseButton,
-    Pixels, ScrollHandle, SharedString, Window, div, prelude::*, px, relative, rems,
+    Along, AnyElement, App, Axis, Context, CursorStyle, DragMoveEvent, Empty, Entity, EntityId, EventEmitter,
+    MouseButton, Pixels, ScrollHandle, SharedString, Window, div, prelude::*, px, relative, rems,
 };
 use gpui_kit::component::{Icon, IconName, Sizable};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// The smallest tile that dragging a border leaves.
@@ -21,10 +24,129 @@ const MIN_TILE: Pixels = px(220.);
 /// The part of a tile, at each side, where a drop splits it.
 const EDGE: f32 = 0.25;
 
-/// What the user drags: an open chat, or one from the list.
-pub enum Dragged {
-    Tab(Entity<ChatView>, SharedString),
+/// What a tab shows.
+#[derive(Clone, PartialEq)]
+pub enum Tab {
+    Chat(Entity<ChatView>),
+    Room(Entity<RoomView>),
+}
+
+impl From<Entity<ChatView>> for Tab {
+    fn from(chat: Entity<ChatView>) -> Self {
+        Self::Chat(chat)
+    }
+}
+
+impl From<Entity<RoomView>> for Tab {
+    fn from(room: Entity<RoomView>) -> Self {
+        Self::Room(room)
+    }
+}
+
+impl Tab {
+    pub fn chat(&self) -> Option<&Entity<ChatView>> {
+        match self {
+            Self::Chat(chat) => Some(chat),
+            Self::Room(_) => None,
+        }
+    }
+
+    pub fn room(&self) -> Option<&Entity<RoomView>> {
+        match self {
+            Self::Room(room) => Some(room),
+            Self::Chat(_) => None,
+        }
+    }
+
+    pub fn key<'a>(&self, cx: &'a App) -> &'a ChatKey {
+        match self {
+            Self::Chat(chat) => &chat.read(cx).key,
+            Self::Room(room) => &room.read(cx).key,
+        }
+    }
+
+    pub fn title(&self, cx: &App) -> SharedString {
+        match self {
+            Self::Chat(chat) => chat.read(cx).title().clone(),
+            Self::Room(room) => room.read(cx).title().clone(),
+        }
+    }
+
+    fn status(&self, cx: &App) -> Status {
+        match self {
+            Self::Chat(chat) => chat.read(cx).status(),
+            Self::Room(room) => room.read(cx).status(),
+        }
+    }
+
+    fn id(&self) -> EntityId {
+        match self {
+            Self::Chat(chat) => chat.entity_id(),
+            Self::Room(room) => room.entity_id(),
+        }
+    }
+
+    fn view(&self) -> AnyElement {
+        match self {
+            Self::Chat(chat) => chat.clone().into_any_element(),
+            Self::Room(room) => room.clone().into_any_element(),
+        }
+    }
+
+    fn focus(&self, window: &mut Window, cx: &mut App) {
+        match self {
+            Self::Chat(chat) => chat.update(cx, |chat, cx| chat.focus(window, cx)),
+            Self::Room(room) => room.update(cx, |room, cx| room.focus(window, cx)),
+        }
+    }
+}
+
+/// What a tab showed, for the next launch. The two are told apart by their fields.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TabRef {
+    Room(RoomRef),
     Chat(ChatRef),
+}
+
+impl TabRef {
+    pub fn into_chat(self) -> Option<ChatRef> {
+        match self {
+            Self::Chat(chat) => Some(chat),
+            Self::Room(_) => None,
+        }
+    }
+}
+
+/// Puts the groups back between the chats. The whole arrangement is in a file of its own, and is old if a
+/// version that knows only chats ran since then. Then the groups come after its chats.
+pub fn with_groups(chats: Layout<ChatRef>, whole: Option<Layout<TabRef>>) -> Layout<TabRef> {
+    let Some(whole) = whole else { return chats.filter_map(|chat| Some(TabRef::Chat(chat))) };
+    let is_current = {
+        let known = whole.tabs().filter_map(|tab| match tab {
+            TabRef::Chat(chat) => Some(&chat.key),
+            TabRef::Room(_) => None,
+        });
+        known.eq(chats.tabs().map(|chat| &chat.key))
+    };
+    if is_current {
+        return whole;
+    }
+    let mut layout = chats.filter_map(|chat| Some(TabRef::Chat(chat)));
+    let shown = layout.shown().cloned();
+    let rooms = whole.tabs().filter(|tab| matches!(tab, TabRef::Room(_)));
+    rooms.for_each(|room| layout.add(room.clone()));
+    if let Some(shown) = shown {
+        layout.show(&shown);
+    }
+    layout
+}
+
+/// What the user drags: a tab, or a chat or a group from a list.
+pub enum Dragged {
+    Tab(Tab, SharedString),
+    Chat(ChatRef),
+    Room(RoomRef),
 }
 
 /// The border after a child of a split.
@@ -57,15 +179,15 @@ impl Render for DragLabel {
 pub enum TilesEvent {
     /// The arrangement or the active chat changed.
     Changed,
-    /// The chat isn't open any more.
-    Closed(Entity<ChatView>),
-    /// A chat of the list was dropped on a tile.
-    Dropped(ChatRef, TileId, Place),
+    /// The tab isn't open any more.
+    Closed(Tab),
+    /// A chat or a group of a list was dropped on a tile.
+    Dropped(TabRef, TileId, Place),
 }
 
 #[derive(Default)]
 pub struct Tiles {
-    layout: Layout<Entity<ChatView>>,
+    layout: Layout<Tab>,
     /// Where the dragged tab would go.
     target: Option<(TileId, Place)>,
     /// How far the tabs of each tile are scrolled.
@@ -75,7 +197,7 @@ pub struct Tiles {
 impl EventEmitter<TilesEvent> for Tiles {}
 
 impl Tiles {
-    pub fn new(layout: Layout<Entity<ChatView>>) -> Self {
+    pub fn new(layout: Layout<Tab>) -> Self {
         let mut this = Self { layout, ..Self::default() };
         this.reveal_tabs();
         this
@@ -90,42 +212,46 @@ impl Tiles {
         }
     }
 
-    pub fn layout(&self) -> &Layout<Entity<ChatView>> {
+    pub fn layout(&self) -> &Layout<Tab> {
         &self.layout
     }
 
     pub fn chats(&self) -> Vec<Entity<ChatView>> {
-        self.layout.tabs().cloned().collect()
+        self.layout.tabs().filter_map(Tab::chat).cloned().collect()
     }
 
-    /// The chat that is shown in the active tile.
-    pub fn active(&self) -> Option<&Entity<ChatView>> {
+    pub fn rooms(&self) -> Vec<Entity<RoomView>> {
+        self.layout.tabs().filter_map(Tab::room).cloned().collect()
+    }
+
+    /// What is shown in the active tile.
+    pub fn active(&self) -> Option<&Tab> {
         self.layout.shown()
     }
 
-    /// The chats that are in view, one for each tile.
-    pub fn in_view(&self) -> Vec<Entity<ChatView>> {
+    /// What is in view, one for each tile.
+    pub fn in_view(&self) -> Vec<Tab> {
         self.layout.tiles().into_iter().filter_map(|tile| tile.shown().cloned()).collect()
     }
 
-    /// Shows an open chat, and puts the cursor in it.
-    pub fn show(&mut self, chat: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout.show(chat);
+    /// Shows an open tab, and puts the cursor in it.
+    pub fn show(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.show(tab);
         self.changed(window, cx);
     }
 
     /// Shows the next tab, or the one before.
     pub fn go(&mut self, is_before: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(chat) = self.layout.neighbor(is_before).cloned() {
-            self.show(&chat, window, cx);
+        if let Some(tab) = self.layout.neighbor(is_before).cloned() {
+            self.show(&tab, window, cx);
         }
     }
 
-    /// Opens a chat in a new tab of the active tile. It takes the place of a new chat that is still empty.
-    pub fn open(&mut self, chat: Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.active().is_some_and(|active| active.read(cx).is_blank(cx)) {
-            self.layout.add(chat);
-        } else if let Some(old) = self.layout.replace(chat) {
+    /// Opens a chat or a group in a new tab of the active tile. It takes the place of a new chat that is still empty.
+    pub fn open(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active().and_then(Tab::chat).is_some_and(|active| active.read(cx).is_blank(cx)) {
+            self.layout.add(tab);
+        } else if let Some(old) = self.layout.replace(tab) {
             cx.emit(TilesEvent::Closed(old));
         }
         self.changed(window, cx);
@@ -133,32 +259,32 @@ impl Tiles {
 
     pub fn place(
         &mut self,
-        chat: Entity<ChatView>,
+        tab: Tab,
         tile: TileId,
         place: Place,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.layout.place(chat, tile, place);
+        self.layout.place(tab, tile, place);
         self.changed(window, cx);
     }
 
-    pub fn close(&mut self, chat: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
-        self.remove(chat, window, cx);
-        cx.emit(TilesEvent::Closed(chat.clone()));
+    pub fn close(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.remove(tab, window, cx);
+        cx.emit(TilesEvent::Closed(tab.clone()));
     }
 
-    /// Closes a chat that is gone for good.
-    pub fn remove(&mut self, chat: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout.close(chat);
+    /// Closes what is gone for good.
+    pub fn remove(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.close(tab);
         self.changed(window, cx);
     }
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.target = None;
         self.reveal_tabs();
-        if let Some(chat) = self.layout.shown() {
-            chat.update(cx, |chat, cx| chat.focus(window, cx));
+        if let Some(tab) = self.layout.shown() {
+            tab.focus(window, cx);
         }
         cx.emit(TilesEvent::Changed);
         cx.notify();
@@ -206,8 +332,9 @@ impl Tiles {
     ) {
         self.target = None;
         match dragged {
-            Dragged::Tab(chat, _) => self.place(chat.clone(), tile, place, window, cx),
-            Dragged::Chat(chat) => cx.emit(TilesEvent::Dropped(chat.clone(), tile, place)),
+            Dragged::Tab(tab, _) => self.place(tab.clone(), tile, place, window, cx),
+            Dragged::Chat(chat) => cx.emit(TilesEvent::Dropped(TabRef::Chat(chat.clone()), tile, place)),
+            Dragged::Room(room) => cx.emit(TilesEvent::Dropped(TabRef::Room(room.clone()), tile, place)),
         }
         cx.notify();
     }
@@ -231,14 +358,14 @@ impl Tiles {
         cx.notify();
     }
 
-    fn node(&self, node: &Node<Entity<ChatView>>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn node(&self, node: &Node<Tab>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         match node {
             Node::Tile(tile) => self.tile(tile, theme, cx),
             Node::Split(split) => self.split(split, theme, cx),
         }
     }
 
-    fn split(&self, split: &Split<Entity<ChatView>>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn split(&self, split: &Split<Tab>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let (id, axis) = (split.id, split.axis);
         let is_row = axis == Axis::Horizontal;
         let mut content = div()
@@ -289,7 +416,7 @@ impl Tiles {
         }
     }
 
-    fn tile(&self, tile: &Tile<Entity<ChatView>>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn tile(&self, tile: &Tile<Tab>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let id = tile.id;
         let is_active = self.layout.active() == id;
         let count = tile.tabs.len();
@@ -331,7 +458,7 @@ impl Tiles {
                 this.drop(dragged, id, place, window, cx);
             }))
             .map(|body| match tile.shown() {
-                Some(chat) => body.child(chat.clone()),
+                Some(tab) => body.child(tab.view()),
                 None => {
                     body.flex().items_center().justify_center().text_color(theme.muted).child("Choose a chat")
                 }
@@ -351,28 +478,32 @@ impl Tiles {
 
     fn tab(
         &self,
-        tile: &Tile<Entity<ChatView>>,
+        tile: &Tile<Tab>,
         index: usize,
         is_active: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (id, chat) = (tile.id, &tile.tabs[index]);
+        let (id, tab) = (tile.id, &tile.tabs[index]);
         let is_shown = tile.active == index;
-        let view = chat.read(cx);
-        let (title, status) = (view.title().clone(), view.status());
-        let color = theme.tag(profile_hue(&view.key.profile));
+        let (title, status) = (tab.title(cx), tab.status(cx));
+        let color = theme.tag(profile_hue(&tab.key(cx).profile));
         let icon = match status {
             Status::Working => loader(12., theme.accent).into_any_element(),
             Status::Waiting => {
                 Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element()
             }
             Status::Running => terminal_icon().xsmall().text_color(theme.accent).into_any_element(),
+            // The agents of a group can have several profiles.
+            Status::Idle if tab.room().is_some() => {
+                groups_icon().xsmall().text_color(theme.muted).into_any_element()
+            }
             Status::Idle => profile_dot(color).into_any_element(),
         };
-        let (shown, middle, closed) = (chat.clone(), chat.clone(), chat.clone());
+        let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
+        let (shown, middle, closed) = (tab.clone(), tab.clone(), tab.clone());
         div()
-            .id(("tab", chat.entity_id()))
+            .id(("tab", tab.id()))
             .group("tab")
             .relative()
             .flex()
@@ -402,10 +533,11 @@ impl Tiles {
                     this.close(&middle, window, cx);
                 }
             }))
-            .on_drag(Dragged::Tab(chat.clone(), title.clone()), |dragged, _, _, cx| {
+            .on_drag(Dragged::Tab(tab.clone(), title.clone()), |dragged, _, _, cx| {
                 let title = match dragged {
                     Dragged::Tab(_, title) => title.clone(),
                     Dragged::Chat(chat) => chat.title.clone(),
+                    Dragged::Room(room) => room.title.clone(),
                 };
                 cx.new(|_| DragLabel(title))
             })
@@ -416,7 +548,7 @@ impl Tiles {
             }))
             .child(icon_slot().child(icon))
             .child(div().flex_1().min_w_0().truncate().child(title))
-            .when(view.has_computer(), |tab| {
+            .when(has_computer, |tab| {
                 tab.child(monitor_icon().xsmall().flex_none().text_color(theme.warning))
             })
             .child(
@@ -460,5 +592,59 @@ impl Render for Tiles {
         let theme = Theme::of(window.appearance());
         let content = self.node(&self.layout.root, theme, cx);
         div().size_full().child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn chat(id: &str) -> TabRef {
+        let key = json!({"machine": "m", "profile": "default", "id": id});
+        serde_json::from_value(json!({"key": key, "title": "A chat"})).unwrap()
+    }
+
+    fn room(id: &str) -> TabRef {
+        let key = json!({"machine": "m", "profile": "default", "id": id});
+        serde_json::from_value(json!({"room": key, "title": "A group"})).unwrap()
+    }
+
+    fn layout(tabs: &[TabRef]) -> Layout<TabRef> {
+        let mut layout = Layout::default();
+        tabs.iter().for_each(|tab| layout.add(tab.clone()));
+        layout
+    }
+
+    #[test]
+    fn tells_chats_and_groups_apart() {
+        assert!(matches!(chat("1"), TabRef::Chat(_)) && matches!(room("1"), TabRef::Room(_)));
+        for tab in [chat("1"), room("1")] {
+            let saved = serde_json::to_value(&tab).unwrap();
+            assert_eq!(serde_json::from_value::<TabRef>(saved).unwrap(), tab);
+        }
+    }
+
+    #[test]
+    fn an_earlier_version_keeps_its_tabs() {
+        let whole = layout(&[chat("1"), room("a"), chat("2")]);
+        let chats = whole.clone().filter_map(TabRef::into_chat);
+        // An earlier version reads its file as chats alone.
+        let saved = serde_json::to_value(&chats).unwrap();
+        let read: Layout<ChatRef> = serde_json::from_value(saved).unwrap();
+        assert_eq!(read.tabs().count(), 2);
+        assert!(with_groups(read, Some(whole.clone())) == whole);
+        // It opened another chat, and closed one.
+        let chats = layout(&[chat("2"), chat("3")]).filter_map(TabRef::into_chat);
+        let merged = with_groups(chats.clone(), Some(whole));
+        let mut tabs: Vec<_> = merged.tabs().cloned().collect();
+        assert_eq!(merged.shown(), Some(&chat("3")));
+        assert!(tabs.contains(&room("a")) && tabs.contains(&chat("2")) && tabs.len() == 3);
+        // The first launch after an update has no such file.
+        tabs = with_groups(chats, None).tabs().cloned().collect();
+        assert_eq!(tabs, [chat("2"), chat("3")]);
+        // Only groups were open.
+        let whole = layout(&[room("a")]);
+        assert!(with_groups(whole.clone().filter_map(TabRef::into_chat), Some(whole.clone())) == whole);
     }
 }

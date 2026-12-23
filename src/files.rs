@@ -8,7 +8,9 @@ use crate::{
     theme::{Theme, image_icon, loader},
 };
 use anyhow::{Context as _, Result};
-use gpui::{AnyElement, App, Context, Render, SharedString, Window, div, img, prelude::*, rems};
+use gpui::{
+    AnyElement, App, Context, Div, Hsla, Render, SharedString, Stateful, Window, div, img, prelude::*, rems,
+};
 use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
 use std::{
     collections::HashMap,
@@ -212,30 +214,39 @@ impl Files {
             _ if file.saved.is_some() => Some(("Saved in your downloads".into(), theme.success)),
             _ => None,
         };
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap_3()
-            .w(rems(26.25))
-            .max_w_full()
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.panel)
-            .child(
-                if is_image { image_icon() } else { Icon::new(IconName::File) }
-                    .small()
-                    .text_color(theme.muted),
-            )
-            .child(div().flex_1().min_w_0().child(div().truncate().child(name)).children(
-                note.map(|(note, color)| div().whitespace_normal().text_xs().text_color(color).child(note)),
-            ))
-            .child(buttons)
-            .into_any_element()
+        file_box(id, is_image, name.into(), note, buttons, theme).into_any_element()
     }
+}
+
+/// A file that isn't shown itself, with what can be done with it.
+pub fn file_box(
+    id: SharedString,
+    is_image: bool,
+    name: SharedString,
+    note: Option<(SharedString, Hsla)>,
+    buttons: Div,
+    theme: Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_3()
+        .w(rems(26.25))
+        .max_w_full()
+        .px_3()
+        .py_2()
+        .rounded_md()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.panel)
+        .child(
+            if is_image { image_icon() } else { Icon::new(IconName::File) }.small().text_color(theme.muted),
+        )
+        .child(div().flex_1().min_w_0().child(div().truncate().child(name)).children(
+            note.map(|(note, color)| div().whitespace_normal().text_xs().text_color(color).child(note)),
+        ))
+        .child(buttons)
 }
 
 /// The view is only a store that the chat draws from.
@@ -279,10 +290,7 @@ impl Request {
                 Ok(Fetched::Copy(path))
             }
             Target::Downloads => {
-                let default = || Some(dirs::home_dir()?.join("Downloads"));
-                let folder = dirs::download_dir().or_else(default).context("There is no home folder.")?;
-                fs::create_dir_all(&folder)?;
-                let path = free_path(&folder, &safe_name(&self.path))?;
+                let path = new_download(&self.path)?;
                 self.write_to(&path)?;
                 Ok(Fetched::Saved(path))
             }
@@ -309,8 +317,16 @@ impl Request {
     }
 }
 
+/// Makes a new empty file for a download.
+pub fn new_download(name: &str) -> Result<PathBuf> {
+    let default = || Some(dirs::home_dir()?.join("Downloads"));
+    let folder = dirs::download_dir().or_else(default).context("There is no home folder.")?;
+    fs::create_dir_all(&folder)?;
+    free_path(&folder, &safe_name(name))
+}
+
 /// A name that any system takes and that stays in its folder.
-fn safe_name(path: &str) -> String {
+pub fn safe_name(path: &str) -> String {
     let name = refs::name(path).replace(|it: char| it.is_control() || "<>:\"|?*".contains(it), "_");
     let name = name.trim_start_matches('.').trim_end_matches(['.', ' ']);
     if name.is_empty() { "file".into() } else { name.into() }
