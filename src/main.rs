@@ -12,6 +12,7 @@ mod gateway;
 mod groups;
 mod highlight;
 mod inbox;
+mod joined;
 mod layout;
 mod lazy;
 mod models;

@@ -2,7 +2,7 @@
 //! user names its files as `@file:path` and `@image:path`.
 
 /// Without a line for each of these, a stored message says that an image was there.
-const PLACEHOLDERS: [&str; 2] = ["[image]", "[screenshot]"];
+pub const PLACEHOLDERS: [&str; 2] = ["[image]", "[screenshot]"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {

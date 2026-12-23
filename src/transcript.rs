@@ -5,6 +5,7 @@ use crate::{
     ago::now,
     device,
     failure::{Failure, Turn},
+    joined::{self, Part},
     refs,
 };
 use serde_json::Value;
@@ -67,6 +68,12 @@ pub enum Item {
     Tool(Tool),
     /// One line about what happened. `notice` makes it from what Hermes says.
     Notice(String),
+    /// News that Hermes answers together with messages of the user. `news` makes it.
+    News {
+        line: String,
+        /// The start of all that Hermes says about it.
+        whole: String,
+    },
     Error(String),
     /// Why a turn failed, if Hermes says enough about it to go on from there.
     Failure(Box<Failure>),
@@ -211,7 +218,7 @@ impl Queued {
         let item = if string(row, "display_kind") == "hidden" {
             Item::Notice("Setup note".into())
         } else if row["automation"] == Value::Bool(true) {
-            notice(&brief(&text))
+            news(&text)
         } else {
             Item::User(text)
         };
@@ -225,7 +232,7 @@ impl Queued {
 
     pub fn text(&self) -> &str {
         match &self.item {
-            Item::User(text) | Item::Notice(text) => text,
+            Item::User(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
             _ => "",
         }
     }
@@ -304,6 +311,10 @@ pub struct Transcript {
     turn: Option<String>,
     /// The last turn answers a message of the user that is shown.
     is_question: bool,
+    /// It answers news of Hermes too.
+    has_news: bool,
+    /// The last turn has only begun: the key of what it answers, if that is shown, and the last key that was given.
+    begun: Option<(Option<u64>, u64)>,
     /// The gateway tells its queue, and so what it calls a message before the turn of that message starts.
     has_queue: bool,
     pub generation: Option<u64>,
@@ -499,7 +510,7 @@ impl Transcript {
         self.prompts.extend(list(&snapshot["prompts"]).filter_map(Prompt::parse));
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
-        self.turn = None;
+        (self.turn, self.begun) = (None, None);
         self.has_queue = snapshot["pending"].is_array();
         if self.has_queue {
             // The gateway doesn't know what is still being sent. That comes, or it fails, which says so.
@@ -605,6 +616,29 @@ impl Transcript {
         is_failed
     }
 
+    /// Hermes can answer several messages in one turn, whose start names only the first. If there is news of Hermes
+    /// among them, this returns the others, as `state` has them. They can't be sent again without the news.
+    fn join_news(&mut self, state: &Value) -> Vec<Item> {
+        let is_started = |row: &&Value| string(row, "status") == "started" && row["steering"] != true;
+        let rows = list(&state["pending"]).filter(is_started).collect::<Vec<_>>();
+        let is_news = |row: &Value| row["automation"] == true;
+        let is_new = |(_, last): &(Option<u64>, u64)| *last == self.next_key;
+        let Some((first, _)) = self.begun.filter(is_new) else { return Vec::new() };
+        if !rows.iter().any(|row| is_news(row)) || rows.iter().all(|row| is_news(row)) {
+            return Vec::new();
+        }
+        (self.begun, self.is_question, self.has_news, self.is_stale) = (None, false, true, true);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| Some(entry.key) == first) {
+            entry.item = said(entry.item.clone());
+        }
+        let others =
+            rows.iter().filter(|row| first.is_none() || row["admission_id"].as_str() != self.turn.as_deref());
+        let own = |row: &Value| self.queued.iter().find(|it| it.submission == string(row, "input_id"));
+        others
+            .map(|row| said(own(row).map_or_else(|| Queued::parse(row).item, |it| it.item.clone())))
+            .collect()
+    }
+
     /// The last message of the user, with its place among the entries, unless it can't be sent again.
     pub fn last_question(&self) -> Option<(usize, &str)> {
         let is_question = |entry: &Entry| matches!(entry.item, Item::User(_) | Item::Said(_));
@@ -638,7 +672,8 @@ impl Transcript {
     /// isn't part of it.
     fn end(&self) -> Option<(usize, &Item)> {
         let mut entries = self.entries.iter().enumerate().rev().filter(|_| self.phase == Phase::Idle);
-        let is_part = |entry: &Entry| !matches!(entry.item, Item::Notice(_)) && !self.is_result(entry);
+        let is_notice = |item: &Item| matches!(item, Item::Notice(_) | Item::News { .. });
+        let is_part = |entry: &Entry| !is_notice(&entry.item) && !self.is_result(entry);
         entries.find(|(_, entry)| is_part(entry)).map(|(index, entry)| (index, &entry.item))
     }
 
@@ -832,13 +867,15 @@ impl Transcript {
                 vec![self.push(failure)]
             }
             "session.info" => {
+                let joined = self.join_news(payload);
                 self.follow_queue(payload);
+                let mut changes = joined.into_iter().map(|item| self.push(item)).collect::<Vec<_>>();
                 // The end of a turn whose last event was lost.
                 if payload["running"] == Value::Bool(false) && self.phase == Phase::Working {
                     self.is_stale = true;
-                    return self.finish(ToolState::Done);
+                    changes.extend(self.finish(ToolState::Done));
                 }
-                Vec::new()
+                changes
             }
             _ => Vec::new(),
         }
@@ -917,8 +954,11 @@ impl Transcript {
         self.thinking = None;
         self.status = None;
         self.is_question = true;
+        self.has_news = false;
+        self.begun = None;
         if is_sending {
-            self.sending = None;
+            let shown = self.sending.take().map(|(_, key)| key);
+            self.begun = Some((shown, self.next_key));
             return Vec::new();
         }
         let mut changes = Vec::new();
@@ -929,10 +969,10 @@ impl Transcript {
         self.started_at = Some(now());
         self.is_question = queued.as_ref().is_some_and(|it| matches!(it.item, Item::User(_)));
         let item = match queued {
-            Some(Queued { item: Item::Notice(text), .. }) => {
+            Some(Queued { item: item @ (Item::Notice(_) | Item::News { .. }), .. }) => {
                 // The stored rows say how Hermes shows it.
                 self.is_stale = true;
-                Some(notice(if is_user { &text } else { card }))
+                Some(if is_user { item } else { notice(card) })
             }
             Some(queued) => Some(queued.item),
             None => {
@@ -941,7 +981,9 @@ impl Transcript {
                 (!is_user).then(|| notice(card))
             }
         };
+        let is_shown = item.is_some();
         changes.extend(item.map(|item| self.push(item)));
+        self.begun = is_user.then(|| (is_shown.then_some(self.next_key), self.next_key));
         changes
     }
 
@@ -1035,7 +1077,11 @@ impl Transcript {
         let Some(failure) = Failure::parse(payload, text.clone(), now()) else {
             return Item::Error(text);
         };
-        let mut since = self.entries.iter().rev().take_while(|entry| !matches!(entry.item, Item::User(_)));
+        let mut since = self
+            .entries
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry.item, Item::User(_) | Item::Said(_)));
         let mut parts = since.clone().filter(|entry| !self.is_result(entry));
         let stored = &payload["persisted_turn"];
         let turn = Turn {
@@ -1048,6 +1094,7 @@ impl Transcript {
             },
             has_written: parts.next().is_some_and(|entry| matches!(entry.item, Item::Assistant(_))),
             has_worked: since.any(|entry| matches!(entry.item, Item::Tool(_))),
+            has_news: self.has_news && self.phase == Phase::Working,
             is_unsure: false,
         };
         Item::Failure(Box::new(failure.of(turn)))
@@ -1057,6 +1104,7 @@ impl Transcript {
     fn finish(&mut self, state: ToolState) -> Vec<Change> {
         self.phase = Phase::Idle;
         self.started_at = None;
+        self.begun = None;
         // What Hermes does in the background can still wait for this computer. It says so when it gives up.
         self.prompts.retain(Prompt::is_command);
         self.segment = None;
@@ -1178,10 +1226,21 @@ pub fn last_user_message(rows: &[Value]) -> Option<f64> {
 
 /// The last message of the user among stored rows, with the gateway's number for it.
 pub fn last_question(rows: &[Value]) -> Option<(i64, String)> {
-    rows.iter().rev().find_map(|row| match items_of(row).into_iter().next() {
-        Some(Item::User(text) | Item::Said(text)) => Some((row["row_id"].as_i64()?, text)),
+    rows.iter().rev().find_map(|row| Some((row["row_id"].as_i64()?, questions(row).into_iter().next()?)))
+}
+
+/// The messages of the user in a stored row. Hermes can have joined several.
+pub fn questions(row: &Value) -> Vec<String> {
+    let words = |item| match item {
+        Item::User(text) | Item::Said(text) => Some(text),
         _ => None,
-    })
+    };
+    items_of(row).into_iter().filter_map(words).collect()
+}
+
+/// Whether Hermes has put news into this message of the user, which it would forget with the message.
+pub fn has_news(row: &Value) -> bool {
+    items_of(row).iter().any(|item| matches!(item, Item::News { .. }))
 }
 
 /// Whether `rows`, which begin with a message of the user, have only the turn that answers it and failed, so
@@ -1255,7 +1314,8 @@ impl Reader {
             "user" if kind == "steer" => self.turn.is_question = false,
             "user" => {
                 let is_question = matches!(items[..], [Item::User(_)]);
-                let turn = Turn { row: row["row_id"].as_i64(), is_question, ..Turn::default() };
+                let has_news = items.iter().any(|item| matches!(item, Item::News { .. }));
+                let turn = Turn { row: row["row_id"].as_i64(), is_question, has_news, ..Turn::default() };
                 *self = Self { turn, known: std::mem::take(&mut self.known), ..Self::default() };
             }
             "tool" => {
@@ -1299,6 +1359,7 @@ impl Reader {
         let is_answered = self.is_answered || self.text.is_some();
         Turn {
             is_question: self.turn.is_question && !is_answered,
+            has_news: self.turn.has_news && !is_answered,
             has_written: self.has_text,
             is_unsure: self.is_unsure,
             ..self.turn.clone()
@@ -1346,7 +1407,9 @@ fn items_of(row: &Value) -> Vec<Item> {
         "content_refused" if !text.is_empty() => {
             let reason = string(&row["display_metadata"]["content_refused"], "notice");
             let reason = if reason.is_empty() { "The model refused this message" } else { reason };
-            return vec![Item::Said(text), notice(reason)];
+            let mut items = words_of(row, text).into_iter().map(said).collect::<Vec<_>>();
+            items.push(notice(reason));
+            return items;
         }
         _ => {
             let shown = string(&row["display_metadata"], "display_text");
@@ -1369,20 +1432,47 @@ fn items_of(row: &Value) -> Vec<Item> {
             }
         }
         _ if text.is_empty() => {}
-        "user" => items.push(Item::User(text)),
+        "user" => items.extend(words_of(row, text)),
         _ => items.push(notice(&text)),
     }
     items
 }
 
+/// What a stored message of the user has. If Hermes has joined it, each part is on its own.
+fn words_of(row: &Value, text: String) -> Vec<Item> {
+    let Some(parts) = joined::split(row, &text) else { return vec![Item::User(text)] };
+    let item = |part| match part {
+        Part::User(words) => (!words.is_empty()).then_some(Item::Said(words)),
+        Part::Hermes(text) => Some(news(&text)),
+    };
+    parts.into_iter().filter_map(item).collect()
+}
+
+/// A message of the user that can't be sent again as it is.
+fn said(item: Item) -> Item {
+    match item {
+        Item::User(text) => Item::Said(text),
+        other => other,
+    }
+}
+
 /// One line of a sensible length, whatever Hermes sends.
 fn notice(text: &str) -> Item {
+    Item::Notice(limited(text))
+}
+
+/// What Hermes wrote for its model, as a line about it.
+fn news(text: &str) -> Item {
+    Item::News { line: limited(&brief(text)), whole: limited(text) }
+}
+
+fn limited(text: &str) -> String {
     let mut line = one_line(text);
     if let Some((end, _)) = line.char_indices().nth(MAX_NOTICE) {
         line.truncate(end);
         line.push('…');
     }
-    Item::Notice(line)
+    line
 }
 
 /// What a message is about that Hermes wrote for its model, which can have the whole output of a command. It
@@ -1402,7 +1492,10 @@ fn brief(text: &str) -> Cow<'_, str> {
     };
     match () {
         _ if has("background processes") || has("background process results") => {
-            "Background commands finished".into()
+            let count = start.split_whitespace().find_map(|word| word.parse::<usize>().ok());
+            count.map_or("Background commands finished".into(), |count| {
+                format!("{count} background commands finished").into()
+            })
         }
         _ if has("background process") && has("exit code") => of_command("Background command finished"),
         _ if has("background process") => of_command("News from a background command"),
@@ -1663,7 +1756,7 @@ mod tests {
         assert!(chat.has_next());
         let start = |id: &str| Event { message: Some(id.into()), ..event("message.start", json!({})) };
         chat.apply(&start("id-wake"));
-        assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::Notice("wake".into())), 1));
+        assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(news("wake")), 1));
         chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
         chat.apply(&start("id-two"));
         assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::User("two".into())), 0));
@@ -1688,15 +1781,14 @@ mod tests {
     fn a_message_of_hermes_itself_is_short() {
         let start = |payload| Event { message: Some("id-wake".into()), ..event("message.start", payload) };
         let card = json!({"display_kind": "process_complete", "display_text": "Finished:\n make", "text": long_message()});
-        for (payload, shown) in
-            [(card.clone(), "Finished: make"), (json!({}), "Background command finished: make")]
+        for (payload, shown) in [(card.clone(), notice("Finished: make")), (json!({}), news(&long_message()))]
         {
             let mut chat = working();
             chat.apply(&event("session.info", json!({"running": true, "pending": [wake()]})));
             assert_eq!(queue(&chat), [("Background command finished: make", Some("id-wake"))]);
             chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
             chat.apply(&start(payload));
-            assert_eq!(items(&chat).pop(), Some(Item::Notice(shown.into())));
+            assert_eq!(items(&chat).pop(), Some(shown));
             assert!(chat.queued.is_empty() && chat.is_stale);
         }
         // It never waited here, and must not take the place of what the user sent.
@@ -1849,10 +1941,10 @@ mod tests {
         // There is no one command to name.
         let several = "[IMPORTANT: 2 background process results arrived while this session was busy.]\n\n\
             [IMPORTANT: Background process p1 completed normally (exit code 0).\nCommand: make";
-        assert_eq!(brief(several), "Background commands finished");
+        assert_eq!(brief(several), "2 background commands finished");
         assert_eq!(
-            brief("[IMPORTANT: 2 background processes completed. Look"),
-            "Background commands finished"
+            brief("[IMPORTANT: 12 background processes completed. Look"),
+            "12 background commands finished"
         );
         assert_eq!(brief("[ASYNC DELEGATION COMPLETE — d1]\nGoal: x"), "News from a subagent");
         assert_eq!(brief("[Something new]"), "[Something new]");
@@ -2017,6 +2109,120 @@ mod tests {
         // The end of the turn reads the stored rows, which have both.
         chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
         assert_eq!((chat.phase, chat.is_stale), (Phase::Idle, true));
+    }
+
+    const FOOTER: &str =
+        "[INTERNAL NOTIFICATION — generated by the Hermes gateway, not written by a human user.]";
+
+    /// What Hermes stores for a turn that answers news and messages of the user.
+    fn joined_row(id: i64, parts: &[(bool, &str)]) -> Value {
+        let part = |(is_user, text): &(bool, &str)| match is_user {
+            true => format!("[User message]\n{text}"),
+            false => format!("[Internal notification, not user input]\n{text}\n\n{FOOTER}"),
+        };
+        let own = parts.iter().filter(|part| part.0).map(|part| part.1).collect::<Vec<_>>();
+        let known = json!({"submission_id": own[0], "submission_ids": own});
+        let text = parts.iter().map(part).collect::<Vec<_>>().join("\n\n");
+        json!({"role": "user", "row_id": id, "text": text, "display_metadata": known})
+    }
+
+    #[test]
+    fn a_joined_message_has_only_the_words_of_the_user() {
+        let wake = long_message();
+        let rows = [
+            json!({"role": "user", "text": "first", "row_id": 1}),
+            json!({"role": "assistant", "text": "Done.", "row_id": 2}),
+            joined_row(3, &[(false, &wake), (true, "two"), (true, "three")]),
+        ];
+        let said = |text: &str| Item::Said(text.into());
+        let shown = [Item::User("first".into()), assistant("Done."), news(&wake), said("two"), said("three")];
+        let mut chat = Transcript::default();
+        chat.replace(&rows);
+        assert_eq!(items(&chat), shown);
+        let Item::News { line, whole } = &items(&chat)[2] else { panic!() };
+        assert_eq!(line, "Background command finished: make");
+        assert!(whole.contains("test search::case ... ok") && whole.chars().count() == MAX_NOTICE + 1);
+        // Older rows are the same.
+        let mut chat = Transcript::default();
+        chat.prepend(&rows);
+        assert_eq!(items(&chat), shown);
+        // To take it back would take the news away, and no older message is the last one.
+        assert_eq!((chat.last_question(), chat.count_questions()), (None, 3));
+        assert_eq!(last_question(&rows), Some((3, "two".into())));
+        assert_eq!(questions(&rows[2]), ["two", "three"]);
+        assert!(has_news(&rows[2]) && !has_news(&rows[0]));
+        assert!(is_submission(&rows[2], "three") && !has_only_failed(&rows[2..], &[]));
+        let mut refused = rows[2].clone();
+        refused["display_kind"] = "content_refused".into();
+        chat.replace(&[refused]);
+        let reason = Item::Notice("The model refused this message".into());
+        assert_eq!(items(&chat), [news(&wake), said("two"), said("three"), reason]);
+    }
+
+    #[test]
+    fn a_joined_turn_shows_all_that_it_answers() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let said = |text: &str| Item::Said(text.into());
+        let wake_line = || news(&long_message());
+        let (user, after) = (waiting("two", "queued"), waiting("three", "queued"));
+        for (order, expected) in [
+            ([wake(), user.clone(), after.clone()], [wake_line(), said("@file:a two"), said("three")]),
+            ([user.clone(), wake(), after.clone()], [said("@file:a two"), wake_line(), said("three")]),
+        ] {
+            let mut chat = working();
+            chat.send("two", "@file:a two".into(), 2.);
+            chat.apply(&running(order.clone().into()));
+            assert_eq!(chat.queued.len(), 3);
+            chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+            // The start names only the first one, without a card.
+            chat.apply(&starts(order[0]["admission_id"].as_str().unwrap(), ""));
+            assert_eq!(items(&chat).len(), 3);
+            let now = running(order.map(started).into());
+            assert_eq!(chat.apply(&now), [Change::Added, Change::Added]);
+            assert_eq!((&items(&chat)[2..], chat.queued.len()), (&expected[..], 0));
+            // It is said again during the turn.
+            chat.apply(&delta(0, 0, "Yes"));
+            assert_eq!(chat.apply(&now), []);
+            assert!(chat.last_question().is_none() && chat.is_stale);
+            // If it fails, the message can't go out again without the news.
+            chat.apply(&stops_at_limit(9));
+            let turn = chat.open_failure().unwrap().1.turn.clone();
+            assert!(turn.has_news && !turn.is_question && turn.has_written && !turn.has_worked);
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_sent_joins_news() {
+        let mut chat = sending();
+        chat.apply(&starts("id-wake", ""));
+        let mut row = wake();
+        row["status"] = "started".into();
+        chat.apply(&running(json!([row, waiting("one", "started")])));
+        // The app didn't know the news before.
+        assert_eq!(items(&chat), [news(&long_message()), Item::Said("one".into())]);
+        assert!(chat.queued.is_empty());
+        // What Hermes gets in the middle of a turn isn't joined.
+        let mut chat = working();
+        let mut steer = waiting("two", "started");
+        steer["steering"] = true.into();
+        assert_eq!(chat.apply(&running(json!([waiting("one", "started"), steer]))), []);
+        assert_eq!(chat.last_question(), Some((0, "one")));
+    }
+
+    #[test]
+    fn a_failed_turn_with_news_can_only_go_on() {
+        let failed = |row| stored_failure(row, limit());
+        let mut chat = Transcript::default();
+        chat.replace(&[joined_row(3, &[(true, "one"), (false, &long_message())]), failed(4)]);
+        let failure = chat.open_failure().unwrap().1;
+        assert!(failure.turn.has_news && failure.can_go_on() && !failure.can_retry());
+        // The answer came, and something else failed after it.
+        let answer = json!({"role": "assistant", "row_id": 4, "text": "Yes."});
+        chat.replace(&[joined_row(3, &[(true, "one"), (false, &long_message())]), answer, failed(5)]);
+        assert!(!chat.open_failure().unwrap().1.can_go_on());
     }
 
     #[test]

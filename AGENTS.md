@@ -53,6 +53,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Times and days are written by `src/ago.rs` only, so that they have the same words everywhere: “Tomorrow at 09:00”, “in 5m”.
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
+- Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. If in doubt, all of it is shown as it is. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip.
 
 ### Space
 
@@ -128,6 +129,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Such a message always has a row. If its chat isn't in the list, since it has no other message, was deleted elsewhere, is in the archive or belongs to a hidden profile, the row is above the pinned chats (`src/sidebar/unsent.rs`).
 - Only a clear refusal means that Hermes did nothing: `Refusal::is_sure`.
 - Nothing is forgotten that came after the failed turn, nor an answer. Hermes doesn't list the messages that it writes to itself, so a reply can be to one of those: `has_only_failed` in `src/transcript.rs`. Where it isn't sure, there is no “Retry”.
+- A message that Hermes joined with news is never changed or sent again, since Hermes would lose the news. If its turn failed, the card has “Continue”, which keeps both.
 - The first message of a run of a routine is what the routine says. It is never changed or sent again, since that would take it out of the run and wouldn't run the routine: `src/chat/run.rs`. The card says so, and where the app doesn't know yet whether it is a run, the buttons wait.
 - Hermes says `truncated` for many reasons, so the card only says that the reply isn't complete. If something was written or done, it has “Continue”, which sends a normal message, and otherwise “Retry”.
 - While Hermes tries again by itself, the line of what it does says so, and there is no button.
