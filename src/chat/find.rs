@@ -163,7 +163,7 @@ impl ChatView {
         for index in (0..self.transcript.entries().len()).rev() {
             let entry = &self.transcript.entries()[index];
             let (key, text) = match &entry.item {
-                Item::User(text) | Item::Assistant(text) => (entry.key, text),
+                Item::User(text) | Item::Said(text) | Item::Assistant(text) => (entry.key, text),
                 _ => continue,
             };
             let Some(finder) = &mut self.finder else { return Step::Done };
@@ -171,7 +171,7 @@ impl ChatView {
                 continue;
             }
             let length = text.len();
-            let places = if let Item::User(text) = &entry.item {
+            let places = if let Item::User(text) | Item::Said(text) = &entry.item {
                 let (_, words) = refs::split_message(text);
                 find(&words, &query).into_iter().map(|range| (0, range)).collect()
             } else if may_have(text, &query) {

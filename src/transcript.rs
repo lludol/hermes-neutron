@@ -12,7 +12,7 @@ use std::{
 const MAX_DETAIL: usize = 16 * 1024;
 
 /// The most text of a notice, in characters. It is one line, and a tooltip shows all of it.
-const MAX_NOTICE: usize = 500;
+const MAX_NOTICE: usize = 2000;
 
 /// The kind of the event that a request of the gateway becomes.
 pub const REQUEST: &str = "server.request";
@@ -55,6 +55,8 @@ impl Event {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
+    /// What the user wrote too, but what isn't the same if it is sent again, such as the call of a skill.
+    Said(String),
     Assistant(String),
     Thinking(String),
     Tool(Tool),
@@ -525,12 +527,14 @@ impl Transcript {
         self.thinking = None;
     }
 
-    /// The last message of the user, with its place among the entries.
+    /// The last message of the user, with its place among the entries, unless it can't be sent again.
     pub fn last_question(&self) -> Option<(usize, &str)> {
-        self.entries.iter().enumerate().rev().find_map(|(index, entry)| match &entry.item {
-            Item::User(text) => Some((index, text.as_str())),
+        let is_question = |entry: &Entry| matches!(entry.item, Item::User(_) | Item::Said(_));
+        let index = self.entries.iter().rposition(is_question)?;
+        match &self.entries[index].item {
+            Item::User(text) => Some((index, text)),
             _ => None,
-        })
+        }
     }
 
     /// The gateway has the message, and calls it `id`.
@@ -1031,8 +1035,8 @@ pub fn last_user_message(rows: &[Value]) -> Option<f64> {
 
 /// The last message of the user among stored rows, with the gateway's number for it.
 pub fn last_question(rows: &[Value]) -> Option<(i64, String)> {
-    rows.iter().rev().find_map(|row| match items_of(row).pop() {
-        Some(Item::User(text)) => Some((row["row_id"].as_i64()?, text)),
+    rows.iter().rev().find_map(|row| match items_of(row).into_iter().next() {
+        Some(Item::User(text) | Item::Said(text)) => Some((row["row_id"].as_i64()?, text)),
         _ => None,
     })
 }
@@ -1050,6 +1054,14 @@ fn items_of(row: &Value) -> Vec<Item> {
     match string(row, "display_kind") {
         "" => {}
         "hidden" => return Vec::new(),
+        // What the user added while Hermes worked.
+        "steer" if !text.is_empty() => return vec![Item::User(text)],
+        "skill_invocation" if !text.is_empty() => return vec![Item::Said(text)],
+        "content_refused" if !text.is_empty() => {
+            let reason = string(&row["display_metadata"]["content_refused"], "notice");
+            let reason = if reason.is_empty() { "The model refused this message" } else { reason };
+            return vec![Item::Said(text), notice(reason)];
+        }
         _ => {
             let shown = string(&row["display_metadata"], "display_text");
             return vec![if shown.is_empty() { notice(&brief(&text)) } else { notice(shown) }];
@@ -1096,10 +1108,18 @@ fn brief(text: &str) -> Cow<'_, str> {
         return text.into();
     }
     let has = |words: &str| start.contains(words);
+    // It is on one of the first lines, before the output.
+    let command = text.trim_start().lines().take(3).find_map(|line| line.strip_prefix("Command: "));
+    let of_command = |what: &str| match command {
+        Some(command) => format!("{what}: {command}").into(),
+        None => what.to_owned().into(),
+    };
     match () {
-        _ if has("background processes") => "Background commands finished".into(),
-        _ if has("background process") && has("exit code") => "Background command finished".into(),
-        _ if has("background process") => "News from a background command".into(),
+        _ if has("background processes") || has("background process results") => {
+            "Background commands finished".into()
+        }
+        _ if has("background process") && has("exit code") => of_command("Background command finished"),
+        _ if has("background process") => of_command("News from a background command"),
         _ if has("delegation") => "News from a subagent".into(),
         _ => text.into(),
     }
@@ -1382,11 +1402,12 @@ mod tests {
     fn a_message_of_hermes_itself_is_short() {
         let start = |payload| Event { message: Some("id-wake".into()), ..event("message.start", payload) };
         let card = json!({"display_kind": "process_complete", "display_text": "Finished:\n make", "text": long_message()});
-        for (payload, shown) in [(card.clone(), "Finished: make"), (json!({}), "Background command finished")]
+        for (payload, shown) in
+            [(card.clone(), "Finished: make"), (json!({}), "Background command finished: make")]
         {
             let mut chat = working();
             chat.apply(&event("session.info", json!({"running": true, "pending": [wake()]})));
-            assert_eq!(queue(&chat), [("Background command finished", Some("id-wake"))]);
+            assert_eq!(queue(&chat), [("Background command finished: make", Some("id-wake"))]);
             chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
             chat.apply(&start(payload));
             assert_eq!(items(&chat).pop(), Some(Item::Notice(shown.into())));
@@ -1531,18 +1552,52 @@ mod tests {
 
     #[test]
     fn says_what_a_message_of_hermes_is_about() {
-        assert_eq!(brief(&long_message()), "Background command finished");
-        assert_eq!(
-            brief("[IMPORTANT: 2 background processes completed. Look"),
-            "Background commands finished"
-        );
+        assert_eq!(brief(&long_message()), "Background command finished: make");
         assert_eq!(
             brief("[Background process p1 heartbeat #2 — still running"),
             "News from a background command"
         );
+        let watch = "[IMPORTANT: Background process p1 matched watch pattern \"ok\".\nStarted by subagent sa-1.\n\
+            Command: npm run dev\nMatched output:\nCommand: other]";
+        assert_eq!(brief(watch), "News from a background command: npm run dev");
+        // There is no one command to name.
+        let several = "[IMPORTANT: 2 background process results arrived while this session was busy.]\n\n\
+            [IMPORTANT: Background process p1 completed normally (exit code 0).\nCommand: make";
+        assert_eq!(brief(several), "Background commands finished");
+        assert_eq!(
+            brief("[IMPORTANT: 2 background processes completed. Look"),
+            "Background commands finished"
+        );
         assert_eq!(brief("[ASYNC DELEGATION COMPLETE — d1]\nGoal: x"), "News from a subagent");
         assert_eq!(brief("[Something new]"), "[Something new]");
         assert_eq!(brief("The background process (exit code 1)"), "The background process (exit code 1)");
+    }
+
+    #[test]
+    fn words_of_the_user_are_whole() {
+        let long = "word ".repeat(1000).trim().to_owned();
+        let row =
+            |id: u64, kind: &str| json!({"role": "user", "text": long, "display_kind": kind, "row_id": id});
+        let first = json!({"role": "user", "text": "first", "row_id": 1});
+        let mut refused = row(4, "content_refused");
+        refused["display_metadata"] = json!({"content_refused": {"notice": "Refused"}});
+        let shown = |row: &Value| {
+            let mut chat = Transcript::default();
+            chat.replace(&[first.clone(), row.clone()]);
+            let last = chat.last_question().map(|(index, text)| (index, text.to_owned()));
+            (items(&chat).split_off(1), last)
+        };
+        // Hermes got this during a turn. It can be changed like any other message.
+        let steer = row(2, "steer");
+        assert_eq!(shown(&steer), (vec![Item::User(long.clone())], Some((1, long.clone()))));
+        assert_eq!(last_question(&[first.clone(), steer]), Some((2, long.clone())));
+        // Sent again, these would not be the same, and no older message is the last one.
+        let said = Item::Said(long.clone());
+        let skill = row(3, "skill_invocation");
+        assert_eq!(shown(&skill), (vec![said.clone()], None));
+        assert_eq!(last_question(&[first.clone(), skill]), Some((3, long.clone())));
+        assert_eq!(shown(&refused), (vec![said, Item::Notice("Refused".into())], None));
+        assert_eq!(last_question(&[first.clone(), refused]), Some((4, long.clone())));
     }
 
     #[test]
@@ -1561,7 +1616,8 @@ mod tests {
         ]);
         chat.apply(&event("message.complete", json!({"text": "", "status": "complete", "warning": long})));
         let lengths: Vec<_> = items(&chat).iter().map(length).collect();
-        assert_eq!(lengths, [501, 501, 501, 27, 501]);
+        let limit = MAX_NOTICE + 1;
+        assert_eq!(lengths, [limit, limit, limit, 33, limit]);
         assert_eq!(notice(&"x".repeat(MAX_NOTICE)), Item::Notice("x".repeat(MAX_NOTICE)));
     }
 

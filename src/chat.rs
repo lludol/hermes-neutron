@@ -1455,7 +1455,7 @@ impl ChatView {
             return column().children(older).into_any_element();
         }
         let content = match &entry.item {
-            Item::User(text) => {
+            Item::User(text) | Item::Said(text) => {
                 let question = self.questions.entry(key).or_insert_with(|| {
                     let (files, text) = refs::split_message(text);
                     Question { files: files.into(), text: text.into() }
@@ -1528,7 +1528,7 @@ impl ChatView {
         let entries = self.transcript.entries();
         let is_line_here = is_step(&entries[index].item);
         let is_after_line = shows_steps && index > 0 && is_step(&entries[index - 1].item);
-        let is_question = matches!(entries[index].item, Item::User(_));
+        let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
         column()
             .when(!is_line_here, |it| it.pb_3())
             // Each question starts a new part of the chat.
@@ -1740,6 +1740,8 @@ impl ChatView {
         let is_long = text.chars().count() > SHORT_QUEUED || message.text().trim().contains('\n');
         let is_open = is_long && self.open_queued.contains(&message.submission);
         let text = if is_open { refs::readable(message.text()) } else { text };
+        // What Hermes says is one line, as it is between the messages.
+        let lines = if matches!(message.item, Item::Notice(_)) { 1 } else { 2 };
         let submission = message.submission.clone();
         let id = message.id.clone();
         // The gateway can't be asked about a message that it doesn't have yet.
@@ -1780,7 +1782,7 @@ impl ChatView {
                     .flex_1()
                     .min_w_0()
                     .text_color(theme.text)
-                    .when(!is_open, |text| text.line_clamp(2).text_ellipsis())
+                    .when(!is_open, |text| text.line_clamp(lines).text_ellipsis())
                     .child(SharedString::from(text)),
             )
             .when(is_long, |row| {
