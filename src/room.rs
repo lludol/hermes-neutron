@@ -5,6 +5,7 @@
 
 mod files;
 mod log;
+mod mention;
 pub mod outbox;
 mod send;
 mod state;
@@ -13,6 +14,7 @@ mod view;
 use self::{
     files::RoomFiles,
     log::{Item, Kind, Log, PAGE},
+    mention::Picker,
     outbox::{Mark, Message, Stage},
     state::{Asked, Decision, State},
 };
@@ -99,6 +101,7 @@ pub struct RoomView {
     scroller: Entity<MessageScrollerState>,
     messages: Entity<view::Messages>,
     composer: Entity<TextareaState>,
+    picker: Picker,
     attachments: Vec<Attachment>,
     /// How many times files are being read to be attached.
     attaching: usize,
@@ -150,10 +153,16 @@ impl RoomView {
         cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
             // Below it stands who the message is for.
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                this.look_for_mention(true, cx);
+                cx.notify();
+            }
+            InputEvent::Blur => this.leave_picker(window, cx),
             _ => {}
         })
         .detach();
+        // It doesn't say when only the cursor moves.
+        cx.observe(&composer, |this, _, cx| this.look_for_mention(false, cx)).detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let this = cx.weak_entity();
         let messages = cx.new(|_| view::Messages(this));
@@ -198,6 +207,7 @@ impl RoomView {
             scroller,
             messages,
             composer,
+            picker: Picker::default(),
             attachments: Vec::new(),
             attaching: 0,
             act_error: None,
