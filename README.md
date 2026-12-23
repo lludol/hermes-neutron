@@ -45,7 +45,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `session.mutate` | Editing your last message, or sending it again |
 | `approval.respond`, `clarify.respond` | Permissions and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
-| `client.capabilities`, `device.*` | Telling Hermes about your computer, and commands on it, see below |
+| `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |
 
 ## Commands on your computer
 
@@ -59,6 +59,16 @@ Hermes can run commands on the computer that the app runs on. This is off, and y
 So that Hermes can ask, the app tells each of your machines about your computer when it connects: its name, system and processor, your user name, your home folder and the one for temporary files, your shell, the version of the app, and an id that stays the same. All chats of the machine know this, also those that you never let use the computer, and so may the provider of their model. If you don't want that, turn off "Let Hermes ask for this computer" in the settings. No chat can use it then, and new chats don't learn of it. Chats that knew it already may keep what they were told, and their model may still see it. The app still sends the id, to say that this is off.
 
 A command that you allow has all your rights. The app shows what Hermes says it will run, so it can't protect you from a Hermes machine that somebody else controls. It needs `bash`, so it doesn't work on Windows.
+
+### Your screen
+
+Hermes can also look at your windows, click and type. This works on Linux, with Hermes 1.0.8, if [`cua-driver`](https://github.com/trycua/cua) is in `~/.local/bin`, in your `PATH`, or where Hermes installs it (`~/.hermes/tools`). Start the app again after you install it. Hermes 1.0.8 is made for version 0.76.3.
+
+- It is asked about on its own, also in a chat that may use your computer. You allow it for 10 minutes, for that chat, and “Your screen” below the message ends it at once. Commands are still asked about one by one.
+- The app runs only what Hermes needs for the screen, which it writes itself. Hermes can't click or type in the app, so it can't allow itself anything there.
+- What it sees goes to your Hermes machine and to the provider of its model. What it types is as powerful as what you type, for example in a terminal.
+
+On Hyprland, the driver alone sees windows and presses some buttons. To type and to click anywhere, it needs its [plugin](https://github.com/trycua/cua/tree/main/libs/cua-driver/hyprland-plugin), built with `-DCUA_HYPRLAND_INPUT=ON` for your exact version of Hyprland, and built again after each update of it. It types into the window in front only if your keyboard layout gives the same characters as the plain US one: `us` and `us(altgr-intl)` do, `us(intl)` with its dead keys doesn't.
 
 ## Run it
 

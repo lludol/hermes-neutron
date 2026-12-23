@@ -1,6 +1,7 @@
 //! What a chat shows, built from stored rows and then kept up to date by the gateway's live events.
 //! It knows nothing of the UI or of the connection.
 
+use crate::device;
 use serde_json::Value;
 use std::collections::{HashSet, VecDeque};
 
@@ -101,6 +102,8 @@ pub enum PromptKind {
     Command {
         text: String,
         summary: String,
+        /// It is to see the screen, and to use the mouse and the keyboard.
+        is_screen: bool,
     },
 }
 
@@ -129,7 +132,9 @@ impl Prompt {
         let text = |key| string(&request["params"], key).to_owned();
         let secret = match string(request, "method") {
             "device.authorize" => {
-                let kind = PromptKind::Command { text: text("detail"), summary: text("summary") };
+                let is_screen = string(&request["params"], "tool") == device::SCREEN;
+                let (text, summary) = (text("detail"), text("summary"));
+                let kind = PromptKind::Command { text, summary, is_screen };
                 return Self::of_request(request, kind);
             }
             "sudo" => Secret::Sudo { command: text("command") },

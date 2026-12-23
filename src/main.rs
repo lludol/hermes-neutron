@@ -16,6 +16,7 @@ mod picture;
 mod preferences;
 mod projects;
 mod refs;
+mod screen;
 mod secret;
 mod seen;
 mod settings;

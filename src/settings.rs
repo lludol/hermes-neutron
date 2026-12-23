@@ -482,7 +482,7 @@ fn chats(theme: Theme, cx: &mut Context<SettingsView>) -> Div {
             },
         ));
         let about = "Hermes then knows this computer's name and system, and your user name and home folder, in \
-            all chats. A chat can use it only after you allow it there. If you turn this off, chats that \
+            all chats. A chat can run commands or use the screen only after you allow it there. If you turn this off, chats that \
             knew it may keep that.";
         choice("Let Hermes ask for this computer", about, switch, theme)
     });

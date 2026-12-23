@@ -4,7 +4,7 @@
 //! this file decides which chat a request is for, and what runs. Only what comes with a grant runs, only an
 //! answer of the user makes one, and it counts only in the chat that has the access it was made with.
 
-use crate::{shell, store};
+use crate::{screen, shell, store};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
@@ -17,19 +17,31 @@ use std::{
 /// How long commands may start that belong to what the user allowed. A command itself may take longer.
 const GRANT_TIME: Duration = Duration::from_secs(120);
 
+/// How long a chat may use the screen after the user allowed it. Hermes looks and clicks many times for one
+/// task, so nobody could answer for each.
+pub const SCREEN_MINUTES: u64 = 10;
+
 const DEFAULT_TIMEOUT: u64 = 180;
 const MAX_TIMEOUT: u64 = 24 * 60 * 60;
 
+/// The exit code of a script that is not run.
+const NOT_RUN: i32 = 126;
+
 /// Hermes' tools that may ask. The others work with files, and Hermes can do that with commands too, which
 /// the user can read.
-const TOOLS: [&str; 2] = [TERMINAL, "process_manage"];
+const TOOLS: [&str; 3] = [TERMINAL, SCREEN, PROCESSES];
 
-/// The only one that asks for the access. The other looks after commands that run already, and without the
-/// access none do. Hermes would ask for it again and again after the user ended the access.
 const TERMINAL: &str = "terminal";
 
+/// The one that sees the screen, and uses the mouse and the keyboard.
+pub const SCREEN: &str = "computer_use";
+
+/// It never asks for the access. It looks after commands that run already, and without the access none do.
+/// Hermes would ask for it again and again after the user ended the access.
+const PROCESSES: &str = "process_manage";
+
 /// Hermes tells its model why something was denied, as "The user declined to let you … (reason)".
-const ONLY_COMMANDS: &str = "this app only allows commands, so use the terminal tool with device=\"user\"";
+const ONLY_COMMANDS: &str = "this app doesn't allow this tool, so use the terminal tool with device=\"user\"";
 pub const NOT_LET: &str = "the user does not let this chat use the computer";
 pub const NOT_OPEN: &str = "this chat isn't open in the app";
 pub const TURNED_OFF: &str = "the user turned this off in the settings of the app";
@@ -110,11 +122,20 @@ pub struct Access {
 
 #[derive(Default)]
 struct State {
-    /// What the user allowed, and until when.
-    grants: HashMap<String, Instant>,
+    /// What the user allowed.
+    grants: HashMap<String, Grant>,
+    /// Until when the chat may use the screen.
+    screen_end: Option<Instant>,
     /// The commands that run, by Hermes' names for them.
     running: HashMap<String, Arc<shell::Running>>,
     is_closed: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Grant {
+    end: Instant,
+    /// It is for the screen, and allows no other command.
+    is_screen: bool,
 }
 
 /// Whether commands can run here at all.
@@ -168,7 +189,7 @@ pub fn description(id: &str) -> Result<Value> {
         "shell": shell,
         "shell_available": true,
         "temp_dir": env::temp_dir().to_string_lossy(),
-        "computer_use": false,
+        "computer_use": screen::is_supported(),
         "app_version": env!("CARGO_PKG_VERSION"),
     }))
 }
@@ -231,11 +252,15 @@ pub fn decide(access: Option<&Access>, request: &Value) -> Decision {
     match request["method"].as_str().unwrap_or_default() {
         "device.authorize" => match text(params, "tool") {
             tool if !TOOLS.contains(&tool) => Decision::Answer(Ok(denied(ONLY_COMMANDS))),
-            tool if access.is_none() && tool != TERMINAL => Decision::Answer(Ok(denied(NOT_LET))),
+            PROCESSES if access.is_none() => Decision::Answer(Ok(denied(NOT_LET))),
+            SCREEN => match access.and_then(Access::screen_grant) {
+                Some(grant) => Decision::Answer(Ok(grant)),
+                None => Decision::Ask,
+            },
             _ => Decision::Ask,
         },
-        "device.exec" => match access.and_then(|access| access.start(params)) {
-            Some(command) => Decision::Run(command),
+        "device.exec" => match access {
+            Some(access) => access.start(params),
             None => Decision::Answer(Err(Refusal::NotAllowed)),
         },
         "device.cancel" => {
@@ -263,23 +288,31 @@ impl Access {
     }
 
     /// Takes a command that has a grant.
-    fn start(&self, params: &Value) -> Option<Command> {
+    fn start(&self, params: &Value) -> Decision {
         let mut state = self.state();
-        state.grants.retain(|_, end| *end > Instant::now());
+        state.grants.retain(|_, grant| grant.end > Instant::now());
         let id = text(params, "exec_id");
-        let is_allowed = !state.is_closed && state.grants.contains_key(text(params, "grant"));
-        if !is_allowed || id.is_empty() || state.running.contains_key(id) {
-            return None;
-        }
+        let grant = state.grants.get(text(params, "grant")).filter(|_| !state.is_closed).copied();
+        let Some(grant) = grant.filter(|_| !id.is_empty() && !state.running.contains_key(id)) else {
+            return Decision::Answer(Err(Refusal::NotAllowed));
+        };
+        let (text, input) = match grant.is_screen {
+            true => match screen::allowed(text(params, "command")) {
+                Some(script) => (script.text, script.input),
+                // To say that it isn't allowed would make Hermes ask for another grant.
+                None => return Decision::Answer(Ok(output(screen::REFUSED.to_owned(), NOT_RUN, false))),
+            },
+            false => (text(params, "command").to_owned(), text(params, "stdin")),
+        };
         let timeout = params["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
         state.running.insert(id.to_owned(), Arc::default());
-        Some(Command {
+        Decision::Run(Command {
             id: id.to_owned(),
             script: shell::Script {
-                text: text(params, "command").to_owned(),
+                text,
                 folder: params["cwd"].as_str().map(str::to_owned),
-                input: text(params, "stdin").to_owned(),
-                is_login: params["login"].as_bool().unwrap_or(false),
+                input: input.to_owned(),
+                is_login: !grant.is_screen && params["login"].as_bool().unwrap_or(false),
                 timeout: Duration::from_secs(timeout),
             },
         })
@@ -295,12 +328,29 @@ impl Access {
     /// The answer to a command that the user was asked about.
     pub fn answer(&self, is_allowed: bool) -> Value {
         let mut state = self.state();
-        if !is_allowed || state.is_closed {
-            return json!({"denied": true});
+        match is_allowed && !state.is_closed {
+            true => state.grant(false),
+            false => json!({"denied": true}),
         }
-        let grant = uuid::Uuid::new_v4().to_string();
-        state.grants.insert(grant.clone(), Instant::now() + GRANT_TIME);
-        json!({"grant": grant, "scope": "once", "expires_in_s": GRANT_TIME.as_secs()})
+    }
+
+    /// The answer when the user was asked about the screen. From here on, the chat may use it for a while.
+    pub fn answer_screen(&self, is_allowed: bool) -> Value {
+        if is_allowed {
+            self.state().screen_end = Some(Instant::now() + Duration::from_secs(SCREEN_MINUTES * 60));
+        }
+        self.screen_grant().filter(|_| is_allowed).unwrap_or_else(|| json!({"denied": true}))
+    }
+
+    /// Whether the chat may use the screen now.
+    pub fn has_screen(&self) -> bool {
+        self.state().has_screen()
+    }
+
+    /// Hermes would use a grant that lasts for commands too, so it gets one for each use of the screen.
+    fn screen_grant(&self) -> Option<Value> {
+        let mut state = self.state();
+        state.has_screen().then(|| state.grant(true))
     }
 
     /// Runs a command that `decide` let through, and waits for its end.
@@ -311,7 +361,7 @@ impl Access {
         let result = shell::run(&command.script, &running, &self.owner);
         self.state().running.remove(&command.id);
         let end = result.map_err(|_| Refusal::Failed)?;
-        Ok(json!({"output": end.output, "exit_code": end.code, "truncated": end.is_cut}))
+        Ok(output(end.output, end.code, end.is_cut))
     }
 
     /// Takes everything back, and ends what still runs, also in the background.
@@ -319,6 +369,7 @@ impl Access {
         let mut state = self.state();
         state.is_closed = true;
         state.grants.clear();
+        state.screen_end = None;
         let running: Vec<_> = state.running.drain().map(|(_, running)| running).collect();
         drop(state);
         running.iter().for_each(|it| it.cancel());
@@ -328,6 +379,24 @@ impl Access {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+impl State {
+    fn has_screen(&self) -> bool {
+        !self.is_closed && self.screen_end.is_some_and(|end| end > Instant::now())
+    }
+
+    fn grant(&mut self, is_screen: bool) -> Value {
+        let id = uuid::Uuid::new_v4().to_string();
+        let end = Instant::now() + GRANT_TIME;
+        let end = self.screen_end.filter(|_| is_screen).map_or(end, |screen| end.min(screen));
+        self.grants.insert(id.clone(), Grant { end, is_screen });
+        json!({"grant": id, "scope": "once", "expires_in_s": GRANT_TIME.as_secs()})
+    }
+}
+
+fn output(text: String, code: i32, is_cut: bool) -> Value {
+    json!({"output": text, "exit_code": code, "truncated": is_cut})
 }
 
 #[cfg(all(test, unix))]
@@ -375,7 +444,7 @@ mod tests {
         // Without the access, the user is asked for that first.
         for access in [None, Some(&access)] {
             assert_eq!(ask(access, "terminal"), Decision::Ask);
-            for tool in ["write_file", "read_file", "patch", "computer_use", ""] {
+            for tool in ["write_file", "read_file", "patch", ""] {
                 assert_eq!(ask(access, tool), Decision::Answer(Ok(denied(ONLY_COMMANDS))), "{tool}");
             }
             assert_eq!(exec(access, "made-up", "a", "true"), REFUSED);
@@ -422,7 +491,7 @@ mod tests {
         assert_eq!(exec(Some(&access), &allowed, "c", "true"), REFUSED);
 
         let late = grant(&access);
-        *access.state().grants.get_mut(&late).unwrap() = Instant::now();
+        access.state().grants.get_mut(&late).unwrap().end = Instant::now();
         assert_eq!(exec(Some(&access), &late, "d", "true"), REFUSED);
 
         let last = grant(&access);
@@ -448,6 +517,33 @@ mod tests {
         let cancel = request("device.cancel", json!({"exec_id": "a"}));
         assert_eq!(decide(Some(&other), &cancel), Decision::Answer(Ok(json!({"cancelled": true}))));
         assert_eq!(others.join().unwrap().unwrap()["exit_code"], 130);
+    }
+
+    #[test]
+    fn the_screen_is_for_one_chat_and_a_while() {
+        let (access, other) = (Access::new(), Access::new());
+        for access in [None, Some(&access)] {
+            assert_eq!(ask(access, SCREEN), Decision::Ask);
+        }
+        assert_eq!(access.answer_screen(false), json!({"denied": true}));
+        assert!(!access.has_screen());
+        assert!(access.answer_screen(true)["scope"] == "once" && access.has_screen());
+        // Hermes gets the next ones without a question, but not for commands, and not in another chat.
+        let Decision::Answer(Ok(next)) = ask(Some(&access), SCREEN) else { panic!() };
+        assert_eq!(ask(Some(&access), "terminal"), Decision::Ask);
+        assert_eq!(ask(Some(&other), SCREEN), Decision::Ask);
+        let next = next["grant"].as_str().unwrap();
+        for command in ["true", "eval 'reboot'", "eval 'true\n\n__hermes_rc=$?'"] {
+            let refused = output(screen::REFUSED.to_owned(), NOT_RUN, false);
+            assert_eq!(exec(Some(&access), next, "a", command), Decision::Answer(Ok(refused)));
+        }
+
+        access.state().screen_end = Some(Instant::now());
+        assert_eq!(ask(Some(&access), SCREEN), Decision::Ask);
+        access.answer_screen(true);
+        access.close();
+        assert_eq!(ask(Some(&access), SCREEN), Decision::Ask);
+        assert_eq!(access.answer_screen(true), json!({"denied": true}));
     }
 
     #[test]
@@ -507,7 +603,7 @@ mod tests {
         let description = description(&id).unwrap();
         let text = |key: &str| description[key].as_str().unwrap();
         assert!(["linux", "macos"].contains(&text("os")) && text("home").starts_with('/'));
-        assert_eq!((text("mode"), &description["computer_use"]), ("ask", &json!(false)));
+        assert_eq!((text("mode"), &description["computer_use"]), ("ask", &json!(screen::is_supported())));
         assert_eq!(text("device_id"), id);
         assert_eq!(farewell(&id), json!({"device_id": id, "mode": "off"}));
     }
