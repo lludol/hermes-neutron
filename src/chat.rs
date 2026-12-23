@@ -2009,15 +2009,18 @@ impl ChatView {
 
     fn model_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let is_changing = self.model.wanted.is_some() && !self.key.is_new() && !self.model.is_deferred;
+        let mut name = String::new();
         let label = match self.model.wanted.as_ref().or(self.model.current.as_ref()) {
             Some(choice) => {
                 let provider = match &self.catalog {
                     Some(catalog) => catalog.provider_name(&choice.provider),
                     None => choice.provider.clone(),
                 };
+                name = [choice.model.clone(), provider.clone()].join(" ").trim().to_owned();
+                // Where there is little space, the model is what matters.
                 let provider = (!provider.is_empty()).then(|| {
-                    let provider = div().max_w(rems(8.75)).truncate().child(provider);
-                    div().flex_none().text_color(theme.muted).child(provider)
+                    let provider = div().min_w_0().max_w(rems(8.75)).truncate().child(provider);
+                    provider.flex_shrink(8.).text_color(theme.muted)
                 });
                 let model = div().min_w_0().max_w(rems(16.25)).truncate().child(choice.model.clone());
                 div().flex().min_w_0().items_center().gap_2().child(model).children(provider)
@@ -2025,7 +2028,8 @@ impl ChatView {
             None => div().text_color(theme.muted).child("Model"),
         };
         let can_change = self.is_ready() && !is_changing;
-        let button = Button::new("model").ghost().small().disabled(!can_change).child(
+        let button = Button::new("model").ghost().small().min_w_0().flex_shrink(1.).disabled(!can_change);
+        let button = button.when(!name.is_empty(), |button| button.tooltip(name)).child(
             div()
                 .flex()
                 .min_w_0()
@@ -2034,16 +2038,17 @@ impl ChatView {
                 .text_xs()
                 .child(label)
                 .when(self.model.is_deferred && self.model.wanted.is_some(), |it| {
-                    it.child(div().flex_none().text_color(theme.warning).child("from the next turn"))
+                    it.child(div().min_w_0().truncate().text_color(theme.warning).child("from the next turn"))
                 })
                 .when(is_changing, |it| it.child(loader(12., theme.accent)))
-                .child(Icon::new(IconName::ChevronDown).xsmall().text_color(theme.muted)),
+                .child(Icon::new(IconName::ChevronDown).xsmall().flex_none().text_color(theme.muted)),
         );
         let this = cx.weak_entity();
         let picker = self.picker.clone();
         Popover::new("models")
             .anchor(Anchor::BottomLeft)
             .trigger(button)
+            .trigger_style(StyleRefinement::default().flex().min_w_0())
             .open(picker.is_some())
             .on_open_change(move |is_open, window, cx| {
                 this.update(cx, |this, cx| {
