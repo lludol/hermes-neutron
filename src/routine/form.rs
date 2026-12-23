@@ -3,13 +3,14 @@
 
 use super::{RoutineEvent, RoutineView};
 use crate::{
+    ago::{WEEKDAYS, until, when},
     ask,
     chat::column,
     routines::{
         Created, Routines,
         due::Change,
         job::{Fields, INBOX, NOWHERE, Routine, State, Target, is_once, target_name},
-        schedule::{Clock, Schedule, Simple, WEEKDAYS, parse_clock, until, when},
+        schedule::{Clock, Schedule, Simple, parse_clock},
     },
     theme::{Theme, loader},
 };

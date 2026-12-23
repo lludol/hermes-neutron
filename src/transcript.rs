@@ -615,6 +615,11 @@ impl Transcript {
         }
     }
 
+    /// Whether no more than one message of the user is here.
+    pub fn has_one_question(&self) -> bool {
+        self.entries.iter().filter(|entry| matches!(entry.item, Item::User(_) | Item::Said(_))).count() <= 1
+    }
+
     /// The failure that the chat stopped at, with its place among the entries. There is none once a message or a
     /// reply came after it.
     pub fn open_failure(&self) -> Option<(usize, &Failure)> {

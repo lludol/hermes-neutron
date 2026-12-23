@@ -26,7 +26,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `GET /api/profiles` | The profiles that a new chat can have |
 | `GET /api/profiles/sessions` | The chats of all profiles, with the pinned and the archived ones |
 | `GET /api/sessions/search` | Finding chats by their messages |
-| `GET /api/sessions/{id}` | Whether an older chat was read in another app, and whether a chat has news before it is marked as read |
+| `GET /api/sessions/{id}` | Whether an older chat was read in another app, whether a chat has news before it is marked as read, and whether it is a run of a routine |
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
@@ -113,8 +113,9 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes is told which chats you read, so that its other apps know it too.
 - **When you last saw which group** is in `seen-groups.json` in the same folder. A message to a group that wasn't sent or may not have arrived, and groups of several machines that aren't complete yet, are in `groups.json` there, until that is settled.
+- **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
 - **Colors, light or dark mode, fonts, text size**, whether steps are shown and whether Hermes may ask for your computer are in `~/.config/hermes-neutron/preferences.json`.
-- **Open chats and groups** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
+- **Open chats, groups and routines** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 
 `cargo test` runs the tests, which need no gateway. Only Linux is tested.

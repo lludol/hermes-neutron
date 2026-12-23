@@ -3,7 +3,7 @@
 
 use super::{ChatView, card, code};
 use crate::{
-    ago::now,
+    ago::{now, user_zone},
     failure::{self, Failure, Kind},
     models::Choice,
     theme::{Theme, clock_icon, icon_slot, selectable, title_tooltip},
@@ -48,13 +48,15 @@ struct Around<'a> {
     /// How people call the provider of that.
     source: Option<SharedString>,
     is_ready: bool,
+    /// The message is what a routine says, and not one of the user.
+    is_instruction: bool,
     now: f64,
 }
 
 impl Card {
     fn new(key: u64, failure: &Failure, around: Around, zone: &TimeZone) -> Self {
-        let Around { name, model, source, is_ready, now } = around;
-        let is_question = failure.can_retry();
+        let Around { name, model, source, is_ready, is_instruction, now } = around;
+        let is_question = failure.can_retry() && !is_instruction;
         let differs = |old: &Option<String>, new: &str| old.as_ref().is_some_and(|old| old != new);
         // Hermes calls all providers that the user added like this, and then doesn't say which one it was.
         let is_unnamed = |provider: &str| provider == "custom";
@@ -79,7 +81,10 @@ impl Card {
         if failure.turn.has_written && is_question {
             notes.push("Retry drops what Hermes has already written.".into());
         }
-        if failure.turn.is_question && failure.turn.is_unsure {
+        if is_instruction {
+            notes.push("This is a run of a routine. To try again, run the routine.".into());
+        }
+        if failure.turn.is_question && failure.turn.is_unsure && !is_instruction {
             let text =
                 "Hermes doesn't say whether this was about your last message, which may have its answer.";
             notes.push(text.into());
@@ -101,13 +106,15 @@ impl Card {
             offers_models: is_question && is_about_model && suggestion.is_none(),
             suggestion,
             billing_url: failure.billing_url.clone().map(Into::into),
-            can_continue: failure.is_too_long().then_some(is_ready),
+            can_continue: (failure.is_too_long() && !is_instruction).then_some(is_ready),
         }
     }
 
     /// Paying comes first if that is what is missing.
     fn is_about_money(&self) -> bool {
-        matches!(self.kind, Kind::Credits { .. }) && self.billing_url.is_some() && self.notes.is_empty()
+        matches!(self.kind, Kind::Credits { .. })
+            && self.billing_url.is_some()
+            && (self.retry.is_none() || self.notes.is_empty())
     }
 }
 
@@ -143,10 +150,11 @@ impl ChatView {
         let is_changing = model.wanted.is_some() && !model.is_deferred || model.question.is_some();
         let next = model.wanted.as_ref().or(model.current.as_ref());
         let source = next.map(|it| known(&it.provider.to_string()).unwrap_or_else(|| it.provider.clone()));
-        let around =
-            Around { name, model: next, source, is_ready: self.can_rewrite(cx) && !is_changing, now };
+        let is_ready = self.can_rewrite(cx) && !is_changing;
+        let is_instruction = self.is_instruction() == Some(true);
+        let around = Around { name, model: next, source, is_ready, is_instruction, now };
         let key = self.transcript.entries()[index].key;
-        let card = Card::new(key, failure, around, &TimeZone::system());
+        let card = Card::new(key, failure, around, &user_zone());
         let change = failure.resets_at.and_then(|at| until_change(at, now));
         self.set_card(Some(card), cx);
         if self.card_timer.is_none()
@@ -305,10 +313,14 @@ mod tests {
         Choice { provider: "anthropic".into(), model: model.into() }
     }
 
-    fn draw(failure: &Failure, model: &Choice, now: f64) -> Card {
-        let around =
-            Around { name: None, model: Some(model), source: Some("Anthropic".into()), is_ready: true, now };
+    fn draw_in(is_instruction: bool, failure: &Failure, model: &Choice, now: f64) -> Card {
+        let source = Some("Anthropic".into());
+        let around = Around { name: None, model: Some(model), source, is_ready: true, is_instruction, now };
         Card::new(1, failure, around, &TimeZone::UTC)
+    }
+
+    fn draw(failure: &Failure, model: &Choice, now: f64) -> Card {
+        draw_in(false, failure, model, now)
     }
 
     #[test]
@@ -341,6 +353,18 @@ mod tests {
         let card = draw(&failure, &choice("b"), NOW);
         assert_eq!((card.retry, card.suggestion, card.offers_models), (None, None, false));
         assert!(card.notes.is_empty());
+    }
+
+    #[test]
+    fn a_run_of_a_routine_is_not_tried_again_here() {
+        let mut limit = failure("rate_limit", json!(null));
+        limit.turn.has_worked = true;
+        let card = draw_in(true, &limit, &choice("b"), NOW);
+        assert_eq!((card.retry, card.suggestion, card.offers_models), (None, None, false));
+        assert_eq!(card.notes, ["This is a run of a routine. To try again, run the routine."]);
+        assert!(card.reset.is_some());
+        let cut_off = draw_in(true, &failure("truncated", json!(null)), &choice("a"), NOW);
+        assert_eq!(cut_off.can_continue, None);
     }
 
     #[test]
@@ -386,7 +410,7 @@ mod tests {
     fn the_card_changes_once_a_minute() {
         let failure = failure("rate_limit", json!(null));
         let card = |after: f64| draw(&failure, &choice("a"), NOW + after);
-        assert_eq!(card(0.).reset.unwrap(), "Resets in 1 h 4 min");
+        assert_eq!(card(0.).reset.unwrap(), "Resets in 1h 04m");
         assert_eq!(card(1.), card(59.));
         assert_eq!(card(3841.).reset.unwrap(), "The limit should be over");
         assert_eq!(until_change(NOW + 90., NOW).map(f64::round), Some(30.));

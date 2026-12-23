@@ -6,6 +6,7 @@ mod find;
 pub mod resend;
 mod retry;
 mod rewrite;
+mod run;
 
 use crate::{
     ago::now,
@@ -196,6 +197,9 @@ pub struct ChatView {
     card_timer: Option<Task<()>>,
     /// Hermes was asked for the names of the providers.
     has_asked_names: bool,
+    /// Who began the chat, which matters for its first message.
+    origin: run::Origin,
+    finding: Option<Task<()>>,
     queue_error: Option<SharedString>,
     /// Hermes is being told that the user has seen the lost turn.
     is_dismissing: bool,
@@ -398,6 +402,8 @@ impl ChatView {
             card: None,
             card_timer: None,
             has_asked_names: false,
+            origin: run::Origin::default(),
+            finding: None,
             queue_error: None,
             is_dismissing: false,
             open_queued: HashSet::new(),
@@ -673,6 +679,7 @@ impl ChatView {
             self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         }
         self.last_phase = (self.transcript.phase, self.transcript.lost.is_some());
+        self.find_origin(cx);
         self.tick(cx);
     }
 
@@ -1147,6 +1154,7 @@ impl ChatView {
         let seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
         self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), seq));
         self.key.id = self.session_id.clone().into();
+        self.origin = run::Origin::Chat;
         cx.emit(ChatEvent::Created);
         cx.notify();
     }

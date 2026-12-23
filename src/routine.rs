@@ -5,14 +5,13 @@ mod form;
 
 use self::form::Form;
 use crate::{
-    ago::now,
+    ago::{now, when},
     ask,
     chat::{ChatKey, ChatRef, Status, card, column, elapsed, failure},
     routines::{
         Presence, RoutineRef, Routines,
         due::Change,
         job::{Outcome, Routine, Run, State, target_name},
-        schedule::when,
     },
     theme::{Theme, icon_slot, loader, profile_hue, selectable, title_tooltip},
 };

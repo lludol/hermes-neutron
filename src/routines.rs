@@ -11,9 +11,10 @@ use self::{
     calls::{Answer, Changed, Listed, Started},
     due::Change,
     job::{Fields, Group, Routine, Run, State, Target},
-    schedule::{Schedule, user_zone},
+    schedule::Schedule,
 };
 use crate::{
+    ago::user_zone,
     api::{Request, Session},
     chat::ChatKey,
     inbox::{

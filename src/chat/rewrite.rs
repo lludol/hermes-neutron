@@ -117,7 +117,8 @@ impl ChatView {
         let is_free = chat.phase == Phase::Idle && chat.queued.is_empty() && chat.lost.is_none();
         // First the user decides about the message that is still here.
         let has_other = Resends::of(&self.key, cx).is_some_and(|it| it.stage != Stage::Old);
-        is_free && !has_other && self.is_ready() && self.editing.is_none() && !self.key.is_new()
+        let is_own = self.is_instruction() == Some(false);
+        is_free && is_own && !has_other && self.is_ready() && self.editing.is_none() && !self.key.is_new()
     }
 
     /// The buttons next to the last message, which show up when the pointer is there.
@@ -227,6 +228,7 @@ impl ChatView {
         if !self.can_rewrite(cx) {
             return;
         }
+        cx.emit(ChatEvent::Sent);
         // What the user was writing isn't a part of this.
         let (attachments, kept) = (std::mem::take(&mut self.attachments), std::mem::take(&mut self.kept));
         self.send("Continue".into(), window, cx);
@@ -246,6 +248,7 @@ impl ChatView {
         let subscription = self.subscription.clone();
         let chat = self.key.clone();
         let is_edited = edited.is_some();
+        cx.emit(ChatEvent::Sent);
         self.start_rewriting(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = rewind(&this, &gateway, &session, &expected, edited, cx).await;
@@ -434,19 +437,8 @@ impl ChatView {
             self.attachments = attachments;
             let text = self.composer.read(cx).value();
             let new = if text.trim() == words { String::new() } else { text.to_string() };
-            return self.set_draft(
-                [new, draft.to_string()]
-                    .join(
-                        "
-
-",
-                    )
-                    .trim()
-                    .to_owned()
-                    .into(),
-                window,
-                cx,
-            );
+            let both = [new, draft.to_string()].join("\n\n");
+            return self.set_draft(both.trim().to_owned().into(), window, cx);
         }
         if self.editing.is_none() && self.is_ready() && self.taken_back.as_ref() != Some(&id) {
             self.take_back(window, cx);
@@ -495,6 +487,7 @@ impl ChatView {
         let (Some(copy), Some(gateway)) = (copy.cloned(), self.gateway.clone()) else { return };
         let (chat, id) = (self.key.clone(), copy.id().to_owned());
         drop(Resends::change(&chat, &id, cx, |copy| (copy.stage, copy.why) = (Stage::Going, None)));
+        cx.emit(ChatEvent::Sent);
         self.show_sending(&id, copy.shown(), cx);
         let subscription = self.subscription.clone();
         cx.spawn(async move |this, cx| {

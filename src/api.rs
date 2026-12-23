@@ -328,6 +328,17 @@ impl Client {
         Ok((details.last_active, Reading::new(details.unread, details.last_read_at)))
     }
 
+    /// Whether a chat is the run of a routine. Once the user goes on with it, Hermes calls it a chat.
+    pub fn is_run(&self, profile: &str, chat: &str) -> Result<bool, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Details {
+            source: Option<String>,
+        }
+        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", profile);
+        let details: Details = request.call()?.body_mut().read_json()?;
+        Ok(details.source.as_deref() == Some("cron"))
+    }
+
     /// Searches in the messages of a profile, also in those of its archived chats.
     pub fn search(&self, profile: &str, text: &str) -> Result<Vec<Hit>, ureq::Error> {
         #[derive(Deserialize)]

@@ -1,31 +1,13 @@
 //! When a routine runs. Hermes takes a text for it, which this reads to say it in plain words and to know the next
 //! run. A text that can't be read here can still be one for Hermes, which checks it when it is saved.
 
+use crate::ago::{MONTHS, WEEKDAYS, clock, date_and_time};
 use jiff::{
     SignedDuration, Timestamp, ZonedDateTime,
     civil::{Date, DateTime},
     fmt::temporal::Pieces,
     tz::{Offset, TimeZone},
 };
-
-/// The days of a week as cron counts them.
-pub const WEEKDAYS: [&str; 7] =
-    ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-
-const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
-];
 
 /// How many days are looked at for the next run, so that a 29 February is found.
 const DAYS_AHEAD: usize = 366 * 8 + 1;
@@ -232,10 +214,6 @@ impl Cron {
     }
 }
 
-fn clock(hour: usize, minute: usize) -> String {
-    format!("{hour:02}:{minute:02}")
-}
-
 /// Names in a row, with “and” before the last one.
 fn list(names: &[impl AsRef<str>]) -> String {
     let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
@@ -410,43 +388,6 @@ fn duration(minutes: i64, is_every: bool) -> String {
     }
 }
 
-fn date_and_time(time: DateTime) -> String {
-    let month = &MONTHS[time.month() as usize - 1][..3];
-    let clock = clock(time.hour() as usize, time.minute() as usize);
-    format!("{} {month} {} at {clock}", time.day(), time.year())
-}
-
-/// A point in time for a person, such as `Today at 14:00` or `Mon 3 Feb at 09:00`.
-pub fn when(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
-    let [time, now] = [time, now].map(|it| it.to_zoned_datetime(user.clone()).datetime());
-    let clock = clock(time.hour() as usize, time.minute() as usize);
-    let is = |date: Result<Date, jiff::Error>| date.is_ok_and(|date| date == time.date());
-    if time.date() == now.date() {
-        return format!("Today at {clock}");
-    }
-    if is(now.date().tomorrow()) {
-        return format!("Tomorrow at {clock}");
-    }
-    if is(now.date().yesterday()) {
-        return format!("Yesterday at {clock}");
-    }
-    if time.year() != now.year() {
-        return date_and_time(time);
-    }
-    let weekday = &WEEKDAYS[time.weekday().to_sunday_zero_offset() as usize][..3];
-    format!("{weekday} {} {} at {clock}", time.day(), &MONTHS[time.month() as usize - 1][..3])
-}
-
-/// How long it still takes, in a few characters, such as `in 5m` or `in 3d`.
-pub fn until(time: Timestamp, now: Timestamp) -> String {
-    match (time.as_second() - now.as_second()) / 60 {
-        ..1 => "now".into(),
-        minutes @ 1..60 => format!("in {minutes}m"),
-        minutes @ 60..MINUTES_A_DAY => format!("in {}h", minutes / 60),
-        minutes => format!("in {}d", minutes / MINUTES_A_DAY),
-    }
-}
-
 /// The clock that Hermes runs a routine by.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clock {
@@ -500,11 +441,6 @@ fn offset_name(offset: Offset) -> String {
         (hours, 0) => format!("UTC{sign}{hours}"),
         (hours, minutes) => format!("UTC{sign}{hours}:{minutes:02}"),
     }
-}
-
-/// The zone of this computer.
-pub fn user_zone() -> TimeZone {
-    TimeZone::system()
 }
 
 fn whole_minute(time: DateTime) -> DateTime {
@@ -696,23 +632,6 @@ mod tests {
         assert_eq!(name(None, &["2026-02-04T08:00:00+05:30"]).as_deref(), Some("UTC+5:30"));
         assert_eq!(name(None, &["2026-02-04T08:00:00-08:00"]).as_deref(), Some("UTC−8"));
         assert_eq!(name(Some(" "), &["no time"]), None);
-    }
-
-    #[test]
-    fn says_when_something_is() {
-        let (berlin, now) = (zone("Europe/Berlin"), at("2026-02-03T09:00:00Z"));
-        let is = |time: &str, expected: &str| assert_eq!(when(at(time), now, &berlin), expected);
-        is("2026-02-03T13:00:00Z", "Today at 14:00");
-        // It is the next day there already.
-        is("2026-02-03T23:30:00Z", "Tomorrow at 00:30");
-        is("2026-02-02T08:05:00Z", "Yesterday at 09:05");
-        is("2026-02-09T08:00:00Z", "Mon 9 Feb at 09:00");
-        is("2027-02-09T08:00:00Z", "9 Feb 2027 at 09:00");
-
-        let second = |second: i64| Timestamp::from_second(second).unwrap();
-        let until = |seconds: i64| until(second(1000 + seconds), second(1000));
-        let texts = [-500, 59, 60, 3600, 7100, 90000].map(until);
-        assert_eq!(texts, ["now", "now", "in 1m", "in 1h", "in 1h", "in 1d"]);
     }
 
     #[test]

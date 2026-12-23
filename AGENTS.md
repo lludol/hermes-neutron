@@ -50,6 +50,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Markdown has the style `theme.markdown(..)`.
 - Titles are `SEMIBOLD`. The name of a profile before a title is too. The name in a tool row is `MEDIUM`. Nothing else is bold.
 - Text that may not fit is cut off with `truncate` and shown whole in a tooltip.
+- Times and days are written by `src/ago.rs` only, so that they have the same words everywhere: “Tomorrow at 09:00”, “in 5m”.
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
 
@@ -125,6 +126,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - “Retry” makes Hermes forget the message and sends it again with its files: one click sends once, and nothing does it by itself, also not after the reset or a lost connection.
 - Hermes can't do both in one step, for a changed message neither. What the user wrote is always in one place: in the chat, in the message box, or in `src/chat/resend.rs`. That is on the disk before Hermes is asked to forget anything, and until the rows of the chat say that Hermes has the message. If it has neither the old nor the new one, a card shows it until the user decides, and the list says “Not sent”.
 - Nothing is forgotten that came after the failed turn, nor an answer. Hermes doesn't list the messages that it writes to itself, so a reply can be to one of those: `has_only_failed` in `src/transcript.rs`. Where it isn't sure, there is no “Retry”.
+- The first message of a run of a routine is what the routine says. It is never changed or sent again, since that would take it out of the run and wouldn't run the routine: `src/chat/run.rs`. The card says so, and where the app doesn't know yet whether it is a run, the buttons wait.
 - A reply that is only too long is no reason to throw it away. It has “Continue”, which sends a normal message.
 - While Hermes tries again by itself, the line of what it does says so, and there is no button.
 - A page to pay on is opened only if Hermes gives one, and only with `https`.

@@ -3,6 +3,7 @@
 //! All of it is what Hermes says in its own fields. The text of an error is never searched for words, since each
 //! provider writes something else.
 
+use crate::ago::when;
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 
@@ -220,7 +221,7 @@ impl Suggestion {
     }
 }
 
-/// Says when a limit ends, such as `Resets in 1 h 4 min` or `Resets tomorrow at 09:00`.
+/// Says when a limit ends, such as `Resets in 1h 04m` or `Resets tomorrow at 09:00`.
 pub fn reset(at: f64, now: f64, zone: &TimeZone) -> String {
     let left = at - now;
     if left <= 0. {
@@ -229,20 +230,16 @@ pub fn reset(at: f64, now: f64, zone: &TimeZone) -> String {
     if left <= COUNTED {
         let minutes = (left / MINUTE).ceil() as u64;
         return match (minutes / 60, minutes % 60) {
-            (0, minutes) => format!("Resets in {minutes} min"),
-            (hours, 0) => format!("Resets in {hours} h"),
-            (hours, minutes) => format!("Resets in {hours} h {minutes} min"),
+            (0, minutes) => format!("Resets in {minutes}m"),
+            (hours, minutes) => format!("Resets in {hours}h {minutes:02}m"),
         };
     }
-    let date = |time: f64| Some(Timestamp::from_second(time as i64).ok()?.to_zoned_datetime(zone.clone()));
-    let (Some(then), Some(today)) = (date(at), date(now)) else { return "Resets later".into() };
-    let clock = format!("{:02}:{:02}", then.hour(), then.minute());
-    let is_tomorrow = today.date().tomorrow().is_ok_and(|it| it == then.date());
-    match () {
-        _ if then.date() == today.date() => format!("Resets at {clock}"),
-        _ if is_tomorrow => format!("Resets tomorrow at {clock}"),
-        _ => format!("Resets on {} at {clock}", then.strftime("%a %-d %b")),
-    }
+    let time = |seconds: f64| Timestamp::from_second(seconds as i64).ok();
+    let (Some(at), Some(now)) = (time(at), time(now)) else { return "Resets later".into() };
+    let when = when(at, now, zone);
+    // The names of days and months keep their capital.
+    let is_near = when.starts_with("To");
+    if is_near { format!("Resets {}", when.to_lowercase()) } else { format!("Resets {when}") }
 }
 
 /// Whether a browser can open it safely. Hermes only passes on what the provider wrote.
@@ -350,14 +347,14 @@ mod tests {
         let after = |seconds: f64| reset(AT + seconds, AT, &TimeZone::UTC);
         assert_eq!(after(-1.), "The limit should be over");
         assert_eq!(after(0.), "The limit should be over");
-        assert_eq!(after(1.), "Resets in 1 min");
-        assert_eq!(after(3600.), "Resets in 1 h");
-        assert_eq!(after(3840.), "Resets in 1 h 4 min");
-        assert_eq!(after(3839.), "Resets in 1 h 4 min", "it changes once a minute");
-        assert_eq!(after(3780.), "Resets in 1 h 3 min");
-        assert_eq!(after(7. * 3600.), "Resets at 15:00");
+        assert_eq!(after(1.), "Resets in 1m");
+        assert_eq!(after(3600.), "Resets in 1h 00m");
+        assert_eq!(after(3840.), "Resets in 1h 04m");
+        assert_eq!(after(3839.), "Resets in 1h 04m", "it changes once a minute");
+        assert_eq!(after(3780.), "Resets in 1h 03m");
+        assert_eq!(after(7. * 3600.), "Resets today at 15:00");
         assert_eq!(after(24. * 3600.), "Resets tomorrow at 08:00");
-        assert_eq!(after(4. * 86400.), "Resets on Tue 19 Jan at 08:00");
+        assert_eq!(after(4. * 86400.), "Resets Tue 19 Jan at 08:00");
         assert_eq!(after(f64::MAX), "Resets later");
     }
 }

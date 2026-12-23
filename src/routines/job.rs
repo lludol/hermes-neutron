@@ -2,10 +2,10 @@
 
 use super::{
     due::{Change, Due, time},
-    schedule::{Clock, Moment, Schedule, until, when},
+    schedule::{Clock, Moment, Schedule},
 };
 use crate::{
-    ago::ago,
+    ago::{ago, until, when},
     chat::{ChatKey, ChatRef},
     theme::profile_hue,
     transcript::one_line,
