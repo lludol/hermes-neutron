@@ -11,6 +11,10 @@ use crate::chat::ChatKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+/// For a machine that never gave a list with all chats, so that nobody knows which ones are old. It is a number, since
+/// earlier versions read the file too.
+pub const NEVER: f64 = 1e15;
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Seen(HashMap<String, Machine>);
 
@@ -61,8 +65,12 @@ impl Machine {
 }
 
 impl Seen {
-    /// Returns whether the machine is new.
+    /// Returns whether the machine is new, or was only known since `NEVER`.
     pub fn add_machine(&mut self, id: &str, since: f64) -> bool {
+        if let Some(machine) = self.0.get_mut(id).filter(|machine| machine.since == NEVER && since < NEVER) {
+            machine.since = since;
+            return true;
+        }
         let is_new = !self.0.contains_key(id);
         if is_new {
             let machine = Machine { since, chats: HashMap::new(), overruled: HashMap::new() };

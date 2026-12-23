@@ -154,6 +154,10 @@ impl Sidebar {
         let now = Instant::now();
         let (due, wait) = self.reads.due(now, |key| places.get(key).copied());
         for key in due {
+            if self.leaving.contains(&key) {
+                // Hermes refuses to delete a chat that changes meanwhile.
+                continue;
+            }
             self.reads.tell_read(&key, places[&key].facts.updated_at, now);
             self.send(key, false, None, cx);
         }
@@ -206,10 +210,7 @@ impl Sidebar {
             let result = match session {
                 Some(session) => {
                     let key = key.clone();
-                    let mark = move |client: &Client| match seen.filter(|_| !is_unread) {
-                        Some((time, was_unread)) => client.mark_read(&key.profile, &key.id, time, was_unread),
-                        None => client.mark_unread(&key.profile, &key.id),
-                    };
+                    let mark = move |client: &Client| client.mark(&key.profile, &key.id, is_unread, seen);
                     cx.background_spawn(async move { session.run(mark) }).await
                 }
                 None => Err(anyhow::anyhow!("There is no connection.")),

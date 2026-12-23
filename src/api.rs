@@ -393,13 +393,28 @@ impl Client {
         Ok(self.change(profile, chat, json!({"pinned": is_pinned}))?.map(drop))
     }
 
-    pub fn mark_unread(&self, profile: &str, chat: &str) -> Result<Change, ureq::Error> {
+    /// Marks a chat as unread, or as read if there is what the user saw of it, as for `mark_read`.
+    pub fn mark(
+        &self,
+        profile: &str,
+        chat: &str,
+        is_unread: bool,
+        seen: Option<(f64, bool)>,
+    ) -> Result<Change, ureq::Error> {
+        match seen {
+            _ if is_unread => self.mark_unread(profile, chat),
+            Some((updated_at, was_unread)) => self.mark_read(profile, chat, updated_at, was_unread),
+            None => Ok(Err("not_found".into())),
+        }
+    }
+
+    fn mark_unread(&self, profile: &str, chat: &str) -> Result<Change, ureq::Error> {
         Ok(self.change(profile, chat, json!({"unread": true}))?.and_then(is_marked))
     }
 
     /// Marks a chat as read if the last change in it is the one that the user saw. Hermes only knows “up to now”, and
     /// would take what came later for read too. `was_unread` says whether the user saw it after somebody marked it.
-    pub fn mark_read(
+    fn mark_read(
         &self,
         profile: &str,
         chat: &str,
@@ -434,8 +449,9 @@ impl Client {
         self.change_if(profile, chat, change, || Ok(true))
     }
 
-    /// Changes a chat unless `check` finds news in it. Each message there makes a new version, so nothing can come
-    /// between the check and the change.
+    /// Changes a chat unless `check` finds news in it. What a turn from an app adds between the check and the change
+    /// makes a new version, so the change is refused. Messages from a messenger or the command line don't, and one that
+    /// comes in these few milliseconds is missed.
     fn change_if(
         &self,
         profile: &str,
@@ -854,6 +870,13 @@ mod tests {
             assert!(requests[0].starts_with("GET /api/sessions/a/mutation-snapshot"));
             assert!(requests[1].starts_with("GET /api/sessions/a?"));
         }
+    }
+
+    #[test]
+    fn never_marks_a_chat_as_unread_that_the_user_read() {
+        // It isn't in the list any more, so nobody knows what the user saw.
+        let client = Client { agent: Agent::new_with_defaults(), url: "http://127.0.0.1:9".into() };
+        assert!(matches!(client.mark("p", "a", false, None), Ok(Err(_))));
     }
 
     #[test]
