@@ -82,10 +82,12 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - What the API of Hermes calls `cron` is a routine everywhere in the app. The calls and what their answers mean are in `src/routines/calls.rs`.
 - A run costs money. “Run now” is sent once for each click and never again by itself, also if no answer comes. Then the app says that it may have started. The same holds for making a routine.
+- No other click starts a run without saying so. Hermes keeps the time of a paused routine, and may run it at once when it is resumed after that. Then the app asks before (`Routine::is_overdue`), and looks once more right before it is sent.
+- For Hermes, the profile in a call is only a hint: it takes a routine with the same id from any other. So each change goes through `calls::change`, which looks first whether the profile still has it.
 - Hermes is asked for the routines only of profiles that are in view or open, when it says that something changed. It says so only for the profile it was started with, and for runs that have a chat. So the app also asks a while after a run was due, and more often only while one runs.
 - Only what the user changed goes out when a routine is saved, and the form names what it doesn't show. So a routine keeps its scripts, models, skills and conditions.
-- A new routine that follows the clock gets the time zone of the user, and one that is there keeps its own. If that isn't the zone of the user, the app says so. Times of runs are always for the clock of the user.
-- A schedule that `src/routines/schedule.rs` can't read is shown as Hermes wrote it, without a guess.
+- A new routine that follows the clock gets the time zone of the user, and one that is there keeps its own. If Hermes can't be told the zone, the form says whose clock it is before it is saved, and shows no next run. If that isn't the zone of the user, the app says so. Times of runs are always for the clock of the user.
+- A schedule that `src/routines/schedule.rs` can't read is shown as Hermes wrote it, without a guess. The same goes for expressions that Hermes reads in its own way, such as a range from a value to itself.
 - What was written in a form stays when its tab is closed, until it is saved or cancelled or the app ends.
 
 ### Groups
@@ -100,7 +102,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A message that wasn't sent, or may not have arrived, stays in the outbox until the user decides. Until then its group has the dot and says so in the list, also after a start and if Hermes has the group no more. It can be dismissed only if Hermes was asked for the log a minute after it went out: a question can overtake a message there, and words that are sent again as a new message cost money twice.
 - Hermes is asked about a group when it says that it changed. Only one in view is asked about from time to time, as a backstop, and none that was ended.
 - A question of an agent shows its avatar, its handle and its machine, since the name alone doesn't say where a command would run.
-- `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`.
+- `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`, and the one with all tabs in `layout-routines.json`. A new kind of tab needs a file of its own again.
 
 ### Signs
 

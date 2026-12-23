@@ -162,6 +162,22 @@ pub enum TabRef {
 }
 
 impl TabRef {
+    fn key(&self) -> &ChatKey {
+        match self {
+            Self::Chat(chat) => &chat.key,
+            Self::Room(room) => &room.room,
+            Self::Routine(routine) => &routine.routine,
+        }
+    }
+
+    pub fn is_chat(&self) -> bool {
+        matches!(self, Self::Chat(_))
+    }
+
+    pub fn is_routine(&self) -> bool {
+        matches!(self, Self::Routine(_))
+    }
+
     pub fn into_chat(self) -> Option<ChatRef> {
         match self {
             Self::Chat(chat) => Some(chat),
@@ -170,24 +186,20 @@ impl TabRef {
     }
 }
 
-/// Puts the groups and routines back between the chats. The whole arrangement is in a file of its own, and is old if a
-/// version that knows only chats ran since then. Then they come after its chats.
-pub fn with_groups(chats: Layout<ChatRef>, whole: Option<Layout<TabRef>>) -> Layout<TabRef> {
-    let Some(whole) = whole else { return chats.filter_map(|chat| Some(TabRef::Chat(chat))) };
-    let is_current = {
-        let known = whole.tabs().filter_map(|tab| match tab {
-            TabRef::Chat(chat) => Some(&chat.key),
-            TabRef::Room(_) | TabRef::Routine(_) => None,
-        });
-        known.eq(chats.tabs().map(|chat| &chat.key))
-    };
-    if is_current {
+/// Puts back what a version that wrote `saved` didn't know, from the `whole` arrangement, which is in a file of its
+/// own. That is old if such a version ran since then. Then what it didn't know comes after its tabs.
+pub fn restore(
+    saved: Layout<TabRef>,
+    whole: Option<Layout<TabRef>>,
+    is_known: fn(&TabRef) -> bool,
+) -> Layout<TabRef> {
+    let Some(whole) = whole else { return saved };
+    if whole.tabs().filter(|tab| is_known(tab)).map(TabRef::key).eq(saved.tabs().map(TabRef::key)) {
         return whole;
     }
-    let mut layout = chats.filter_map(|chat| Some(TabRef::Chat(chat)));
+    let mut layout = saved;
     let shown = layout.shown().cloned();
-    let others = whole.tabs().filter(|tab| !matches!(tab, TabRef::Chat(_)));
-    others.for_each(|tab| layout.add(tab.clone()));
+    whole.tabs().filter(|tab| !is_known(tab)).for_each(|tab| layout.add(tab.clone()));
     if let Some(shown) = shown {
         layout.show(&shown);
     }
@@ -796,9 +808,45 @@ mod tests {
         }
     }
 
+    /// The tabs of the version that knew groups and no routines.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum EarlierTab {
+        Room(RoomRef),
+        Chat(ChatRef),
+    }
+
+    fn with_groups(chats: Layout<ChatRef>, whole: Option<Layout<TabRef>>) -> Layout<TabRef> {
+        restore(chats.filter_map(|chat| Some(TabRef::Chat(chat))), whole, TabRef::is_chat)
+    }
+
+    fn without_routines(whole: Layout<TabRef>) -> Layout<TabRef> {
+        whole.filter_map(|tab| (!tab.is_routine()).then_some(tab))
+    }
+
+    #[test]
+    fn a_version_without_routines_keeps_its_groups() {
+        let whole = layout(&[chat("1"), room("a"), routine("r"), chat("2")]);
+        let saved = serde_json::to_value(without_routines(whole.clone())).unwrap();
+        let read: Layout<EarlierTab> = serde_json::from_value(saved).unwrap();
+        assert_eq!(read.tabs().count(), 3);
+        let with_routines = |saved, whole| restore(saved, whole, |tab| !tab.is_routine());
+        // Nothing happened since then.
+        assert!(with_routines(without_routines(whole.clone()), Some(whole.clone())) == whole);
+        // The first launch after an update has no such file.
+        let saved = layout(&[chat("1"), room("a")]);
+        assert!(with_routines(saved.clone(), None) == saved);
+        // The earlier version ran again, and closed a chat and opened a group.
+        let saved = layout(&[chat("1"), room("a"), room("b")]);
+        let merged = with_routines(saved, Some(whole));
+        let tabs: Vec<_> = merged.tabs().cloned().collect();
+        assert_eq!(tabs, [chat("1"), room("a"), room("b"), routine("r")]);
+        assert_eq!(merged.shown(), Some(&room("b")));
+    }
+
     #[test]
     fn an_earlier_version_keeps_its_tabs() {
-        let whole = layout(&[chat("1"), room("a"), routine("r"), chat("2")]);
+        let whole = layout(&[chat("1"), room("a"), chat("2")]);
         let chats = whole.clone().filter_map(TabRef::into_chat);
         // An earlier version reads its file as chats alone.
         let saved = serde_json::to_value(&chats).unwrap();
@@ -810,8 +858,8 @@ mod tests {
         let merged = with_groups(chats.clone(), Some(whole));
         let mut tabs: Vec<_> = merged.tabs().cloned().collect();
         assert_eq!(merged.shown(), Some(&chat("3")));
-        assert!(tabs.contains(&room("a")) && tabs.contains(&routine("r")) && tabs.contains(&chat("2")));
-        assert_eq!(tabs.len(), 4);
+        assert!(tabs.contains(&room("a")) && tabs.contains(&chat("2")));
+        assert_eq!(tabs.len(), 3);
         // The first launch after an update has no such file.
         tabs = with_groups(chats, None).tabs().cloned().collect();
         assert_eq!(tabs, [chat("2"), chat("3")]);

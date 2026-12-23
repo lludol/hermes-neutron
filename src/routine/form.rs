@@ -6,7 +6,7 @@ use crate::{
     chat::column,
     routines::{
         Created, Routines,
-        job::{Fields, INBOX, NOWHERE, Routine, Target, is_once, target_name},
+        job::{Fields, INBOX, NOWHERE, Routine, State, Target, is_once, target_name},
         schedule::{Clock, Schedule, Simple, WEEKDAYS, parse_clock, until, when},
     },
     theme::{Theme, loader},
@@ -108,7 +108,7 @@ pub struct Form {
     pub error: Option<SharedString>,
     /// A try to make it may have worked.
     is_uncertain: bool,
-    /// Hermes doesn't know the zone, and the user has read that.
+    /// Hermes doesn't know the zone of the user, and has said so.
     is_without_zone: bool,
 }
 
@@ -234,7 +234,8 @@ impl Form {
         });
         let homes = homes.collect();
         let homes = choices(homes, home.as_ref(), window, cx, |this, home, window, cx| {
-            this.change_form(|form| form.home = Some(home));
+            // Another machine may know the zone.
+            this.change_form(|form| (form.home, form.is_without_zone) = (Some(home), false));
             this.ask_targets(window, cx);
         });
         let places = choices(Vec::new(), None, window, cx, |this, place: SharedString, _, _| {
@@ -300,6 +301,12 @@ impl Form {
         if self.kind == Kind::Once { user } else { &self.clock.zone }
     }
 
+    /// Whether Hermes would follow the clock of its machine, since it can't be told which one the user means.
+    fn lacks_zone(&self, schedule: Option<&Schedule>, user: &TimeZone) -> bool {
+        let is_clock = schedule.is_none_or(Schedule::is_clock);
+        self.needs_zone && is_clock && (self.is_without_zone || user.iana_name().is_none())
+    }
+
     /// What goes to Hermes, or what is missing.
     fn fields(&self, user: &TimeZone, cx: &gpui::App) -> Result<Fields, &'static str> {
         let name = self.name.read(cx).value().split_whitespace().collect::<Vec<_>>().join(" ");
@@ -314,9 +321,10 @@ impl Form {
             Some(old) if schedule == self.first => old.schedule.clone(),
             _ => {
                 let parsed = Schedule::parse(&schedule.text(user));
-                let is_past = parsed.is_some_and(|parsed| {
-                    is_once(&parsed) && parsed.next(Timestamp::now(), self.zone(user)).is_none()
-                });
+                let is_past = !self.lacks_zone(parsed.as_ref(), user)
+                    && parsed.is_some_and(|parsed| {
+                        is_once(&parsed) && parsed.next(Timestamp::now(), self.zone(user)).is_none()
+                    });
                 if is_past {
                     return Err("This is in the past.");
                 }
@@ -352,28 +360,36 @@ impl Form {
         self.fields(user, cx).map_or(true, |fields| fields.changes(old).is_some())
     }
 
-    /// Says in plain words when it will run. The second one is whether that could be read.
-    fn preview(&self, user: &TimeZone, cx: &gpui::App) -> (String, bool) {
+    /// Says in plain words when it will run. The `routine` is as Hermes has it, if it is there already.
+    fn preview(&self, routine: Option<&Routine>, user: &TimeZone, cx: &gpui::App) -> String {
         let schedule = match self.schedule(cx) {
             Ok(schedule) => schedule,
-            Err(missing) => return (missing.into(), false),
-        };
-        let Some(schedule) = Schedule::parse(&schedule.text(user)) else {
-            return ("This app can't read that. Hermes checks it when you save.".into(), false);
-        };
-        let whose = self.clock.name.as_ref().filter(|_| schedule.is_clock());
-        let whose = whose.map(|name| format!(", {name}")).unwrap_or_default();
-        let words = match schedule.words(user) {
-            Some(words) => format!("{words}{whose}"),
-            None => format!("As you wrote it{whose}"),
+            Err(missing) => return missing.into(),
         };
         let now = Timestamp::now();
+        // With the same schedule, Hermes keeps the next run, too.
+        let is_same = schedule == self.first;
+        let known = routine.filter(|routine| is_same || routine.state == State::Paused);
+        let known = known.map(|routine| format!("Next run: {}", routine.next_in_words(now, user)));
+        let Some(schedule) = Schedule::parse(&schedule.text(user)) else {
+            let next = known.filter(|_| is_same).unwrap_or("Hermes checks it when you save".into());
+            return format!("This app can't read that. {next}.");
+        };
+        let words = schedule.words(user).unwrap_or_else(|| "As you wrote it".into());
+        let lacks_zone = self.lacks_zone(Some(&schedule), user);
+        let whose = match &self.clock.name {
+            _ if lacks_zone => ", by the clock of the machine with Hermes".into(),
+            Some(name) if schedule.is_clock() => format!(", {name}"),
+            _ => String::new(),
+        };
         let next = match schedule.next(now, self.zone(user)) {
+            _ if known.is_some() => known.unwrap_or_default(),
+            _ if lacks_zone => "The next run isn't known here".into(),
             Some(next) => format!("Next run: {} ({})", when(next, now, user), until(next, now)),
             None if is_once(&schedule) => "This is in the past".into(),
             None => "It would never run".into(),
         };
-        (format!("{words}. {next}."), true)
+        format!("{words}{whose}. {next}.")
     }
 }
 
@@ -458,8 +474,15 @@ impl RoutineView {
                 (Ok(()), _) => this.close_form(cx),
                 (Err(error), Some(form)) => {
                     form.is_saving = false;
-                    form.is_without_zone |= error.contains("Unknown timezone");
-                    form.error = Some(format!("Couldn't save it. {error}").into());
+                    form.error = Some(match error.contains("Unknown timezone") {
+                        true => {
+                            form.is_without_zone = true;
+                            "Hermes doesn't know your time zone. If you save it now, it runs by the clock of its \
+                             machine."
+                                .into()
+                        }
+                        false => format!("Couldn't save it. {error}").into(),
+                    });
                     cx.notify();
                 }
                 (Err(_), None) => {}
@@ -577,7 +600,8 @@ impl RoutineView {
             div().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted).child(label))
         };
         let hint = |text: SharedString| div().text_xs().text_color(theme.muted).child(text);
-        let (preview, _) = form.preview(&user, cx);
+        let routine = self.routines.read(cx).routine(&self.key);
+        let preview = form.preview(routine, &user, cx);
         let examples = (form.kind == Kind::Custom).then(|| {
             hint(
                 "Also “every 30m”, “weekdays at 9am”, “in 2h” or a cron expression, such as “0 9 1 * *”."
@@ -597,12 +621,15 @@ impl RoutineView {
         });
         let missing = form.fields(&user, cx).err();
         let has_home = form.home.is_some();
-        let label = match (form.is_saving, is_new, form.is_uncertain || form.is_without_zone) {
+        let schedule = form.schedule(cx).ok().and_then(|schedule| Schedule::parse(&schedule.text(&user)));
+        let lacks_zone = schedule.is_some_and(|schedule| form.lacks_zone(Some(&schedule), &user));
+        let label = match (form.is_saving, is_new, form.is_uncertain || lacks_zone) {
             (true, true, _) => "Creating…",
             (true, false, _) => "Saving…",
             (false, true, false) => "Create routine",
             (false, true, true) => "Create anyway",
-            (false, false, _) => "Save",
+            (false, false, true) => "Save anyway",
+            (false, false, false) => "Save",
         };
         let can_save = missing.is_none() && has_home && !form.is_saving;
         let save = Button::new("save-routine").small().primary().label(label).disabled(!can_save);

@@ -176,6 +176,23 @@ impl RoutineView {
         cx.notify();
     }
 
+    /// Pauses the routine or lets it go on. If that may start a run, which costs money, the user is asked before.
+    fn switch(&self, is_paused: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (routines, key) = (self.routines.clone(), self.key.clone());
+        let routine = routines.read(cx).routine(&key);
+        let overdue = routine.filter(|routine| !is_paused && routine.is_overdue(Timestamp::now()));
+        let Some(routine) = overdue else {
+            return routines.update(cx, |routines, cx| routines.switch(&key, is_paused, false, cx));
+        };
+        let text = format!(
+            "“{}” was due while it was paused. When it goes on, Hermes may run it at once to make up for that.",
+            routine.title
+        );
+        ask::confirm("Resume and maybe run now?", text, "Resume", window, cx, move |cx| {
+            routines.update(cx, |routines, cx| routines.switch(&key, false, true, cx));
+        });
+    }
+
     fn delete(&self, routine: &Routine, window: &mut Window, cx: &mut Context<Self>) {
         let mut text =
             format!("“{}” won't run again, and what Hermes kept of its runs is lost.", routine.title);
@@ -210,12 +227,9 @@ impl RoutineView {
         let switch = (!is_finished).then(|| {
             let button =
                 Button::new("switch").small().outline().label(if is_paused { "Resume" } else { "Pause" });
-            button.disabled(is_busy || routines.is_starting(&self.key)).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let key = this.key.clone();
-                    this.routines.update(cx, |routines, cx| routines.switch(&key, !is_paused, cx));
-                },
-            ))
+            button
+                .disabled(is_busy || routines.is_starting(&self.key))
+                .on_click(cx.listener(move |this, _, window, cx| this.switch(!is_paused, window, cx)))
         });
         let edit = (!is_finished).then(|| {
             let button = Button::new("edit").small().outline().label("Edit").disabled(is_busy);
@@ -340,7 +354,7 @@ impl RoutineView {
         let outcome = run.outcome;
         let mark = icon_slot().map(|mark| match outcome {
             Some(Outcome::Running) => mark.child(loader(12., theme.accent)),
-            Some(Outcome::Failed | Outcome::Undelivered | Outcome::Missed) => {
+            Some(Outcome::Failed | Outcome::Interrupted | Outcome::Undelivered | Outcome::Missed) => {
                 mark.child(Icon::new(IconName::TriangleAlert).xsmall().text_color(theme.warning))
             }
             Some(Outcome::Stopped) => mark.child(Icon::new(IconName::Minus).xsmall().text_color(theme.muted)),

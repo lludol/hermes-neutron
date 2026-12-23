@@ -1,12 +1,13 @@
 //! The files that the app keeps between launches.
 
 use crate::{
+    chat::ChatRef,
     config::Machine,
     groups,
     layout::Layout,
     preferences::Preferences,
     seen::Seen,
-    tiles::{TabRef, with_groups},
+    tiles::{TabRef, restore},
 };
 use anyhow::{Context, Result};
 use futures::channel::oneshot;
@@ -66,13 +67,17 @@ pub fn save_preferences(preferences: Preferences) {
 
 /// The arrangement of the open chats. The app can do without it, and so without its errors.
 pub fn layout() -> Option<Layout<TabRef>> {
-    let chats = read(&state_file("layout.json")?).ok()??;
-    let whole = state_file("layout-groups.json").and_then(|file| read(&file).ok().flatten());
-    Some(with_groups(chats, whole))
+    let chats: Layout<ChatRef> = read(&state_file("layout.json")?).ok()??;
+    let whole = |name| state_file(name).and_then(|file| read(&file).ok().flatten());
+    let chats = chats.filter_map(|chat| Some(TabRef::Chat(chat)));
+    let with_groups = restore(chats, whole("layout-groups.json"), TabRef::is_chat);
+    Some(restore(with_groups, whole("layout-routines.json"), |tab| !tab.is_routine()))
 }
 
 pub fn save_layout(layout: Layout<TabRef>) {
-    // A version that doesn't know groups would lose all tabs if there was one in its file.
+    // A version that doesn't know groups or routines would lose all tabs if there was one in its file.
+    save(state_file("layout-routines.json"), layout.clone());
+    let layout = layout.filter_map(|tab| (!tab.is_routine()).then_some(tab));
     save(state_file("layout-groups.json"), layout.clone());
     save(state_file("layout.json"), layout.filter_map(TabRef::into_chat));
 }

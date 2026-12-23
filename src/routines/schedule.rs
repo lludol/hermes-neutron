@@ -72,10 +72,10 @@ fn values(bits: u64) -> Vec<usize> {
     (0..64).filter(|bit| bits & (1 << bit) != 0).collect()
 }
 
-/// Reads one field of a cron expression.
-fn field(text: &str, first: u64, last: u64, names: &[&str]) -> Option<u64> {
+/// Reads one field of a cron expression. Steps end at `last`, and single values can go up to `most`.
+fn field(text: &str, first: u64, last: u64, most: u64, names: &[&str]) -> Option<u64> {
     let value = |text: &str| match text.parse::<u64>() {
-        Ok(value) if (first..=last).contains(&value) => Some(value),
+        Ok(value) if (first..=most).contains(&value) => Some(value),
         Ok(_) => None,
         Err(_) => {
             let is_named = |name: &&str| name[..3].eq_ignore_ascii_case(text);
@@ -95,11 +95,14 @@ fn field(text: &str, first: u64, last: u64, names: &[&str]) -> Option<u64> {
             None if step.is_some() => (value(range)?, last),
             None => (value(range)?, value(range)?),
         };
-        // Hermes also takes ranges over the end, which are rare.
-        if start > end {
+        // Hermes also takes ranges over the end. It reads one from a value to itself as all values, and has its own
+        // way with steps that reach only one. All that is rare.
+        let is_single = step.is_none() && range != "*" && !range.contains('-');
+        let step = step.unwrap_or(1);
+        if start > end || !is_single && start.saturating_add(step) > end {
             return None;
         }
-        (start..=end).step_by(step.unwrap_or(1) as usize).for_each(|value| bits |= 1 << value);
+        (start..=end).step_by(step as usize).for_each(|value| bits |= 1 << value);
     }
     Some(bits)
 }
@@ -109,19 +112,20 @@ impl Cron {
         let fields: Vec<_> = text.split_whitespace().collect();
         // A sixth one is for seconds, and those are rare.
         let [minutes, hours, days, months, weekdays] = fields[..] else { return None };
-        let weekdays = match weekdays {
-            "*" => ALL_WEEKDAYS,
-            weekdays => field(weekdays, 0, 7, &WEEKDAYS)?,
-        };
         // Sunday has two numbers.
-        let weekdays = (weekdays | weekdays >> 7) & ALL_WEEKDAYS;
-        Some(Self {
-            minutes: field(minutes, 0, 59, &[])?,
-            hours: field(hours, 0, 23, &[])?,
-            days: field(days, 1, 31, &[])?,
-            months: field(months, 1, 12, &MONTHS)?,
-            weekdays,
-        })
+        let week = field(weekdays, 0, 6, 7, &WEEKDAYS)?;
+        let cron = Self {
+            minutes: field(minutes, 0, 59, 59, &[])?,
+            hours: field(hours, 0, 23, 23, &[])?,
+            days: field(days, 1, 31, 31, &[])?,
+            months: field(months, 1, 12, 12, &MONTHS)?,
+            weekdays: (week | week >> 7) & ALL_WEEKDAYS,
+        };
+        // One of the two is enough if both are given, and for Hermes “1-31” is given, too.
+        let is_all = |text: &str, bits: u64, all: u64| text != "*" && bits == all;
+        let is_odd = is_all(days, cron.days, ALL_DAYS) && cron.weekdays != ALL_WEEKDAYS
+            || is_all(weekdays, cron.weekdays, ALL_WEEKDAYS) && cron.days != ALL_DAYS;
+        (!is_odd).then_some(cron)
     }
 
     fn is_on(&self, date: Date) -> bool {
@@ -503,6 +507,10 @@ pub fn user_zone() -> TimeZone {
     TimeZone::system()
 }
 
+fn whole_minute(time: DateTime) -> DateTime {
+    time.date().at(time.hour(), time.minute(), 0, 0)
+}
+
 /// What the form offers for a schedule.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Simple {
@@ -525,14 +533,15 @@ pub enum Simple {
 }
 
 impl Simple {
-    /// Finds the fields for a schedule that Hermes has. A point in time is shown for the clock of the user.
+    /// Finds the fields for a schedule that Hermes has. A point in time is shown for the clock of the user, and
+    /// without its seconds.
     pub fn from(text: &str, user: &TimeZone) -> Self {
         let custom = || Self::Custom(text.trim().to_owned());
         match Schedule::parse(text) {
             Some(Schedule::Once(Moment::At(time))) => {
-                Self::Once(time.to_zoned_datetime(user.clone()).datetime())
+                Self::Once(whole_minute(time.to_zoned_datetime(user.clone()).datetime()))
             }
-            Some(Schedule::Once(Moment::Clock(time))) => Self::Once(time),
+            Some(Schedule::Once(Moment::Clock(time))) => Self::Once(whole_minute(time)),
             Some(Schedule::Cron(cron)) if cron.days == ALL_DAYS && cron.months == ALL_MONTHS => {
                 match (&values(cron.minutes)[..], &values(cron.hours)[..]) {
                     ([minute], [hour]) if cron.weekdays == ALL_WEEKDAYS => {
@@ -726,6 +735,36 @@ mod tests {
             assert_eq!(simple.text(&berlin), text);
         }
         assert_eq!(Simple::from("every monday 9am", &berlin).text(&berlin), "0 9 * * 1");
+    }
+
+    #[test]
+    fn the_form_shows_no_seconds() {
+        // Hermes keeps them for “in 2h”. With them, the form would look changed from the start.
+        let berlin = zone("Europe/Berlin");
+        let whole = Simple::Once(jiff::civil::date(2026, 7, 3).at(14, 0, 0, 0));
+        assert_eq!(Simple::from("2026-07-03T14:00:37.123456+02:00", &berlin), whole);
+        assert_eq!(Simple::from("2026-07-03T14:00:37", &berlin), whole);
+    }
+
+    #[test]
+    fn reads_no_expression_in_another_way_than_hermes() {
+        // Hermes reads these in its own way, which isn't the one that they seem to have.
+        for text in [
+            "0 9 1-31 * 1",
+            "0 9 */1 * 1",
+            "0 9 1 * 0-6",
+            "0 9 1 * */1",
+            "0 9 * * 6-6",
+            "0 9 5-5 * *",
+            "0 23/5 * * *",
+            "59/5 * * * *",
+            "0 9 * * 6/2",
+        ] {
+            assert_eq!(Schedule::parse(text), None, "{text}");
+        }
+        assert_eq!(words("0 9 * * 5/1").as_deref(), Some("Friday and Saturday at 09:00"));
+        assert_eq!(words("0 9 * * 1/2").as_deref(), Some("Monday, Wednesday and Friday at 09:00"));
+        assert_eq!(words("0 9 1-31 * *").as_deref(), Some("Every day at 09:00"));
     }
 
     #[test]

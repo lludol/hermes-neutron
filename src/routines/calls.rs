@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use std::{io::ErrorKind, time::Duration};
 use ureq::{Timeout, http::Method};
 
+/// What Hermes says about a routine that isn't there.
+const GONE: &str = "Job not found";
+
 /// Hermes answers only when a run that was started is over.
 const LONGEST_RUN: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -46,6 +49,51 @@ pub fn send(session: &Session, request: &Request) -> Answer {
     });
     // There is no login then, and nothing was sent with one.
     answer.unwrap_or_else(|error| Answer::Lost { may_have_arrived: false, why: error.to_string() })
+}
+
+/// Sends a change of a routine, which blocks, if the profile still has it. Hermes takes the profile only for a hint,
+/// and would do it to a routine of another profile that has the same id. `refuse` looks at the routine as it is now,
+/// and can say why not to go on. The change goes out once at most.
+pub fn change(
+    session: &Session,
+    key: &ChatKey,
+    request: &Request,
+    refuse: impl FnOnce(&Value) -> Option<String>,
+) -> Answer {
+    let job = match find(send(session, &list(&key.profile)), &key.id) {
+        Ok(job) => job,
+        Err(answer) => return answer,
+    };
+    match refuse(&job) {
+        Some(why) => Answer::Lost { may_have_arrived: false, why },
+        None => check_profile(send(session, request), &key.profile),
+    }
+}
+
+/// Finds a routine in the list of its profile. Otherwise there is the answer for what should be done with it, which
+/// didn't go out.
+fn find(answer: Answer, id: &str) -> Result<Value, Answer> {
+    let unsent = |why| Err(Answer::Lost { may_have_arrived: false, why });
+    match listed(answer) {
+        Listed::Jobs(jobs) => {
+            let job = jobs.into_iter().find(|job| job["id"] == *id);
+            job.ok_or_else(|| Answer::Said(404, json!({"detail": GONE})))
+        }
+        Listed::NotServed | Listed::Unknown => unsent("Hermes has no routines for this profile now.".into()),
+        Listed::Refused { why, .. } | Listed::Lost(why) => unsent(why),
+    }
+}
+
+/// The routine can go in the moment after it was found, and then Hermes takes another one.
+fn check_profile(answer: Answer, profile: &str) -> Answer {
+    let other = match &answer {
+        Answer::Said(200..300, job) => job["profile"].as_str().filter(|it| !it.eq_ignore_ascii_case(profile)),
+        _ => None,
+    };
+    let Some(other) = other else { return answer };
+    let why =
+        format!("Hermes doesn't have it any more, and did this to the one with the same id in “{other}”.");
+    Answer::Lost { may_have_arrived: false, why }
 }
 
 fn request(method: Method, path: &str, profile: &str, body: Option<Value>) -> Request {
@@ -144,7 +192,7 @@ fn detail(answer: &Value) -> Option<String> {
 pub fn refusal(status: u16, answer: &Value) -> String {
     match (status, detail(answer)) {
         (403, _) => "This login may not do that.".into(),
-        (404, Some(detail)) if detail == "Job not found" => "Hermes doesn't have it any more.".into(),
+        (404, Some(detail)) if detail == GONE => "Hermes doesn't have it any more.".into(),
         (_, Some(detail)) => format!("Hermes says: {detail}"),
         (_, None) => format!("Hermes failed with the error {status}."),
     }
@@ -165,7 +213,7 @@ pub enum Changed {
 pub fn changed(answer: Answer) -> Changed {
     match answer {
         Answer::Said(200..300, answer) => Changed::Done(answer),
-        Answer::Said(404, answer) if detail(&answer).as_deref() == Some("Job not found") => Changed::Gone,
+        Answer::Said(404, answer) if detail(&answer).as_deref() == Some(GONE) => Changed::Gone,
         Answer::Said(status, answer) => Changed::Refused(refusal(status, &answer)),
         Answer::Lost { may_have_arrived: true, why } => Changed::Unknown(why),
         Answer::Lost { may_have_arrived: false, why } => Changed::Refused(why),
@@ -221,6 +269,7 @@ pub enum Started {
     Done,
     /// It runs already, so there is no second one.
     Busy,
+    Gone,
     Refused(String),
     /// It may have started, which costs money, so it must not be started again without a look.
     Unknown(String),
@@ -241,7 +290,7 @@ pub fn started(answer: Answer) -> Started {
     }
     match changed(answer) {
         Changed::Done(_) => Started::Done,
-        Changed::Gone => Started::Refused("Hermes doesn't have it any more.".into()),
+        Changed::Gone => Started::Gone,
         Changed::Refused(why) => Started::Refused(why),
         Changed::Unknown(why) => Started::Unknown(why),
     }
@@ -287,6 +336,30 @@ mod tests {
     }
 
     #[test]
+    fn changes_only_what_the_profile_has() {
+        let jobs = Answer::Said(200, json!([{"id": "a"}, {"id": "b", "name": "c"}]));
+        assert_eq!(find(jobs, "b"), Ok(json!({"id": "b", "name": "c"})));
+        // Hermes would take a name for an id, and look into the other profiles.
+        for id in ["c", "d"] {
+            let answer = find(Answer::Said(200, json!([{"id": "b", "name": "c"}])), id).unwrap_err();
+            assert_eq!(changed(answer), Changed::Gone);
+        }
+        // Without the list, nothing went out, so nothing can have started.
+        for answer in [lost(true), Answer::Said(504, Value::Null), said(404, json!("Not Found"))] {
+            assert!(matches!(started(find(answer, "b").unwrap_err()), Started::Refused(_)));
+        }
+
+        let of = |profile: &str| Answer::Said(200, json!({"id": "b", "profile": profile}));
+        assert_eq!(check_profile(of("work"), "work"), of("work"));
+        assert_eq!(
+            check_profile(Answer::Said(200, json!({"ok": true})), "work"),
+            Answer::Said(200, json!({"ok": true}))
+        );
+        let Changed::Refused(why) = changed(check_profile(of("default"), "work")) else { panic!() };
+        assert!(why.contains("“default”"));
+    }
+
+    #[test]
     fn knows_whether_a_change_happened() {
         assert_eq!(changed(Answer::Said(200, json!({"id": "a"}))), Changed::Done(json!({"id": "a"})));
         assert_eq!(changed(said(404, json!("Job not found"))), Changed::Gone);
@@ -323,6 +396,7 @@ mod tests {
         assert_eq!(started(Answer::Said(200, json!({}))), Started::Done);
         let busy = "Job is already running or was claimed by another scheduler";
         assert_eq!(started(said(409, json!(busy))), Started::Busy);
+        assert_eq!(started(said(404, json!(GONE))), Started::Gone);
         assert!(matches!(started(said(409, json!("Cron provider does not support"))), Started::Refused(_)));
         let gateway = |reason: &str| started(said(503, json!(format!("gateway_unavailable: {reason}"))));
         assert!(matches!(gateway("control_socket_no_answer"), Started::Unknown(_)));

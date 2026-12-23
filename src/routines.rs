@@ -150,6 +150,10 @@ struct Switch {
     known_at: Option<Instant>,
 }
 
+fn not_connected() -> Answer {
+    Answer::Lost { may_have_arrived: false, why: "The machine isn't connected.".into() }
+}
+
 enum Row {
     Title(Group, usize),
     Routine(Box<Routine>),
@@ -463,7 +467,12 @@ impl Routines {
     /// Hermes says that chats of a machine changed. A run is one too, and changes its routine when it begins and
     /// when it ends.
     pub fn chats_changed(&mut self, id: &SharedString, payload: &Value, cx: &mut Context<Self>) {
-        let changed = mail::changed(payload, |_, session| session.starts_with("cron_"));
+        // A run is never among the chats, unless the user went on with it, and its id says nothing.
+        let sidebar = self.sidebar.read(cx);
+        let changed = mail::changed(payload, |profile, session| {
+            let (profile, session) = (profile.to_owned().into(), session.to_owned().into());
+            sidebar.updated_at(&ChatKey { machine: id.clone(), profile, id: session }).is_none()
+        });
         self.update_soon(
             id,
             |profile| match &changed {
@@ -670,7 +679,7 @@ impl Routines {
             shelf.watched += 1;
             pause
         } else {
-            let next = shelf.routines.iter().filter_map(|routine| routine.next);
+            let next = shelf.routines.iter().filter_map(Routine::planned);
             // One that is late is asked about only when Hermes says something.
             let due = next.map(|next| next.as_second() + START_TIME).filter(|due| *due > now).min();
             let Some(due) = due else { return };
@@ -708,10 +717,24 @@ impl Routines {
     /// Sends a request about a routine off the UI thread. There is no answer without a connection.
     fn send(&self, id: &SharedString, request: Request, cx: &mut Context<Self>) -> Task<Answer> {
         let Some(session) = self.machine(id).and_then(|machine| machine.session.clone()) else {
-            let why = "The machine isn't connected.".into();
-            return Task::ready(Answer::Lost { may_have_arrived: false, why });
+            return Task::ready(not_connected());
         };
         cx.background_spawn(async move { calls::send(&session, &request) })
+    }
+
+    /// The same for a request that changes a routine. `refuse` sees it as it is now, and can say why not to.
+    fn change(
+        &self,
+        key: &ChatKey,
+        request: Request,
+        refuse: impl FnOnce(&Value) -> Option<String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) -> Task<Answer> {
+        let Some(session) = self.machine(&key.machine).and_then(|machine| machine.session.clone()) else {
+            return Task::ready(not_connected());
+        };
+        let key = key.clone();
+        cx.background_spawn(async move { calls::change(&session, &key, &request, refuse) })
     }
 
     /// Whether the user has just started it, and the list doesn't show that yet.
@@ -758,9 +781,9 @@ impl Routines {
         let at = Instant::now();
         self.starts.insert(key.clone(), Start { at, before });
         let (answer, answered) = oneshot::channel();
-        let request = calls::start(key);
+        let (request, of) = (calls::start(key), key.clone());
         // The answer comes when the run is over, and would keep a place that others need for hours.
-        thread::spawn(move || answer.send(calls::started(calls::send(&session, &request))));
+        thread::spawn(move || answer.send(calls::started(calls::change(&session, &of, &request, |_| None))));
         let (machine, profile) = (key.machine.clone(), key.profile.clone());
         let key = key.clone();
         cx.spawn(async move |this, cx| {
@@ -795,6 +818,7 @@ impl Routines {
         let text = match started {
             Started::Done => return,
             Started::Busy => format!("“{title}” runs already, so Hermes didn't start it again."),
+            Started::Gone => return self.say_gone(&title),
             Started::Refused(why) => format!("Couldn't run “{title}”. {why}"),
             Started::Unknown(why) => {
                 format!("“{title}” may have started. {why} Look at its runs before you run it again.")
@@ -808,8 +832,9 @@ impl Routines {
         self.ask(&key.machine, &key.profile, Duration::ZERO, cx);
     }
 
-    /// Pauses a routine or lets it go on. The list shows it at once.
-    pub fn switch(&mut self, key: &ChatKey, is_paused: bool, cx: &mut Context<Self>) {
+    /// Pauses a routine or lets it go on. The list shows it at once. Hermes may run one at once that was due while
+    /// it was paused, and that `can_run` only if the user knows it.
+    pub fn switch(&mut self, key: &ChatKey, is_paused: bool, can_run: bool, cx: &mut Context<Self>) {
         if self.is_changing(key) || self.is_starting(key) {
             return;
         }
@@ -819,22 +844,40 @@ impl Routines {
         self.problems.remove(key);
         self.switches.insert(key.clone(), Switch { is_paused, known_at: None });
         self.arrange(cx);
-        let answer = self.send(&key.machine, calls::switch(key, is_paused), cx);
+        let (of, zone) = (key.clone(), self.zone.clone());
+        let refuse = move |job: &Value| {
+            let now = Timestamp::now();
+            let routine = Routine::parse(&of.machine, &of.profile, job, &zone, now)?;
+            (!is_paused && !can_run && routine.is_overdue(now))
+                .then(|| "It was due meanwhile, and may run at once. Resume it again if that is fine.".into())
+        };
+        let answer = self.change(key, calls::switch(key, is_paused), refuse, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
             let answer = calls::changed(answer.await);
             this.update(cx, |this, cx| {
+                let (what, title) = (if is_paused { "pause" } else { "resume" }, &old.title);
+                let failure = match &answer {
+                    Changed::Refused(why) => format!("Couldn't {what} “{title}”. {why}"),
+                    Changed::Unknown(why) => format!("“{title}” may not be {what}d. {why}"),
+                    Changed::Done(_) | Changed::Gone => String::new(),
+                };
                 match answer {
                     Changed::Done(_) => {
                         if let Some(switch) = this.switches.get_mut(&key) {
                             switch.known_at = Some(Instant::now());
                         }
+                        if !is_paused && old.next.is_some_and(|next| next <= Timestamp::now()) {
+                            this.ask_after_start(&key, cx);
+                        }
                     }
-                    Changed::Gone => this.gone(&key, cx),
-                    Changed::Refused(why) | Changed::Unknown(why) => {
+                    Changed::Gone => {
+                        this.gone(&key, cx);
+                        this.say_gone(title);
+                    }
+                    Changed::Refused(_) | Changed::Unknown(_) => {
                         this.switches.remove(&key);
-                        let what = if is_paused { "pause" } else { "resume" };
-                        this.say(&key, format!("Couldn't {what} “{}”. {why}", old.title));
+                        this.say(&key, failure);
                         if let Some(routine) = this.routine_mut(&key) {
                             *routine = old;
                         }
@@ -848,6 +891,16 @@ impl Routines {
         .detach();
     }
 
+    /// Asks again when Hermes has had the time to start or skip a run that is due now, since it may not announce it.
+    fn ask_after_start(&self, key: &ChatKey, cx: &mut Context<Self>) {
+        let key = key.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(START_TIME as u64)).await;
+            this.update(cx, |this, cx| this.ask_again(&key, cx)).ok();
+        })
+        .detach();
+    }
+
     /// Deletes a routine for good. The user was asked before.
     pub fn delete(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
         if self.is_changing(key) {
@@ -856,7 +909,7 @@ impl Routines {
         let title = self.title(key);
         self.problems.remove(key);
         self.deleting.push(key.clone());
-        let answer = self.send(&key.machine, calls::delete(key), cx);
+        let answer = self.change(key, calls::delete(key), |_| None, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
             let answer = calls::changed(answer.await);
@@ -874,6 +927,11 @@ impl Routines {
         })
         .detach();
         cx.notify();
+    }
+
+    /// The tile is closed then, so this is said below the list.
+    fn say_gone(&mut self, title: &str) {
+        self.notice = Some(format!("Hermes doesn't have “{title}” any more.").into());
     }
 
     fn gone(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
@@ -916,7 +974,7 @@ impl Routines {
         changes: Value,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), SharedString>> {
-        let answer = self.send(&key.machine, calls::update(key, changes), cx);
+        let answer = self.change(key, calls::update(key, changes), |_| None, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
             let answer = calls::changed(answer.await);
