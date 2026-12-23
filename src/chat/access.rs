@@ -1,202 +1,206 @@
-//! Lets one chat run commands on this computer, as long as the user wants it to. The chat has a connection of
-//! its own then, since Hermes offers the computer to every chat of the connection that tells of it.
+//! Lets one chat run commands on this computer, as long as the user wants it to. The user turns this on with
+//! the button below the message, or when Hermes asks for it. Both say what it means, and neither allows a
+//! command: each one is asked about on its own.
 
-use super::{ChatEvent, ChatView, card, code};
+use super::{ChatEvent, ChatView, Loading, card, code};
 use crate::{
-    api::Session,
     ask,
-    device::{self, Computer, Decision},
-    gateway::{self, Gateway},
-    theme::{Theme, loader, monitor_icon},
-    transcript::{Event, Prompt, PromptKind, REQUEST},
+    device::{self, Access, Candidate, Decision},
+    gateway::Offer,
+    preferences::Preferences,
+    theme::{Theme, monitor_icon},
+    transcript::{Event, Prompt, PromptKind},
 };
-use anyhow::{Result, bail};
-use async_channel::Receiver;
-use gpui::{AnyElement, Context, FontWeight, SharedString, Task, Window, div, prelude::*, rems};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
 };
-use serde_json::{Value, json};
 use std::{
-    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 
+const TITLE: &str = "Let this chat use your computer?";
+
+/// It is in the dialog of the button, and on the card when Hermes asks.
 const WARNING: &str = "Hermes can then ask to run commands here, with all your rights. You see each command, \
     and it runs only if you allow it. An allowed command is as powerful as one that you type yourself, so \
-    only do this if you trust the machine that Hermes runs on.\n\nOther chats can't do it. It ends when you \
-    turn it off, close this tab or the app, or lose the connection.";
+    only do this if you trust the machine that Hermes runs on.\n\nThis is only for this chat. It ends when \
+    you turn it off, close this tab or the app, or lose the connection.";
 
 const LOST: &str = "This chat can't use your computer any more, since the connection was lost.";
+const TOO_OLD: &str = "This chat can't use your computer. Your Hermes is too old for it.";
+const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't get to know it. Turn “Let Hermes \
+    ask for this computer” off and on again in the settings.";
 
-/// A command can be allowed when it was there for this long. The next one takes the place of the one before,
-/// and a double click must not allow both.
+/// The user can agree to something that was there for this long. The next question takes the place of the
+/// one before, and a double click must not answer both.
 const LOOK: Duration = Duration::from_millis(600);
 
-/// Commands with more lines don't fit in their box.
-const LONG: usize = 15;
+/// How high the box of a command is, and how many lines fit into it.
+const BOX: (f32, usize) = (20., 15);
+/// The same where the command comes below other text, and is shown again later.
+const SMALL_BOX: (f32, usize) = (7.5, 5);
 
-pub(super) enum Access {
-    /// The connection is being made.
-    Starting(#[expect(dead_code, reason = "dropping it stops the start")] Task<()>),
-    On {
-        computer: Computer,
-        /// What the other chats use, and this one again after this.
-        shared: Arc<Gateway>,
-        _events: Task<()>,
-    },
+/// What the user is asked because of a request with this id. A chat asks for the access first, and then for
+/// the command of the same request.
+#[derive(Clone, Debug, PartialEq)]
+enum Question {
+    Access(String),
+    Command(String),
+}
+
+impl Question {
+    fn new(id: &str, has_access: bool) -> Self {
+        match has_access {
+            true => Self::Command(id.to_owned()),
+            false => Self::Access(id.to_owned()),
+        }
+    }
+}
+
+/// The question that the user sees, and since when.
+#[derive(Default)]
+pub(super) struct Shown(Option<(Question, Instant)>);
+
+impl Shown {
+    fn note(&mut self, question: Option<Question>) {
+        if self.0.as_ref().map(|(shown, _)| shown) != question.as_ref() {
+            self.0 = question.map(|question| (question, Instant::now()));
+        }
+    }
+
+    /// Whether a click was meant for this question, and not for what was there before.
+    fn is_seen(&self, question: &Question) -> bool {
+        self.0.as_ref().is_some_and(|(shown, since)| shown == question && since.elapsed() > LOOK)
+    }
 }
 
 impl ChatView {
     /// Whether this chat may ask to run commands on this computer.
     pub fn has_computer(&self) -> bool {
-        matches!(self.access, Some(Access::On { .. }))
+        self.access.is_some()
     }
 
+    /// Says for which requests this chat is the right one.
+    pub fn candidate(&self, is_open: bool) -> Candidate<'_> {
+        // Hermes takes no answers from a chat that couldn't be opened, and doesn't tell it when it gives up.
+        let is_followed = !matches!(self.loading, Loading::Failed(_)) || self.subscription.is_some();
+        Candidate {
+            session: &self.session_id,
+            profile: &self.key.profile,
+            is_open: is_open && is_followed && self.is_connected(),
+            is_loading: self.is_connected() && self.loading == Loading::Busy,
+        }
+    }
+
+    /// The user turned it on with the button.
     fn start_access(&mut self, cx: &mut Context<Self>) {
-        let (None, Some(session)) = (&self.access, self.session.clone()) else { return };
-        if !self.is_live() {
+        let Some(gateway) = self.gateway.as_ref().filter(|_| self.is_live()) else { return };
+        match gateway.offer() {
+            Offer::Made => self.begin_access(cx),
+            Offer::TooOld => self.access_error = Some(TOO_OLD.into()),
+            Offer::Missing => self.access_error = Some(UNKNOWN.into()),
+        }
+        cx.notify();
+    }
+
+    /// Only for a click below the warning. What waits is asked about as a command from here on.
+    fn begin_access(&mut self, cx: &mut Context<Self>) {
+        if self.access.is_none() {
+            self.access = Some(Access::new());
+            self.access_error = None;
+            cx.emit(ChatEvent::Changed);
+            cx.notify();
+        }
+    }
+
+    /// Takes the computer away from the chat, and ends what still runs there for it. Hermes gets to know why
+    /// what it still asks for is refused.
+    pub fn end_access(&mut self, reason: &str, cx: &mut Context<Self>) {
+        let access = self.access.take();
+        if let Some(access) = &access {
+            access.close();
+        }
+        let waiting = self.transcript.prompts.extract_if(.., |it| it.is_command()).collect::<Vec<_>>();
+        if access.is_none() && waiting.is_empty() {
             return;
         }
+        if let Some(gateway) = &self.gateway {
+            waiting.iter().for_each(|it| gateway.settle(&it.id, Ok(device::denied(reason))));
+        }
+        self.changed(Vec::new(), cx);
+        cx.emit(ChatEvent::Changed);
+    }
+
+    /// The user chose in the settings whether chats can ask for the computer.
+    pub fn computer_switched(&mut self, cx: &mut Context<Self>) {
         self.access_error = None;
-        let computer = Computer::new();
-        let starting = cx.spawn(async move |this, cx| {
-            let result = connect(session, &computer, cx).await;
-            this.update(cx, |this, cx| {
-                this.access = None;
-                match result {
-                    Ok((gateway, events)) => this.begin_access(computer, gateway, events, cx),
-                    Err(error) => {
-                        let error = format!("This chat can't use your computer. {error:#}");
-                        this.access_error = Some(error.into());
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
-        });
-        self.access = Some(Access::Starting(starting));
-        cx.notify();
-    }
-
-    fn begin_access(
-        &mut self,
-        computer: Computer,
-        gateway: Arc<Gateway>,
-        events: Receiver<Event>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(shared) = self.gateway.replace(gateway) else {
-            // It was lost meanwhile.
-            self.gateway = None;
-            return;
-        };
-        let events = cx.spawn(async move |this, cx| {
-            while let Ok(event) = events.recv().await {
-                let mut batch = vec![event];
-                while let Ok(event) = events.try_recv() {
-                    batch.push(event);
-                }
-                let follow = |this: &mut Self, cx: &mut Context<Self>| {
-                    this.follow(&batch, cx);
-                    cx.emit(ChatEvent::Changed);
-                };
-                if this.update(cx, follow).is_err() {
-                    return;
-                }
-            }
-            this.update(cx, |this, cx| {
-                this.end_access(cx);
-                this.access_error = Some(LOST.into());
-                this.open(cx);
-            })
-            .ok();
-        });
-        self.access = Some(Access::On { computer, shared, _events: events });
-        // The chat's events come over the new connection from here on.
-        self.open(cx);
-        cx.emit(ChatEvent::Changed);
-    }
-
-    /// Takes the computer away from the chat, and ends what still runs there for it.
-    pub fn end_access(&mut self, cx: &mut Context<Self>) {
-        let Some(Access::On { computer, shared, _events }) = self.access.take() else { return };
-        computer.close();
-        let commands = self.transcript.prompts.extract_if(.., |it| it.is_command()).collect::<Vec<_>>();
-        if let Some(gateway) = self.gateway.replace(shared) {
-            for command in commands {
-                gateway.settle(&command.id, Ok(computer.answer(false)));
-            }
-            gateway.tell("client.capabilities", json!({"device": computer.farewell()}));
+        if !Preferences::of(cx).offers_computer {
+            self.end_access(device::TURNED_OFF, cx);
         }
-        cx.emit(ChatEvent::Changed);
         cx.notify();
     }
 
-    /// The shared connection is gone, and with it what the chat was allowed to do.
+    /// The connection is gone, and with it what the chat was allowed to do.
     pub(super) fn lose_access(&mut self, cx: &mut Context<Self>) {
         if self.has_computer() {
             self.access_error = Some(LOST.into());
         }
-        self.end_access(cx);
-        self.access = None;
+        self.end_access(device::NOT_LET, cx);
     }
 
-    /// Handles what Hermes wants from this computer. The other events are left.
-    pub(super) fn serve(&mut self, events: &[Event]) -> Vec<Event> {
-        let mut others = Vec::new();
-        for event in events {
-            let method = event.payload["method"].as_str().unwrap_or_default();
-            if event.kind != REQUEST || !method.starts_with("device.") {
-                others.push(event.clone());
-                continue;
-            }
-            let (Some(gateway), Some(id)) = (self.gateway.clone(), event.payload["id"].as_str()) else {
-                continue;
-            };
-            let Some(Access::On { computer, .. }) = &self.access else {
-                gateway.settle(id, Err(device::Refusal::NotAllowed));
-                continue;
-            };
-            match computer.decide(&event.payload, &self.session_id) {
-                Decision::Answer(answer) => gateway.settle(id, answer),
-                Decision::Ask => others.push(event.clone()),
-                Decision::Run(command) => {
-                    let (computer, id) = (computer.clone(), id.to_owned());
-                    thread::spawn(move || gateway.settle(&id, computer.run(&command)));
-                }
+    /// Handles what Hermes wants from this computer for this chat.
+    pub fn serve(&mut self, event: Event, cx: &mut Context<Self>) {
+        let (Some(gateway), Some(id)) = (self.gateway.clone(), event.payload["id"].as_str()) else { return };
+        match device::decide(self.access.as_ref(), &event.payload) {
+            Decision::Answer(answer) => gateway.settle(id, answer),
+            Decision::Ask => self.receive(&[event], cx),
+            Decision::Run(command) => {
+                let (Some(access), id) = (self.access.clone(), id.to_owned()) else { return };
+                thread::spawn(move || gateway.settle(&id, access.run(&command)));
             }
         }
-        others
     }
 
-    /// Remembers since when the user sees the command that is asked about.
-    pub(super) fn note_command(&mut self) {
+    /// Remembers since when the user sees the question about the computer.
+    pub(super) fn note_question(&mut self) {
         let first = self.transcript.prompts.first().filter(|prompt| prompt.is_command());
-        let is_known = first.map(|it| &it.id) == self.shown_command.as_ref().map(|(id, _)| id);
-        if !is_known {
-            self.shown_command = first.map(|prompt| (prompt.id.clone(), Instant::now()));
+        let question = first.map(|prompt| Question::new(&prompt.id, self.has_computer()));
+        self.shown_question.note(question);
+    }
+
+    /// Whether Hermes still waits for an answer. The click may come from a frame that is out of date.
+    fn is_asked(&self, id: &str) -> bool {
+        self.transcript.prompts.iter().any(|prompt| prompt.id == id)
+    }
+
+    /// The user answered Hermes' question for the computer.
+    fn answer_access(&mut self, id: &str, is_allowed: bool, cx: &mut Context<Self>) {
+        if self.has_computer() || !self.is_asked(id) {
+            return;
+        }
+        if !is_allowed {
+            self.end_access(device::NOT_LET, cx);
+        } else if self.shown_question.is_seen(&Question::Access(id.to_owned())) {
+            self.begin_access(cx);
         }
     }
 
     fn answer_command(&mut self, id: &str, is_allowed: bool, cx: &mut Context<Self>) {
-        let is_seen = |(shown, since): &(String, Instant)| shown == id && since.elapsed() > LOOK;
-        if is_allowed && !self.shown_command.as_ref().is_some_and(is_seen) {
-            // The click was meant for what was there before.
+        let is_seen = self.shown_question.is_seen(&Question::Command(id.to_owned()));
+        if !self.is_asked(id) || (is_allowed && !is_seen) {
             return;
         }
-        let (Some(Access::On { computer, .. }), Some(gateway)) = (&self.access, &self.gateway) else {
-            return;
-        };
-        gateway.settle(id, Ok(computer.answer(is_allowed)));
+        let (Some(access), Some(gateway)) = (&self.access, &self.gateway) else { return };
+        gateway.settle(id, Ok(access.answer(is_allowed)));
         self.transcript.settle(id);
         self.changed(Vec::new(), cx);
         cx.emit(ChatEvent::Changed);
     }
 
-    /// Asks the user about a command.
+    /// Asks the user about a command, or first whether the chat may use the computer at all.
     pub(super) fn command_card(
         &self,
         prompt: &Prompt,
@@ -205,34 +209,48 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let PromptKind::Command { text, summary } = &prompt.kind else { return None };
         let text = if text.trim().is_empty() { summary } else { text };
+        let has_access = self.has_computer();
+        let (height, fitting) = if has_access { BOX } else { SMALL_BOX };
         let lines = text.lines().count();
         let button = |name: &str, is_allowed: bool, cx: &mut Context<Self>| {
             let id = prompt.id.clone();
-            Button::new(SharedString::from(format!("{name}-{id}")))
-                .small()
-                .on_click(cx.listener(move |this, _, _, cx| this.answer_command(&id, is_allowed, cx)))
+            Button::new(SharedString::from(format!("{name}-{id}"))).small().on_click(cx.listener(
+                move |this, _, _, cx| match has_access {
+                    true => this.answer_command(&id, is_allowed, cx),
+                    false => this.answer_access(&id, is_allowed, cx),
+                },
+            ))
         };
         let count = self.transcript.prompts.iter().filter(|it| it.is_command()).count();
         let notes = [
-            (lines > LONG).then(|| format!("{lines} lines, scroll to see them all")),
+            (lines > fitting).then(|| format!("{lines} lines, scroll to see them all")),
             (count > 1).then(|| format!("{} more after this", count - 1)),
         ];
         let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let [allow, refuse] = match has_access {
+            true => [button("allow", true, cx).label("Allow once"), button("refuse", false, cx)],
+            false => [button("let", true, cx).label("Allow"), button("keep", false, cx)],
+        };
         let buttons = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(button("allow", true, cx).primary().label("Allow once"))
-            .child(button("refuse", false, cx).outline().label("Refuse"))
+            .child(allow.primary())
+            .child(refuse.outline().label("Refuse"))
             .child(div().text_xs().text_color(theme.muted).child(notes));
-        let title = "Hermes wants to run this on your computer";
+        let title = if has_access { "Hermes wants to run this on your computer" } else { TITLE };
+        let command = code("device-command", visible(text), theme, cx).max_h(rems(height));
         Some(
             card(theme.warning)
                 .flex()
                 .flex_col()
                 .gap_3()
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(code("device-command", visible(text), theme, cx).max_h(rems(20.)))
+                .when(!has_access, |card| {
+                    card.child(WARNING)
+                        .child("Hermes wants to run this first, and asks again before it does:")
+                })
+                .child(command)
                 .child(buttons)
                 .into_any_element(),
         )
@@ -240,13 +258,12 @@ impl ChatView {
 
     /// Turns the access on and off.
     pub(super) fn access_button(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Button> {
-        if !device::is_supported() {
+        if !device::is_supported() || !Preferences::of(cx).offers_computer {
             return None;
         }
         let button = Button::new("computer").small().ghost();
-        Some(match &self.access {
-            Some(Access::Starting(_)) => button.disabled(true).child(loader(12., theme.accent)),
-            Some(Access::On { .. }) => button
+        Some(match self.has_computer() {
+            true => button
                 .child(
                     div()
                         .flex()
@@ -258,45 +275,23 @@ impl ChatView {
                         .child("Your computer"),
                 )
                 .tooltip("This chat can ask to run commands on your computer. Click to end it.")
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.end_access(cx);
-                    this.open(cx);
-                })),
-            None => button
+                .on_click(cx.listener(|this, _, _, cx| this.end_access(device::NOT_LET, cx))),
+            false => button
                 .icon(monitor_icon())
                 .tooltip("Let this chat use your computer")
                 .disabled(!self.is_ready())
-                .on_click(cx.listener(|_, _, window, cx| Self::ask_for_access(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.ask_for_access(window, cx))),
         })
     }
 
-    fn ask_for_access(window: &mut Window, cx: &mut Context<Self>) {
+    fn ask_for_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.access_error = None;
+        cx.notify();
         let this = cx.weak_entity();
-        ask::confirm("Let this chat use your computer?", WARNING, "Allow", window, cx, move |cx| {
+        ask::confirm(TITLE, WARNING, "Allow", window, cx, move |cx| {
             this.update(cx, |this, cx| this.start_access(cx)).ok();
         });
     }
-}
-
-/// Makes a connection that tells Hermes about this computer.
-async fn connect(
-    session: Session,
-    computer: &Computer,
-    cx: &gpui::AsyncApp,
-) -> Result<(Arc<Gateway>, Receiver<Event>)> {
-    let description = computer.description()?;
-    let connecting = cx.background_spawn(async move {
-        let url = session.run(|client| client.socket_url())?;
-        gateway::connect(&url).await
-    });
-    let (gateway, events, driver) = connecting.await?;
-    cx.background_spawn(driver).detach();
-    let answer = gateway.call("client.capabilities", json!({"server_requests": false})).await?;
-    if answer["device_bridge"] != Value::Bool(true) {
-        bail!("Your Hermes is too old for it.");
-    }
-    gateway.call("client.capabilities", json!({"device": description})).await?;
-    Ok((gateway, events))
 }
 
 /// The text with everything that could hide a part of it, such as letters that change the direction.
@@ -319,7 +314,27 @@ fn visible(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::visible;
+    use super::*;
+
+    #[test]
+    fn a_double_click_answers_one_question() {
+        let mut shown = Shown::default();
+        let access = Question::new("srq-1", false);
+        let command = Question::new("srq-1", true);
+        shown.note(Some(access.clone()));
+        assert!(!shown.is_seen(&access), "it has just come");
+        let wait = |shown: &mut Shown| shown.0.as_mut().unwrap().1 -= LOOK * 2;
+        wait(&mut shown);
+        shown.note(Some(access.clone()));
+        assert!(shown.is_seen(&access) && !shown.is_seen(&command));
+        // The command of the same request takes its place.
+        shown.note(Some(command.clone()));
+        assert!(!shown.is_seen(&command) && !shown.is_seen(&access));
+        wait(&mut shown);
+        assert!(shown.is_seen(&command) && !shown.is_seen(&Question::new("srq-2", true)));
+        shown.note(None);
+        assert!(!shown.is_seen(&command));
+    }
 
     #[test]
     fn commands_hide_nothing() {

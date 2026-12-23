@@ -110,6 +110,15 @@ pub fn save_open_projects(open: Vec<(SharedString, SharedString)>) {
     save(state_file("open-projects.json"), open);
 }
 
+/// What Hermes calls this computer.
+pub fn device_id() -> Option<String> {
+    read(&state_file("device-id")?).ok()?
+}
+
+pub fn save_device_id(id: String) {
+    save(state_file("device-id"), id);
+}
+
 /// The keys of the user's favorite models. Until the user changes them here, they are those of the official
 /// app on this computer.
 pub fn favorite_models() -> Vec<String> {

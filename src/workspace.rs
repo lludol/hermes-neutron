@@ -5,13 +5,15 @@ use crate::{
     api::Session,
     chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status},
     config::{self, Machine},
-    gateway::{self, Gateway},
+    device::{self, Route},
+    gateway::{self, Gateway, Offer},
+    preferences::Preferences,
     settings::{MachineState, SettingsEvent, SettingsView},
     sidebar::{Sidebar, SidebarEvent, Statuses},
     store,
     theme::Theme,
     tiles::{Tiles, TilesEvent},
-    transcript::Event,
+    transcript::{Event, REQUEST},
 };
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
@@ -115,6 +117,8 @@ struct Host {
     problem: Option<SharedString>,
     /// Its most recent chats were read ahead.
     is_read_ahead: bool,
+    /// What Hermes wants from this computer for chats that are still being read.
+    requests: Vec<Event>,
     /// Ends a pause before the next try to connect.
     wake: Sender<()>,
     _connection: Task<()>,
@@ -290,6 +294,7 @@ impl Workspace {
             connection: None,
             problem: None,
             is_read_ahead: false,
+            requests: Vec::new(),
             wake,
             _connection: task,
             ask: async_channel::bounded(1).0,
@@ -340,7 +345,7 @@ impl Workspace {
                 }
                 self.ahead.retain(|ahead| ahead.key != *key);
                 self.drafts.remove(key);
-                self.update_followed(&key.machine, cx);
+                self.chats_changed(&key.machine, cx);
             }
             SidebarEvent::OpenSettings if self.settings.is_some() => self.close_settings(cx),
             SidebarEvent::OpenSettings => self.open_settings(window, cx),
@@ -393,7 +398,7 @@ impl Workspace {
                     let oldest = self.kept.remove(0);
                     self.leave(&oldest, cx);
                 }
-                self.update_followed(&chat.read(cx).key.machine.clone(), cx);
+                self.chats_changed(&chat.read(cx).key.machine.clone(), cx);
             }
             TilesEvent::Dropped(chat, tile, place) => {
                 let open = self.find(&chat.key, cx);
@@ -405,7 +410,7 @@ impl Workspace {
 
     fn leave(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
         let (key, draft) = chat.update(cx, |chat, cx| chat.leave(cx));
-        self.update_followed(&key.machine, cx);
+        self.chats_changed(&key.machine, cx);
         if !draft.is_empty() {
             self.drafts.insert(key, draft);
         }
@@ -448,9 +453,30 @@ impl Workspace {
                 self.drafts.retain(|key, _| key.machine != *id);
                 self.sidebar.update(cx, |sidebar, cx| sidebar.remove_machine(id, cx));
             }
+            SettingsEvent::ComputerSwitched => self.switch_computer(cx),
             SettingsEvent::Closed => self.close_settings(cx),
         }
         self.update_settings(cx);
+    }
+
+    /// The user chose whether Hermes gets to know this computer.
+    fn switch_computer(&mut self, cx: &mut Context<Self>) {
+        let is_offered = Preferences::of(cx).offers_computer;
+        let ids = self.hosts.iter().map(|host| host.machine.id.clone()).collect::<Vec<_>>();
+        for id in ids {
+            for chat in self.chats_of(&id, cx) {
+                chat.update(cx, |chat, cx| chat.computer_switched(cx));
+            }
+            let Some((gateway, _)) = self.host(&id).and_then(|host| host.connection.clone()) else {
+                continue;
+            };
+            if is_offered {
+                cx.spawn(async move |_, cx| offer_computer(&gateway, cx).await).detach();
+                continue;
+            }
+            withdraw_computer(&gateway);
+            self.chats_changed(&id, cx);
+        }
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -579,6 +605,47 @@ impl Workspace {
         });
         let followed = followed.collect();
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_followed(id, followed, cx));
+    }
+
+    /// A chat was opened, read or left, which may decide what happens with Hermes' requests.
+    fn chats_changed(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        self.route_requests(id, cx);
+        self.update_followed(id, cx);
+    }
+
+    /// Gives each request for this computer to its chat, or answers it if there is none. Hermes waits for the
+    /// answer, so none may be left out.
+    fn route_requests(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) else { return };
+        let Some((gateway, _)) = host.connection.clone() else { return };
+        let requests = std::mem::take(&mut host.requests);
+        if requests.is_empty() {
+            return;
+        }
+        let is_offered = Preferences::of(cx).offers_computer;
+        let open = self.open_chats_of(id, cx).len();
+        let chats = self.chats_of(id, cx);
+        let mut waiting = Vec::new();
+        for event in requests {
+            let request = &event.payload;
+            let route = if is_offered {
+                let candidates = chats.iter().enumerate();
+                let candidates = candidates.map(|(index, chat)| chat.read(cx).candidate(index < open));
+                device::route(request, device::id(), &candidates.collect::<Vec<_>>())
+            } else {
+                Route::Answer(device::decline(request, device::TURNED_OFF))
+            };
+            match route {
+                Route::Chat(index) => chats[index].update(cx, |chat, cx| chat.serve(event, cx)),
+                Route::Wait => waiting.push(event),
+                Route::Answer(answer) => {
+                    gateway.settle(request["id"].as_str().unwrap_or_default(), answer);
+                }
+            }
+        }
+        if let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) {
+            host.requests = waiting;
+        }
     }
 
     fn find(&self, key: &ChatKey, cx: &Context<Self>) -> Option<Entity<ChatView>> {
@@ -721,7 +788,7 @@ impl Workspace {
                     // The tab shows some of it.
                     this.tiles.update(cx, |_, cx| cx.notify());
                     let machine = chat.read(cx).key.machine.clone();
-                    return this.update_followed(&machine, cx);
+                    return this.chats_changed(&machine, cx);
                 }
                 ChatEvent::Finished => "Hermes is done.",
                 ChatEvent::Failed => "Hermes ran into an error.",
@@ -796,6 +863,8 @@ impl Workspace {
             host.connection = None;
             host.problem = problem.clone();
             host.asking = Task::ready(());
+            // Hermes doesn't wait for them any more.
+            host.requests.clear();
         }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.clear_statuses(id, cx);
@@ -819,10 +888,32 @@ impl Workspace {
         if events.iter().any(|event| event.kind == "projects.changed") {
             self.sidebar.update(cx, |sidebar, cx| sidebar.read_projects(id, cx));
         }
-        for chat in self.chats_of(id, cx) {
-            chat.update(cx, |chat, cx| chat.receive(&events, cx));
+        // A request comes after what happened before it, so the order stays.
+        let is_request = |event: &Event| event.kind == REQUEST && device::is_request(&event.payload);
+        for events in events.chunk_by(|event, next| !is_request(event) && !is_request(next)) {
+            if let [event] = events
+                && is_request(event)
+            {
+                if let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) {
+                    host.requests.push(event.clone());
+                }
+                self.route_requests(id, cx);
+                continue;
+            }
+            self.forget_requests(id, events);
+            for chat in self.chats_of(id, cx) {
+                chat.update(cx, |chat, cx| chat.receive(events, cx));
+            }
         }
         self.update_followed(id, cx);
+    }
+
+    /// Hermes took some requests back, or gave up on them.
+    fn forget_requests(&mut self, id: &SharedString, events: &[Event]) {
+        let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) else { return };
+        for event in events.iter().filter(|event| event.kind == "request.cancel") {
+            host.requests.retain(|request| request.payload["id"] != event.payload["id"]);
+        }
     }
 }
 
@@ -835,6 +926,43 @@ fn statuses(answer: &Value) -> Statuses {
         _ => None,
     };
     chats.filter_map(|chat| Some((chat["session_key"].as_str()?.to_owned(), status(chat)?))).collect()
+}
+
+/// Tells Hermes about this computer, or that the user doesn't want that. The chats can do without it, and so
+/// without its errors.
+async fn offer_computer(gateway: &Gateway, cx: &mut AsyncApp) {
+    if !device::is_supported() || gateway.offer() == Offer::TooOld {
+        return;
+    }
+    let is_wanted = |cx: &mut AsyncApp| cx.update(|cx| Preferences::of(cx).offers_computer);
+    let id = cx.background_spawn(async { device::id() }).await;
+    if !is_wanted(cx) {
+        return withdraw_computer(gateway);
+    }
+    let change = gateway.change_offer();
+    let description = cx.background_spawn(async move { device::description(id) }).await;
+    // The user may have changed it meanwhile, here and below.
+    if !gateway.is_latest(change) {
+        return;
+    }
+    if !is_wanted(cx) {
+        return withdraw_computer(gateway);
+    }
+    let Ok(description) = description else { return };
+    let result = gateway.call("client.capabilities", json!({"device": description})).await;
+    if !is_wanted(cx) {
+        withdraw_computer(gateway);
+    } else if result.is_ok() {
+        gateway.offer_made(change);
+    }
+}
+
+/// Tells Hermes that it can't use this computer. That names only its id, so that Hermes can say why.
+fn withdraw_computer(gateway: &Gateway) {
+    if gateway.offer() != Offer::TooOld {
+        gateway.change_offer();
+        gateway.tell("client.capabilities", json!({"device": device::farewell(device::id())}));
+    }
 }
 
 /// Names a chat's notification.
@@ -910,7 +1038,12 @@ impl Connection {
         let (gateway, events, driver) = connecting.await?;
         cx.background_spawn(driver).detach();
         // Questions come as events then. Passwords are asked for in requests in any case.
-        gateway.call("client.capabilities", json!({"server_requests": false})).await?;
+        let answer = gateway.call("client.capabilities", json!({"server_requests": false})).await?;
+        if answer["device_bridge"] == Value::Bool(true) {
+            gateway.change_offer();
+        }
+        // Hermes tells a chat about the computer when the chat is opened, so this comes before.
+        offer_computer(&gateway, cx).await;
         *tries = 0;
         this.update(cx, |this, cx| this.connected(id, gateway, session.clone(), cx))?;
         while let Ok(event) = events.recv().await {

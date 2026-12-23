@@ -8,6 +8,7 @@ use crate::{
     ago::now,
     api::Session,
     attachment::{Attachment, readable_size},
+    device,
     files::Files,
     gateway::{Gateway, Refusal},
     highlight::{self, Colors},
@@ -22,7 +23,6 @@ use crate::{
         self, Change, Event, Item, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState, Transcript,
     },
 };
-use access::Access;
 use anyhow::{Result, anyhow, bail};
 use find::Finder;
 use futures::channel::oneshot;
@@ -114,7 +114,7 @@ pub enum ChatEvent {
     Failed,
     /// Hermes waits for the user.
     Asks,
-    /// Something came over the chat's own connection.
+    /// The chat was read, or its access to this computer changed.
     Changed,
 }
 
@@ -159,9 +159,9 @@ pub struct ChatView {
     kept: Vec<Kept>,
     editing: Option<Editing>,
     finder: Option<Finder>,
-    access: Option<Access>,
-    /// The command that the user is asked about, and since when.
-    shown_command: Option<(String, Instant)>,
+    /// What it may do on this computer, if the user lets it use that.
+    access: Option<device::Access>,
+    shown_question: access::Shown,
     /// Why the chat can't use this computer.
     access_error: Option<SharedString>,
     /// Why the last message couldn't be changed.
@@ -343,7 +343,7 @@ impl ChatView {
             editing: None,
             finder: None,
             access: None,
-            shown_command: None,
+            shown_question: access::Shown::default(),
             access_error: None,
             rewrite_error: None,
             queue_error: None,
@@ -494,17 +494,12 @@ impl ChatView {
 
     /// The user closed the chat, but may come back to it.
     pub fn close(&mut self, cx: &mut Context<Self>) {
-        if self.has_computer() {
-            self.end_access(cx);
-            self.open(cx);
-        }
-        self.access = None;
+        self.end_access(device::NOT_OPEN, cx);
     }
 
     /// Stops the chat's events, and returns the text that wasn't sent.
     pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, SharedString) {
-        self.end_access(cx);
-        self.access = None;
+        self.end_access(device::NOT_OPEN, cx);
         self.gateway = None;
         self.subscription = None;
         let draft = match self.editing.take() {
@@ -549,6 +544,8 @@ impl ChatView {
                     Ok(opened) => this.show(opened, cx),
                     Err(error) => this.loading = Loading::Failed(error.to_string().into()),
                 }
+                // Hermes may have asked for the computer meanwhile.
+                cx.emit(ChatEvent::Changed);
                 this.redraw(cx);
             })
             .ok();
@@ -794,15 +791,9 @@ impl ChatView {
         });
     }
 
-    /// Takes the events of the connection that the chats share.
+    /// Takes the events of the connection that the chats share. What Hermes wants from this computer comes
+    /// to `serve` instead, for one chat only.
     pub fn receive(&mut self, events: &[Event], cx: &mut Context<Self>) {
-        if !self.has_computer() {
-            self.follow(events, cx);
-        }
-    }
-
-    fn follow(&mut self, events: &[Event], cx: &mut Context<Self>) {
-        let events = &self.serve(events);
         if self.loading == Loading::Busy {
             self.early.extend(events.iter().filter(|event| !event.session_id.is_empty()).cloned());
             return;
@@ -1975,7 +1966,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
         self.update_fields(window, cx);
-        self.note_command();
+        self.note_question();
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();

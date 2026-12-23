@@ -92,7 +92,10 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Passwords are only in the keyring of the system. Never write one to a file, a log or an error, and neither the address of the socket, which has a ticket in it.
 - What the user types because Hermes asks for a secret stays in `src/secret.rs`, goes out with `Gateway::respond`, and is forgotten.
-- Commands on the user's computer go through `src/device.rs`, which only runs what has a grant, and `ChatView::answer_command` is the only place that gives one, after a click. Keep it at one grant for each click, for one chat, with a connection and a device id of its own. Never save the access, and never turn it on without `ask::confirm`.
+- Commands on the user's computer go through `src/device.rs`, which only runs what has a grant, and `ChatView::answer_command` is the only place that gives one, after a click. Keep it at one grant for each click, for one chat.
+- Hermes knows this computer in all chats, unless the user turns that off in the settings. That is no permission: a chat has no access until the user gives it to this one chat. Only `ChatView::begin_access` does it, after a click in the dialog of the button (`ask::confirm`) or on the card when Hermes asks. Both show the same `WARNING`, and neither allows a command. Never save the access. It ends with the button, the switch in the settings, the tab, the connection and the app, and with it all that still runs. Without it, only the tool `terminal` may ask for it.
+- Each `device.*` request gets exactly one answer, from the chat that `device::route` finds by session and profile, or from the workspace if there is none. A chat never answers for another one.
+- The description of this computer goes to Hermes only, and never into a log or an error.
 - The card shows the whole command, also letters that can't be seen. Neither commands nor their output get into a log.
 - Only HTTPS, except for this computer.
 - This repository is public: no real addresses, names, chats or logins in code, tests, pictures or commits.
