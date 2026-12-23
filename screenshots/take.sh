@@ -33,8 +33,14 @@ sleep 1.5
 window=$(xdotool search --sync --onlyvisible --class hermes-neutron | head -n 1)
 xdotool windowmove "$window" 0 0 windowsize "$window" 2400 1600
 sleep 2
-# The first chat below the two pinned ones and the three projects.
-xdotool mousemove 400 646 click 1
+# The page of the groups, its only group, and the chats again.
+for place in "46 156" "400 128" "46 60"; do
+    # shellcheck disable=SC2086
+    xdotool mousemove $place sleep 0.2 click 1
+    sleep 1
+done
+# The second chat below the two pinned ones and the three projects. The first one just got something new.
+xdotool mousemove 400 718 click 1
 sleep 3
 xdotool mousemove 1800 1300
 sleep 1
