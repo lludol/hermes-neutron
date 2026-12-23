@@ -542,7 +542,7 @@ impl EventEmitter<InboxEvent> for Inbox {}
 
 impl Render for Inbox {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+        let theme = Theme::of(cx);
         let sidebar = self.sidebar.read(cx);
         let (width, has_machines) = (sidebar.chosen_width(), sidebar.has_machines());
         let is_narrow = origin::is_narrow(width, cx);

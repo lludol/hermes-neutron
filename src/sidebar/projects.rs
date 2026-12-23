@@ -1,13 +1,13 @@
 //! What is above the list of all chats: the pinned ones, and the projects with their chats.
 
-use super::{Action, Origin, OriginWidths, ROW_HEIGHT, Sidebar, SidebarEvent};
+use super::{Action, Origin, OriginWidths, ROW_HEIGHT, Sidebar, SidebarEvent, profile_item};
 use crate::{
     ago::now,
     chat::{ChatKey, ChatRef},
     gateway::Gateway,
     projects::{Entry, Home, Project},
     store,
-    theme::{Theme, icon_slot, profile_dot, profile_hue, title_tooltip},
+    theme::{Theme, icon_slot, title_tooltip},
 };
 use futures::future::join_all;
 use gpui::{
@@ -264,7 +264,7 @@ impl Sidebar {
             .children(count);
         let line = title(theme).id("project").hover(|style| style.bg(theme.hover)).pr_1();
         let add = div().flex_none().invisible().group_hover("project", |style| style.visible());
-        let line = line.child(name).child(add.child(new_chat_button(index, group, theme, cx)));
+        let line = line.child(name).child(add.child(new_chat_button(index, group, cx)));
         div().id(("project", index)).group("project").h(ROW_HEIGHT).w_full().px_2().child(line)
     }
 
@@ -320,7 +320,7 @@ pub(super) fn add_move_menu(
 }
 
 /// Starts a chat in a project, after a list of profiles if several have it.
-fn new_chat_button(index: usize, group: &Group, theme: Theme, cx: &mut Context<Sidebar>) -> AnyElement {
+fn new_chat_button(index: usize, group: &Group, cx: &mut Context<Sidebar>) -> AnyElement {
     let button = Button::new(("new-in-project", index)).ghost().xsmall().icon(IconName::Plus);
     let button = button.tooltip(format!("New chat in {}", group.name));
     let start = {
@@ -337,10 +337,7 @@ fn new_chat_button(index: usize, group: &Group, theme: Theme, cx: &mut Context<S
     let homes = group.homes.clone();
     let menu = button.dropdown_menu(move |menu, _, _| {
         homes.iter().fold(menu.label("New chat with"), |menu, home| {
-            let (label, color) = (home.profile.clone(), theme.tag(profile_hue(&home.profile)));
-            let item = PopupMenuItem::element(move |_, _| {
-                div().flex().items_center().gap_2().child(profile_dot(color)).child(label.clone())
-            });
+            let item = profile_item(home.profile.clone());
             let (start, home) = (start.clone(), home.clone());
             menu.item(item.on_click(move |_, _, cx| start(&home, cx)))
         })

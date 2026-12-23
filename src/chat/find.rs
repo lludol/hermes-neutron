@@ -258,9 +258,9 @@ impl ChatView {
     }
 
     /// Colors the hits in the replies. The user's messages get theirs when they are drawn.
-    fn mark_hits(&self, cx: &mut Context<Self>) {
+    pub(super) fn mark_hits(&self, cx: &mut Context<Self>) {
         let Some(finder) = &self.finder else { return };
-        let theme = Theme::of(cx.window_appearance());
+        let theme = Theme::of(cx);
         for entry in self.transcript.entries() {
             let (Some(found), Some(reply)) = (finder.found.get(&entry.key), self.replies.get(&entry.key))
             else {
@@ -273,11 +273,7 @@ impl ChatView {
                 let ReplyPart::Text { state, .. } = content else { continue };
                 let marks = found.places.iter().filter(|(of, _)| *of == part).map(|(_, range)| {
                     let (background, text) = finder.colors(entry.key, part, range, theme);
-                    let mark = RangeHighlight::new(range.clone(), background);
-                    match text {
-                        Some(text) => mark.with_foreground(text),
-                        None => mark,
-                    }
+                    RangeHighlight::new(range.clone(), background).with_foreground(text)
                 });
                 let marks = marks.collect::<Vec<_>>();
                 // It fails if the text has changed since, and then it is searched again.
@@ -312,8 +308,11 @@ impl ChatView {
         let places = finder.found.get(&key).map_or(&[][..], |found| &found.places);
         let marks = places.iter().map(|(part, range)| {
             let (background, text) = finder.colors(key, *part, range, theme);
-            let style =
-                HighlightStyle { background_color: Some(background), color: text, ..Default::default() };
+            let style = HighlightStyle {
+                background_color: Some(background),
+                color: Some(text),
+                ..Default::default()
+            };
             (range.clone(), style)
         });
         Marks { all: marks.collect(), revealed }
@@ -368,13 +367,13 @@ impl Finder {
         self.hits.iter().position(|hit| hit == current)
     }
 
-    /// The color behind a hit, and that of its letters if they need another one.
-    fn colors(&self, key: u64, part: usize, range: &Range<usize>, theme: Theme) -> (Hsla, Option<Hsla>) {
+    /// The color behind a hit, and that of its letters. Those of code can't be read on it.
+    fn colors(&self, key: u64, part: usize, range: &Range<usize>, theme: Theme) -> (Hsla, Hsla) {
         match &self.current {
             Some(it) if it.key == key && it.part == part && it.range == *range => {
-                (theme.highlight, Some(theme.on_highlight()))
+                (theme.highlight, theme.on_highlight())
             }
-            _ => (theme.highlight.opacity(0.25), None),
+            _ => (theme.hit(), theme.text),
         }
     }
 }

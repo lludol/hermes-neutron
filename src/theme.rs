@@ -1,7 +1,7 @@
 //! What the whole app looks like.
 //!
-//! Colors come from Catppuccin's Latte and Mocha. Latte's are darker here where they color text, which is too
-//! pale to read otherwise.
+//! The user chooses the colors: a `Palette`, which has values for light and for dark mode, and the `Mode`. What
+//! was chosen is the global `Theme`, which everything that is drawn asks for with `Theme::of`.
 //!
 //! Corners: `rounded_sm` for what is inside of something else, such as badges, `rounded_md` for everything
 //! else, and GPUI Kit's larger ones for what floats above the window. A round dot is a status, and a square
@@ -9,15 +9,21 @@
 
 use crate::preferences::Preferences;
 use gpui::{
-    AnyView, App, Div, FontWeight, Hsla, Pixels, Rems, SharedString, StyleRefinement, Svg, TextStyle,
-    TimedTransformation, Transformation, Window, WindowAppearance, div, font, hsla, prelude::*, px, rems,
-    rgb, svg,
+    AnyView, App, Div, FontWeight, Global, Hsla, Pixels, Rems, Rgba, SharedString, StyleRefinement, Svg,
+    TextStyle, TimedTransformation, Transformation, Window, WindowAppearance, div, font, hsla, prelude::*,
+    px, rems, rgb, svg,
 };
 use gpui_kit::{
     base::TextViewStyle,
-    component::{self as kit, ActiveTheme, Icon, tooltip::Tooltip},
+    component::{
+        self as kit, ActiveTheme, Icon,
+        highlighter::{SyntaxColors, ThemeStyle},
+        tooltip::Tooltip,
+    },
 };
-use std::{ops::RangeInclusive, time::Duration};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{ops::RangeInclusive, sync::Arc, time::Duration};
 
 /// The bars at the top of the list and of the chats, which form one line.
 pub const BAR_HEIGHT: Rems = rems(2.5);
@@ -154,7 +160,96 @@ pub fn loader(size: f32, color: Hsla) -> Svg {
         .with_timed_transformation(turning.with_max_fps(LOADER_FPS))
 }
 
-#[derive(Clone, Copy)]
+/// How much of its color a filled button keeps under the pointer, and while it is pressed.
+const HOVERED: f32 = 0.9;
+const PRESSED: f32 = 0.83;
+
+/// A set of colors. Each has one idea for its backgrounds, and all colors mean the same in all of them.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Palette {
+    /// Bluish gray, with text like ink.
+    #[default]
+    Ink,
+    /// Warm like paper. Blue is the only cold color, so that what is active stands out.
+    Paper,
+    /// The chat is a sheet on a green blue desk, and the lightest area in both modes.
+    Sheet,
+}
+
+/// Whether the app is light or dark.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    /// Like the system, also when that changes.
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl Mode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Light, Self::Dark];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    /// What the app has instead of the mode of the system.
+    fn forced(self) -> Option<WindowAppearance> {
+        match self {
+            Self::Auto => None,
+            Self::Light => Some(WindowAppearance::Light),
+            Self::Dark => Some(WindowAppearance::Dark),
+        }
+    }
+
+    fn is_dark(self, system: WindowAppearance) -> bool {
+        let appearance = self.forced().unwrap_or(system);
+        matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark)
+    }
+}
+
+/// The appearance of the system, as a window last told it. GPUI can't be asked for it while it tells that it
+/// changed.
+struct System(WindowAppearance);
+
+impl Global for System {}
+
+/// Gives the user's colors to the whole app, now and whenever the system changes between light and dark.
+pub fn follow_system(window: &Window, cx: &mut App) {
+    cx.set_global(System(window.appearance()));
+    install_colors(cx);
+    window
+        .observe_window_appearance(|window, cx| {
+            cx.set_global(System(window.appearance()));
+            install_colors(cx);
+        })
+        .detach();
+}
+
+/// Gives the user's colors to the whole app, unless it has them already.
+pub fn install_colors(cx: &mut App) {
+    let Preferences { palette, mode, .. } = Preferences::of(cx);
+    let Some(System(system)) = cx.try_global() else { return };
+    let is_dark = mode.is_dark(*system);
+    let theme = palette.theme(is_dark);
+    if cx.try_global::<Theme>() != Some(&theme) {
+        cx.set_global(theme);
+        theme.install(cx);
+    }
+}
+
+/// Gives the user's mode to what the system draws, such as the title bar. Only macOS can do it.
+pub fn install_mode(cx: &mut App) {
+    cx.set_window_appearance(Preferences::of(cx).mode.forced());
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub struct Theme {
     pub background: Hsla,
     pub panel: Hsla,
@@ -174,59 +269,148 @@ pub struct Theme {
     pub code: Hsla,
     /// Behind the user's messages and the composer.
     pub raised: Hsla,
-    is_dark: bool,
+    pub is_dark: bool,
 }
 
-impl Theme {
-    /// The theme for the mode that the OS asks for.
-    pub fn of(appearance: WindowAppearance) -> Self {
-        let color = |hex| Hsla::from(rgb(hex));
-        match appearance {
-            WindowAppearance::Light | WindowAppearance::VibrantLight => Self {
-                background: color(0xeff1f5),
-                panel: color(0xe6e9ef),
-                hover: color(0xccd0da),
-                border: color(0xccd0da),
-                accent: color(0x1a5ae0),
-                text: color(0x4c4f69),
-                muted: color(0x5c5f77),
-                faint: color(0x686868),
-                error: color(0xcb0e36),
-                warning: color(0x8f5100),
-                highlight: color(0xdf8e1d),
-                success: color(0x2a751b),
-                raised: color(0xdce0e8),
-                code: color(0x8839ef),
-                is_dark: false,
-            },
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {
-                background: color(0x11111b),
-                panel: color(0x181825),
-                hover: color(0x313244),
-                border: color(0x313244),
-                accent: color(0x89b4fa),
-                text: color(0xcdd6f4),
-                muted: color(0x9399b2),
-                faint: color(0x828282),
-                error: color(0xf38ba8),
-                warning: color(0xf9e2af),
-                highlight: color(0xf9e2af),
-                success: color(0xa6e3a1),
-                raised: color(0x1e1e2e),
-                code: color(0xcba6f7),
-                is_dark: true,
-            },
+impl Global for Theme {}
+
+impl Palette {
+    pub const ALL: [Self; 3] = [Self::Ink, Self::Paper, Self::Sheet];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ink => "Ink",
+            Self::Paper => "Paper",
+            Self::Sheet => "Sheet",
         }
     }
 
-    /// The text color of a profile's tag.
+    pub fn theme(self, is_dark: bool) -> Theme {
+        let color = |hex| Hsla::from(rgb(hex));
+        match (self, is_dark) {
+            (Self::Ink, false) => Theme {
+                background: color(0xeff1f5),
+                panel: color(0xe6e9ef),
+                hover: color(0xcbd1de),
+                border: color(0xbac1d1),
+                accent: color(0x1a4cc4),
+                text: color(0x25273c),
+                muted: color(0x43465d),
+                faint: color(0x535562),
+                error: color(0x9c0a30),
+                warning: color(0x7a4300),
+                highlight: color(0xdf8e1d),
+                success: color(0x007048),
+                raised: color(0xd6dbe6),
+                code: color(0x6a28cc),
+                is_dark,
+            },
+            (Self::Ink, true) => Theme {
+                background: color(0x11111b),
+                panel: color(0x181825),
+                hover: color(0x333549),
+                border: color(0x404259),
+                accent: color(0x9cc1ff),
+                text: color(0xdfe5f9),
+                muted: color(0xadb3cb),
+                faint: color(0xa0a2ae),
+                error: color(0xf78fac),
+                warning: color(0xf9e2af),
+                highlight: color(0xf9e2af),
+                success: color(0xa6e3a1),
+                raised: color(0x27283b),
+                code: color(0xd3b4fa),
+                is_dark,
+            },
+            (Self::Paper, false) => Theme {
+                background: color(0xfcfaf6),
+                panel: color(0xf4f0e9),
+                hover: color(0xe0d8ca),
+                border: color(0xd2c8b7),
+                accent: color(0x1b4fbd),
+                text: color(0x2b2621),
+                muted: color(0x554d43),
+                faint: color(0x5f584f),
+                error: color(0x9c0a30),
+                warning: color(0x804400),
+                highlight: color(0xdd911c),
+                success: color(0x007048),
+                raised: color(0xebe4d9),
+                code: color(0x7a2fae),
+                is_dark,
+            },
+            (Self::Paper, true) => Theme {
+                background: color(0x171513),
+                panel: color(0x1f1c19),
+                hover: color(0x39352f),
+                border: color(0x4a443c),
+                accent: color(0x9dc0f7),
+                text: color(0xece6db),
+                muted: color(0xbab1a4),
+                faint: color(0xa79f94),
+                error: color(0xf58ba0),
+                warning: color(0xf0cc85),
+                highlight: color(0xf0cc85),
+                success: color(0xa4dc98),
+                raised: color(0x2e2a25),
+                code: color(0xd9b3ee),
+                is_dark,
+            },
+            (Self::Sheet, false) => Theme {
+                background: color(0xfcfdfd),
+                panel: color(0xdfeaea),
+                hover: color(0xc2d7d9),
+                border: color(0xa9c4c7),
+                accent: color(0x3a3cc8),
+                text: color(0x15282c),
+                muted: color(0x38525a),
+                faint: color(0x46595f),
+                error: color(0x9c0a30),
+                warning: color(0x7a4300),
+                highlight: color(0xe0951c),
+                success: color(0x007048),
+                raised: color(0xcfe0e2),
+                code: color(0x7d22ae),
+                is_dark,
+            },
+            (Self::Sheet, true) => Theme {
+                background: color(0x1b2427),
+                panel: color(0x0f1719),
+                hover: color(0x28373b),
+                border: color(0x3d5156),
+                accent: color(0xb0b8ff),
+                text: color(0xe2eeee),
+                muted: color(0xadbfc2),
+                faint: color(0x9aabae),
+                error: color(0xff90ab),
+                warning: color(0xf3cf7c),
+                highlight: color(0xf3cf7c),
+                success: color(0x92e3a4),
+                raised: color(0x2b3a3e),
+                code: color(0xdeb0f5),
+                is_dark,
+            },
+        }
+    }
+}
+
+impl Theme {
+    /// The colors that the app has now.
+    pub fn of(cx: &App) -> Self {
+        *cx.global::<Self>()
+    }
+
+    /// The text color of a profile's tag. All hues are equally bright, so none is harder to read than another.
     pub fn tag(&self, hue: f32) -> Hsla {
         match self.is_dark {
-            true => hsla(hue, 0.7, 0.75, 1.),
-            // Yellow, green, and cyan look brighter than other hues.
-            false if (0.06..0.575).contains(&hue) => hsla(hue, 0.75, 0.21, 1.),
-            false => hsla(hue, 0.75, 0.33, 1.),
+            true => with_luminance(hsla(hue, 0.75, 0.76, 1.), 0.52),
+            false => with_luminance(hsla(hue, 0.85, 0.5, 1.), 0.065),
         }
+    }
+
+    /// Behind what a search found, for letters with the color `text`.
+    pub fn hit(self) -> Hsla {
+        self.highlight.opacity(0.25)
     }
 
     /// Text on `highlight`, which is a light color in both modes.
@@ -259,8 +443,47 @@ impl Theme {
             .with_dark(self.is_dark)
     }
 
+    /// Colors the parts of code that stand out. GPUI Kit's own colors are for white and black, and its comments
+    /// can hardly be read on `raised`.
+    fn color_code(self, code: &mut SyntaxColors) {
+        // The library has no other way to make a style.
+        let style = |color: Hsla| serde_json::from_value::<ThemeStyle>(json!({ "color": color })).ok();
+        let hue = |degrees: f32| match self.is_dark {
+            true => style(self.tag(degrees / 360.)),
+            false => style(with_luminance(hsla(degrees / 360., 1., 0.5, 1.), 0.095)),
+        };
+        for part in [&mut code.comment, &mut code.comment_doc] {
+            *part = style(self.muted);
+        }
+        for part in [&mut code.keyword, &mut code.tag, &mut code.title] {
+            *part = style(self.accent);
+        }
+        for part in [&mut code.type_, &mut code.constructor, &mut code.text_literal, &mut code.text_code_span]
+        {
+            *part = style(self.code);
+        }
+        for part in [&mut code.function, &mut code.attribute, &mut code.link_text, &mut code.link_uri] {
+            *part = hue(195.);
+        }
+        for part in [
+            &mut code.string,
+            &mut code.string_escape,
+            &mut code.string_regex,
+            &mut code.string_special,
+            &mut code.string_special_symbol,
+        ] {
+            *part = hue(135.);
+        }
+        for part in [&mut code.constant, &mut code.boolean, &mut code.number, &mut code.variable_special] {
+            *part = hue(22.);
+        }
+        for part in [&mut code.embedded, &mut code.property, &mut code.variable] {
+            *part = style(self.text);
+        }
+    }
+
     /// Gives these colors to GPUI Kit's widgets.
-    pub fn install(self, cx: &mut App) {
+    fn install(self, cx: &mut App) {
         let mode = if self.is_dark { kit::ThemeMode::Dark } else { kit::ThemeMode::Light };
         kit::Theme::change(mode, None, cx);
         kit::Theme::update(cx, |theme| {
@@ -287,10 +510,10 @@ impl Theme {
                 *primary = self.accent;
             }
             for hover in [&mut colors.primary_hover, &mut colors.button_primary_hover] {
-                *hover = self.accent.opacity(0.9);
+                *hover = self.accent.opacity(HOVERED);
             }
             for active in [&mut colors.primary_active, &mut colors.button_primary_active] {
-                *active = self.accent.opacity(0.8);
+                *active = self.accent.opacity(PRESSED);
             }
             for text in [&mut colors.primary_foreground, &mut colors.button_primary_foreground] {
                 *text = self.background;
@@ -302,14 +525,43 @@ impl Theme {
             colors.secondary_active = self.hover;
             colors.danger = self.error;
             colors.button_danger = self.error;
-            colors.button_danger_hover = self.error.opacity(0.9);
-            colors.button_danger_active = self.error.opacity(0.8);
+            colors.button_danger_hover = self.error.opacity(HOVERED);
+            colors.button_danger_active = self.error.opacity(PRESSED);
             colors.button_danger_foreground = self.background;
+            // Such as “Cancel” in a dialog, which is white otherwise.
+            colors.button = self.background;
+            colors.button_hover = self.hover;
+            colors.button_active = self.hover;
             colors.button_foreground = self.text;
             colors.selection = self.accent.opacity(0.3);
+            self.color_code(&mut Arc::make_mut(&mut theme.highlight_theme).style.syntax);
         });
         install_text(cx);
     }
+}
+
+/// How bright a color is, from 0 to 1, as WCAG defines it.
+fn luminance(color: Hsla) -> f32 {
+    let Rgba { r, g, b, .. } = color.to_rgb();
+    0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+}
+
+/// A part of a color as an amount of light.
+fn linear(part: f32) -> f32 {
+    if part <= 0.04045 { part / 12.92 } else { ((part + 0.055) / 1.055).powf(2.4) }
+}
+
+/// Makes a color darker, or mixes it with white, until it is as bright as asked.
+fn with_luminance(color: Hsla, target: f32) -> Hsla {
+    let (own, Rgba { r, g, b, a }) = (luminance(color), color.to_rgb());
+    let part = |part: f32| {
+        let light = match own > target {
+            true => linear(part) * target / own,
+            false => linear(part) + (1. - linear(part)) * (target - own) / (1. - own),
+        };
+        if light <= 0.0031308 { light * 12.92 } else { 1.055 * light.powf(1. / 2.4) - 0.055 }
+    };
+    Rgba { r: part(r), g: part(g), b: part(b), a }.into()
 }
 
 /// The same hue for a profile each time, from an FNV-1a hash of its name.
@@ -322,46 +574,128 @@ pub fn profile_hue(name: &str) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::Rgba;
 
     /// How well one color can be read on another, from 1 to 21, as WCAG defines it.
     fn contrast(one: Hsla, other: Hsla) -> f32 {
-        let light = |color: Hsla| {
-            let Rgba { r, g, b, .. } = color.to_rgb();
-            let linear = |part: f32| match part <= 0.03928 {
-                true => part / 12.92,
-                false => ((part + 0.055) / 1.055).powf(2.4),
-            };
-            0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
-        };
-        let (one, other) = (light(one), light(other));
+        let (one, other) = (luminance(one), luminance(other));
         (one.max(other) + 0.05) / (one.min(other) + 0.05)
+    }
+
+    /// All sets of colors with a name for each.
+    fn themes() -> impl Iterator<Item = (String, Theme)> {
+        let both = |palette: Palette| {
+            [("light", false), ("dark", true)]
+                .map(|(mode, is_dark)| (format!("{} in {mode} mode", palette.name()), palette.theme(is_dark)))
+        };
+        Palette::ALL.into_iter().flat_map(both)
+    }
+
+    /// Rows that are under the pointer or chosen.
+    fn rows(theme: Theme) -> [Hsla; 2] {
+        [theme.hover, theme.panel.blend(theme.accent.opacity(0.14))]
+    }
+
+    #[test]
+    fn only_auto_follows_the_system() {
+        for (system, is_dark) in [
+            (WindowAppearance::Light, false),
+            (WindowAppearance::VibrantLight, false),
+            (WindowAppearance::Dark, true),
+            (WindowAppearance::VibrantDark, true),
+        ] {
+            assert_eq!(Mode::Auto.is_dark(system), is_dark);
+            assert!(!Mode::Light.is_dark(system) && Mode::Dark.is_dark(system));
+        }
     }
 
     #[test]
     fn text_can_be_read() {
-        for (mode, appearance) in [("light", WindowAppearance::Light), ("dark", WindowAppearance::Dark)] {
-            let theme = Theme::of(appearance);
+        for (set, theme) in themes() {
+            let (areas, rows) = ([theme.background, theme.panel], rows(theme));
+            // Each with the least contrast that it needs on an area, and on a row.
             let texts = [
-                ("text", theme.text),
-                ("muted", theme.muted),
-                ("faint", theme.faint),
-                ("accent", theme.accent),
-                ("error", theme.error),
-                ("warning", theme.warning),
-                ("success", theme.success),
+                ("text", theme.text, 10., 8.),
+                ("muted", theme.muted, 6., 4.5),
+                ("faint", theme.faint, 4.5, 4.5),
+                ("accent", theme.accent, 4.5, 4.5),
+                ("error", theme.error, 4.5, 4.5),
+                ("warning", theme.warning, 4.5, 4.5),
+                // On a row, it is only a dot.
+                ("success", theme.success, 4.5, 3.),
             ];
-            for (name, color) in texts {
-                for behind in [theme.background, theme.panel] {
+            for (name, color, on_area, on_row) in texts {
+                let behind =
+                    areas.map(|area| (area, on_area)).into_iter().chain(rows.map(|row| (row, on_row)));
+                for (behind, least) in behind {
                     let contrast = contrast(color, behind);
-                    assert!(contrast >= 4.5, "{name} in {mode} mode has only {contrast:.2}");
+                    assert!(contrast >= least, "{name} of {set} has only {contrast:.2}");
                 }
             }
-            assert!(contrast(theme.on_highlight(), theme.highlight) >= 4.5, "in {mode} mode");
+            let on_card = contrast(theme.error, theme.background.blend(theme.error.opacity(0.08)));
+            assert!(on_card >= 4.5, "An error of {set} has only {on_card:.2}");
+            assert!(contrast(theme.on_highlight(), theme.highlight) >= 4.5, "{set}");
             for hue in 0..360 {
                 let color = theme.tag(hue as f32 / 360.);
-                let contrast = contrast(color, theme.panel.blend(color.opacity(0.15)));
-                assert!(contrast >= 4.5, "A tag of hue {hue} in {mode} mode has only {contrast:.2}");
+                for behind in [theme.panel, rows[0], rows[1]] {
+                    let contrast = contrast(color, behind.blend(color.opacity(0.15)));
+                    assert!(contrast >= 4.5, "A tag of hue {hue} of {set} has only {contrast:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hits_can_be_read() {
+        for (set, theme) in themes() {
+            let areas = [theme.background, theme.panel, theme.raised];
+            for behind in areas.into_iter().chain(rows(theme)) {
+                let contrast = contrast(theme.text, behind.blend(theme.hit()));
+                assert!(contrast >= 4.5, "A hit of {set} has only {contrast:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn filled_buttons_can_be_read() {
+        for (set, theme) in themes() {
+            for (name, color) in [("primary", theme.accent), ("danger", theme.error)] {
+                for (state, part) in [("usual", 1.), ("hovered", HOVERED), ("pressed", PRESSED)] {
+                    for behind in [theme.background, theme.panel, theme.raised] {
+                        let contrast = contrast(theme.background, behind.blend(color.opacity(part)));
+                        assert!(contrast >= 4.5, "A {state} {name} button of {set} has only {contrast:.2}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_can_be_read() {
+        for (set, theme) in themes() {
+            let mut code = SyntaxColors::default();
+            theme.color_code(&mut code);
+            assert!(contrast(theme.text, theme.raised) >= 9., "{set}");
+            for name in ["comment", "keyword", "type", "function", "string", "number", "constant", "variable"]
+            {
+                let color = code.style(name).and_then(|style| style.color).expect(name);
+                let contrast = contrast(color, theme.raised);
+                assert!(contrast >= 4.5, "{name} of {set} has only {contrast:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn areas_can_be_told_apart() {
+        for (set, theme) in themes() {
+            let pairs = [
+                ("panel", theme.background, theme.panel, 1.06),
+                ("raised", theme.background, theme.raised, 1.2),
+                ("hover", theme.panel, theme.hover, 1.2),
+                ("border", theme.background, theme.border, 1.4),
+            ];
+            for (name, one, other, least) in pairs {
+                let contrast = contrast(one, other);
+                assert!(contrast >= least, "{name} of {set} has only {contrast:.2}");
             }
         }
     }

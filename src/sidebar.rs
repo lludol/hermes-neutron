@@ -1145,11 +1145,11 @@ impl Sidebar {
                 button("refresh", IconName::RefreshCw, "Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
-            .child(self.new_chat_button(theme, cx))
+            .child(self.new_chat_button(cx))
     }
 
     /// A button that opens a list of profiles, where a click starts a new chat.
-    fn new_chat_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn new_chat_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let choices = self.choices();
         let this = cx.weak_entity();
         let button = Button::new("new-chat").ghost().small().icon(IconName::Plus).tooltip("New chat");
@@ -1161,11 +1161,7 @@ impl Sidebar {
                     _ => machine_name.clone(),
                 });
                 for profile in profiles {
-                    let label = profile.clone();
-                    let color = theme.tag(profile_hue(profile));
-                    let item = PopupMenuItem::element(move |_, _| {
-                        div().flex().items_center().gap_2().child(profile_dot(color)).child(label.clone())
-                    });
+                    let item = profile_item(profile.clone());
                     let this = this.clone();
                     let (machine, profile) = (machine.clone(), profile.clone());
                     menu = menu.item(item.on_click(move |_, _, cx| {
@@ -1261,7 +1257,7 @@ impl Sidebar {
         let snippet = row.snippet.as_ref().map(|snippet| {
             let hit = HighlightStyle {
                 color: Some(theme.text),
-                background_color: Some(theme.highlight.opacity(0.3)),
+                background_color: Some(theme.hit()),
                 ..HighlightStyle::default()
             };
             let hits = snippet.hits.iter().map(|range| (range.clone(), hit));
@@ -1387,7 +1383,7 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+        let theme = Theme::of(cx);
         let width = self.width(window);
         let count = self.shown.len();
         let hits = self.new_hits();
@@ -1450,6 +1446,14 @@ impl Render for Sidebar {
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
             .children(self.notice(theme, cx))
     }
+}
+
+/// A profile in a menu, which asks for its color each time, since the colors can change while it is open.
+fn profile_item(profile: SharedString) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let dot = profile_dot(Theme::of(cx).tag(profile_hue(&profile)));
+        div().flex().items_center().gap_2().child(dot).child(profile.clone())
+    })
 }
 
 fn ask_to_delete(sidebar: WeakEntity<Sidebar>, chat: ChatRef, window: &mut Window, cx: &mut App) {
