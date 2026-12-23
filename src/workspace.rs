@@ -20,7 +20,7 @@ use crate::{
     settings::{MachineState, SettingsEvent, SettingsView},
     sidebar::{Sidebar, SidebarEvent, Statuses},
     store,
-    theme::Theme,
+    theme::{self, Theme},
     tiles::{Tiles, TilesEvent},
     transcript::{Event, REQUEST},
     work::{self, Counts, Overviews},
@@ -155,9 +155,8 @@ struct Host {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Theme::of(window.appearance()).install(cx);
-        cx.observe_window_appearance(window, |_, window, cx| Theme::of(window.appearance()).install(cx))
-            .detach();
+        theme::follow_system(window, cx);
+        theme::install_mode(cx);
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         cx.subscribe_in(&sidebar, window, Self::sidebar_event).detach();
@@ -1219,7 +1218,7 @@ impl Connection {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+        let theme = Theme::of(cx);
         let sidebar = self.sidebar.read(cx);
         let is_resizing = sidebar.is_resizing();
         let width = sidebar.width(window);

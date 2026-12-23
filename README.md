@@ -97,7 +97,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
 - **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes and its other apps don't get to know it.
-- **Fonts, text size**, whether steps are shown and whether Hermes may ask for your computer are in `~/.config/hermes-neutron/preferences.json`.
+- **Colors, light or dark mode, fonts, text size**, whether steps are shown and whether Hermes may ask for your computer are in `~/.config/hermes-neutron/preferences.json`.
 - **Open chats** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 

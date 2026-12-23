@@ -379,8 +379,8 @@ impl ModelPicker {
 impl EventEmitter<Picked> for ModelPicker {}
 
 impl Render for ModelPicker {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         let note = |text: SharedString| {
             div().flex_1().flex().items_center().justify_center().text_color(theme.muted).child(text)
         };

@@ -341,6 +341,8 @@ impl ChatView {
             cx.notify();
         })
         .detach();
+        // The text keeps the colors of the hits.
+        cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
         Self {
             session_id: key.id.to_string(),
             key,
@@ -2105,8 +2107,8 @@ struct Messages {
 }
 
 impl Render for Messages {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         let Some(chat) = self.chat.upgrade() else { return div() };
         let scroller = chat.read(cx).scroller.clone();
         let scroller = MessageScroller::new("messages", scroller, move |index, _, cx| {
@@ -2120,7 +2122,7 @@ impl Render for Messages {
 
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+        let theme = Theme::of(cx);
         self.update_fields(window, cx);
         self.note_question();
         let has_entries = !self.transcript.entries().is_empty();

@@ -44,8 +44,8 @@ struct DraggedBorder {
 pub struct DragLabel(pub SharedString);
 
 impl Render for DragLabel {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         div()
             .max_w(rems(16.25))
             .px_3()
@@ -562,8 +562,8 @@ fn drop_area(place: Place, theme: Theme) -> impl IntoElement {
 }
 
 impl Render for Tiles {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         let content = self.node(&self.layout.root, theme, cx);
         div().size_full().child(content)
     }

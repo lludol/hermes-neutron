@@ -7,7 +7,7 @@ use crate::{
     device,
     fonts::{self, Font, Kind},
     preferences::Preferences,
-    theme::{TEXT_SIZE, TEXT_SIZES, Theme, beside_text, loader, status_dot},
+    theme::{Mode, Palette, TEXT_SIZE, TEXT_SIZES, Theme, beside_text, loader, status_dot},
 };
 use gpui::{Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
@@ -53,6 +53,7 @@ pub struct SettingsView {
     /// The lists of fonts for text and for code, once they are read.
     fonts: Option<[Entity<Choices<Font>>; 2]>,
     size: Entity<Choices<TextSize>>,
+    mode: Entity<Choices<Mode>>,
 }
 
 /// A list that can be searched.
@@ -61,6 +62,18 @@ type Choices<T> = SelectState<SearchableVec<T>>;
 /// A size of the text in a list.
 #[derive(Clone)]
 struct TextSize(u8);
+
+impl SearchableListItem for Mode {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        self.name().into()
+    }
+
+    fn value(&self) -> &Self {
+        self
+    }
+}
 
 impl SearchableListItem for TextSize {
     type Value = u8;
@@ -97,8 +110,17 @@ impl SettingsView {
         let size = Preferences::of(cx).font_size;
         let sizes = TEXT_SIZES.map(TextSize).collect();
         let size = choices(sizes, &size, window, cx, |it, size| it.font_size = size);
-        let mut this =
-            Self { machines: Vec::new(), problem: None, is_locked: false, form: None, fonts: None, size };
+        let mode = Preferences::of(cx).mode;
+        let mode = choices(Mode::ALL.into(), &mode, window, cx, |it, mode| it.mode = mode);
+        let mut this = Self {
+            machines: Vec::new(),
+            problem: None,
+            is_locked: false,
+            form: None,
+            fonts: None,
+            size,
+            mode,
+        };
         this.read_fonts(window, cx);
         if is_first_machine {
             this.edit(None, window, cx);
@@ -143,7 +165,7 @@ impl SettingsView {
 
     /// How the whole app looks.
     fn appearance(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let place = || div().w(rems(16.)).flex_none();
+        let place = || div().w(rems(16.)).max_w_full();
         let list = |index: usize| match &self.fonts {
             Some(lists) => {
                 let list = Select::new(&lists[index]).small().search_placeholder("Search fonts");
@@ -152,15 +174,30 @@ impl SettingsView {
             None => loader(12., theme.muted).into_any_element(),
         };
         let size = Select::new(&self.size).small();
+        let mode = Select::new(&self.mode).small();
         let sample = div().font_family(cx.theme().mono_font_family.clone()).child(CODE_SAMPLE);
         let line = || div().border_b_1().border_color(theme.border);
         let card = card(theme).flex().flex_col().gap_3();
         div().flex().flex_col().gap_4().child(section("Appearance", None, theme)).child(
-            card.child(choice("Font", "For everything but code.", list(0), theme))
-                .child(line())
-                .child(choice("Code font", sample, list(1), theme))
-                .child(line())
-                .child(choice("Text size", "Everything else grows with it.", place().child(size), theme)),
+            card.child(choice(
+                "Colors",
+                "Each has a light and a dark mode.",
+                place().child(palettes(cx)),
+                theme,
+            ))
+            .child(line())
+            .child(choice("Mode", "Auto follows your system.", place().child(mode), theme))
+            .child(line())
+            .child(choice("Font", "For everything but code.", list(0), theme))
+            .child(line())
+            .child(choice("Code font", sample, list(1), theme))
+            .child(line())
+            .child(choice(
+                "Text size",
+                "Everything else grows with it.",
+                place().child(size),
+                theme,
+            )),
         )
     }
 
@@ -391,8 +428,8 @@ impl SettingsView {
 }
 
 impl Render for SettingsView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         let machines: Vec<_> =
             self.machines.iter().map(|(machine, state)| self.machine(machine, state, theme, cx)).collect();
         let form = self.form.as_ref().map(|form| self.form(form, theme, cx));
@@ -494,8 +531,50 @@ fn chats(theme: Theme, cx: &mut Context<SettingsView>) -> Div {
 /// Something that the user can choose, with what it means below its name.
 fn choice(name: &'static str, about: impl IntoElement, control: impl IntoElement, theme: Theme) -> Div {
     let about = div().text_xs().text_color(theme.muted).child(about);
-    let text = div().flex_1().min_w_0().flex().flex_col().gap_1().child(name).child(about);
-    div().flex().items_center().gap_4().child(text).child(control)
+    // In a narrow window, the control goes below the text.
+    let text = div().flex_1().min_w(rems(10.)).flex().flex_col().gap_1().child(name).child(about);
+    div().flex().flex_wrap().items_center().gap_x_4().gap_y_2().child(text).child(control)
+}
+
+/// A sample of each set of colors, in the mode that the app has now.
+fn palettes(cx: &mut Context<SettingsView>) -> Div {
+    let theme = Theme::of(cx);
+    let chosen = Preferences::of(cx).palette;
+    let button = |palette: Palette| {
+        let is_chosen = palette == chosen;
+        let name = div().text_xs().text_color(if is_chosen { theme.text } else { theme.muted });
+        let content = div().w_full().flex().flex_col().items_center().gap_1();
+        Button::new(palette.name())
+            .ghost()
+            .flex_1()
+            .h_auto()
+            .p_1()
+            .when(is_chosen, |it| it.bg(theme.accent.opacity(0.14)))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                Preferences::change(cx, |it| it.palette = palette);
+                cx.notify();
+            }))
+            .child(content.child(sample(palette.theme(theme.is_dark))).child(name.child(palette.name())))
+    };
+    div().flex().gap_1().children(Palette::ALL.map(button))
+}
+
+/// The list, a chat and the line of its tab, as small as they can be.
+fn sample(theme: Theme) -> Div {
+    let list = div().w_3().h_full().bg(theme.panel).border_r_1().border_color(theme.border);
+    let chat = div().flex_1().h_full().flex().flex_col();
+    let text = div().flex_1().flex().items_center().justify_center().text_color(theme.text).child("Aa");
+    div()
+        .w_full()
+        .h_8()
+        .flex()
+        .overflow_hidden()
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .child(list)
+        .child(chat.child(div().h_0p5().bg(theme.accent)).child(text))
 }
 
 /// A list to choose from. What the user picks counts at once.
