@@ -665,8 +665,9 @@ async fn rewind(
         };
         next.copy.revision = revision;
         let (copy, bytes) = (next.copy.clone(), next.bytes());
+        let earlier = cx.update(|cx| Resends::of(&chat, cx).cloned());
         if let Err(error) = cx.update(|cx| Resends::start(copy, bytes, cx)).await {
-            cx.update(|cx| Resends::end(&chat, next.copy.id(), cx));
+            cx.update(|cx| Resends::take_back(&chat, next.copy.id(), earlier, cx));
             return refused(error, Some(next));
         }
         let mut change = params.clone();

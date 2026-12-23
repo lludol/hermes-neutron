@@ -328,7 +328,7 @@ impl Client {
         Ok((details.last_active, Reading::new(details.unread, details.last_read_at)))
     }
 
-    /// Whether a chat is the run of a routine. Once the user goes on with it, Hermes calls it a chat.
+    /// Whether a chat is the run of a routine. That stays so when the user goes on with it.
     pub fn is_run(&self, profile: &str, chat: &str) -> Result<bool, ureq::Error> {
         #[derive(Deserialize)]
         struct Details {

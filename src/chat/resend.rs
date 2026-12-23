@@ -212,6 +212,21 @@ impl Resends {
         store::save_resends(all.clone(), files)
     }
 
+    /// Puts back what `start` has replaced, since the new copy with this id couldn't be saved. Hermes may still do
+    /// what it was asked for the earlier one, and forget the message.
+    pub fn take_back(chat: &ChatKey, id: &str, earlier: Option<Resend>, cx: &mut App) {
+        let resends = cx.global_mut::<Self>();
+        resends.put_back(chat, id, earlier);
+        drop(store::save_resends(resends.0.clone(), Bytes::new()));
+    }
+
+    fn put_back(&mut self, chat: &ChatKey, id: &str, earlier: Option<Resend>) {
+        let place = self.0.iter().position(|it| it.chat == *chat && it.id() == id);
+        if let Some(place) = place {
+            self.0.splice(place..=place, earlier);
+        }
+    }
+
     /// Changes a copy, unless the chat has another one now.
     pub fn change(chat: &ChatKey, id: &str, cx: &mut App, change: impl FnOnce(&mut Resend)) -> Saving {
         let all = &mut cx.global_mut::<Self>().0;
@@ -401,6 +416,26 @@ mod tests {
         assert!(it.found(Found::Old, Some(8), 1000.));
         let mut over = Resend { is_edited: true, stage: Stage::Old, ..resend("Read them") };
         assert!(over.cancel(Some(8)));
+    }
+
+    #[test]
+    fn the_earlier_copy_comes_back_if_the_new_one_cannot_be_saved() {
+        let earlier = Resend { stage: Stage::Old, ..resend("Read it") };
+        let mut new = Resend { revision: Some(8), ..resend("Read it") };
+        new.message["submission_id"] = "newer".into();
+        let mut other = resend("Hi");
+        other.chat.id = "other".into();
+        let (chat, id) = (new.chat.clone(), new.id().to_owned());
+        let mut all = Resends(vec![other.clone(), new.clone()]);
+        all.put_back(&chat, &id, Some(earlier.clone()));
+        assert_eq!(all.0, [other.clone(), earlier.clone()]);
+        // The machine was removed meanwhile, and all that belongs to it.
+        let mut all = Resends(vec![other.clone()]);
+        all.put_back(&chat, &id, Some(earlier));
+        assert_eq!(all.0, [other.clone()]);
+        let mut all = Resends(vec![other.clone(), new]);
+        all.put_back(&chat, &id, None);
+        assert_eq!(all.0, [other]);
     }
 
     #[test]

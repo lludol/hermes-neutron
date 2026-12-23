@@ -844,6 +844,7 @@ impl ChatView {
                             // The space above it depends on the entry before.
                             scroller.remeasure_items(count..count + 1, cx);
                         });
+                        this.find_origin(cx);
                     }
                     // The rest of the chat can still be used, so only its start says so.
                     Err(error) => this.set_older_error(Some(error.to_string().into()), cx),
