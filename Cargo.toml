@@ -43,3 +43,8 @@ debug = false
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# GPUI uses the last seat of Wayland instead of the first, so the plugin of cua-driver for Hyprland, which adds
+# seats, takes the mouse and the keyboard away. Only src/linux/wayland/client.rs differs from the release.
+[patch.crates-io]
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
