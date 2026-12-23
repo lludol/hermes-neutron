@@ -33,7 +33,7 @@ impl Sidebar {
         self.sources.iter().flat_map(of_source).collect()
     }
 
-    pub(super) fn hides_profiles(&self) -> bool {
+    pub fn hides_profiles(&self) -> bool {
         !self.hidden.is_empty() && self.all_origins().iter().any(|origin| self.hidden.contains(origin))
     }
 

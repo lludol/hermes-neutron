@@ -62,6 +62,12 @@ Before you draw something new, find the thing in the app that is most like it, a
 - What a profile has is hidden with it everywhere: ask `is_shown` before you list something new.
 - Moving a chat to a project doesn't change the folder that Hermes works in.
 
+### The rail and the inbox
+
+- The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has.
+- A count on an icon is the number of green dots in its list, and never something else.
+- Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
+
 ### Signs
 
 - A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.

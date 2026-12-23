@@ -22,6 +22,9 @@ use std::{ops::RangeInclusive, time::Duration};
 /// The bars at the top of the list and of the chats, which form one line.
 pub const BAR_HEIGHT: Rems = rems(2.5);
 
+/// The icons at the left of the window.
+pub const RAIL_WIDTH: Rems = rems(3.);
+
 /// The size of `text_sm`, which most text has, in pixels.
 pub const TEXT_SIZE: u8 = 14;
 
@@ -47,6 +50,10 @@ pub fn archive_icon() -> Icon {
 
 pub fn filter_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/list-filter.svg"))
+}
+
+pub fn chats_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/message-square.svg"))
 }
 
 pub fn monitor_icon() -> Icon {

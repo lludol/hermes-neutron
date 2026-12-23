@@ -14,14 +14,15 @@ use crate::{
     chat::{ChatKey, ChatRef, Status},
     config::Machine,
     gateway::Gateway,
+    origin::{self, OriginWidths},
     projects::{Home, Location, Projects},
     seen::{Reading, Seen},
     snippet::Snippet,
     store,
     tags::{self, Tag},
     theme::{
-        BAR_HEIGHT, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, scaled,
-        small_text_width, status_dot, title_tooltip,
+        BAR_HEIGHT, RAIL_WIDTH, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, status_dot,
+        title_tooltip,
     },
     tiles::{DragLabel, Dragged},
 };
@@ -48,7 +49,7 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 const DEFAULT_WIDTH: Pixels = px(380.);
 const MIN_WIDTH: Pixels = px(220.);
 const MAX_WIDTH: Pixels = px(800.);
-const ROW_HEIGHT: Rems = rems(2.25);
+pub const ROW_HEIGHT: Rems = rems(2.25);
 
 /// The room that the chat keeps in a narrow window.
 const CHAT_WIDTH: Pixels = px(340.);
@@ -61,20 +62,6 @@ const HOVER_DELAY: Duration = Duration::from_millis(60);
 
 /// When the tags are read after a chat changed. The plugin that sets them asks a model first.
 const TAG_DELAYS: [Duration; 2] = [Duration::from_secs(6), Duration::from_secs(14)];
-
-/// In a narrower list, a tag is only a dot, to leave room for the title.
-const TAG_WIDTH: Pixels = px(330.);
-
-/// The most of a row that the names of the machine and the profile take.
-const MAX_ORIGIN: f32 = 0.4;
-
-/// The part of that which a machine with a long name can always have.
-const MACHINE_SHARE: f32 = 0.45;
-
-const PROFILE_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
-
-/// What is between them in a tooltip. Its spaces have to keep their width.
-const SEPARATOR: &str = "\u{a0}·\u{a0}";
 
 /// How often the times of the last updates are drawn again, and the tags are read.
 const TICK: Duration = Duration::from_secs(30);
@@ -102,7 +89,6 @@ pub enum SidebarEvent {
     Hovered(ChatKey),
     /// The chat was archived or deleted.
     Removed(ChatKey),
-    OpenSettings,
     /// The user wants everything to be tried again now.
     Refresh,
 }
@@ -220,14 +206,6 @@ impl Row {
     fn chat(&self) -> ChatRef {
         ChatRef { key: self.key.clone(), title: self.title.clone() }
     }
-}
-
-/// How much space the names before a title have.
-#[derive(Clone, Copy)]
-struct OriginWidths {
-    /// If there are several machines.
-    machine: Option<Pixels>,
-    profile: Pixels,
 }
 
 pub struct Sidebar {
@@ -819,8 +797,8 @@ impl Sidebar {
         })
     }
 
-    /// The machines and the profiles that a new chat can have.
-    fn choices(&self) -> Vec<(SharedString, SharedString, Vec<SharedString>)> {
+    /// The machines and their profiles that are shown, which are those that a new chat can have.
+    pub fn choices(&self) -> Vec<(SharedString, SharedString, Vec<SharedString>)> {
         let choices = self.sources.iter().map(|source| {
             let mut profiles = self.profiles_of(source);
             // The chat would not be in the list.
@@ -839,6 +817,26 @@ impl Sidebar {
 
     pub fn updated_at(&self, key: &ChatKey) -> Option<f64> {
         self.known().find(|row| row.key == *key)?.updated_at
+    }
+
+    /// Whether something happened in a chat that the user hasn't seen.
+    fn is_missed(&self, row: &Row) -> bool {
+        self.seen.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading)
+            && !self.in_view.contains(&row.key)
+    }
+
+    /// How many chats have the dot for that in the list. Where Hermes works or waits, another sign is there.
+    pub fn missed(&self) -> usize {
+        let is_idle = |row: &Row| {
+            let source = self.sources.iter().find(|source| source.id == row.key.machine);
+            source.is_some_and(|source| source.status(row) == Status::Idle)
+        };
+        let missed = self.rows.iter().filter(|row| self.is_missed(row) && self.is_shown(&row.key));
+        missed.filter(|row| is_idle(row)).count()
+    }
+
+    pub fn has_machines(&self) -> bool {
+        self.sources.len() > 1
     }
 
     fn hover(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
@@ -1020,18 +1018,25 @@ impl Sidebar {
         }
     }
 
+    /// The width that the user chose, which decides what a row has space for.
+    pub fn chosen_width(&self) -> Pixels {
+        self.width
+    }
+
     pub fn width(&self, window: &Window) -> Pixels {
-        self.width.min(window.viewport_size().width - CHAT_WIDTH).max(MIN_WIDTH)
+        let rail = RAIL_WIDTH.to_pixels(window.rem_size());
+        self.width.min(window.viewport_size().width - rail - CHAT_WIDTH).max(MIN_WIDTH)
     }
 
     /// Follows the pointer while the edge is held.
-    pub fn resize(&mut self, event: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub fn resize(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
         if !self.is_resizing {
             return;
         }
         if event.pressed_button == Some(MouseButton::Left) {
-            // The sidebar starts at the window's left side.
-            self.width = event.position.x.clamp(MIN_WIDTH, MAX_WIDTH);
+            // The sidebar starts at the right side of the rail.
+            let start = RAIL_WIDTH.to_pixels(window.rem_size());
+            self.width = (event.position.x - start).clamp(MIN_WIDTH, MAX_WIDTH);
         } else {
             // The button was released where we got no event.
             self.is_resizing = false;
@@ -1047,8 +1052,8 @@ impl Sidebar {
         }
     }
 
-    /// The sidebar's right edge, which is wider to grab than it looks.
-    fn edge(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The right edge of what is in the sidebar's place, which is wider to grab than it looks.
+    pub fn edge(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         div()
             .id("edge")
             .group("edge")
@@ -1116,10 +1121,6 @@ impl Sidebar {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_archived(cx))),
             )
             .child(
-                button("settings", IconName::Settings, "Settings")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenSettings))),
-            )
-            .child(
                 button("refresh", IconName::RefreshCw, "Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
@@ -1156,28 +1157,14 @@ impl Sidebar {
         })
     }
 
-    /// The widths of the names before all titles, so that each kind of name has its own column.
     fn origin_widths(&self, window: &Window) -> OriginWidths {
-        let widest = |names: &mut dyn Iterator<Item = &SharedString>, weight| {
-            let widths = names.map(|name| small_text_width(name.clone(), weight, window));
-            // Rounded up, or the widest name could be cut off.
-            widths.fold(px(0.), Pixels::max).ceil() + px(1.)
-        };
-        let max = self.width * MAX_ORIGIN;
-        let profile = widest(&mut self.origins.iter().map(|(_, profile)| profile), Some(PROFILE_WEIGHT));
-        if self.sources.len() < 2 {
-            return OriginWidths { machine: None, profile: profile.min(max) };
-        }
         let shown = self.sources.iter().filter(|source| self.origins.iter().any(|(id, _)| *id == source.id));
-        let machine = widest(&mut shown.map(|source| &source.name), None);
-        // If there isn't enough space, each has at least its share, and what the other one leaves.
-        let share = max * MACHINE_SHARE;
-        let machine = machine.min(share.max(max - profile));
-        OriginWidths { machine: Some(machine), profile: profile.min(max - machine) }
+        let machines = self.has_machines().then(|| shown.map(|source| &source.name));
+        OriginWidths::new(machines, self.origins.iter().map(|(_, profile)| profile), self.width, window)
     }
 
     /// What the row shows before the title.
-    fn mark(status: Status, is_missed: bool, theme: Theme) -> Div {
+    pub fn mark(status: Status, is_missed: bool, theme: Theme) -> Div {
         let mark = icon_slot();
         match status {
             Status::Working => mark.child(loader(12., theme.accent)),
@@ -1214,13 +1201,10 @@ impl Sidebar {
         let is_archive = self.archived.is_some();
         let source = self.sources.iter().find(|source| source.id == row.key.machine);
         let status = source.map_or(Status::Idle, |source| source.status(row));
-        let is_missed = self.seen.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading)
-            && !is_archive
-            && !self.in_view.contains(&row.key);
+        let is_missed = !is_archive && self.is_missed(row);
         let mark = Self::mark(status, is_missed, theme);
         let is_selected = self.selected.as_ref() == Some(&row.key);
-        let color = theme.tag(row.hue);
-        let is_narrow = self.width < scaled(TAG_WIDTH, cx);
+        let is_narrow = origin::is_narrow(self.width, cx);
         let tag = self.tag(row).map(|tag| {
             let color = theme.tag(tag.hue());
             match is_narrow {
@@ -1236,26 +1220,9 @@ impl Sidebar {
                     .child(tag.name()),
             }
         });
-        let has_machines = self.sources.len() > 1;
-        let machine = source.filter(|_| has_machines).map(|source| source.name.clone());
-        let origin = match is_narrow {
-            true => profile_dot(color),
-            false => {
-                let names = div().flex().flex_none().gap_2().text_xs();
-                let machine = widths.machine.map(|width| {
-                    let name = div().flex_none().w(width).truncate().text_color(theme.faint);
-                    name.children(machine.clone())
-                });
-                let profile = div().flex_none().w(widths.profile).truncate().font_weight(PROFILE_WEIGHT);
-                names.children(machine).child(profile.text_color(color).child(row.key.profile.clone()))
-            }
-        };
-        let tooltip = match (is_narrow, machine) {
-            (false, _) => row.title.clone(),
-            // There is no space for the names.
-            (true, None) => format!("{}\n{}", row.title, row.key.profile).into(),
-            (true, Some(machine)) => format!("{}\n{machine}{SEPARATOR}{}", row.title, row.key.profile).into(),
-        };
+        let machine = source.filter(|_| self.has_machines()).map(|source| source.name.clone());
+        let tooltip = origin::full_title(&row.title, machine.as_ref(), &row.key.profile, is_narrow);
+        let origin = widths.draw(machine, &row.key.profile, row.hue, is_narrow, theme);
         let dragged = Dragged::Chat(row.chat());
         let title = row.title.clone();
         let chat = row.chat();
@@ -1450,7 +1417,6 @@ impl Render for Sidebar {
             .children(nothing)
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
             .children(self.notice(theme, cx))
-            .child(self.edge(theme, cx))
     }
 }
 

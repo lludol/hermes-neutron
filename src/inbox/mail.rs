@@ -1,0 +1,293 @@
+//! What is in the inbox: the results of routines, and which of them the user has read.
+
+use crate::{chat::ChatKey, chat::ChatRef, theme::profile_hue};
+use gpui::SharedString;
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
+
+/// A run of a routine, as it is drawn.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub key: ChatKey,
+    /// The name of the routine.
+    pub name: SharedString,
+    /// The start of what Hermes wrote. It can be empty.
+    pub preview: SharedString,
+    /// In seconds since the Unix epoch.
+    pub delivered_at: f64,
+    pub is_unread: bool,
+    pub is_running: bool,
+    pub hue: f32,
+}
+
+impl Item {
+    pub fn chat(&self) -> ChatRef {
+        ChatRef { key: self.key.clone(), title: self.name.clone() }
+    }
+}
+
+/// The items of a profile, from the answer of `inbox.list`. What can't be read is left out.
+pub fn parse(machine: &SharedString, profile: &SharedString, answer: &Value) -> Vec<Item> {
+    let hue = profile_hue(profile);
+    let item = |item: &Value| {
+        let text = |name: &str| one_line(item[name].as_str().unwrap_or_default());
+        let id = item["session_id"].as_str().filter(|id| !id.is_empty())?.to_owned().into();
+        let name = [text("job_name"), text("job_id")].into_iter().find(|name| !name.is_empty());
+        Some(Item {
+            key: ChatKey { machine: machine.clone(), profile: profile.clone(), id },
+            name: name.unwrap_or_else(|| "Untitled".into()).into(),
+            preview: text("preview").into(),
+            delivered_at: item["delivered_at"].as_f64().unwrap_or(0.),
+            is_unread: item["unread"] == true,
+            is_running: item["running"] == true,
+            hue,
+        })
+    };
+    answer["items"].as_array().into_iter().flatten().filter_map(item).collect()
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The items of all profiles, the newest first.
+pub fn merge<'a>(boxes: impl Iterator<Item = &'a [Item]>) -> Vec<Item> {
+    let mut all: Vec<_> = boxes.flatten().cloned().collect();
+    all.sort_by(|a, b| b.delivered_at.total_cmp(&a.delivered_at));
+    all
+}
+
+/// What the user has read here, and when Hermes knew it, if it does already. A list that was asked for
+/// before that may still have it as unread.
+#[derive(Default)]
+pub struct Reads(HashMap<ChatKey, Option<Instant>>);
+
+impl Reads {
+    /// Hermes is being told. Returns whether that is new.
+    pub fn start(&mut self, key: &ChatKey) -> bool {
+        let is_new = !matches!(self.0.get(key), Some(None));
+        self.0.insert(key.clone(), None);
+        is_new
+    }
+
+    pub fn known(&mut self, key: &ChatKey, now: Instant) {
+        self.0.insert(key.clone(), Some(now));
+    }
+
+    pub fn refused(&mut self, key: &ChatKey) {
+        self.0.remove(key);
+    }
+
+    /// Corrects the list of a profile, which was asked for at `asked_at`.
+    pub fn correct(&mut self, machine: &str, profile: &str, items: &mut [Item], asked_at: Instant) {
+        self.0.retain(|key, known_at| {
+            let is_other = *key.machine != *machine || *key.profile != *profile;
+            is_other || known_at.is_none_or(|known_at| known_at > asked_at)
+        });
+        for item in items.iter_mut().filter(|item| self.0.contains_key(&item.key)) {
+            item.is_unread = false;
+        }
+    }
+}
+
+/// The shortest time between two questions about a profile, unless the user asks.
+const PAUSE: Duration = Duration::from_secs(5);
+
+/// The longest one. It is how late a result can come while something else keeps Hermes busy.
+const LONGEST_PAUSE: Duration = Duration::from_secs(30);
+
+/// When a question that failed is asked again, each time after the last answer.
+const RETRIES: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)];
+
+/// How long to wait before Hermes is asked about a profile again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pace {
+    /// The time after the last answer in which there is no other question.
+    pub pause: Duration,
+    /// How long after that the question is asked again without a reason, because it failed.
+    pub retry: Option<Duration>,
+    failures: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self { pause: PAUSE, retry: None, failures: 0 }
+    }
+}
+
+impl Pace {
+    /// Hermes answered. Subagents look like runs until then, so what brings nothing new is asked less often.
+    pub fn answered(&mut self, is_new: bool) {
+        *self = match is_new {
+            true => Self::default(),
+            false => Self { pause: self.longer(), ..Self::default() },
+        };
+    }
+
+    /// There was no answer, or a refusal that `can_pass`.
+    pub fn failed(&mut self, can_pass: bool) {
+        let retry = RETRIES.get(self.failures).filter(|_| can_pass);
+        // The first retry comes soon, also if Hermes had nothing new for long.
+        let pause = if self.failures == 0 { PAUSE } else { self.longer() };
+        let retry = retry.map(|retry| retry.saturating_sub(pause));
+        *self = Self { pause, retry, failures: self.failures + 1 };
+    }
+
+    fn longer(self) -> Duration {
+        (self.pause * 2).min(LONGEST_PAUSE)
+    }
+}
+
+/// The profiles whose inbox may have changed.
+#[derive(Debug, PartialEq)]
+pub enum Changed {
+    /// Hermes doesn't say which.
+    All,
+    Only(Vec<SharedString>),
+}
+
+/// Reads the event `sessions.changed`, which comes every two seconds while Hermes writes in any chat.
+/// `is_news` says whether a session of a profile may be a run of a routine.
+pub fn changed(payload: &Value, is_news: impl Fn(&str, &str) -> bool) -> Changed {
+    let Some(changes) = payload["changes"].as_array().filter(|changes| !changes.is_empty()) else {
+        let profiles = payload["profiles"].as_array().filter(|profiles| !profiles.is_empty());
+        let names = |profiles: &Vec<Value>| {
+            profiles.iter().filter_map(|it| Some(it.as_str()?.to_owned().into())).collect()
+        };
+        return profiles.map_or(Changed::All, |profiles| Changed::Only(names(profiles)));
+    };
+    let mut only = Vec::new();
+    for change in changes {
+        let Some(profile) = change["profile"].as_str() else { return Changed::All };
+        let ids = ["session_ids", "deleted_ids"].map(|name| change[name].as_array());
+        let mut ids = ids.into_iter().flatten().flatten().filter_map(Value::as_str).peekable();
+        let is_vague = change["full_refresh"] == true || ids.peek().is_none();
+        if is_vague || ids.any(|id| is_news(profile, id)) {
+            only.push(profile.to_owned().into());
+        }
+    }
+    Changed::Only(only)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn item(profile: &'static str, id: &'static str, delivered_at: f64) -> Item {
+        let answer = json!({"items": [{"session_id": id, "job_name": "A", "delivered_at": delivered_at,
+            "unread": true}]});
+        parse(&"m".into(), &profile.into(), &answer).remove(0)
+    }
+
+    #[test]
+    fn reads_items_and_leaves_out_broken_ones() {
+        let answer = json!({"unread_count": 1, "items": [
+            {"session_id": "a", "job_id": "j", "job_name": "Morning\nnews", "delivered_at": 20.5,
+                "preview": "Two  things", "unread": true, "running": false, "new_field": 1},
+            {"job_name": "No session"},
+            "nothing",
+            {"session_id": "b", "job_id": "j2", "job_name": "", "running": true},
+            {"session_id": "c"},
+        ]});
+        let items = parse(&"m".into(), &"work".into(), &answer);
+        let names: Vec<_> = items.iter().map(|it| (&*it.key.id, &*it.name, &*it.preview)).collect();
+        assert_eq!(names, [("a", "Morning news", "Two things"), ("b", "j2", ""), ("c", "Untitled", "")]);
+        assert_eq!((&*items[0].key.machine, &*items[0].key.profile), ("m", "work"));
+        assert_eq!((items[0].delivered_at, items[0].is_unread, items[0].is_running), (20.5, true, false));
+        assert_eq!((items[1].delivered_at, items[1].is_unread, items[1].is_running), (0., false, true));
+        assert_eq!(parse(&"m".into(), &"work".into(), &json!(null)), []);
+    }
+
+    #[test]
+    fn merges_the_newest_first() {
+        let (work, home) = ([item("work", "a", 30.), item("work", "b", 10.)], [item("home", "c", 20.)]);
+        let all = merge([&work[..], &[], &home[..]].into_iter());
+        assert_eq!(all.iter().map(|it| &*it.key.id).collect::<Vec<_>>(), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn an_old_list_does_not_undo_what_was_read() {
+        let (mut reads, start) = (Reads::default(), Instant::now());
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let is_unread = |reads: &mut Reads, profile: &'static str, asked_at| {
+            let mut items = [item(profile, "a", 1.)];
+            reads.correct("m", profile, &mut items, asked_at);
+            items[0].is_unread
+        };
+        let key = item("work", "a", 1.).key;
+        assert!(is_unread(&mut reads, "work", at(0)));
+        assert!(reads.start(&key));
+        assert!(!reads.start(&key));
+        // Hermes hasn't answered yet, and another profile can have the same id.
+        assert!(!is_unread(&mut reads, "work", at(1)));
+        assert!(is_unread(&mut reads, "home", at(1)));
+        reads.known(&key, at(5));
+        assert!(!is_unread(&mut reads, "work", at(4)));
+        // From here on, Hermes knows better.
+        assert!(is_unread(&mut reads, "work", at(6)));
+        assert!(is_unread(&mut reads, "work", at(4)));
+
+        reads.start(&key);
+        reads.refused(&key);
+        assert!(is_unread(&mut reads, "work", at(1)));
+    }
+
+    #[test]
+    fn asks_less_often_while_nothing_is_new() {
+        let mut pace = Pace::default();
+        let mut pauses = [false, false, false, false, true, false].into_iter().map(|is_new| {
+            pace.answered(is_new);
+            assert_eq!(pace.retry, None);
+            pace.pause.as_secs()
+        });
+        assert!(pauses.by_ref().eq([10, 20, 30, 30, 5, 10]));
+    }
+
+    #[test]
+    fn asks_again_after_a_failure_but_not_forever() {
+        let mut pace = Pace::default();
+        (0..4).for_each(|_| pace.answered(false));
+        let mut waits = Vec::new();
+        for _ in 0..5 {
+            pace.failed(true);
+            waits.push(pace.retry.map(|retry| (pace.pause + retry).as_secs()));
+        }
+        assert_eq!(waits, [Some(5), Some(30), Some(120), None, None]);
+        assert_eq!(pace.pause, LONGEST_PAUSE);
+
+        pace.answered(true);
+        assert_eq!(pace, Pace::default());
+        // Hermes would say the same again.
+        pace.failed(false);
+        assert_eq!(pace.retry, None);
+    }
+
+    #[test]
+    fn finds_the_profiles_that_changed() {
+        let is_news = |profile: &str, id: &str| profile == "work" && id.starts_with("run");
+        let only = |names: &[&'static str]| Changed::Only(names.iter().map(|name| (*name).into()).collect());
+        // An older Hermes only says that something changed.
+        assert_eq!(changed(&json!({}), is_news), Changed::All);
+        assert_eq!(changed(&json!(null), is_news), Changed::All);
+        assert_eq!(changed(&json!({"profiles": ["work"]}), is_news), only(&["work"]));
+
+        let change = |profile: &str, more: Value| {
+            let mut change = json!({"profile": profile, "seq": 1, "full_refresh": false});
+            change.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            json!({"profiles": [profile], "changes": [change]})
+        };
+        assert_eq!(changed(&change("work", json!({"session_ids": ["chat"]})), is_news), only(&[]));
+        assert_eq!(
+            changed(&change("work", json!({"session_ids": ["chat", "run"]})), is_news),
+            only(&["work"])
+        );
+        assert_eq!(changed(&change("work", json!({"deleted_ids": ["run"]})), is_news), only(&["work"]));
+        assert_eq!(changed(&change("home", json!({"session_ids": ["run"]})), is_news), only(&[]));
+        assert_eq!(changed(&change("home", json!({"full_refresh": true})), is_news), only(&["home"]));
+        assert_eq!(changed(&change("home", json!({})), is_news), only(&["home"]));
+    }
+}

@@ -1,12 +1,16 @@
-//! The window's content: the list of chats, the open chats or the settings, and a live connection to each
-//! machine.
+//! The window's content: the rail, the list of chats or the inbox, the open chats or the settings, and a live
+//! connection to each machine.
 
+mod rail;
+
+use self::rail::{Counts, Section};
 use crate::{
     api::Session,
     chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status},
     config::{self, Machine},
     device::{self, Route},
     gateway::{self, Gateway, Offer},
+    inbox::{Inbox, InboxEvent},
     preferences::Preferences,
     settings::{MachineState, SettingsEvent, SettingsView},
     sidebar::{Sidebar, SidebarEvent, Statuses},
@@ -82,6 +86,10 @@ pub struct Workspace {
     window: AnyWindowHandle,
     hosts: Vec<Host>,
     sidebar: Entity<Sidebar>,
+    inbox: Entity<Inbox>,
+    /// Which of the two is shown.
+    section: Section,
+    counts: Counts,
     tiles: Entity<Tiles>,
     /// It is shown instead of the tiles.
     settings: Option<Entity<SettingsView>>,
@@ -136,6 +144,15 @@ impl Workspace {
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         cx.subscribe_in(&sidebar, window, Self::sidebar_event).detach();
+        let inbox = cx.new(|cx| Inbox::new(sidebar.clone(), cx));
+        cx.subscribe_in(&inbox, window, Self::inbox_event).detach();
+        cx.observe(&sidebar, |this, sidebar, cx| {
+            let shown = sidebar.read(cx).choices();
+            this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
+            this.count(cx);
+        })
+        .detach();
+        cx.observe(&inbox, |this, _, cx| this.count(cx)).detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -161,6 +178,9 @@ impl Workspace {
             window: window.window_handle(),
             hosts: Vec::new(),
             sidebar,
+            inbox,
+            section: Section::Chats,
+            counts: Counts::default(),
             tiles: cx.new(|_| Tiles::default()),
             settings: None,
             problem: None,
@@ -347,9 +367,20 @@ impl Workspace {
                 self.drafts.remove(key);
                 self.chats_changed(&key.machine, cx);
             }
-            SidebarEvent::OpenSettings if self.settings.is_some() => self.close_settings(cx),
-            SidebarEvent::OpenSettings => self.open_settings(window, cx),
             SidebarEvent::Refresh => self.wake_all(),
+        }
+    }
+
+    fn inbox_event(
+        &mut self,
+        _: &Entity<Inbox>,
+        event: &InboxEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            InboxEvent::Open(chat) => self.open(chat, window, cx),
+            InboxEvent::Refresh => self.wake_all(),
         }
     }
 
@@ -401,6 +432,7 @@ impl Workspace {
                 self.chats_changed(&chat.read(cx).key.machine.clone(), cx);
             }
             TilesEvent::Dropped(chat, tile, place) => {
+                self.inbox.update(cx, |inbox, cx| inbox.read_item(&chat.key, cx));
                 let open = self.find(&chat.key, cx);
                 let chat = open.unwrap_or_else(|| self.new_chat(chat.clone(), window, cx));
                 self.tiles.update(cx, |tiles, cx| tiles.place(chat, *tile, *place, window, cx));
@@ -452,6 +484,7 @@ impl Workspace {
                 self.ahead.retain(|ahead| ahead.key.machine != *id);
                 self.drafts.retain(|key, _| key.machine != *id);
                 self.sidebar.update(cx, |sidebar, cx| sidebar.remove_machine(id, cx));
+                self.inbox.update(cx, |inbox, cx| inbox.remove_machine(id, cx));
             }
             SettingsEvent::ComputerSwitched => self.switch_computer(cx),
             SettingsEvent::Closed => self.close_settings(cx),
@@ -540,6 +573,7 @@ impl Workspace {
     fn mark_active(&self, cx: &mut Context<Self>) {
         let key = self.tiles.read(cx).active().map(|chat| chat.read(cx).key.clone());
         let in_view = self.tiles.read(cx).in_view().iter().map(|chat| chat.read(cx).key.clone()).collect();
+        self.inbox.update(cx, |inbox, cx| inbox.select(key.clone(), cx));
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.select(key, cx);
             sidebar.set_in_view(in_view, cx);
@@ -853,6 +887,7 @@ impl Workspace {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
+        self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, Some(gateway.clone()), cx));
         self.ask_statuses(id, gateway, cx);
         self.read_recent_ahead(cx);
         self.update_settings(cx);
@@ -870,6 +905,7 @@ impl Workspace {
             sidebar.clear_statuses(id, cx);
             sidebar.set_gateway(id, None, cx);
         });
+        self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, None, cx));
         for chat in self.chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.disconnected(problem.clone(), cx));
         }
@@ -884,6 +920,9 @@ impl Workspace {
             if let Some(host) = self.host(id) {
                 host.ask.try_send(()).ok();
             }
+        }
+        for event in events.iter().filter(|event| event.kind == "sessions.changed") {
+            self.inbox.update(cx, |inbox, cx| inbox.update_soon(id, &event.payload, cx));
         }
         if events.iter().any(|event| event.kind == "projects.changed") {
             self.sidebar.update(cx, |sidebar, cx| sidebar.read_projects(id, cx));
@@ -1064,7 +1103,12 @@ impl Render for Workspace {
         let sidebar = self.sidebar.read(cx);
         let is_resizing = sidebar.is_resizing();
         // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
-        let sidebar_style = StyleRefinement::default().flex_none().h_full().w(sidebar.width(window));
+        let list_style = StyleRefinement::default().flex_none().h_full().w(sidebar.width(window));
+        let edge = self.sidebar.update(cx, |sidebar, cx| sidebar.edge(theme, cx));
+        let list = match self.section {
+            Section::Chats => self.sidebar.clone().cached(list_style).into_any_element(),
+            Section::Inbox => self.inbox.clone().cached(list_style).into_any_element(),
+        };
         div()
             .size_full()
             .flex()
@@ -1073,8 +1117,8 @@ impl Render for Workspace {
             .text_color(theme.text)
             .when(is_resizing, |root| root.cursor_col_resize())
             // The pointer leaves the sidebar while its edge is dragged, so the whole window listens.
-            .on_mouse_move(cx.listener(|this, event, _, cx| {
-                this.sidebar.update(cx, |sidebar, cx| sidebar.resize(event, cx));
+            .on_mouse_move(cx.listener(|this, event, window, cx| {
+                this.sidebar.update(cx, |sidebar, cx| sidebar.resize(event, window, cx));
             }))
             .on_mouse_up(
                 MouseButton::Left,
@@ -1084,7 +1128,8 @@ impl Render for Workspace {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.sidebar.update(cx, |it, cx| it.stop_resizing(cx))),
             )
-            .child(self.sidebar.clone().cached(sidebar_style))
+            .child(self.rail(theme, cx))
+            .child(div().relative().flex_none().h_full().child(list).child(edge))
             .child(div().flex_1().min_w_0().h_full().map(|side| match &self.settings {
                 Some(settings) => side.child(settings.clone()),
                 None => side.child(self.tiles.clone()),

@@ -30,8 +30,16 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 /// The gateway's answer to a call that it doesn't do.
 #[derive(Debug)]
 pub struct Refusal {
+    pub code: i64,
     pub message: String,
     pub data: Value,
+}
+
+impl Refusal {
+    /// Whether Hermes is too old for the call.
+    pub fn is_unknown_method(&self) -> bool {
+        self.code == -32601
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -152,6 +160,7 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
         let result = match &frame["error"] {
             Value::Null => Ok(frame["result"].clone()),
             error => Err(Refusal {
+                code: error["code"].as_i64().unwrap_or(0),
                 message: error["message"].as_str().unwrap_or("Hermes refused the request.").to_owned(),
                 data: error["data"].clone(),
             }

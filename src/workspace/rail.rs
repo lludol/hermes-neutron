@@ -1,0 +1,165 @@
+//! The icons at the left of the window, which choose what is next to them.
+
+use super::Workspace;
+use crate::{
+    sidebar::ROW_HEIGHT,
+    theme::{RAIL_WIDTH, Theme, chats_icon},
+};
+use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rems};
+use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
+
+/// What can be in the place of the list. A new one needs an icon here, its view in `Workspace::render`, and a
+/// place in `Workspace::sections`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Section {
+    Chats,
+    Inbox,
+}
+
+impl Section {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Chats => "Chats",
+            Self::Inbox => "Inbox",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            Self::Chats => chats_icon(),
+            Self::Inbox => Icon::new(IconName::Inbox),
+        }
+    }
+}
+
+/// How much is unread in each section.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Counts {
+    chats: usize,
+    /// There is none if no Hermes has an inbox.
+    inbox: Option<usize>,
+}
+
+impl Workspace {
+    /// The sections that there are now, with what is unread in them.
+    fn sections(&self) -> Vec<(Section, usize)> {
+        let inbox = self.counts.inbox.map(|count| (Section::Inbox, count));
+        [Some((Section::Chats, self.counts.chats)), inbox].into_iter().flatten().collect()
+    }
+
+    /// Takes over what is unread.
+    pub(super) fn count(&mut self, cx: &mut Context<Self>) {
+        let inbox = self.inbox.read(cx);
+        let has_inbox = inbox.is_available(self.section == Section::Inbox);
+        let counts =
+            Counts { chats: self.sidebar.read(cx).missed(), inbox: has_inbox.then(|| inbox.unread()) };
+        if self.counts != counts {
+            self.counts = counts;
+            cx.notify();
+        }
+        if !self.sections().iter().any(|(section, _)| *section == self.section) {
+            self.section = Section::Chats;
+            cx.notify();
+        }
+    }
+
+    fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
+        self.section = section;
+        // The first machine has to be added before anything else.
+        if !self.hosts.is_empty() {
+            self.close_settings(cx);
+        }
+        // The section that the user left may be gone.
+        self.count(cx);
+        cx.notify();
+    }
+
+    pub(super) fn rail(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let is_in_settings = self.settings.is_some();
+        let sections = self.sections().into_iter().map(|(section, count)| {
+            let is_active = self.section == section && !is_in_settings;
+            item(section.label(), section.icon(), count, is_active, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)))
+        });
+        let sections: Vec<_> = sections.collect();
+        let settings = Icon::new(IconName::Settings);
+        let settings = item("Settings", settings, 0, is_in_settings, theme).on_click(cx.listener(
+            |this, _, window, cx| match this.settings {
+                Some(_) => this.close_settings(cx),
+                None => this.open_settings(window, cx),
+            },
+        ));
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_center()
+            // There is space for the counts, which stand out above the icons.
+            .gap_3()
+            .w(RAIL_WIDTH)
+            .h_full()
+            .py_3()
+            .border_r_1()
+            .border_color(theme.border)
+            .bg(theme.panel)
+            .children(sections)
+            .child(div().flex_1())
+            .child(settings)
+    }
+}
+
+fn item(label: &'static str, icon: Icon, count: usize, is_active: bool, theme: Theme) -> Stateful<Div> {
+    let badge = short(count).map(|count| {
+        div()
+            .absolute()
+            // Above the icon and not on it, since three signs are wider than the icon.
+            .top(rems(-0.5))
+            .right_0()
+            .min_w(rems(1.))
+            .px(rems(0.1875))
+            .rounded_sm()
+            .text_xs()
+            .line_height(rems(1.))
+            .text_center()
+            .bg(theme.success)
+            .text_color(theme.background)
+            .child(count)
+    });
+    div()
+        .id(label)
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(ROW_HEIGHT)
+        .rounded_md()
+        .cursor_pointer()
+        .map(|item| match is_active {
+            true => item.bg(theme.accent.opacity(0.14)),
+            false => item.text_color(theme.muted).hover(|style| style.bg(theme.hover)),
+        })
+        .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+        .child(icon.size(rems(1.125)))
+        .children(badge)
+}
+
+/// A count for a small place.
+fn short(count: usize) -> Option<SharedString> {
+    match count {
+        0 => None,
+        1..100 => Some(count.to_string().into()),
+        _ => Some("99+".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short;
+
+    #[test]
+    fn counts_stay_short() {
+        assert_eq!(short(0), None);
+        assert_eq!([1, 99, 100, 5000].map(|count| short(count).unwrap()), ["1", "99", "99+", "99+"]);
+    }
+}
