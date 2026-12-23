@@ -82,7 +82,7 @@ impl Tab {
     fn status(&self, cx: &App) -> Status {
         match self {
             Self::Chat(chat) => chat.read(cx).status(),
-            Self::Room(room) => room.read(cx).status(),
+            Self::Room(room) => room.read(cx).sign(cx),
         }
     }
 

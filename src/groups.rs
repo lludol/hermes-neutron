@@ -14,7 +14,7 @@ use crate::{
     ago::{ago, now},
     chat::{ChatKey, Status},
     gateway::{self, Gateway, Refusal},
-    room::outbox::{Outbox, Unsent},
+    room::outbox::{Message, Outbox, Stage, Unsent},
     seen::{Reading, Seen},
     sidebar::Sidebar,
     store,
@@ -23,7 +23,12 @@ use crate::{
 };
 use anyhow::{Error, Result};
 use async_channel::{Receiver, Sender};
-use futures::{FutureExt, future::join_all, select_biased};
+use futures::{
+    FutureExt,
+    channel::oneshot,
+    future::{LocalBoxFuture, join_all},
+    select_biased,
+};
 use gpui::{
     Anchor, AsyncApp, Context, Div, ElementId, Entity, EventEmitter, FontWeight, Rems, SharedString, Task,
     UniformListScrollHandle, WeakEntity, Window, div, prelude::*, rems, uniform_list,
@@ -110,6 +115,15 @@ struct Listed {
     unread: Vec<String>,
 }
 
+impl Listed {
+    /// Whether a room that was there before is gone now.
+    fn has_no(&self, room: &Room) -> bool {
+        // The rooms that couldn't be read aren't gone.
+        !self.unread.iter().any(|it| *it == *room.key.profile)
+            && !self.rooms.iter().any(|it| it.key.id == room.key.id)
+    }
+}
+
 pub struct Groups {
     /// It knows how wide the list is, and which profiles there are.
     sidebar: Entity<Sidebar>,
@@ -181,12 +195,15 @@ impl Groups {
     }
 
     fn status(&self, room: &Room) -> Status {
-        self.statuses.get(&room.key.id).copied().unwrap_or(Status::Idle)
+        // What the user wrote comes first. The room shows the rest too.
+        let status = self.statuses.get(&room.key.id).filter(|_| !self.is_undecided(room));
+        status.copied().unwrap_or(Status::Idle)
     }
 
     fn is_missed(&self, room: &Room) -> bool {
         !self.in_view.contains(&room.key.id)
-            && self.seen.is_missed(&room.seen_key(), room.updated_at, Reading::default())
+            && (self.is_undecided(room)
+                || self.seen.is_missed(&room.seen_key(), room.updated_at, Reading::default()))
     }
 
     fn machine(&mut self, id: &SharedString) -> Option<&mut Machine> {
@@ -386,11 +403,22 @@ impl Groups {
             self.machines.iter().any(|machine| machine.id == *id && machine.gateway.is_some())
         };
         self.rows = rooms::merge(shown.into_iter(), is_connected);
+        // The words of the user can be reached even if their room can't.
+        let is_known =
+            |id: &SharedString| self.machines.iter().flat_map(|it| &it.rooms).any(|it| it.key.id == *id);
+        let lost = self.outbox.undecided().filter_map(|message| message.unsent.room.clone());
+        let mut lost: Vec<_> = lost.filter(|it| !is_known(&it.room.id)).map(Room::lost).collect();
+        lost.sort_by(|one, other| one.key.id.cmp(&other.key.id));
+        self.rows.splice(0..0, lost);
         self.mark_seen();
         cx.notify();
     }
 
     fn answered(&mut self, id: &SharedString, answer: Result<Listed>, cx: &mut Context<Self>) -> bool {
+        let old = self.machine(id).map(|machine| machine.rooms.clone()).unwrap_or_default();
+        for room in old.iter().filter(|room| answer.as_ref().is_ok_and(|it| it.has_no(room))) {
+            self.room_gone(&room.key, cx);
+        }
         let Some(machine) = self.machine(id) else { return false };
         machine.is_loading = false;
         machine.error = None;
@@ -441,6 +469,7 @@ impl Groups {
         let rooms =
             self.rows.iter().filter(|room| room.key.machine == *id && !self.open.contains(&room.key.id));
         let rooms = rooms.filter(|room| changed.is_none_or(|changed| changed.contains(&*room.key.id)));
+        let rooms = rooms.filter(|room| !room.is_lost());
         rooms.take(LOOKED_AT).map(|room| room.key.clone()).collect()
     }
 
@@ -466,17 +495,14 @@ impl Groups {
         if self.outbox.saved() != self.unfinished.unsent {
             self.save_unfinished();
         }
+        self.arrange(cx);
         cx.emit(GroupsEvent::Sending(room.clone()));
         result
     }
 
-    /// Says that a message wasn't sent, if its room isn't open.
-    pub fn say_unsent(&mut self, room: &SharedString, title: &str, cx: &mut Context<Self>) {
-        if !self.open.contains(room) {
-            self.notice =
-                Some(format!("Your message to “{title}” wasn't sent. It is still in the group.").into());
-            cx.notify();
-        }
+    /// Whether the user has to decide what becomes of a message to a room.
+    fn is_undecided(&self, room: &Room) -> bool {
+        self.outbox.get(&room.key.id).is_some_and(Message::is_undecided)
     }
 
     fn save_unfinished(&mut self) {
@@ -633,19 +659,22 @@ impl Groups {
     }
 
     /// Renews the permission to ask an agent that is in the room already.
-    pub fn renew_seat(&mut self, room: Room, member: &str, cx: &mut Context<Self>) -> Task<()> {
+    pub fn renew_seat(&mut self, room: Room, member: &str, cx: &mut Context<Self>) -> oneshot::Receiver<()> {
         let key = format!("{}/{member}", room.key.id);
         self.renewals.insert(key.clone(), None);
         let seat = self.seat(room, member, false, cx);
-        cx.spawn(async move |this, cx| {
+        let this = cx.weak_entity();
+        let mut app = cx.to_async();
+        let renew = async move {
             let result = seat.await;
-            this.update(cx, |this, _| {
+            this.update(&mut app, |this, _| {
                 if result.is_err() {
                     this.renewals.insert(key, Some(now()));
                 }
             })
             .ok();
-        })
+        };
+        to_the_end(renew, |renew| cx.foreground_executor().spawn(renew).detach())
     }
 
     /// Lets a room ask an agent of another machine, because the user wants that, or once more. If it
@@ -766,7 +795,12 @@ impl Groups {
         let names =
             room.members.iter().map(|member| member.called.to_string()).collect::<Vec<_>>().join(", ");
         let machine = self.name_of(&room.key.machine).filter(|_| self.sidebar.read(cx).has_machines());
+        let message = self.outbox.get(&room.key.id).filter(|message| message.is_undecided());
         let about = match machine {
+            // Nothing else is known of it.
+            _ if room.is_lost() => {
+                message.and_then(|message| rooms::clean(message.text())).unwrap_or_default()
+            }
             // The names of its members say it otherwise.
             Some(machine) if !room.has_peers() => format!("{machine} · {names}"),
             _ => names,
@@ -774,6 +808,10 @@ impl Groups {
         let tooltip = format!("{}\n{about}", room.name).into();
         let time = div().flex().flex_none().justify_end().min_w(rems(1.875)).text_xs();
         let time = match status {
+            _ if let Some(message) = message => {
+                let text = if message.stage == Stage::Unsent { "Not sent" } else { "Unclear" };
+                time.text_color(theme.warning).child(text)
+            }
             Status::Working => time.text_color(theme.accent).child("Working"),
             Status::Waiting => time.text_color(theme.warning).child("Needs you"),
             _ => time
@@ -893,6 +931,19 @@ impl Render for Groups {
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
             .children(self.notice(theme, cx))
     }
+}
+
+/// Starts something that goes on if nobody waits for its signal any more.
+fn to_the_end(
+    work: impl Future<Output = ()> + 'static,
+    start: impl FnOnce(LocalBoxFuture<'static, ()>),
+) -> oneshot::Receiver<()> {
+    let (done, signal) = oneshot::channel();
+    start(Box::pin(async move {
+        work.await;
+        done.send(()).ok();
+    }));
+    signal
 }
 
 /// Reads the rooms of a machine, and again when Hermes says that they changed. It never asks from time to
@@ -1165,6 +1216,27 @@ mod tests {
     }
 
     #[test]
+    fn a_renewal_ends_even_if_the_message_waits_no_more() {
+        let mut pool = futures::executor::LocalPool::new();
+        let (answer, answered) = oneshot::channel::<()>();
+        let has_ended = std::rc::Rc::new(std::cell::Cell::new(false));
+        let noted = has_ended.clone();
+        let renew = async move {
+            answered.await.ok();
+            noted.set(true);
+        };
+        let spawner = pool.spawner();
+        let start = |work| futures::task::LocalSpawnExt::spawn_local(&spawner, work).unwrap();
+        let signal = to_the_end(renew, start);
+        pool.run_until_stalled();
+        // The machine is slow, so the message goes out without it.
+        drop(signal);
+        answer.send(()).ok();
+        pool.run_until_stalled();
+        assert!(has_ended.get(), "it would count as being renewed forever");
+    }
+
+    #[test]
     fn finds_a_room_wherever_it_is_stored() {
         let listed = read(Fake(|method, params| {
             if method == "groups.capabilities" {
@@ -1242,7 +1314,8 @@ mod tests {
     fn what_is_kept_can_be_read_again() {
         let mut unfinished = Unfinished::default();
         let payload = json!({"text": "Hi"});
-        let unsent = Unsent { event: "e".into(), payload, after: 3, is_held: true, files: 0 };
+        let unsent =
+            Unsent { event: "e".into(), payload, after: 3, is_held: true, files: 0, sent_at: 0., room: None };
         unfinished.unsent.insert("room-1".into(), unsent);
         let text = serde_json::to_string(&unfinished).unwrap();
         assert_eq!(serde_json::from_str::<Unfinished>(&text).unwrap(), unfinished);
