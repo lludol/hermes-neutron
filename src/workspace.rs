@@ -11,7 +11,7 @@ use self::{
 };
 use crate::{
     api::Session,
-    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status},
+    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status, resend::Resends},
     config::{self, Machine},
     device::{self, Route},
     gateway::{self, Gateway, Offer},
@@ -536,6 +536,7 @@ impl Workspace {
                 self.kept.retain(|chat| chat.read(cx).key.machine != *id);
                 self.ahead.retain(|ahead| ahead.key.machine != *id);
                 self.drafts.retain(|key, _| key.machine != *id);
+                Resends::retain(cx, |copy| copy.chat.machine != *id);
                 self.sidebar.update(cx, |sidebar, cx| sidebar.remove_machine(id, cx));
                 self.inbox.update(cx, |inbox, cx| inbox.remove_machine(id, cx));
                 self.groups.update(cx, |groups, cx| groups.remove_machine(id, cx));

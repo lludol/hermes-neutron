@@ -35,6 +35,8 @@ pub(super) struct Card {
     suggestion: Option<(Choice, SharedString)>,
     offers_models: bool,
     billing_url: Option<SharedString>,
+    /// The reply is there up to the limit of the model, and Hermes can write the rest, now or not.
+    can_continue: Option<bool>,
 }
 
 /// What a card depends on besides the failure.
@@ -52,11 +54,14 @@ struct Around<'a> {
 impl Card {
     fn new(key: u64, failure: &Failure, around: Around, zone: &TimeZone) -> Self {
         let Around { name, model, source, is_ready, now } = around;
-        let is_question = failure.turn.is_question;
+        let is_question = failure.can_retry();
         let differs = |old: &Option<String>, new: &str| old.as_ref().is_some_and(|old| old != new);
+        // Hermes calls all providers that the user added like this, and then doesn't say which one it was.
+        let is_unnamed = |provider: &str| provider == "custom";
+        let failed_at = failure.provider.clone().filter(|provider| !is_unnamed(provider));
         let other = model.filter(|it| {
-            let has_provider = !it.provider.is_empty();
-            differs(&failure.model, &it.model) || has_provider && differs(&failure.provider, &it.provider)
+            let has_provider = !it.provider.is_empty() && !is_unnamed(&it.provider);
+            differs(&failure.model, &it.model) || has_provider && differs(&failed_at, &it.provider)
         });
         let mut notes = Vec::new();
         if let Some(other) = other.filter(|_| is_question) {
@@ -69,6 +74,14 @@ impl Card {
         if failure.turn.has_worked && is_question {
             let text =
                 "Hermes already used tools for this. Retry starts from your message, and may do it again.";
+            notes.push(text.into());
+        }
+        if failure.turn.has_written && is_question {
+            notes.push("Retry drops what Hermes has already written.".into());
+        }
+        if failure.turn.is_question && failure.turn.is_unsure {
+            let text =
+                "Hermes doesn't say whether this was about your last message, which may have its answer.";
             notes.push(text.into());
         }
         let suggestion = failure.suggestion.as_ref().map(|it| {
@@ -88,6 +101,7 @@ impl Card {
             offers_models: is_question && is_about_model && suggestion.is_none(),
             suggestion,
             billing_url: failure.billing_url.clone().map(Into::into),
+            can_continue: failure.is_too_long().then_some(is_ready),
         }
     }
 
@@ -129,7 +143,8 @@ impl ChatView {
         let is_changing = model.wanted.is_some() && !model.is_deferred || model.question.is_some();
         let next = model.wanted.as_ref().or(model.current.as_ref());
         let source = next.map(|it| known(&it.provider.to_string()).unwrap_or_else(|| it.provider.clone()));
-        let around = Around { name, model: next, source, is_ready: self.can_rewrite() && !is_changing, now };
+        let around =
+            Around { name, model: next, source, is_ready: self.can_rewrite(cx) && !is_changing, now };
         let key = self.transcript.entries()[index].key;
         let card = Card::new(key, failure, around, &TimeZone::system());
         let change = failure.resets_at.and_then(|at| until_change(at, now));
@@ -250,8 +265,12 @@ impl ChatView {
             let button = if is_about_money { button.outline() } else { button.primary() };
             button.on_click(cx.listener(|this, _, window, cx| this.retry_failed(window, cx)))
         });
+        let go_on = shown.can_continue.map(|is_ready| {
+            let button = Button::new("continue").small().primary().label("Continue").disabled(!is_ready);
+            button.on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx)))
+        });
         let buttons = div().flex().flex_wrap().flex_auto().justify_end().gap_2().children(details_button);
-        let buttons = buttons.children(model).children(billing).children(retry);
+        let buttons = buttons.children(model).children(billing).children(retry).children(go_on);
         card(color)
             .flex()
             .flex_col()
@@ -279,7 +298,7 @@ mod tests {
             {"provider": "anthropic", "model": "b", "label": "Model B"}]}});
         let value = json!({"error_surface": surface, "billing": billing});
         let failure = Failure::parse(&value, "HTTP 429".into(), NOW).unwrap();
-        failure.of(Turn { row: Some(4), is_question: true, has_worked: false })
+        failure.of(Turn { row: Some(4), is_question: true, ..Turn::default() })
     }
 
     fn choice(model: &'static str) -> Choice {
@@ -303,12 +322,22 @@ mod tests {
         assert!(after.suggestion.is_none() && after.offers_models);
         let elsewhere = Choice { provider: "other".into(), model: "a".into() };
         assert_eq!(draw(&failure, &elsewhere, NOW).notes, ["Retry uses a from Anthropic."]);
+        // Hermes leaves out the name of a provider that the user added.
+        let own = |provider: &str| Choice { provider: provider.to_owned().into(), model: "a".into() };
+        let failed = |provider: &str| {
+            let mut failure = failure.clone();
+            failure.provider = Some(provider.into());
+            failure
+        };
+        assert!(draw(&failed("custom"), &own("custom:lab"), NOW).notes.is_empty());
+        assert!(draw(&failed("custom:lab"), &own("custom"), NOW).notes.is_empty());
+        assert_eq!(draw(&failed("custom:lab"), &own("custom:home"), NOW).notes.len(), 1);
     }
 
     #[test]
     fn only_a_message_of_the_user_can_be_tried_again() {
         let mut failure = failure("rate_limit", json!(null));
-        failure.turn = Turn { is_question: false, has_worked: true, row: None };
+        failure.turn = Turn { has_worked: true, ..Turn::default() };
         let card = draw(&failure, &choice("b"), NOW);
         assert_eq!((card.retry, card.suggestion, card.offers_models), (None, None, false));
         assert!(card.notes.is_empty());
@@ -320,6 +349,30 @@ mod tests {
         failure.turn.has_worked = true;
         let card = draw(&failure, &choice("a"), NOW);
         assert!(card.notes.len() == 1 && card.kind == Kind::Other(Reason::Overloaded) && !card.offers_models);
+    }
+
+    #[test]
+    fn says_that_a_begun_reply_is_dropped() {
+        let mut failure = failure("stream_drop", json!(null));
+        failure.turn.has_written = true;
+        assert_eq!(draw(&failure, &choice("a"), NOW).notes, ["Retry drops what Hermes has already written."]);
+    }
+
+    #[test]
+    fn offers_nothing_if_there_may_be_an_answer() {
+        let mut failure = failure("overloaded", json!(null));
+        failure.turn.is_unsure = true;
+        let card = draw(&failure, &choice("b"), NOW);
+        assert!(card.retry.is_none() && card.suggestion.is_none() && card.notes.len() == 1);
+    }
+
+    #[test]
+    fn a_reply_that_was_cut_off_can_go_on() {
+        let mut failure = failure("truncated", json!(null));
+        failure.turn.has_written = true;
+        let card = draw(&failure, &choice("a"), NOW);
+        assert!(card.retry.is_none() && card.notes.is_empty() && card.can_continue == Some(true));
+        assert!(!draw(&self::failure("rate_limit", json!(null)), &choice("a"), NOW).can_continue.is_some());
     }
 
     #[test]

@@ -105,7 +105,10 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Why a turn failed comes from the fields of Hermes (`src/failure.rs`), and never from words in the text of the error. What Hermes doesn't say stays as it is, in `Item::Error`.
 - The card belongs to the last turn only. Once something came after it, it is one line. The whole error is always behind “Details” or in the tooltip.
-- “Retry” makes Hermes forget the message and sends it again with its files: one click sends once, and nothing does it by itself, also not after the reset or a lost connection. If it isn't clear whether Hermes forgot the message, the stored rows say it, and the message goes back to the message box.
+- “Retry” makes Hermes forget the message and sends it again with its files: one click sends once, and nothing does it by itself, also not after the reset or a lost connection.
+- Hermes can't do both in one step, for a changed message neither. What the user wrote is always in one place: in the chat, in the message box, or in `src/chat/resend.rs`. That is on the disk before Hermes is asked to forget anything, and until the rows of the chat say that Hermes has the message. If it has neither the old nor the new one, a card shows it until the user decides, and the list says “Not sent”.
+- Nothing is forgotten that came after the failed turn, nor an answer. Hermes doesn't list the messages that it writes to itself, so a reply can be to one of those: `has_only_failed` in `src/transcript.rs`. Where it isn't sure, there is no “Retry”.
+- A reply that is only too long is no reason to throw it away. It has “Continue”, which sends a normal message.
 - While Hermes tries again by itself, the line of what it does says so, and there is no button.
 - A page to pay on is opened only if Hermes gives one, and only with `https`.
 

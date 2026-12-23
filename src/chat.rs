@@ -3,6 +3,7 @@
 mod access;
 mod background;
 mod find;
+pub mod resend;
 mod retry;
 mod rewrite;
 
@@ -51,7 +52,8 @@ use gpui_kit::{
         popover::Popover,
     },
 };
-use rewrite::{Editing, Unclear};
+use resend::Resends;
+use rewrite::Editing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -180,10 +182,12 @@ pub struct ChatView {
     access_error: Option<SharedString>,
     /// Why the last message couldn't be changed.
     rewrite_error: Option<SharedString>,
-    /// Hermes may have forgotten this message, which was to be sent again. The next rows say so.
-    unclear: Option<Unclear>,
-    /// Hermes has forgotten it, so it goes back to where the user writes.
-    unsent: Option<Unclear>,
+    /// Hermes didn't say whether it has forgotten a message, which was to be sent again. The next rows do.
+    has_no_answer: bool,
+    /// The copy of a message that went back to where the user writes, by its id.
+    taken_back: Option<String>,
+    /// Finds out what became of the message that the app has a copy of.
+    looking: Option<Task<()>>,
     /// The failure that the chat stopped at, as it is drawn.
     card: Option<retry::Card>,
     /// Keeps the time until a limit ends right.
@@ -357,6 +361,7 @@ impl ChatView {
         // The text keeps the colors of the hits.
         cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
         cx.observe_self(|this, cx| this.update_card(cx)).detach();
+        cx.observe_global::<Resends>(|this, cx| this.copy_changed(cx)).detach();
         Self {
             session_id: key.id.to_string(),
             key,
@@ -385,8 +390,9 @@ impl ChatView {
             shown_question: access::Shown::default(),
             access_error: None,
             rewrite_error: None,
-            unclear: None,
-            unsent: None,
+            has_no_answer: false,
+            taken_back: None,
+            looking: None,
             card: None,
             card_timer: None,
             has_asked_names: false,
@@ -566,10 +572,7 @@ impl ChatView {
             Some(editing) => editing.into_draft(),
             None => self.composer.read(cx).value(),
         };
-        let draft = match self.unsent.take() {
-            Some(unsent) => unsent.into_draft(draft),
-            None => draft,
-        };
+        (self.looking, self.taken_back) = (None, None);
         (self.key.clone(), draft)
     }
 
@@ -627,7 +630,7 @@ impl ChatView {
         }
         self.model.open(&snapshot);
         self.subscription = subscription.map(Arc::new);
-        self.resolve_unclear(&page.rows);
+        self.look_after(&snapshot, cx);
         self.answering = None;
         self.is_stopping = false;
         self.queue_error = None;
@@ -901,6 +904,7 @@ impl ChatView {
             {
                 // They name places that may be gone after this.
                 self.changed(std::mem::take(&mut changes), cx);
+                self.was_forgotten(row, cx);
                 if self.transcript.forget(row) {
                     self.shown = None;
                     let count = self.transcript.entries().len();
@@ -2166,7 +2170,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         self.update_fields(window, cx);
-        self.take_unsent(window, cx);
+        self.restore_edit(window, cx);
         self.note_question();
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
@@ -2227,6 +2231,7 @@ impl Render for ChatView {
                         .children(self.failure(theme, cx))
                         .children(self.prompt(theme, cx))
                         .children(self.lost_card(theme, cx))
+                        .children(self.unsent(theme, cx))
                         .children(self.model_question(theme, cx))
                         .children(self.activity(theme, cx))
                         .children(self.queue(theme, cx))
@@ -2255,10 +2260,7 @@ impl Upload<'_> {
         let mut references = Vec::new();
         let mut images = Vec::new();
         for file in kept {
-            match file.is_seen {
-                true => images.push(json!({"path": file.path, "mime": file.image_type()})),
-                false => references.push(file.reference()),
-            }
+            references.push(file.reference());
         }
         for file in attachments.iter().cloned() {
             if file.image_type.is_some() {
@@ -2440,14 +2442,24 @@ async fn try_mutate(
             "payload": payload,
         }))
     })?;
+    match mutate(gateway, params).await? {
+        Ok(answer) => Ok(Some(answer)),
+        Err(fences) => {
+            this.update(cx, |this, _| this.model.fence(&fences))?;
+            Ok(None)
+        }
+    }
+}
+
+/// The same, but what the chat has to be is in `params`. If it is something else, Hermes says what it is.
+async fn mutate(gateway: &Gateway, params: Value) -> Result<Result<Value, Value>> {
     let error = match gateway.call("session.mutate", params).await {
-        Ok(answer) => return Ok(Some(answer)),
+        Ok(answer) => return Ok(Ok(answer)),
         Err(error) => error,
     };
     match error.downcast_ref::<Refusal>() {
         Some(it) if matches!(it.message.as_str(), "revision_conflict" | "stale_generation") => {
-            this.update(cx, |this, _| this.model.fence(&it.data))?;
-            Ok(None)
+            Ok(Err(it.data.clone()))
         }
         _ => Err(error),
     }
@@ -2505,6 +2517,31 @@ pub fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
 
 pub fn card(color: Hsla) -> Div {
     div().p_3().rounded_md().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
+}
+
+/// Says what became of a message that Hermes may not have. `files` are the names of its files.
+pub fn unsent_card(
+    title: &'static str,
+    why: Option<SharedString>,
+    files: String,
+    text: String,
+    about: &'static str,
+    buttons: Vec<Button>,
+    theme: Theme,
+) -> Div {
+    card(theme.highlight)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .children(why.map(|why| div().text_color(theme.error).child(why)))
+        .when(!files.is_empty(), |card| card.child(div().text_xs().text_color(theme.muted).child(files)))
+        .when(!text.is_empty(), |card| {
+            let text = selectable("unsent", text);
+            card.child(div().id("unsent-box").max_h(rems(7.5)).overflow_y_scroll().child(text))
+        })
+        .child(about)
+        .child(div().flex().gap_2().children(buttons))
 }
 
 /// Text as it is, in a box that scrolls.

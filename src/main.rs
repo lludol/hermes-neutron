@@ -53,6 +53,7 @@ fn main() {
             gpui_kit::init(cx);
             highlight::init(cx);
             preferences::Preferences::init(cx);
+            chat::resend::Resends::init(cx);
             workspace::bind_keys(cx);
             cx.on_app_quit(|_| {
                 device::end_all();

@@ -1,12 +1,18 @@
 //! Changes the last message of the user, or sends it again. Hermes first forgets it, with all that came
-//! after it, and then gets the message like any other.
+//! after it, and then gets the message like any other. `resend` has what the user wrote meanwhile.
 
-use super::{ChatView, IMAGE_QUESTION, Upload, newest_page, read_page, try_mutate};
+use super::{
+    ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, Upload, mutate, newest_page, read_page,
+    resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
+    unsent_card, with_references,
+};
 use crate::{
+    ago::now,
     api::Session,
     attachment::Attachment,
     gateway::{Gateway, Refusal},
     refs::{self, Kept},
+    store,
     theme::{Theme, pencil_icon, retry_icon},
     transcript::{self, Phase},
 };
@@ -18,10 +24,16 @@ use gpui_kit::component::{
     input::MoveToEnd,
 };
 use serde_json::{Value, json};
+use std::time::Duration;
+
+/// The gateway takes no larger picture.
+const MAX_PICTURE: u64 = 25 * 1024 * 1024;
 
 /// The message that the user changes now.
 pub(super) struct Editing {
     row: i64,
+    /// The last row that the chat had when the user began, unless the user knows that it has more now.
+    last: Option<i64>,
     /// What was in the composer before, which comes back after this.
     draft: SharedString,
     attachments: Vec<Attachment>,
@@ -33,10 +45,11 @@ impl Editing {
     }
 }
 
-impl Unclear {
-    pub(super) fn into_draft(self, more: SharedString) -> SharedString {
-        [self.words, more.to_string()].join("\n\n").trim().to_owned().into()
-    }
+/// What the user made of the message.
+struct Edited {
+    words: String,
+    kept: Vec<Kept>,
+    attachments: Vec<Attachment>,
 }
 
 /// The last message of the user, as Hermes has it.
@@ -44,32 +57,40 @@ struct Stored {
     row: i64,
     files: Vec<Kept>,
     words: String,
-    /// Hermes has answered it.
-    is_answered: bool,
+    /// The message and all that came after it.
+    rows: Vec<Value>,
 }
 
-/// A message that was to replace the last one, but the connection broke off before Hermes had it for sure.
-pub(super) struct Unclear {
-    /// The last message, which Hermes was asked to forget.
-    row: i64,
-    files: Vec<Kept>,
-    words: String,
+/// A message that can go out as soon as Hermes has forgotten the one before it.
+struct Ready {
+    copy: Resend,
+    attachments: Vec<Attachment>,
+    /// How the chat shows it.
+    shown: String,
 }
 
 /// What became of the last message.
 enum Rewound {
-    Forgotten(Stored),
-    /// It is still there.
-    Refused(anyhow::Error),
-    Unclear(Stored),
+    Forgotten(Box<Ready>),
+    /// It is still there. If the user changed it, the new one comes with it.
+    Refused(anyhow::Error, Option<Box<Ready>>),
+    Unclear,
 }
 
 /// What the message has to be. Another app may have written in the chat meanwhile.
 enum Expected {
-    Row(i64),
+    /// The one that the user has changed, with nothing new after it.
+    Row {
+        row: i64,
+        last: Option<i64>,
+    },
     Words(String),
-    /// The same, and nobody got an answer to it meanwhile.
-    Unanswered(String),
+    /// The one of a turn that failed, with nothing after it that isn't of this turn. An answer would be lost.
+    Failed {
+        row: Option<i64>,
+        rows: Vec<i64>,
+        words: String,
+    },
 }
 
 impl Expected {
@@ -77,31 +98,38 @@ impl Expected {
         // Hermes stores a question for images that came without words.
         let words = |text: &str| if text == IMAGE_QUESTION { String::new() } else { text.to_owned() };
         match self {
-            Self::Row(row) => *row == stored.row,
+            Self::Row { row, last } => {
+                *row == stored.row && (last.is_none() || *last == transcript::last_row(&stored.rows))
+            }
             Self::Words(text) => words(text) == words(&stored.words),
-            Self::Unanswered(text) => !stored.is_answered && words(text) == words(&stored.words),
+            Self::Failed { row, rows, words: text } => {
+                row.map_or(words(text) == words(&stored.words), |row| row == stored.row)
+                    && transcript::has_only_failed(&stored.rows, rows)
+            }
         }
     }
 }
 
 impl ChatView {
     /// Whether Hermes can forget the last message now.
-    pub(super) fn can_rewrite(&self) -> bool {
+    pub(super) fn can_rewrite(&self, cx: &gpui::App) -> bool {
         let chat = &self.transcript;
         let is_free = chat.phase == Phase::Idle && chat.queued.is_empty() && chat.lost.is_none();
-        is_free && self.is_ready() && self.editing.is_none() && !self.key.is_new()
+        // First the user decides about the message that is still here.
+        let has_other = Resends::of(&self.key, cx).is_some_and(|it| it.stage != Stage::Old);
+        is_free && !has_other && self.is_ready() && self.editing.is_none() && !self.key.is_new()
     }
 
     /// The buttons next to the last message, which show up when the pointer is there.
     pub(super) fn rewrite_buttons(&self, index: usize, cx: &mut Context<Self>) -> Option<Div> {
-        if self.transcript.last_question().is_none_or(|(last, _)| last != index) || !self.can_rewrite() {
+        if self.transcript.last_question().is_none_or(|(last, _)| last != index) || !self.can_rewrite(cx) {
             return None;
         }
         let edit = Button::new("edit").icon(pencil_icon()).tooltip("Edit");
         let retry = Button::new("again").icon(retry_icon()).tooltip("Send again");
         let edit = edit.on_click(cx.listener(|this, _, window, cx| this.edit_last(window, cx)));
         let retry = retry.on_click(cx.listener(|this, _, window, cx| {
-            if let Some(expected) = this.expected() {
+            if let Some(expected) = this.expected(cx) {
                 this.replace_last(expected, None, window, cx);
             }
         }));
@@ -118,14 +146,14 @@ impl ChatView {
         Some(line.text_color(theme.muted).child("Editing your last message").child(cancel))
     }
 
-    fn expected(&self) -> Option<Expected> {
-        let (_, text) = self.transcript.last_question().filter(|_| self.can_rewrite())?;
+    fn expected(&self, cx: &gpui::App) -> Option<Expected> {
+        let (_, text) = self.transcript.last_question().filter(|_| self.can_rewrite(cx))?;
         Some(Expected::Words(refs::split_message(text).1))
     }
 
     /// Puts the last message into the composer.
     fn edit_last(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(expected), Some(gateway)) = (self.expected(), self.gateway.clone()) else { return };
+        let (Some(expected), Some(gateway)) = (self.expected(cx), self.gateway.clone()) else { return };
         self.start_rewriting(cx);
         let params = self.params(json!({}));
         cx.spawn_in(window, async move |this, cx| {
@@ -134,13 +162,8 @@ impl ChatView {
                 this.is_preparing = false;
                 match stored {
                     Ok(stored) => {
-                        let draft = this.composer.read(cx).value();
-                        let attachments = std::mem::take(&mut this.attachments);
-                        this.editing = Some(Editing { row: stored.row, draft, attachments });
-                        this.kept = stored.files;
-                        this.set_draft(stored.words.into(), window, cx);
-                        this.focus(window, cx);
-                        window.dispatch_action(Box::new(MoveToEnd), cx);
+                        let last = transcript::last_row(&stored.rows);
+                        this.start_editing(stored.row, last, stored.files, stored.words, window, cx);
                     }
                     Err(error) => this.rewrite_error = Some(reason(&error).into()),
                 }
@@ -149,6 +172,24 @@ impl ChatView {
             .ok();
         })
         .detach();
+    }
+
+    fn start_editing(
+        &mut self,
+        row: i64,
+        last: Option<i64>,
+        files: Vec<Kept>,
+        words: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let draft = self.composer.read(cx).value();
+        let attachments = std::mem::take(&mut self.attachments);
+        self.editing = Some(Editing { row, last, draft, attachments });
+        self.kept = files;
+        self.set_draft(words.into(), window, cx);
+        self.focus(window, cx);
+        window.dispatch_action(Box::new(MoveToEnd), cx);
     }
 
     pub(super) fn cancel_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -165,95 +206,282 @@ impl ChatView {
     }
 
     /// Sends the changed message instead of the old one.
-    pub(super) fn finish_edit(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editing) = &self.editing {
-            self.replace_last(Expected::Row(editing.row), Some(text), window, cx);
+    pub(super) fn finish_edit(&mut self, words: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Editing { row, last, .. }) = self.editing {
+            let edited = Edited { words, kept: self.kept.clone(), attachments: self.attachments.clone() };
+            self.replace_last(Expected::Row { row, last }, Some(edited), window, cx);
         }
     }
 
     /// Sends the message of the turn that failed again, once.
     pub(super) fn retry_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let failure = self.transcript.open_failure().map(|(_, failure)| failure.turn.clone());
-        let Some(turn) = failure.filter(|turn| turn.is_question) else { return };
-        let Some(Expected::Words(words)) = self.expected() else { return };
-        // The row says for sure whether it is the same turn.
-        let expected = turn.row.map_or(Expected::Unanswered(words), Expected::Row);
+        let failure = self.transcript.open_failure().filter(|(_, failure)| failure.can_retry());
+        let Some(turn) = failure.map(|(_, failure)| failure.turn.clone()) else { return };
+        let Some(Expected::Words(words)) = self.expected(cx) else { return };
+        let expected = Expected::Failed { row: turn.row, rows: turn.rows, words };
         self.replace_last(expected, None, window, cx);
     }
 
-    /// Makes Hermes forget the last message, and then sends `text`, or the same message again.
+    /// Asks for the rest of a reply that was cut off.
+    pub(super) fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_rewrite(cx) {
+            return;
+        }
+        // What the user was writing isn't a part of this.
+        let (attachments, kept) = (std::mem::take(&mut self.attachments), std::mem::take(&mut self.kept));
+        self.send("Continue".into(), window, cx);
+        (self.attachments, self.kept) = (attachments, kept);
+    }
+
+    /// Makes Hermes forget the last message, and then sends what the user made of it, or the same again.
     fn replace_last(
         &mut self,
         expected: Expected,
-        text: Option<String>,
+        edited: Option<Edited>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
         // Hermes only takes the message with it, and the user may leave the chat before that is sent.
         let subscription = self.subscription.clone();
-        let params = self.params(json!({}));
+        let chat = self.key.clone();
+        let is_edited = edited.is_some();
         self.start_rewriting(cx);
         cx.spawn_in(window, async move |this, cx| {
-            let result = rewind(&this, &gateway, &expected, cx).await;
+            let result = rewind(&this, &gateway, &session, &expected, edited, cx).await;
             let is_left = this.read_with(cx, |this, _| this.subscription.is_none()).unwrap_or(true);
-            let unsent = match &result {
-                Rewound::Forgotten(stored) if is_left && text.is_none() => {
-                    send_alone(&gateway, &session, params, stored, cx).await.err()
-                }
-                Rewound::Forgotten(_) if is_left => Some(anyhow!("The connection to Hermes was lost.")),
-                _ => None,
-            };
-            drop(subscription);
-            this.update_in(cx, |this, window, cx| {
-                this.is_preparing = false;
-                let stored = match result {
-                    Rewound::Forgotten(stored) => stored,
-                    Rewound::Refused(error) => {
-                        let what = match text {
-                            Some(_) => "The message is still the old one.",
-                            None => "Nothing was sent again.",
-                        };
+            let ready = match result {
+                Rewound::Forgotten(ready) => ready,
+                Rewound::Refused(error, ready) => {
+                    if let Some(mut ready) = ready.filter(|_| is_left) {
+                        // Nobody shows what the user changed any more.
+                        ready.copy.stage = Stage::Unclear;
+                        let bytes = ready.bytes();
+                        cx.update(|_, cx| drop(Resends::start(ready.copy, bytes, cx))).ok();
+                    }
+                    cx.update(|_, cx| Resends::doubt(&chat, cx)).ok();
+                    this.update(cx, |this, cx| {
+                        this.is_preparing = false;
+                        let what = if is_edited { "The message is still the old one." } else { NOT_AGAIN };
                         this.rewrite_error = Some(format!("{what} {}", reason(&error)).into());
+                        if let Some(editing) = &mut this.editing {
+                            // The user sees now what is new, and can still send it.
+                            editing.last = None;
+                        }
                         this.redraw(cx);
                         // Somebody else may have written, so look at what is true now.
-                        return this.open(cx);
-                    }
-                    Rewound::Unclear(stored) => {
-                        this.unclear = Some(this.new_unclear(stored, text));
+                        this.open(cx);
+                    })
+                    .ok();
+                    return;
+                }
+                Rewound::Unclear => {
+                    // The next rows say what is true.
+                    cx.update(|_, cx| Resends::doubt(&chat, cx)).ok();
+                    this.update(cx, |this, cx| {
+                        this.is_preparing = false;
+                        this.has_no_answer = true;
                         this.redraw(cx);
-                        return this.open(cx);
-                    }
-                };
-                if is_left {
-                    // The next rows show the message, if it was sent.
-                    if let Some(error) = unsent {
-                        this.unsent = Some(this.new_unclear(stored, text));
-                        this.take_unsent(window, cx);
-                        this.rewrite_error =
-                            Some(format!("Your message may not have been sent. {error}").into());
-                    }
-                    return this.redraw(cx);
+                        this.open(cx);
+                    })
+                    .ok();
+                    return;
                 }
-                this.transcript.rewind();
-                this.shown = None;
-                let count = this.transcript.entries().len();
-                this.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
-                // What the user was writing before isn't a part of this message.
-                match (text, this.editing.take()) {
-                    (Some(text), Some(Editing { draft, attachments, .. })) => {
-                        this.send(text, window, cx);
-                        this.attachments = attachments;
-                        this.set_draft(draft, window, cx);
-                    }
-                    _ => {
-                        let attachments = std::mem::take(&mut this.attachments);
-                        let kept = std::mem::replace(&mut this.kept, stored.files);
-                        this.send(stored.words, window, cx);
-                        this.attachments = attachments;
-                        this.kept = kept;
-                    }
+            };
+            let Ready { copy, attachments, shown } = *ready;
+            let id = copy.id().to_owned();
+            this.update_in(cx, |this, window, cx| {
+                this.is_preparing = false;
+                // If the chat was left, the next rows show the message.
+                if !is_left {
+                    this.transcript.rewind();
+                    this.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
+                    this.show_sending(&id, shown, cx);
                 }
+                if let Some(Editing { draft, attachments, .. }) = this.editing.take() {
+                    this.kept.clear();
+                    this.attachments = attachments;
+                    this.set_draft(draft, window, cx);
+                }
+                this.redraw(cx);
+            })
+            .ok();
+            let result = deliver(&gateway, &chat, &id, cx).await;
+            drop(subscription);
+            this.update(cx, |this, cx| this.delivered(&id, result, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Shows a message that goes out as the last one of the chat.
+    fn show_sending(&mut self, id: &str, shown: String, cx: &mut Context<Self>) {
+        self.transcript.send(id, shown, now());
+        self.shown = None;
+        let count = self.transcript.entries().len();
+        self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
+        self.changed(Vec::new(), cx);
+    }
+
+    fn delivered(&mut self, id: &str, result: Result<Value>, cx: &mut Context<Self>) {
+        let changes = match result {
+            Ok(receipt) => self.transcript.accepted(id, receipt["admission_id"].as_str().unwrap_or_default()),
+            // The next rows say what is true, and until then it isn't clear.
+            Err(error) => {
+                let text = format!("Your message may not have been sent. {}", reason(&error));
+                self.transcript.send_failed(id, text)
+            }
+        };
+        self.changed(changes, cx);
+    }
+
+    /// Looks for what became of the message that the app has a copy of. `snapshot` was read before the rows.
+    pub(super) fn look_after(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
+        let copy = Resends::of(&self.key, cx).filter(|it| it.stage != Stage::Going).cloned();
+        let (Some(copy), Some(gateway)) = (copy, self.gateway.clone()) else { return };
+        let pending = snapshot["pending"].as_array().into_iter().flatten();
+        let is_waiting = pending.into_iter().any(|row| row["input_id"] == copy.id());
+        let (revision, asked_at) = (self.model.revision, now());
+        let mut params = newest_page(self.params(json!({})));
+        self.looking = Some(cx.spawn(async move |this, cx| {
+            let found = loop {
+                if is_waiting {
+                    break Found::New;
+                }
+                // Without an answer, the next connection asks again.
+                let Ok(page) = read_page(&gateway, params.clone()).await else { return };
+                match (copy.look(&page.rows), page.older) {
+                    (Some(found), _) => break found,
+                    (None, Some(cursor)) => params["cursor"] = cursor.into(),
+                    (None, None) => break Found::Neither,
+                }
+            };
+            this.update(cx, |this, cx| this.found(copy.id(), found, revision, asked_at, cx)).ok();
+        }));
+    }
+
+    fn found(
+        &mut self,
+        id: &str,
+        found: Found,
+        revision: Option<u64>,
+        asked_at: f64,
+        cx: &mut Context<Self>,
+    ) {
+        let (mut is_done, mut was_missing) = (false, false);
+        let is_editing = self.editing.is_some();
+        let change = |copy: &mut Resend| {
+            // What the user changed is in the message box already.
+            let is_there = |copy: &Resend| copy.stage == Stage::Old && is_editing && copy.is_over(revision);
+            was_missing = matches!(copy.stage, Stage::Missing { .. });
+            is_done = copy.stage != Stage::Going && copy.found(found, revision, asked_at) || is_there(copy);
+        };
+        drop(Resends::change(&self.key, id, cx, change));
+        if is_done {
+            Resends::end(&self.key, id, cx);
+        }
+        if found == Found::Neither {
+            // The card says it now.
+            self.rewrite_error = None;
+            if !was_missing {
+                // The edit that the user got back is over, and the message has to go back once more.
+                self.taken_back = None;
+            }
+        }
+        if std::mem::take(&mut self.has_no_answer) && found == Found::Old {
+            let what = if is_editing { "The message is still the old one" } else { "Nothing was sent again" };
+            self.rewrite_error = Some(format!("{what}, since Hermes didn't answer.").into());
+        }
+        if let Some(copy) = Resends::of(&self.key, cx)
+            && copy.stage == (Stage::Missing { is_settled: false })
+        {
+            // Until then, it can still arrive.
+            self.looking = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(Duration::from_secs_f64(SETTLED)).await;
+                this.update(cx, |this, cx| this.open(cx)).ok();
+            }));
+        }
+        cx.emit(ChatEvent::Changed);
+        self.redraw(cx);
+    }
+
+    /// Another part of the app has changed the copy, or a late answer did.
+    pub(super) fn copy_changed(&mut self, cx: &mut Context<Self>) {
+        let is_unclear = Resends::of(&self.key, cx).is_some_and(|it| it.stage == Stage::Unclear);
+        if is_unclear && self.is_live() {
+            self.open(cx);
+        }
+        self.redraw(cx);
+    }
+
+    /// Hermes has forgotten a message, which can be the one that it was asked to forget long ago.
+    pub(super) fn was_forgotten(&mut self, row: i64, cx: &mut Context<Self>) {
+        let copy = Resends::of(&self.key, cx).filter(|it| it.row == row && it.stage == Stage::Old);
+        if let Some(id) = copy.map(|it| it.id().to_owned()) {
+            drop(Resends::change(&self.key, &id, cx, |copy| copy.stage = Stage::Unclear));
+        }
+    }
+
+    /// Opens the edit again that the user had finished, if Hermes still has the old message.
+    pub(super) fn restore_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(copy) = Resends::of(&self.key, cx).filter(|it| it.is_edited) else { return };
+        let (id, words) = (copy.id().to_owned(), copy.parts().1);
+        if copy.stage != Stage::Old {
+            // Hermes has forgotten the old message after all, so there is nothing to change any more.
+            let is_gone =
+                |it: &mut Editing| it.row == copy.row && matches!(copy.stage, Stage::Missing { .. });
+            let Some(Editing { draft, attachments, .. }) = self.editing.take_if(is_gone) else { return };
+            self.kept.clear();
+            self.attachments = attachments;
+            let text = self.composer.read(cx).value();
+            let new = if text.trim() == words { String::new() } else { text.to_string() };
+            return self.set_draft(
+                [new, draft.to_string()]
+                    .join(
+                        "
+
+",
+                    )
+                    .trim()
+                    .to_owned()
+                    .into(),
+                window,
+                cx,
+            );
+        }
+        if self.editing.is_none() && self.is_ready() && self.taken_back.as_ref() != Some(&id) {
+            self.take_back(window, cx);
+        }
+    }
+
+    /// Puts the message back to where the user writes.
+    fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(copy) = Resends::of(&self.key, cx).cloned() else { return };
+        self.taken_back = Some(copy.id().to_owned());
+        cx.spawn_in(window, async move |this, cx| {
+            let (mut files, mut problem) = (Vec::new(), None);
+            for file in &copy.files {
+                let (reading, name) = (store::resend_file(file.file.clone()), file.name.clone());
+                let read = async { Attachment::new(name, reading.await?, None) };
+                match read.await {
+                    Ok(file) => files.push(file),
+                    Err(_) => problem = Some(format!("{} is gone, so it has to be added again.", file.name)),
+                }
+            }
+            this.update_in(cx, |this, window, cx| {
+                let (kept, words) = copy.parts();
+                if copy.stage == Stage::Old {
+                    this.start_editing(copy.row, None, kept, words, window, cx);
+                    this.attachments = files;
+                } else {
+                    this.attachments.splice(0..0, files);
+                    this.give_back(words, kept, window, cx);
+                }
+                this.attach_error = problem.map(Into::into);
+                // As long as Hermes can still forget the old message, the copy stays too.
+                if copy.stage != Stage::Old || copy.is_over(this.model.revision) {
+                    Resends::end(&this.key, copy.id(), cx);
+                }
+                cx.emit(ChatEvent::Changed);
                 this.redraw(cx);
             })
             .ok();
@@ -261,35 +489,57 @@ impl ChatView {
         .detach();
     }
 
-    /// The chat was read again, and `rows` say whether Hermes has forgotten the message.
-    pub(super) fn resolve_unclear(&mut self, rows: &[Value]) {
-        let Some(unclear) = self.unclear.take() else { return };
-        if transcript::last_question(rows).is_some_and(|(row, _)| row == unclear.row) {
-            self.rewrite_error =
-                Some("Nothing was sent again, since the connection to Hermes broke off.".into());
-        } else {
-            self.unsent = Some(unclear);
-        }
+    /// Sends a message once more that may not have arrived. Hermes takes it only once.
+    fn send_copy(&mut self, cx: &mut Context<Self>) {
+        let copy = Resends::of(&self.key, cx).filter(|it| it.is_whole && it.mark().is_some());
+        let (Some(copy), Some(gateway)) = (copy.cloned(), self.gateway.clone()) else { return };
+        let (chat, id) = (self.key.clone(), copy.id().to_owned());
+        drop(Resends::change(&chat, &id, cx, |copy| (copy.stage, copy.why) = (Stage::Going, None)));
+        self.show_sending(&id, copy.shown(), cx);
+        let subscription = self.subscription.clone();
+        cx.spawn(async move |this, cx| {
+            let result = deliver(&gateway, &chat, &id, cx).await;
+            drop(subscription);
+            this.update(cx, |this, cx| this.delivered(&id, result, cx)).ok();
+        })
+        .detach();
     }
 
-    fn new_unclear(&self, stored: Stored, edited: Option<String>) -> Unclear {
-        // The user may have taken a file out of an edited message.
-        let files = if edited.is_some() { self.kept.clone() } else { stored.files };
-        Unclear { row: stored.row, files, words: edited.unwrap_or(stored.words) }
-    }
-
-    pub(super) fn take_unsent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Unclear { files, words, .. }) = self.unsent.take() else { return };
-        // It is a new message now, and no change of one that Hermes has.
-        if let Some(Editing { draft, attachments, .. }) = self.editing.take() {
-            self.kept.clear();
-            self.attachments.extend(attachments);
-            self.set_draft(draft, window, cx);
-        }
-        let text =
-            "The connection to Hermes broke off before your message was sent again. It is in the box below.";
-        self.rewrite_error = Some(text.into());
-        self.give_back(words, files, window, cx);
+    /// Says that a message wasn't sent, or that nobody knows whether it arrived.
+    pub(super) fn unsent(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let copy = Resends::of(&self.key, cx)?;
+        let Stage::Missing { is_settled } = copy.stage else { return None };
+        let title = match is_settled {
+            true => "This message wasn't sent",
+            false => "This message may not have arrived",
+        };
+        let about = match is_settled {
+            true => "Hermes doesn't have it any more. If you dismiss this, it goes back to the box below.",
+            false => {
+                "To try again can't send it twice. You can dismiss this once it is sure that it didn't arrive, \
+                 which takes about a minute."
+            }
+        };
+        let is_taken = self.taken_back.as_deref() == Some(copy.id());
+        let again = copy.is_whole.then(|| {
+            Button::new("send-again")
+                .small()
+                .primary()
+                .label("Try again")
+                .disabled(!self.is_ready() || is_taken)
+                .on_click(cx.listener(|this, _, _, cx| this.send_copy(cx)))
+        });
+        let dismiss = Button::new("take-back")
+            .small()
+            .outline()
+            .label("Dismiss")
+            .disabled(!is_settled || is_taken || self.editing.is_some())
+            .on_click(cx.listener(|this, _, window, cx| this.take_back(window, cx)));
+        let (kept, words) = copy.parts();
+        let names = kept.iter().map(|it| refs::name(&it.path)).chain(copy.files.iter().map(|it| &*it.name));
+        let names = names.collect::<Vec<_>>().join(", ");
+        let buttons = again.into_iter().chain([dismiss]).collect();
+        Some(unsent_card(title, copy.why.clone(), names, words, about, buttons, theme))
     }
 
     fn start_rewriting(&mut self, cx: &mut Context<Self>) {
@@ -299,71 +549,265 @@ impl ChatView {
     }
 }
 
+const NOT_AGAIN: &str = "Nothing was sent again.";
+
 /// Reads the last message of the user, and makes sure that it is the right one.
 async fn read_stored(gateway: &Gateway, params: Value, expected: &Expected) -> Result<Stored> {
     let mut params = newest_page(params);
-    let mut is_answered = None;
+    let mut rows = Vec::new();
     let (row, text) = loop {
         let page = read_page(gateway, params.clone()).await?;
-        // The newest rows say it.
-        is_answered = is_answered.or(Some(transcript::is_answered(&page.rows)));
-        if let Some(found) = transcript::last_question(&page.rows) {
+        rows.splice(0..0, page.rows);
+        if let Some(found) = transcript::last_question(&rows) {
             break found;
         }
         // Hermes may have done a lot since.
         let Some(cursor) = page.older else { bail!("Hermes doesn't have it any more.") };
         params["cursor"] = cursor.into();
     };
+    let start = rows.iter().position(|it| it["row_id"] == row).unwrap_or(0);
     let (files, words) = refs::split_kept(&text);
-    let stored = Stored { row, files, words, is_answered: is_answered == Some(true) };
+    let stored = Stored { row, files, words, rows: rows.split_off(start) };
     if !expected.fits(&stored) {
         bail!("Something else was written in the chat meanwhile.");
     }
     Ok(stored)
 }
 
+/// Makes Hermes forget the last message. What comes in its place is on the disk before, with its files, and
+/// Hermes has those too, so that nothing can stop it from going out afterwards.
 async fn rewind(
     this: &WeakEntity<ChatView>,
     gateway: &Gateway,
+    session: &Session,
     expected: &Expected,
+    edited: Option<Edited>,
     cx: &mut AsyncApp,
 ) -> Rewound {
+    let is_edited = edited.is_some();
+    let mut ready: Option<Ready> = None;
+    let mut last = None;
     for _ in 0..3 {
-        // If the chat has changed, the last message may be another one, so it is read again each time.
-        let stored = match this.read_with(cx, |this, _| this.params(json!({}))) {
-            Ok(params) => read_stored(gateway, params, expected).await,
-            Err(error) => Err(error),
+        // Hermes only changes the chat if nothing has happened there since, so this comes before the rows are
+        // read. All that could be lost is among them then.
+        let known = this.read_with(cx, |this, _| {
+            (this.params(json!({})), this.model.revision, this.model.generation, this.key.clone())
+        });
+        let Ok((params, revision, generation, chat)) = known else {
+            return Rewound::Refused(
+                anyhow!("The chat was closed."),
+                ready.filter(|_| is_edited).map(Box::new),
+            );
         };
-        let stored = match stored {
+        let draft = |stored: Option<&Stored>| {
+            let words =
+                |edited: &Edited| (edited.words.clone(), edited.kept.clone(), edited.attachments.clone());
+            let parts = edited.as_ref().map(words);
+            let row = stored.map(|it| it.row).or(expected.row())?;
+            let parts =
+                parts.or_else(|| stored.map(|it| (it.words.clone(), it.files.clone(), Vec::new())))?;
+            Some(Ready::new(chat.clone(), row, is_edited, &params, parts))
+        };
+        let refused = |error, ready: Option<Ready>| {
+            let ready = ready.or_else(|| draft(None)).filter(|_| is_edited);
+            Rewound::Refused(error, ready.map(Box::new))
+        };
+        let stored = match read_stored(gateway, params.clone(), expected).await {
             Ok(stored) => stored,
-            Err(error) => return Rewound::Refused(error),
+            Err(error) => return refused(error, ready),
         };
-        let target = json!({"target_message_id": stored.row});
-        match try_mutate(this, gateway, "rewind", target, cx).await {
-            Ok(Some(answer)) => {
-                this.update(cx, |this, _| this.model.fence(&answer)).ok();
-                return Rewound::Forgotten(stored);
+        let newest = transcript::last_row(&stored.rows);
+        if last.replace(newest).is_some_and(|last| last != newest) {
+            return refused(anyhow!("Something else was written in the chat meanwhile."), ready);
+        }
+        let mut next = match ready.take() {
+            Some(ready) => ready,
+            None => {
+                let Some(mut new) = draft(Some(&stored)) else { continue };
+                if let Err(error) = new.upload(gateway, session, cx).await {
+                    return refused(error, None);
+                }
+                new
             }
-            Ok(None) => {}
-            Err(error) if error.is::<Refusal>() => return Rewound::Refused(error),
-            Err(_) => return Rewound::Unclear(stored),
+        };
+        next.copy.revision = revision;
+        let (copy, bytes) = (next.copy.clone(), next.bytes());
+        if let Err(error) = cx.update(|cx| Resends::start(copy, bytes, cx)).await {
+            cx.update(|cx| Resends::end(&chat, next.copy.id(), cx));
+            return refused(error, Some(next));
+        }
+        let mut change = params.clone();
+        change["request_id"] = uuid::Uuid::new_v4().to_string().into();
+        change["expected_revision"] = revision.into();
+        change["expected_generation"] = generation.into();
+        change["operation"] = "rewind".into();
+        change["payload"] = json!({"target_message_id": stored.row});
+        match mutate(gateway, change).await {
+            Ok(Ok(answer)) => {
+                this.update(cx, |this, _| this.model.fence(&answer)).ok();
+                return Rewound::Forgotten(Box::new(next));
+            }
+            Ok(Err(fences)) => {
+                this.update(cx, |this, _| this.model.fence(&fences)).ok();
+                ready = Some(next);
+            }
+            Err(error) if error.is::<Refusal>() => return refused(error, Some(next)),
+            Err(_) => return Rewound::Unclear,
         }
     }
-    Rewound::Refused(anyhow!("The chat changes all the time."))
+    let ready = ready.filter(|_| is_edited).map(Box::new);
+    Rewound::Refused(anyhow!("The chat changes all the time."), ready)
 }
 
-/// Sends a message to a chat that isn't open any more. Hermes has forgotten it already, so it would be lost.
-async fn send_alone(
-    gateway: &Gateway,
-    session: &Session,
-    mut params: Value,
-    stored: &Stored,
-    cx: &AsyncApp,
-) -> Result<()> {
-    params["submission_id"] = uuid::Uuid::new_v4().to_string().into();
-    Upload { gateway, session, message: &mut params }.run(&stored.files, &[], &stored.words, cx).await?;
-    gateway.call("prompt.submit", params).await?;
-    Ok(())
+/// Sends a message that Hermes has made place for. If there is no answer, the copy stays until the rows of the
+/// chat say what became of it.
+async fn deliver(gateway: &Gateway, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> Result<Value> {
+    let mut message = Value::Null;
+    let mut was_sent = false;
+    let saving = cx.update(|cx| {
+        Resends::change(chat, id, cx, |copy| {
+            was_sent = copy.sent_at.replace(now()).is_some();
+            copy.stage = Stage::Going;
+            message = copy.message.clone();
+        })
+    });
+    let result = match saving.await {
+        Ok(()) => gateway.call("prompt.submit", message).await,
+        // After a start, the app wouldn't know that it went out.
+        Err(error) => Err(error.context(Refusal {
+            code: 0,
+            message: "It can't be saved on this computer.".into(),
+            data: Value::Null,
+        })),
+    };
+    cx.update(|cx| match &result {
+        Ok(_) => Resends::end(chat, id, cx),
+        Err(error) => drop(Resends::change(chat, id, cx, |copy| {
+            // An earlier try may have arrived, whatever is said about this one.
+            if error.is::<Refusal>() && !was_sent {
+                copy.sent_at = None;
+            }
+            copy.why = Some(copy.why_refused(error).into());
+            copy.stage = Stage::Unclear;
+        })),
+    });
+    result
+}
+
+impl Expected {
+    fn row(&self) -> Option<i64> {
+        match self {
+            Self::Row { row, .. } => Some(*row),
+            Self::Words(_) | Self::Failed { .. } => None,
+        }
+    }
+}
+
+impl Ready {
+    /// `parts` are the words, the files that Hermes has and those that are new.
+    fn new(
+        chat: ChatKey,
+        row: i64,
+        is_edited: bool,
+        params: &Value,
+        (words, kept, attachments): (String, Vec<Kept>, Vec<Attachment>),
+    ) -> Self {
+        let references = kept.iter().map(Kept::shown).collect::<Vec<_>>();
+        let mut message = params.clone();
+        message["submission_id"] = uuid::Uuid::new_v4().to_string().into();
+        message["text"] = with_references(&references, &words).into();
+        let mut ready = Self {
+            copy: Resend {
+                chat,
+                row,
+                revision: None,
+                message,
+                files: Vec::new(),
+                is_whole: false,
+                is_edited,
+                sent_at: None,
+                stage: Stage::Unclear,
+                why: None,
+            },
+            attachments,
+            shown: String::new(),
+        };
+        ready.name_files();
+        ready
+    }
+
+    /// The files that have to be on the disk. Hermes keeps those that it has, except for pictures.
+    fn own_files(&self) -> impl Iterator<Item = &Attachment> {
+        self.attachments.iter().filter(|it| !self.copy.is_whole || it.image_type.is_some())
+    }
+
+    fn name_files(&mut self) {
+        let file = |it: &Attachment| File { name: it.name.clone(), file: uuid::Uuid::new_v4().to_string() };
+        self.copy.files = self.own_files().map(file).collect();
+    }
+
+    fn bytes(&self) -> Bytes {
+        let files = self.copy.files.iter().map(|it| it.file.clone());
+        files.zip(self.own_files().map(|it| it.bytes.clone())).collect()
+    }
+
+    /// Hands all files to Hermes. It takes a picture only right after it was uploaded, and keeps the one of an
+    /// earlier message for a day, so that one is read first and uploaded again.
+    async fn upload(&mut self, gateway: &Gateway, session: &Session, cx: &AsyncApp) -> Result<()> {
+        let (kept, words) = self.copy.parts();
+        let (pictures, kept): (Vec<_>, Vec<_>) = kept.into_iter().partition(|it| it.is_seen);
+        let mut attachments = Vec::new();
+        for picture in pictures {
+            let name = refs::name(&picture.path).to_owned();
+            let (session, message) = (session.clone(), self.copy.message.clone());
+            let read = cx.background_spawn(async move {
+                let string = |key: &str| message[key].as_str().unwrap_or_default();
+                let bytes = session.run_on_file(|client| {
+                    let mut bytes = Vec::new();
+                    let (profile, chat) = (string("profile"), string("session_id"));
+                    client.download(profile, chat, &picture.path, MAX_PICTURE, &mut bytes)?;
+                    Ok(bytes)
+                })?;
+                Attachment::new(refs::name(&picture.path).to_owned(), bytes, None)
+            });
+            match read.await {
+                Ok(file) => attachments.push(file),
+                Err(error) => bail!("{error} You can edit your message and take {name} out of it."),
+            }
+        }
+        attachments.append(&mut self.attachments);
+        self.attachments = attachments;
+        Upload { gateway, session, message: &mut self.copy.message }
+            .run(&kept, &self.attachments, &words, cx)
+            .await?;
+        let own = self.attachments.iter().map(Attachment::reference);
+        let references = kept.iter().map(Kept::shown).chain(own).collect::<Vec<_>>();
+        self.shown = with_references(&references, &words);
+        (self.copy.is_whole, self.copy.stage) = (true, Stage::Going);
+        self.name_files();
+        Ok(())
+    }
+}
+
+impl Resend {
+    /// How the chat shows it, if the app started since.
+    fn shown(&self) -> String {
+        let (kept, words) = self.parts();
+        let images = self.message["attachments"].as_array().into_iter().flatten();
+        let images = images.filter_map(|it| Some(refs::image_reference(it["path"].as_str()?)));
+        with_references(&kept.iter().map(Kept::shown).chain(images).collect::<Vec<_>>(), &words)
+    }
+
+    fn why_refused(&self, error: &anyhow::Error) -> String {
+        let has_images = self.message["attachments"].is_array();
+        match error.downcast_ref::<Refusal>() {
+            Some(refusal) if refusal.message == "invalid_params" && has_images => {
+                "Hermes doesn't have its pictures any more. If you dismiss this, you can send them again."
+                    .into()
+            }
+            _ => reason(error),
+        }
+    }
 }
 
 fn reason(error: &anyhow::Error) -> String {
@@ -380,17 +824,53 @@ fn reason(error: &anyhow::Error) -> String {
 mod tests {
     use super::*;
 
+    fn stored(row: i64, words: &str, more: &[Value]) -> Stored {
+        let mut rows = vec![json!({"role": "user", "row_id": row, "text": words})];
+        rows.extend_from_slice(more);
+        Stored { row, files: Vec::new(), words: words.into(), rows }
+    }
+
     #[test]
     fn only_rewrites_the_expected_message() {
-        let stored =
-            |row, words: &str| Stored { row, files: Vec::new(), words: words.into(), is_answered: row == 5 };
         let words = |text: &str| Expected::Words(text.into());
-        assert!(words("Hi").fits(&stored(4, "Hi")) && !words("Hi").fits(&stored(4, "Hi there")));
-        assert!(words("").fits(&stored(4, IMAGE_QUESTION)) && !words("").fits(&stored(4, "Hi")));
-        let unanswered = Expected::Unanswered("Hi".into());
-        assert!(unanswered.fits(&stored(4, "Hi")) && !unanswered.fits(&stored(4, "Hi there")));
-        assert!(!unanswered.fits(&stored(5, "Hi")), "another app tried it again, and got an answer");
-        assert!(Expected::Row(4).fits(&stored(4, "Hi")) && !Expected::Row(4).fits(&stored(5, "Hi")));
+        assert!(words("Hi").fits(&stored(4, "Hi", &[])) && !words("Hi").fits(&stored(4, "Hi there", &[])));
+        assert!(words("").fits(&stored(4, IMAGE_QUESTION, &[])) && !words("").fits(&stored(4, "Hi", &[])));
+        let reply = json!({"role": "assistant", "row_id": 6, "text": "Hello."});
+        let row = |last| Expected::Row { row: 4, last };
+        assert!(row(Some(4)).fits(&stored(4, "Hi", &[])) && !row(None).fits(&stored(5, "Hi", &[])));
+        let more = stored(4, "Hi", &[reply]);
+        assert!(!row(Some(4)).fits(&more), "the user hasn't seen the reply");
+        assert!(row(Some(6)).fits(&more) && row(None).fits(&more));
+    }
+
+    #[test]
+    fn a_retry_never_takes_an_answer_away() {
+        let failed = json!({"role": "assistant", "row_id": 5, "text": "", "display_kind": "failed_turn"});
+        let reply = json!({"role": "assistant", "row_id": 8, "text": "The build is done."});
+        let expected = |row| Expected::Failed { row, rows: vec![4, 5], words: "Hi".into() };
+        for expected in [expected(Some(4)), expected(None)] {
+            assert!(expected.fits(&stored(4, "Hi", std::slice::from_ref(&failed))));
+            assert!(!expected.fits(&stored(4, "Hi", &[failed.clone(), reply.clone()])));
+            assert!(!expected.fits(&stored(4, "Hi", std::slice::from_ref(&reply))));
+        }
+        assert!(!expected(Some(4)).fits(&stored(9, "Hi", &[])));
+        assert!(!expected(None).fits(&stored(4, "Something else", &[])));
+    }
+
+    #[test]
+    fn a_copy_has_all_that_the_user_sends() {
+        let chat = ChatKey { machine: "m".into(), profile: "p".into(), id: "c".into() };
+        let kept = vec![
+            Kept { path: "/a.txt".into(), is_seen: false },
+            Kept { path: "/b.png".into(), is_seen: true },
+        ];
+        let file = Attachment::new("c.txt".into(), b"hi".to_vec(), None).unwrap();
+        let params = json!({"session_id": "c", "profile": "p"});
+        let ready = Ready::new(chat, 4, true, &params, ("Read it".into(), kept.clone(), vec![file]));
+        assert_eq!(ready.copy.parts(), (kept, "Read it".into()));
+        assert!(!ready.copy.id().is_empty() && !ready.copy.is_whole);
+        let bytes = ready.bytes();
+        assert_eq!((bytes.len(), &bytes[0].0, &**bytes[0].1), (1, &ready.copy.files[0].file, &b"hi"[..]));
     }
 
     #[test]

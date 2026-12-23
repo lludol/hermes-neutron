@@ -32,6 +32,8 @@ pub enum Reason {
     Broken,
     Slow,
     CutOff,
+    /// The reply is there, up to the most that the model writes at once.
+    TooLong,
     Unknown,
 }
 
@@ -48,10 +50,16 @@ pub struct Suggestion {
 pub struct Turn {
     /// The gateway's number for the message that it answers.
     pub row: Option<i64>,
+    /// All rows that it has stored, if Hermes said so.
+    pub rows: Vec<i64>,
     /// It answers a message of the user, which can be sent again as it is.
     pub is_question: bool,
     /// It used tools, whose work is still there.
     pub has_worked: bool,
+    /// Its reply had begun.
+    pub has_written: bool,
+    /// The message may have got an answer, and something else failed after it.
+    pub is_unsure: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,7 +98,9 @@ impl Failure {
         let is_unsure = code == "billing_unverified" || billing["unverified"] == true;
         let kind = match code {
             "usage_window" | "free_plan_limit" => Kind::Usage,
-            "rate_limit" | "upstream_rate_limit" | "free_tier_rate_limited" => {
+            // Somebody between Hermes and the model has a limit, and not the user.
+            "upstream_rate_limit" => Kind::Rate,
+            "rate_limit" | "free_tier_rate_limited" => {
                 match resets_at.is_some_and(|it| it - at > ALLOWANCE) {
                     true => Kind::Usage,
                     false => Kind::Rate,
@@ -104,6 +114,7 @@ impl Failure {
             "server_error" | "free_tier_outage" => Kind::Other(Reason::Broken),
             "timeout" => Kind::Other(Reason::Slow),
             "stream_drop" => Kind::Other(Reason::CutOff),
+            "truncated" => Kind::Other(Reason::TooLong),
             _ => Kind::Other(Reason::Unknown),
         };
         let either = |key| string(surface, key).or(string(billing, key)).map(str::to_owned);
@@ -132,12 +143,23 @@ impl Failure {
         matches!(self.kind, Kind::Usage | Kind::Rate)
     }
 
+    /// Whether the message of the user can be sent again instead of this turn. That would throw away a reply
+    /// that is only too long.
+    pub fn can_retry(&self) -> bool {
+        self.turn.is_question && !self.turn.is_unsure && !self.is_too_long()
+    }
+
+    pub fn is_too_long(&self) -> bool {
+        self.kind == Kind::Other(Reason::TooLong)
+    }
+
     pub fn title(&self) -> &'static str {
         match self.kind {
             Kind::Usage => "Usage limit reached",
             Kind::Rate => "Rate limited",
             Kind::Credits { is_sure: true } => "No credits left",
             Kind::Credits { is_sure: false } => "Payment problem",
+            Kind::Other(Reason::TooLong) => "The reply was cut off",
             Kind::Other(_) => "Hermes couldn't answer",
         }
     }
@@ -166,6 +188,7 @@ impl Failure {
             Kind::Other(Reason::CutOff) => {
                 format!("The connection from Hermes to {} broke off.", name.unwrap_or("the provider"))
             }
+            Kind::Other(Reason::TooLong) => "It has reached the most that the model writes at once.".into(),
             Kind::Other(Reason::Unknown) => return self.said.clone(),
         })
     }
@@ -178,6 +201,11 @@ impl Failure {
     pub fn complete_with(&mut self, live: &Self) {
         self.billing_url = self.billing_url.take().or_else(|| live.billing_url.clone());
         self.label = self.label.take().or_else(|| live.label.clone());
+        if self.turn.row.is_none() {
+            // The message is further up than the rows that were read.
+            self.turn = live.turn.clone();
+        }
+        self.turn.rows.clone_from(&live.turn.rows);
     }
 }
 
@@ -252,6 +280,8 @@ mod tests {
         assert_eq!(surface("rate_limit", json!({"resets_at": AT + 40.})).kind, Kind::Rate);
         assert_eq!(surface("rate_limit", json!({"resets_at": AT + 3840.})).kind, Kind::Usage);
         assert_eq!(surface("rate_limit", json!({"resets_at": 0})).resets_at, None);
+        // It is the limit of somebody between Hermes and the model, and not that of the user.
+        assert_eq!(surface("upstream_rate_limit", json!({"resets_at": AT + 3840.})).kind, Kind::Rate);
         let plan = json!({"usage_limit": {"limit_name": "weekly", "resets_at_ms": (AT + 60.) * 1000.}});
         let plan = surface("usage_window", plan);
         assert_eq!((plan.kind, plan.resets_at), (Kind::Usage, Some(AT + 60.)));

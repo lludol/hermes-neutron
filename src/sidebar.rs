@@ -14,7 +14,7 @@ use crate::{
     ago::{ago, now},
     api::{Chat, Hit, Session},
     ask,
-    chat::{ChatKey, ChatRef, Status},
+    chat::{ChatKey, ChatRef, Status, resend::Resends},
     config::Machine,
     gateway::Gateway,
     origin::{self, OriginWidths},
@@ -272,6 +272,7 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        cx.observe_global::<Resends>(|_, cx| cx.notify()).detach();
         cx.subscribe(&search, |this, _, event, cx| {
             if let InputEvent::Change = event {
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -980,6 +981,9 @@ impl Sidebar {
         }
         self.gone.insert(chat.key.clone(), Instant::now());
         self.load_archived(cx);
+        if action == Action::Delete {
+            Resends::retain(cx, |copy| copy.chat != chat.key);
+        }
         cx.emit(SidebarEvent::Removed(chat.key));
     }
 
@@ -1234,6 +1238,7 @@ impl Sidebar {
         let is_missed = !is_archive && self.is_missed(row);
         // Hermes' lists don't say it, so it is only known for the chats that this app follows.
         let stopped = source.and_then(|source| source.followed.get(&row.key)?.1);
+        let stopped = Resends::of(&row.key, cx).and_then(|copy| copy.mark()).or(stopped);
         let mark = match stopped {
             Some(_) if Self::has_dot(status, is_missed) => icon_slot().child(status_dot(theme.warning)),
             _ => Self::mark(status, is_missed, theme),

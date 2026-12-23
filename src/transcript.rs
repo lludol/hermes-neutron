@@ -5,6 +5,7 @@ use crate::{
     ago::now,
     device,
     failure::{Failure, Turn},
+    refs,
 };
 use serde_json::Value;
 use std::{
@@ -349,6 +350,8 @@ impl Transcript {
 
     /// Shows stored rows instead of the current entries.
     pub fn replace(&mut self, rows: &[Value]) {
+        let words = |chat: &Self| Some(refs::split_message(chat.last_question()?.1).1);
+        let asked = words(self);
         let failed = self.entries.drain(..).rev().find_map(|entry| match entry.item {
             Item::Failure(failure) => Some(failure),
             _ => None,
@@ -359,29 +362,59 @@ impl Transcript {
         let mut results = std::mem::take(&mut self.results);
         let mut waiting = results.iter_mut().peekable();
         let mut reader = Reader::default();
+        reader.known.extend(failed.iter().flat_map(|failed| failed.turn.rows.iter().chain(&failed.turn.row)));
+        // Where the rows of the turn end that failed.
+        let mut end = None;
         for row in rows {
             let time = row["timestamp"].as_f64().unwrap_or(0.);
             while let Some(result) = waiting.next_if(|it| it.at <= time) {
                 self.push_result(result);
             }
+            reader.place = self.entries.len();
             for item in reader.read(row) {
                 self.push(item);
             }
+            if reader.knows(row) {
+                end = Some(self.entries.len());
+            }
         }
-        if let Some(failed) = failed.filter(|it| it.turn.row.is_some() && it.turn.row == reader.turn.row) {
-            self.keep_failure(failed, reader.has_failed);
+        if let Some(failed) = failed {
+            let is_same = match failed.turn.row {
+                Some(row) => reader.turn.row == Some(row) || reader.is_known_marker,
+                // Hermes refused it before its agent began, and stores less about that.
+                None => {
+                    reader.marker.is_some() && !reader.has_more && asked.is_some() && asked == words(self)
+                }
+            };
+            if is_same {
+                self.keep_failure(failed, &reader, end);
+            }
         }
         waiting.for_each(|result| self.push_result(result));
         self.results = results;
     }
 
-    /// Hermes stores less about the failure of the last turn than it said, and sometimes nothing.
-    fn keep_failure(&mut self, failed: Box<Failure>, is_stored: bool) {
-        match self.entries.last_mut().filter(|_| is_stored).map(|entry| &mut entry.item) {
-            Some(Item::Failure(stored)) => stored.complete_with(&failed),
-            Some(item @ Item::Notice(_)) => *item = Item::Failure(failed),
-            Some(_) => {}
-            None => _ = self.push(Item::Failure(failed)),
+    /// Hermes stores less about the failure of a turn than it said, and sometimes nothing. The failure stays
+    /// where its turn ended, since a reply to something that isn't listed can have come after it.
+    fn keep_failure(&mut self, mut failed: Box<Failure>, reader: &Reader, end: Option<usize>) {
+        let turn = |turn: &Turn| Turn { rows: failed.turn.rows.clone(), ..turn.clone() };
+        match &reader.marker {
+            Some((place, marked)) => match self.entries.get_mut(*place).map(|entry| &mut entry.item) {
+                Some(Item::Failure(stored)) => stored.complete_with(&failed),
+                Some(item @ Item::Notice(_)) => {
+                    if marked.row.is_some() {
+                        failed.turn = turn(marked);
+                    }
+                    *item = Item::Failure(failed);
+                }
+                _ => {}
+            },
+            None => {
+                let Some(end) = end else { return };
+                failed.turn = turn(&reader.failed_turn());
+                let entry = self.entry(Item::Failure(failed));
+                self.entries.insert(end, entry);
+            }
         }
     }
 
@@ -551,10 +584,14 @@ impl Transcript {
     /// Forgets the last message of the user and all that came after it.
     pub fn rewind(&mut self) {
         if let Some((index, _)) = self.last_question() {
-            self.entries.truncate(index);
+            let gone: HashSet<_> = self.entries.drain(index..).map(|entry| entry.key).collect();
+            let results = self.results.iter_mut();
+            results.for_each(|result| _ = result.shown.take_if(|key| gone.contains(key)));
         }
         self.segment = None;
         self.thinking = None;
+        // What a task in the background had to say is no answer to the message.
+        self.show_results();
     }
 
     /// Another app made Hermes forget the message with this number, to send it again. Returns whether that was the one
@@ -993,15 +1030,20 @@ impl Transcript {
         let Some(failure) = Failure::parse(payload, text.clone(), now()) else {
             return Item::Error(text);
         };
-        let since = self.entries.iter().rev().take_while(|entry| !matches!(entry.item, Item::User(_)));
+        let mut since = self.entries.iter().rev().take_while(|entry| !matches!(entry.item, Item::User(_)));
+        let mut parts = since.clone().filter(|entry| !self.is_result(entry));
+        let stored = &payload["persisted_turn"];
         let turn = Turn {
-            row: payload["persisted_turn"]["user_row_id"].as_i64(),
+            row: stored["user_row_id"].as_i64(),
+            rows: list(&stored["row_ids"]).filter_map(Value::as_i64).collect(),
             // Without a start, it is the message that was just sent.
             is_question: match self.phase {
                 Phase::Sending => self.sending.is_some(),
                 _ => self.is_question,
             },
-            has_worked: since.into_iter().any(|entry| matches!(entry.item, Item::Tool(_))),
+            has_written: parts.next().is_some_and(|entry| matches!(entry.item, Item::Assistant(_))),
+            has_worked: since.any(|entry| matches!(entry.item, Item::Tool(_))),
+            is_unsure: false,
         };
         Item::Failure(Box::new(failure.of(turn)))
     }
@@ -1137,33 +1179,69 @@ pub fn last_question(rows: &[Value]) -> Option<(i64, String)> {
     })
 }
 
-/// Whether the last message of the user has its whole answer, so that nothing is left to try again.
-pub fn is_answered(rows: &[Value]) -> bool {
-    let mut reader = Reader::default();
+/// Whether `rows`, which begin with a message of the user, have only the turn that answers it and failed, so
+/// that nothing else is lost if Hermes forgets them. `known` are the rows of that turn, as far as Hermes said.
+pub fn has_only_failed(rows: &[Value], known: &[i64]) -> bool {
+    let mut reader = Reader { known: known.iter().copied().collect(), ..Reader::default() };
     rows.iter().for_each(|row| _ = reader.read(row));
-    reader.has_reply
+    match &reader.marker {
+        Some((_, turn)) => turn.is_question && !turn.is_unsure && !reader.has_more,
+        None => reader.failed_turn().is_question && !reader.failed_turn().is_unsure,
+    }
 }
 
-/// Reads stored rows in their order, to know which message a failed turn answers.
+/// The number of the last of these rows.
+pub fn last_row(rows: &[Value]) -> Option<i64> {
+    rows.iter().rev().find_map(|row| row["row_id"].as_i64())
+}
+
+/// What a client called the message in this row when it sent it.
+pub fn is_submission(row: &Value, id: &str) -> bool {
+    let known = &row["display_metadata"];
+    known["submission_id"] == id || list(&known["submission_ids"]).any(|it| it == id)
+}
+
+/// Reads stored rows in their order, to know which message a failed turn answers. Hermes doesn't list the
+/// messages that it writes to itself, only what it did and said then. So what comes after a message isn't
+/// always its answer.
 #[derive(Default)]
 struct Reader {
     turn: Turn,
-    /// The last row is a reply without anything after it.
-    has_reply: bool,
-    /// The last row says that the turn failed.
-    has_failed: bool,
+    /// The rows that surely belong to the turn that failed.
+    known: HashSet<i64>,
+    /// The entry that the next row makes.
+    place: usize,
+    /// The entry that says that the turn failed, and what is known of the turn there. Only the first one after
+    /// a message is about it.
+    marker: Option<(usize, Turn)>,
+    /// That entry is one of the known rows.
+    is_known_marker: bool,
+    /// Something came after it.
+    has_more: bool,
+    /// The last text of Hermes, unless it is surely a part of the turn: its row, and how many tools ran since.
+    text: Option<(Option<i64>, usize)>,
+    /// The last row is text of Hermes.
+    has_text: bool,
+    /// The message has its answer.
+    is_answered: bool,
+    /// Nobody can tell whether it has.
+    is_unsure: bool,
 }
 
 impl Reader {
     fn read(&mut self, row: &Value) -> Vec<Item> {
         let (role, kind) = (string(row, "role"), string(row, "display_kind"));
-        let (has_replied, had_failed) = (self.has_reply, self.has_failed);
-        (self.has_reply, self.has_failed) = (false, false);
         if kind == "failed_turn" {
-            self.has_failed = true;
-            // A turn that isn't shown can follow a reply. Then this isn't about the message before it.
-            let is_question = self.turn.is_question && !has_replied && !had_failed;
-            return vec![failed(row, Turn { is_question, ..self.turn.clone() })];
+            self.settle_text(row["row_id"].as_i64());
+            let mut turn = self.failed_turn();
+            if self.marker.is_none() {
+                self.is_known_marker = self.knows(row);
+                self.marker = Some((self.place, turn.clone()));
+            } else {
+                (turn.is_question, self.has_more) = (false, true);
+            }
+            self.has_text = false;
+            return vec![failed(row, turn)];
         }
         let items = items_of(row);
         match role {
@@ -1171,16 +1249,55 @@ impl Reader {
             // It isn't part of the message, and would be gone if that is sent again.
             "user" if kind == "steer" => self.turn.is_question = false,
             "user" => {
-                self.turn = Turn {
-                    row: row["row_id"].as_i64(),
-                    is_question: matches!(items[..], [Item::User(_)]),
-                    has_worked: false,
-                };
+                let is_question = matches!(items[..], [Item::User(_)]);
+                let turn = Turn { row: row["row_id"].as_i64(), is_question, ..Turn::default() };
+                *self = Self { turn, known: std::mem::take(&mut self.known), ..Self::default() };
             }
-            "tool" => self.turn.has_worked = true,
-            _ => self.has_reply = matches!(items.last(), Some(Item::Assistant(_))),
+            "tool" => {
+                (self.turn.has_worked, self.has_text) = (true, false);
+                self.has_more |= self.marker.is_some();
+                self.text.iter_mut().for_each(|(_, tools)| *tools += 1);
+            }
+            _ => {
+                self.settle_text(row["row_id"].as_i64());
+                self.has_more |= self.marker.is_some();
+                self.has_text = matches!(items.last(), Some(Item::Assistant(_)));
+                if self.has_text && !self.knows(row) {
+                    self.text = Some((row["row_id"].as_i64(), 0));
+                }
+            }
         }
         items
+    }
+
+    fn knows(&self, row: &Value) -> bool {
+        row["row_id"].as_i64().is_some_and(|row| self.known.contains(&row))
+    }
+
+    /// Finds out whether the last text was a whole answer, now that the row `next` comes after it.
+    fn settle_text(&mut self, next: Option<i64>) {
+        let Some((row, tools)) = self.text.take() else { return };
+        if tools == 0 {
+            // Nothing of the same turn comes after its answer.
+            self.is_answered = true;
+            return;
+        }
+        // The text can be what Hermes said before it used the tools. But if a turn began after it that isn't
+        // listed, two rows are missing: the message that began it, and the call of its first tool.
+        let missing = next.zip(row).map(|(next, row)| next - row - 1 - tools as i64);
+        self.is_unsure |= missing.is_none_or(|it| !(0..2).contains(&it));
+    }
+
+    /// The turn, if it failed here.
+    fn failed_turn(&self) -> Turn {
+        // Without anything after it, the text is an answer as far as one can tell.
+        let is_answered = self.is_answered || self.text.is_some();
+        Turn {
+            is_question: self.turn.is_question && !is_answered,
+            has_written: self.has_text,
+            is_unsure: self.is_unsure,
+            ..self.turn.clone()
+        }
     }
 }
 
@@ -2191,7 +2308,10 @@ mod tests {
         let mut chat = stopped(4);
         let failure = open(&chat).unwrap();
         assert!(failure.is_limit() && failure.text == "HTTP 429");
-        assert_eq!(failure.turn, Turn { row: Some(4), is_question: true, has_worked: false });
+        assert_eq!(
+            failure.turn,
+            Turn { row: Some(4), rows: vec![4, 5], is_question: true, ..Turn::default() }
+        );
 
         // The user tries again, which forgets the message and sends it with its files, once.
         chat.rewind();
@@ -2258,7 +2378,10 @@ mod tests {
         let mut chat = Transcript::default();
         chat.replace(&[question(4, "Hi"), tool, stored_failure(6, limit())]);
         let failure = open(&chat).unwrap();
-        assert_eq!(failure.turn, Turn { row: Some(4), is_question: true, has_worked: true });
+        assert_eq!(
+            failure.turn,
+            Turn { row: Some(4), is_question: true, has_worked: true, ..Turn::default() }
+        );
         assert_eq!(failure.text, "HTTP 429\n\nYour request was not processed.");
         assert_eq!(failure.resets_at, Some(LIMIT));
 
@@ -2286,9 +2409,9 @@ mod tests {
         chat.replace(&[question(4, "Hi"), stored]);
         assert_eq!((open(&chat), chat.entries().len()), (Some(failure.clone()), 2));
         // After a part of the reply, Hermes stores nothing about the failure.
-        let part = json!({"role": "assistant", "text": "I'll"});
-        chat.replace(&[question(4, "Hi"), part]);
-        assert_eq!((open(&chat), chat.entries().len()), (Some(failure), 3));
+        chat.replace(&[question(4, "Hi"), reply(5, "I'll")]);
+        let turn = Turn { has_written: true, ..failure.turn.clone() };
+        assert_eq!((open(&chat), chat.entries().len()), (Some(failure.of(turn)), 3));
         // Another app tries it again, and says so. Its own events don't take anything away twice.
         assert!(!chat.forget(3) && chat.forget(4) && !chat.forget(4));
         assert!(chat.entries().is_empty());
@@ -2297,12 +2420,148 @@ mod tests {
         assert_eq!((open(&chat), chat.entries().len()), (None, 2));
     }
 
+    fn reply(row: i64, text: &str) -> Value {
+        json!({"role": "assistant", "text": text, "row_id": row, "timestamp": 3.})
+    }
+
+    /// Hermes doesn't list the messages that it writes to itself, only its replies to them.
     #[test]
-    fn knows_whether_a_message_has_its_answer() {
-        let reply = json!({"role": "assistant", "text": "Hello."});
-        assert!(is_answered(&[question(4, "Hi"), reply.clone()]));
-        assert!(!is_answered(&[question(4, "Hi"), stored_failure(5, limit())]));
-        assert!(!is_answered(&[question(1, "Hi"), reply, question(4, "Hi")]));
+    fn an_old_failure_stays_above_a_later_reply() {
+        let mut chat = stopped(4);
+        chat.apply(&event("message.start", json!({"turn_id": "u"})));
+        chat.apply(&event("message.complete", json!({"text": "The build is done.", "status": "complete"})));
+        assert!(chat.is_stale && open(&chat).is_none());
+        let rows = [question(4, "Hi"), stored_failure(5, limit()), reply(8, "The build is done.")];
+        for _ in 0..2 {
+            chat.replace(&rows);
+            assert_eq!((open(&chat), chat.has_failed(), chat.entries().len()), (None, false, 3));
+            let Item::Failure(failure) = &chat.entries()[1].item else { panic!("it is gone") };
+            assert_eq!(failure.label.as_deref(), Some("Anthropic"));
+        }
+        // The same if Hermes stored nothing about the failure, since a part of the reply was there.
+        let mut chat = stopped(4);
+        chat.replace(&[question(4, "Hi"), reply(5, "I'll"), reply(8, "The build is done.")]);
+        assert_eq!((open(&chat), chat.entries().len()), (None, 4));
+        assert!(matches!(chat.entries()[2].item, Item::Failure(_)), "it belongs to the first reply");
+    }
+
+    /// The turn has more rows than were read, so the message isn't among them.
+    #[test]
+    fn a_long_turn_keeps_its_message() {
+        let tool = json!({"role": "tool", "name": "terminal", "tool_call_id": "a", "content": "{}"});
+        let mut chat = stopped(4);
+        chat.replace(&[tool.clone(), stored_failure(5, limit())]);
+        let turn = open(&chat).unwrap().turn;
+        assert!(turn.is_question && turn.row == Some(4));
+        let mut chat = stopped(4);
+        chat.replace(&[tool, stored_failure(9, limit())]);
+        assert!(!open(&chat).unwrap().turn.is_question, "it is another failure");
+    }
+
+    #[test]
+    fn the_rows_say_whose_turn_failed() {
+        // The app joined while the turn ran, and Hermes stores nothing after a part of a reply.
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": true, "pending": []}), &[], None);
+        chat.apply(&event(
+            "message.delta",
+            json!({"turn_id": "t", "segment": 1, "offset": 0, "text": "I'll"}),
+        ));
+        chat.apply(&stops_at_limit(4));
+        assert!(!open(&chat).unwrap().turn.is_question);
+        chat.replace(&[question(4, "Hi"), reply(5, "I'll")]);
+        assert!(open(&chat).unwrap().turn.is_question);
+    }
+
+    /// Hermes refused the turn before its agent began, so it names no row.
+    #[test]
+    fn a_failure_without_a_row_stays_after_a_lost_connection() {
+        let failed = |chat: &mut Transcript| {
+            chat.send("a", "@file:`/a.txt`\n\nRead it".into(), 1.);
+            let error = json!({"text": "HTTP 429", "status": "error", "error_surface": limit()});
+            chat.apply(&event("message.complete", error));
+        };
+        let mut marker = stored_failure(5, limit());
+        marker["display_metadata"] = Value::Null;
+        let mut chat = Transcript::default();
+        failed(&mut chat);
+        chat.replace(&[question(4, "@file:/a.txt\n\nRead it"), marker.clone()]);
+        let failure = open(&chat).unwrap();
+        assert!(failure.is_limit() && failure.turn.is_question);
+        assert_eq!((failure.turn.row, chat.entries().len()), (Some(4), 2));
+        // Somebody wrote something else, or a reply came.
+        for rows in [
+            vec![question(6, "Something else"), marker.clone()],
+            vec![question(4, "Read it"), marker.clone(), reply(8, "Hello.")],
+            vec![question(4, "Read it"), reply(8, "Hello.")],
+        ] {
+            let mut chat = Transcript::default();
+            failed(&mut chat);
+            chat.replace(&rows);
+            assert_eq!((open(&chat), chat.entries().len()), (None, rows.len()));
+        }
+    }
+
+    #[test]
+    fn a_result_stays_when_the_message_before_it_is_sent_again() {
+        let mut chat = stopped(4);
+        chat.apply(&event(RESULT, json!({"task_id": "bg", "text": "Done"})));
+        assert_eq!(chat.entries().len(), 4);
+        chat.rewind();
+        assert_eq!(items(&chat), [Item::Notice("Background task finished".into()), assistant("Done")]);
+        chat.send("b", "Read it".into(), 2.);
+        assert_eq!(chat.entries().len(), 3);
+    }
+
+    /// Hermes says that the turn failed, but the reply is there, up to the limit of the model.
+    #[test]
+    fn a_reply_that_was_cut_off_is_not_thrown_away() {
+        let mut chat = working();
+        chat.apply(&event(
+            "message.delta",
+            json!({"turn_id": "t", "segment": 1, "offset": 0, "text": "One, two"}),
+        ));
+        let surface = json!({"layer": "provider", "code": "truncated", "retryable": true});
+        let turn = json!({"user_row_id": 4, "row_ids": [4, 5]});
+        let end =
+            json!({"text": "Cut off", "status": "error", "error_surface": surface, "persisted_turn": turn});
+        chat.apply(&event("message.complete", end));
+        let failure = open(&chat).unwrap();
+        assert!(!failure.can_retry() && failure.turn.has_written);
+    }
+
+    #[test]
+    fn only_a_failed_turn_can_be_forgotten() {
+        let ask = || question(4, "Hi");
+        let tool = || json!({"role": "tool", "name": "terminal", "tool_call_id": "a", "content": "{}"});
+        let failed = |row| stored_failure(row, limit());
+        let is_free = |rows: &[Value]| has_only_failed(rows, &[]);
+        assert!(is_free(&[ask()]) && is_free(&[ask(), failed(5)]));
+        assert!(is_free(&[ask(), tool(), tool(), failed(9)]), "steps are no answer");
+        // What Hermes said before it used a tool, also with one more step that said nothing.
+        assert!(is_free(&[ask(), reply(5, "I'll look."), tool(), failed(7)]));
+        assert!(is_free(&[ask(), reply(5, "I'll look."), tool(), tool(), failed(9)]));
+        // A turn that isn't listed may have begun after the answer.
+        assert!(!is_free(&[ask(), reply(5, "Hello."), tool(), failed(9)]));
+        assert!(has_only_failed(&[ask(), reply(5, "I'll look."), tool(), failed(9)], &[4, 5, 9]));
+        // Something came after the failure, or there is an answer.
+        for more in [reply(8, "The build is done."), tool(), failed(8)] {
+            assert!(!has_only_failed(&[ask(), failed(5), more], &[4, 5]));
+        }
+        assert!(!is_free(&[ask(), reply(5, "Hello.")]) && !is_free(&[ask(), reply(5, "Hello."), failed(8)]));
+        assert!(has_only_failed(&[ask(), reply(5, "I'll")], &[4, 5]));
+        assert!(!has_only_failed(&[ask(), reply(5, "I'll"), reply(8, "Done.")], &[4, 5]));
+        // The user added something, which isn't in the message.
+        let steer = json!({"role": "user", "text": "Hurry", "row_id": 6, "display_kind": "steer"});
+        assert!(!is_free(&[ask(), tool(), steer, failed(8)]));
+    }
+
+    #[test]
+    fn finds_a_message_by_what_the_app_called_it() {
+        let mut row = question(4, "Hi");
+        assert!(!is_submission(&row, "a"));
+        row["display_metadata"] = json!({"submission_id": "a", "submission_ids": ["a", "b"]});
+        assert!(is_submission(&row, "a") && is_submission(&row, "b") && !is_submission(&row, "c"));
     }
 
     /// Hermes tries again within the turn, so there is nothing for the user to do.
