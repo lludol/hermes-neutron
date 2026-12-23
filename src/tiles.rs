@@ -3,11 +3,11 @@
 use crate::{
     chat::{ChatRef, ChatView, Status},
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
-    theme::{BAR_HEIGHT, Theme, icon_slot, loader, profile_dot, profile_hue, title_tooltip},
+    theme::{BAR_HEIGHT, Theme, icon_slot, loader, monitor_icon, profile_dot, profile_hue, title_tooltip},
 };
 use gpui::{
     Along, AnyElement, Axis, Context, CursorStyle, DragMoveEvent, Empty, Entity, EventEmitter, MouseButton,
-    Pixels, ScrollHandle, SharedString, Window, div, prelude::*, px, relative,
+    Pixels, ScrollHandle, SharedString, Window, div, prelude::*, px, relative, rems,
 };
 use gpui_kit::component::{Icon, IconName, Sizable};
 use std::collections::HashMap;
@@ -37,7 +37,7 @@ impl Render for DragLabel {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
         div()
-            .max_w(px(260.))
+            .max_w(rems(16.25))
             .px_3()
             .py_1()
             .rounded_md()
@@ -305,7 +305,7 @@ impl Tiles {
                 div()
                     .id("end")
                     .flex_1()
-                    .min_w(px(24.))
+                    .min_w(rems(1.5))
                     .h_full()
                     .border_b_1()
                     .border_color(theme.border)
@@ -376,9 +376,9 @@ impl Tiles {
             .items_center()
             .gap_2()
             .h_full()
-            .w(px(220.))
+            .w(rems(13.75))
             // The title has to stay readable. If there are too many tabs, they scroll.
-            .min_w(px(140.))
+            .min_w(rems(8.75))
             .pl_3()
             .pr_2()
             .border_r_1()
@@ -412,6 +412,9 @@ impl Tiles {
             }))
             .child(icon_slot().child(icon))
             .child(div().flex_1().min_w_0().truncate().child(title))
+            .when(view.has_computer(), |tab| {
+                tab.child(monitor_icon().xsmall().flex_none().text_color(theme.warning))
+            })
             .child(
                 div()
                     .id("close")
@@ -419,7 +422,7 @@ impl Tiles {
                     .flex_none()
                     .items_center()
                     .justify_center()
-                    .size(px(20.))
+                    .size(rems(1.25))
                     .rounded_sm()
                     .text_color(theme.muted)
                     .when(!is_shown, |close| close.invisible().group_hover("tab", |style| style.visible()))

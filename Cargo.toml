@@ -16,6 +16,7 @@ async-tungstenite = { version = "0.35.0", features = ["smol-runtime", "futures-r
 base64 = "0.22.1"
 dirs = "6.0.0"
 dotenvy = "0.15.7"
+fontdb = "0.23.0"
 futures = "0.3.34"
 gpui = "=0.3.0"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["component", "assets", "gpui-pre", "x11", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-css", "tree-sitter-diff", "tree-sitter-go", "tree-sitter-html", "tree-sitter-javascript", "tree-sitter-markdown", "tree-sitter-python", "tree-sitter-rust", "tree-sitter-sql", "tree-sitter-toml", "tree-sitter-tsx", "tree-sitter-typescript", "tree-sitter-yaml"] }
@@ -25,9 +26,13 @@ mimalloc = { version = "0.1", default-features = false }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tree-sitter = "0.27.2"
+ttf-parser = "0.25.1"
 unicode-normalization = "0.1.24"
 ureq = { version = "3.6.0", features = ["json", "cookies"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.7", features = ["process", "system"] }
 
 # Dependencies are optimized even in dev builds, so the UI's speed is realistic.
 [profile.dev.package."*"]

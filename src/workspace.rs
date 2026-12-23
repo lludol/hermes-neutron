@@ -28,22 +28,29 @@ use std::{
     time::Duration,
 };
 
-gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat]);
+gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find]);
 
 #[derive(Clone, Copy)]
 enum Shortcut {
     Go { is_before: bool },
     CloseTab,
     NewChat,
+    Find,
 }
 
 pub fn bind_keys(cx: &mut App) {
-    let (close, new) = if cfg!(target_os = "macos") { ("cmd-w", "cmd-n") } else { ("ctrl-w", "ctrl-n") };
+    let [close, new, find] = match cfg!(target_os = "macos") {
+        true => ["cmd-w", "cmd-n", "cmd-f"],
+        false => ["ctrl-w", "ctrl-n", "ctrl-f"],
+    };
     cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextTab, None),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
         KeyBinding::new(close, CloseTab, None),
         KeyBinding::new(new, NewChat, None),
+        KeyBinding::new(find, Find, None),
+        // Text fields would search in themselves.
+        KeyBinding::new(find, Find, Some("Input")),
     ]);
 }
 
@@ -189,11 +196,12 @@ impl Workspace {
                 handle.update(cx, run).ok();
             });
         };
-        let (next, previous, close) = (run.clone(), run.clone(), run.clone());
+        let (next, previous, close, find) = (run.clone(), run.clone(), run.clone(), run.clone());
         let app: &mut App = cx;
         app.on_action(move |_: &NextTab, cx| next(Shortcut::Go { is_before: false }, cx));
         app.on_action(move |_: &PreviousTab, cx| previous(Shortcut::Go { is_before: true }, cx));
         app.on_action(move |_: &CloseTab, cx| close(Shortcut::CloseTab, cx));
+        app.on_action(move |_: &Find, cx| find(Shortcut::Find, cx));
         app.on_action(move |_: &NewChat, cx| run(Shortcut::NewChat, cx));
     }
 
@@ -218,6 +226,7 @@ impl Workspace {
                 let key = ChatKey { machine, profile, id: SharedString::default() };
                 self.open(&ChatRef { key, title: "New chat".into() }, window, cx);
             }
+            (Shortcut::Find, Some(chat)) => chat.update(cx, |chat, cx| chat.open_finder(window, cx)),
             // The settings were in front of the chat.
             (_, Some(chat)) if is_in_settings => {
                 self.tiles.update(cx, |tiles, cx| tiles.show(&chat, window, cx));
@@ -359,6 +368,8 @@ impl Workspace {
             }
             TilesEvent::Closed(chat) if !chat.read(cx).can_be_kept() => self.leave(chat, cx),
             TilesEvent::Closed(chat) => {
+                // Nobody would see what it does there.
+                chat.update(cx, |chat, cx| chat.close(cx));
                 self.kept.push(chat.clone());
                 if self.kept.len() > MAX_KEPT {
                     let oldest = self.kept.remove(0);
@@ -687,6 +698,12 @@ impl Workspace {
                 ChatEvent::Created => {
                     this.mark_active(cx);
                     return this.save_chats(cx);
+                }
+                ChatEvent::Changed => {
+                    // The tab shows some of it.
+                    this.tiles.update(cx, |_, cx| cx.notify());
+                    let machine = chat.read(cx).key.machine.clone();
+                    return this.update_followed(&machine, cx);
                 }
                 ChatEvent::Finished => "Hermes is done.",
                 ChatEvent::Failed => "Hermes ran into an error.",

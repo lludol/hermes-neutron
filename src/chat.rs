@@ -1,5 +1,9 @@
 //! The open chat: its messages, what Hermes does now, its questions, and the composer.
 
+mod access;
+mod find;
+mod rewrite;
+
 use crate::{
     ago::now,
     api::Session,
@@ -10,19 +14,21 @@ use crate::{
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
     preferences::Preferences,
-    refs::{self, Part},
+    refs::{self, Kept, Part},
     secret::{self, Fields, SecretEvent},
     theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon},
     transcript::{
         self, Change, Event, Item, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState, Transcript,
     },
 };
-use anyhow::Result;
+use access::Access;
+use anyhow::{Result, anyhow};
+use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
     Anchor, AnyElement, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths,
     Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement, Task,
-    WeakEntity, Window, div, img, prelude::*, px,
+    WeakEntity, Window, div, img, prelude::*, px, rems,
 };
 use gpui_kit::{
     base::{SelectableText, TextView, TextViewState},
@@ -30,11 +36,12 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         clipboard::Clipboard,
-        input::{InputEvent, Textarea, TextareaState},
+        input::{Escape, InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
         popover::Popover,
     },
 };
+use rewrite::Editing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -48,6 +55,9 @@ use std::{
 
 /// How many stored rows are read at once.
 const PAGE: usize = 60;
+
+/// The same while the whole chat is searched. Hermes gives no more.
+const LARGE_PAGE: usize = 500;
 
 /// Older rows are read when the user is this close to the oldest entry.
 const NEAR_START: usize = 3;
@@ -103,6 +113,8 @@ pub enum ChatEvent {
     Failed,
     /// Hermes waits for the user.
     Asks,
+    /// Something came over the chat's own connection.
+    Changed,
 }
 
 /// What the text of a message is if the user only adds images.
@@ -140,6 +152,17 @@ pub struct ChatView {
     attaching: usize,
     /// Why files couldn't be attached.
     attach_error: Option<SharedString>,
+    /// Files of an earlier message that go with the next one too. Hermes has them.
+    kept: Vec<Kept>,
+    editing: Option<Editing>,
+    finder: Option<Finder>,
+    access: Option<Access>,
+    /// The command that the user is asked about, and since when.
+    shown_command: Option<(String, Instant)>,
+    /// Why the chat can't use this computer.
+    access_error: Option<SharedString>,
+    /// Why the last message couldn't be changed.
+    rewrite_error: Option<SharedString>,
     queue_error: Option<SharedString>,
     /// The messages in the queue that show their whole text, by their submission.
     open_queued: HashSet<String>,
@@ -155,6 +178,7 @@ pub struct ChatView {
     /// Since when the first messages wait until their text is formatted.
     formatting: Option<Instant>,
     ticking: Option<Task<()>>,
+    last_phase: Phase,
     loading: Loading,
     /// The stored rows that are shown, as long as nothing else is.
     shown: Option<Page>,
@@ -285,7 +309,8 @@ impl ChatView {
         files.update(cx, |files, _| files.set_chat(&key.id));
         cx.observe(&files, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<Preferences>(|this, cx| {
-            // The steps take space or not.
+            // The steps take space or not, and the text may have another size.
+            this.replies.values().for_each(|reply| reply.heights.borrow_mut().forget_all());
             this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             cx.notify();
         })
@@ -310,6 +335,13 @@ impl ChatView {
             attachments: Vec::new(),
             attaching: 0,
             attach_error: None,
+            kept: Vec::new(),
+            editing: None,
+            finder: None,
+            access: None,
+            shown_command: None,
+            access_error: None,
+            rewrite_error: None,
             queue_error: None,
             open_queued: HashSet::new(),
             cancelling: HashSet::new(),
@@ -321,6 +353,7 @@ impl ChatView {
             messages,
             formatting: None,
             ticking: None,
+            last_phase: Phase::Idle,
             loading: Loading::Busy,
             shown: None,
             early: Vec::new(),
@@ -397,6 +430,7 @@ impl ChatView {
     }
 
     pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
+        self.lose_access(cx);
         self.gateway = Some(gateway);
         self.session = Some(session.clone());
         self.files.update(cx, |files, cx| files.connected(session, cx));
@@ -429,6 +463,7 @@ impl ChatView {
     }
 
     pub fn disconnected(&mut self, problem: Option<SharedString>, cx: &mut Context<Self>) {
+        self.lose_access(cx);
         self.gateway = None;
         self.subscription = None;
         self.problem = problem;
@@ -439,11 +474,32 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Draws the messages again too, which are a view of their own.
+    fn redraw(&self, cx: &mut Context<Self>) {
+        self.messages.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    /// The user closed the chat, but may come back to it.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.has_computer() {
+            self.end_access(cx);
+            self.open(cx);
+        }
+        self.access = None;
+    }
+
     /// Stops the chat's events, and returns the text that wasn't sent.
     pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, SharedString) {
+        self.end_access(cx);
+        self.access = None;
         self.gateway = None;
         self.subscription = None;
-        (self.key.clone(), self.composer.read(cx).value())
+        let draft = match self.editing.take() {
+            Some(editing) => editing.into_draft(),
+            None => self.composer.read(cx).value(),
+        };
+        (self.key.clone(), draft)
     }
 
     /// The parameters that name this chat, and `more`.
@@ -481,7 +537,7 @@ impl ChatView {
                     Ok(opened) => this.show(opened, cx),
                     Err(error) => this.loading = Loading::Failed(error.to_string().into()),
                 }
-                cx.notify();
+                this.redraw(cx);
             })
             .ok();
         });
@@ -553,6 +609,7 @@ impl ChatView {
         self.expanded.clear();
         let count = self.transcript.entries().len();
         self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
+        self.search_again(cx);
     }
 
     /// Starts to format the replies that are seen first. Long ones are formatted in the background, and
@@ -652,6 +709,9 @@ impl ChatView {
         if let Some(cursor) = cursor {
             params["cursor"] = cursor.into();
         }
+        if self.finder.is_some() {
+            params["limit"] = LARGE_PAGE.into();
+        }
         params
     }
 
@@ -722,7 +782,15 @@ impl ChatView {
         });
     }
 
+    /// Takes the events of the connection that the chats share.
     pub fn receive(&mut self, events: &[Event], cx: &mut Context<Self>) {
+        if !self.has_computer() {
+            self.follow(events, cx);
+        }
+    }
+
+    fn follow(&mut self, events: &[Event], cx: &mut Context<Self>) {
+        let events = &self.serve(events);
         if self.loading == Loading::Busy {
             self.early.extend(events.iter().filter(|event| !event.session_id.is_empty()).cloned());
             return;
@@ -809,11 +877,21 @@ impl ChatView {
         }
         self.repair(cx);
         self.tick(cx);
+        self.search_again(cx);
+        // The buttons of the last message depend on what Hermes does.
+        if std::mem::replace(&mut self.last_phase, self.transcript.phase) != self.transcript.phase {
+            self.redraw(cx);
+        }
         cx.notify();
     }
 
     fn is_live(&self) -> bool {
         self.gateway.is_some() && self.loading == Loading::Done
+    }
+
+    /// Whether files go with the next message.
+    fn has_files(&self) -> bool {
+        !self.attachments.is_empty() || !self.kept.is_empty()
     }
 
     fn is_ready(&self) -> bool {
@@ -824,7 +902,7 @@ impl ChatView {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_owned();
         let question = self.question().cloned();
-        let has_more = if question.is_some() { !self.picks.is_empty() } else { !self.attachments.is_empty() };
+        let has_more = if question.is_some() { !self.picks.is_empty() } else { self.has_files() };
         if !self.is_ready() || (text.is_empty() && !has_more) {
             return;
         }
@@ -833,6 +911,8 @@ impl ChatView {
                 return;
             }
             self.answer_question(&prompt, text, cx);
+        } else if self.editing.is_some() {
+            return self.finish_edit(text, window, cx);
         } else {
             self.send(text, window, cx);
         }
@@ -842,7 +922,9 @@ impl ChatView {
     fn send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
         let attachments = std::mem::take(&mut self.attachments);
+        let kept = std::mem::take(&mut self.kept);
         self.attach_error = None;
+        self.rewrite_error = None;
         self.queue_error = None;
         let submission = uuid::Uuid::new_v4().to_string();
         let mut params = self.params(json!({"submission_id": submission}));
@@ -857,7 +939,8 @@ impl ChatView {
         });
         self.is_preparing = creation.is_some() || !attachments.is_empty();
         self.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
-        let references = attachments.iter().map(Attachment::reference).collect::<Vec<_>>();
+        let references = kept.iter().map(Kept::shown).chain(attachments.iter().map(Attachment::reference));
+        let references = references.collect::<Vec<_>>();
         let shown = with_references(&references, &text);
         let changes = self.transcript.send(&submission, shown, now());
         self.changed(changes, cx);
@@ -874,7 +957,7 @@ impl ChatView {
                     this.update(cx, |this, cx| this.created(&snapshot, unseen.take(), cx)).ok();
                 }
                 let upload = Upload { gateway: &gateway, session: &session, message: &mut params };
-                upload.run(&attachments, &text, cx).await?;
+                upload.run(&kept, &attachments, &text, cx).await?;
                 let result = gateway.call("prompt.submit", params).await;
                 drop(unseen);
                 result
@@ -893,10 +976,11 @@ impl ChatView {
                 let changes = this.transcript.send_failed(&submission, error);
                 this.changed(changes, cx);
                 this.attachments.splice(0..0, attachments);
+                this.kept.splice(0..0, kept);
                 this.composer.update(cx, |composer, cx| {
-                    if composer.value().is_empty() {
-                        composer.set_value(text, window, cx);
-                    }
+                    // The user may have written more meanwhile.
+                    let both = [text, composer.value().to_string()].join("\n\n");
+                    composer.set_value(both.trim().to_owned(), window, cx);
                 });
             })
             .ok();
@@ -1186,26 +1270,24 @@ impl ChatView {
         }
         let Some(gateway) = self.gateway.clone() else { return };
         cx.spawn(async move |this, cx| {
-            let mut tries = 0;
-            let result = loop {
-                let Ok(params) = this.read_with(cx, |this, _| this.model_params(&choice, token.as_deref()))
-                else {
-                    return;
-                };
-                let result = gateway.call("session.mutate", params).await;
-                tries += 1;
-                let refusal = result.as_ref().err().and_then(|error| error.downcast_ref::<Refusal>());
-                let is_outdated = refusal
-                    .filter(|it| matches!(it.message.as_str(), "revision_conflict" | "stale_generation"))
-                    .map(|it| it.data.clone());
-                match is_outdated {
-                    // The chat changed meanwhile, and the refusal says what its state is now.
-                    Some(data) if tries < 3 => {
-                        this.update(cx, |this, _| this.model.fence(&data)).ok();
+            let mut payload = json!({"model": choice.model.as_str(), "provider": choice.provider.as_str()});
+            if let Some(token) = token {
+                payload["confirm"] = token.into();
+            }
+            let mut result = Err(anyhow!("The chat changes all the time."));
+            for _ in 0..3 {
+                match try_mutate(&this, &gateway, "model", payload.clone(), cx).await {
+                    Ok(None) => {}
+                    Ok(Some(answer)) => {
+                        result = Ok(answer);
+                        break;
                     }
-                    _ => break result,
+                    Err(error) => {
+                        result = Err(error);
+                        break;
+                    }
                 }
-            };
+            }
             this.update(cx, |this, cx| {
                 // The user may have picked another one since.
                 let is_latest = this.model.wanted.as_ref() == Some(&choice);
@@ -1229,20 +1311,6 @@ impl ChatView {
             .ok();
         })
         .detach();
-    }
-
-    fn model_params(&self, choice: &Choice, token: Option<&str>) -> Value {
-        let mut payload = json!({"model": choice.model.as_str(), "provider": choice.provider.as_str()});
-        if let Some(token) = token {
-            payload["confirm"] = token.into();
-        }
-        self.params(json!({
-            "request_id": uuid::Uuid::new_v4().to_string(),
-            "expected_revision": self.model.revision,
-            "expected_generation": self.model.generation,
-            "operation": "model",
-            "payload": payload,
-        }))
     }
 
     fn toggle(&mut self, index: usize, key: u64, cx: &mut Context<Self>) {
@@ -1276,7 +1344,15 @@ impl ChatView {
                     let paths = paths.iter().enumerate();
                     paths.map(|(index, path)| files.element((key, index), path, false, theme, cx)).collect()
                 });
-                user_message(key, files, text, theme).into_any_element()
+                let marks = self.marks(key, theme);
+                let text = (!text.is_empty()).then(|| {
+                    let text = SelectableText::new(("message", key), text).highlights(marks.all);
+                    match marks.revealed {
+                        Some(range) => text.reveal_range(range),
+                        None => text,
+                    }
+                });
+                user_message(files, text, self.rewrite_buttons(index, cx), theme).into_any_element()
             }
             Item::Assistant(text) => {
                 let is_open = self.open_reply == Some(key);
@@ -1293,7 +1369,8 @@ impl ChatView {
                     };
                     let is_text = |index: usize| matches!(parts[index], ReplyPart::Text { .. });
                     let block = match &parts[index] {
-                        ReplyPart::Text { state, colors, .. } => formatted(TextView::new(state), theme)
+                        ReplyPart::Text { state, colors, .. } => TextView::new(state)
+                            .style(theme.markdown(theme.text))
                             .shared_code_block_highlighter(colors.painter(cx))
                             .code_block_actions(|block, _, _| Clipboard::new("copy").value(block.code()))
                             .into_any_element(),
@@ -1304,7 +1381,7 @@ impl ChatView {
                         .w_full()
                         .when(index > 0, |it| match is_text(index) && is_text(index - 1) {
                             // As much as between the paragraphs of one text.
-                            true => it.pt(gpui::rems(0.75)),
+                            true => it.pt(rems(0.75)),
                             false => it.pt_2(),
                         })
                         .child(block)
@@ -1369,7 +1446,9 @@ impl ChatView {
             .hover(|style| style.bg(theme.hover))
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, key, cx)))
             .child(icon_slot().child(icon))
-            .child(div().flex_none().max_w(px(260.)).truncate().font_weight(FontWeight::MEDIUM).child(name))
+            .child(
+                div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name),
+            )
             .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
             .child(
                 Icon::new(if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
@@ -1395,16 +1474,16 @@ impl ChatView {
             .when(self.expanded.contains(&key), |thought| {
                 thought.child(
                     div()
-                        .ml(px(15.))
+                        .ml(rems(0.9375))
                         .mt_1()
                         .pl_4()
                         .border_l_1()
                         .border_color(theme.border)
                         .text_color(theme.muted)
-                        .child(formatted(
-                            TextView::markdown(("thought", key), text.trim().to_owned()),
-                            theme,
-                        )),
+                        .child(
+                            TextView::markdown(("thought", key), text.trim().to_owned())
+                                .style(theme.markdown(theme.muted)),
+                        ),
                 )
             })
             .into_any_element()
@@ -1424,7 +1503,10 @@ impl ChatView {
             .when(self.expanded.contains(&key), |row| {
                 let detail = if tool.detail.is_empty() { "No details" } else { &tool.detail };
                 row.child(
-                    code(("detail", key), detail.to_owned(), theme, cx).ml(px(15.)).mt_1().max_h(px(320.)),
+                    code(("detail", key), detail.to_owned(), theme, cx)
+                        .ml(rems(0.9375))
+                        .mt_1()
+                        .max_h(rems(20.)),
                 )
             })
             .into_any_element()
@@ -1475,7 +1557,7 @@ impl ChatView {
             .items_center()
             .gap_2()
             .px_2()
-            .h(px(28.))
+            .h(rems(1.75))
             .text_xs()
             .text_color(theme.muted)
             .child(icon_slot().child(match is_offline {
@@ -1504,7 +1586,7 @@ impl ChatView {
             .items_center()
             .gap_2()
             .px_1()
-            .h(px(24.))
+            .h(rems(1.5))
             .child(icon_slot().child(Icon::new(IconName::Inbox).xsmall()))
             .child(if is_paused { format!("{count} queued, paused") } else { format!("{count} queued") })
             .child(div().flex_1())
@@ -1522,7 +1604,7 @@ impl ChatView {
             self.queued_message(format!("{}/{count}", index + 1), message, theme, cx).into_any_element()
         });
         let rows = rows.collect::<Vec<_>>();
-        let list = div().id("queue").flex().flex_col().max_h(px(220.)).overflow_y_scroll().children(rows);
+        let list = div().id("queue").flex().flex_col().max_h(rems(13.75)).overflow_y_scroll().children(rows);
         let card = div().p_1().rounded_md().border_1().border_color(theme.border).bg(theme.panel).text_xs();
         Some(card.text_color(theme.muted).child(title).child(list).into_any_element())
     }
@@ -1583,7 +1665,7 @@ impl ChatView {
             )
             .when(is_long, |row| {
                 let icon = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
-                row.child(Icon::new(icon).xsmall().mt(px(5.)))
+                row.child(Icon::new(icon).xsmall().mt(rems(0.3125)))
             })
             .child(cancel)
     }
@@ -1602,10 +1684,11 @@ impl ChatView {
                 let fields = self.fields.clone()?;
                 card.child(div().font_weight(FontWeight::SEMIBOLD).child(secret::title(secret)))
                     .children(secret::text(secret))
-                    .children(command.map(|it| code("command", it, theme, cx).max_h(px(200.))))
+                    .children(command.map(|it| code("command", it, theme, cx).max_h(rems(12.5))))
                     .child(fields)
                     .into_any_element()
             }
+            PromptKind::Command { .. } => return self.command_card(prompt, theme, cx),
             PromptKind::Approval { command, description } => {
                 // To refuse comes last, and not between two ways to agree.
                 let mut choices = prompt.choices.iter().enumerate().collect::<Vec<_>>();
@@ -1629,7 +1712,7 @@ impl ChatView {
                 card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes asks for permission"))
                     .when(!description.is_empty(), |card| card.child(description.clone()))
                     .when(!command.is_empty(), |card| {
-                        card.child(code("command", command.clone(), theme, cx).max_h(px(200.)))
+                        card.child(code("command", command.clone(), theme, cx).max_h(rems(12.5)))
                     })
                     .child(buttons)
                     .into_any_element()
@@ -1708,10 +1791,10 @@ impl ChatView {
                     None => choice.provider.clone(),
                 };
                 let provider = (!provider.is_empty()).then(|| {
-                    let provider = div().max_w(px(140.)).truncate().child(provider);
+                    let provider = div().max_w(rems(8.75)).truncate().child(provider);
                     div().flex_none().text_color(theme.muted).child(provider)
                 });
-                let model = div().min_w_0().max_w(px(260.)).truncate().child(choice.model.clone());
+                let model = div().min_w_0().max_w(rems(16.25)).truncate().child(choice.model.clone());
                 div().flex().min_w_0().items_center().gap_2().child(model).children(provider)
             }
             None => div().text_color(theme.muted).child("Model"),
@@ -1753,47 +1836,41 @@ impl ChatView {
 
     /// The files that go with the next message.
     fn attachments(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        if self.attachments.is_empty() && self.attaching == 0 {
+        if !self.has_files() && self.attaching == 0 {
             return None;
         }
+        let kept = self.kept.iter().enumerate().map(|(index, file)| {
+            let name = refs::name(&file.path).to_owned();
+            let path = file.path.clone();
+            chip(Icon::new(IconName::File).small().text_color(theme.muted), name.into(), None, theme).child(
+                remove(("forget", index)).on_click(cx.listener(move |this, _, _, cx| {
+                    this.kept.retain(|it| it.path != path);
+                    cx.notify();
+                })),
+            )
+        });
+        let kept = kept.collect::<Vec<_>>();
         let chips = self.attachments.iter().enumerate().map(|(index, attachment)| {
             let key = attachment.key.clone();
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .max_w(px(260.))
-                .p_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .text_xs()
-                .child(match &attachment.picture {
-                    Some(picture) => img(picture.image.clone())
-                        .size(px(32.))
-                        .flex_none()
-                        .rounded_sm()
-                        .object_fit(gpui::ObjectFit::Cover)
-                        .into_any_element(),
-                    None => Icon::new(IconName::File).small().text_color(theme.muted).into_any_element(),
-                })
-                .child(div().min_w_0().truncate().child(SharedString::from(attachment.name.clone())))
-                .child(div().flex_none().text_color(theme.muted).child(readable_size(attachment.bytes.len())))
-                .child(
-                    Button::new(("detach", index))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Close)
-                        .tooltip("Remove")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.attachments.retain(|it| it.key != key);
-                            cx.notify();
-                        })),
-                )
+            let picture = match &attachment.picture {
+                Some(picture) => img(picture.image.clone())
+                    .size(rems(2.))
+                    .flex_none()
+                    .rounded_sm()
+                    .object_fit(gpui::ObjectFit::Cover)
+                    .into_any_element(),
+                None => Icon::new(IconName::File).small().text_color(theme.muted).into_any_element(),
+            };
+            let size = readable_size(attachment.bytes.len());
+            chip(picture, attachment.name.clone().into(), Some(size.into()), theme).child(
+                remove(("detach", index)).on_click(cx.listener(move |this, _, _, cx| {
+                    this.attachments.retain(|it| it.key != key);
+                    cx.notify();
+                })),
+            )
         });
         let spinner = (self.attaching > 0).then(|| loader(12., theme.muted));
-        Some(div().flex().flex_wrap().items_center().gap_2().children(chips).children(spinner))
+        Some(div().flex().flex_wrap().items_center().gap_2().children(kept).children(chips).children(spinner))
     }
 
     fn composer(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1810,6 +1887,8 @@ impl ChatView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.panel)
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
+            .children(self.editing_line(theme, cx))
             .children(self.attachments(theme, cx))
             .child(
                 Textarea::new(&self.composer).appearance(false).bordered(false).ml(px(-4.)).on_paste(paste),
@@ -1820,7 +1899,7 @@ impl ChatView {
     /// The buttons below the text that the user writes.
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let is_question = self.question().is_some();
-        let has_more = if is_question { !self.picks.is_empty() } else { !self.attachments.is_empty() };
+        let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
         let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
         // What the user wrote can still be sent while Hermes works.
         let can_stop = is_empty && self.gateway.is_some() && self.transcript.phase == Phase::Working;
@@ -1836,6 +1915,7 @@ impl ChatView {
                     .tooltip("Attach files")
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
+            .children(self.access_button(theme, cx))
             .child(div().flex_1().min_w_0().flex().child(self.model_button(theme, cx)))
             .child(match can_stop {
                 true => Button::new("stop")
@@ -1882,6 +1962,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(window.appearance());
         self.update_fields(window, cx);
+        self.note_command();
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
@@ -1904,7 +1985,13 @@ impl Render for ChatView {
                 div().flex_1().min_h_0().child(messages).into_any_element()
             }
         };
-        let problems = [&self.queue_error, &self.attach_error, &self.model.error];
+        let problems = [
+            &self.queue_error,
+            &self.attach_error,
+            &self.model.error,
+            &self.rewrite_error,
+            &self.access_error,
+        ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
         div()
@@ -1917,6 +2004,7 @@ impl Render for ChatView {
                 this.attach_paths(paths.paths().to_vec(), cx);
                 this.focus(window, cx);
             }))
+            .children(self.finder_bar(theme, cx))
             .child(body)
             .child(
                 div().flex_none().px_5().pb_4().pt_1().child(
@@ -1944,9 +2032,21 @@ struct Upload<'a> {
 }
 
 impl Upload<'_> {
-    async fn run(self, attachments: &[Attachment], text: &str, cx: &gpui::AsyncApp) -> Result<()> {
+    async fn run(
+        self,
+        kept: &[Kept],
+        attachments: &[Attachment],
+        text: &str,
+        cx: &gpui::AsyncApp,
+    ) -> Result<()> {
         let mut references = Vec::new();
         let mut images = Vec::new();
+        for file in kept {
+            match file.is_seen {
+                true => images.push(json!({"path": file.path, "mime": file.image_type()})),
+                false => references.push(file.reference()),
+            }
+        }
         for file in attachments.iter().cloned() {
             if file.image_type.is_some() {
                 let session = self.session.clone();
@@ -2046,6 +2146,37 @@ async fn read_chat(gateway: &Arc<Gateway>, resume: Value, page: Value, mut since
     Ok(Opened { snapshot, subscription, page, events, last_seq })
 }
 
+/// Changes the chat itself. There is no answer if it has changed in a way that this app didn't know of. It
+/// does now, and can try again.
+async fn try_mutate(
+    this: &WeakEntity<ChatView>,
+    gateway: &Gateway,
+    operation: &str,
+    payload: Value,
+    cx: &mut gpui::AsyncApp,
+) -> Result<Option<Value>> {
+    let params = this.read_with(cx, |this, _| {
+        this.params(json!({
+            "request_id": uuid::Uuid::new_v4().to_string(),
+            "expected_revision": this.model.revision,
+            "expected_generation": this.model.generation,
+            "operation": operation,
+            "payload": payload,
+        }))
+    })?;
+    let error = match gateway.call("session.mutate", params).await {
+        Ok(answer) => return Ok(Some(answer)),
+        Err(error) => error,
+    };
+    match error.downcast_ref::<Refusal>() {
+        Some(it) if matches!(it.message.as_str(), "revision_conflict" | "stale_generation") => {
+            this.update(cx, |this, _| this.model.fence(&it.data))?;
+            Ok(None)
+        }
+        _ => Err(error),
+    }
+}
+
 async fn read_page(gateway: &Gateway, params: Value) -> Result<Page> {
     let mut answer = gateway.call("session.transcript", params).await?;
     let rows = match answer["rows"].take() {
@@ -2055,6 +2186,28 @@ async fn read_page(gateway: &Gateway, params: Value) -> Result<Page> {
     Ok(Page { rows, older: answer["next_cursor"].as_str().map(str::to_owned) })
 }
 
+/// A file that goes with the next message.
+fn chip(icon: impl IntoElement, name: SharedString, size: Option<SharedString>, theme: Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .max_w(rems(16.25))
+        .p_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+        .text_xs()
+        .child(icon)
+        .child(div().min_w_0().truncate().child(name))
+        .children(size.map(|size| div().flex_none().text_color(theme.muted).child(size)))
+}
+
+fn remove(id: impl Into<gpui::ElementId>) -> Button {
+    Button::new(id).ghost().xsmall().icon(IconName::Close).tooltip("Remove")
+}
+
 /// Whether an entry is a thought or a tool call. They are drawn as lines that can be unfolded, or not at all.
 fn is_step(item: &Item) -> bool {
     matches!(item, Item::Tool(_) | Item::Thinking(_))
@@ -2062,7 +2215,7 @@ fn is_step(item: &Item) -> bool {
 
 /// The centered column that everything in the chat keeps to.
 fn column() -> Div {
-    div().w_full().max_w(px(780.)).mx_auto()
+    div().w_full().max_w(rems(48.75)).mx_auto()
 }
 
 fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
@@ -2076,12 +2229,6 @@ fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
 
 fn card(color: Hsla) -> Div {
     div().p_3().rounded_md().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
-}
-
-fn formatted(view: TextView, theme: Theme) -> TextView {
-    // GPUI Kit draws the background of code between words too low, so it has none.
-    let code = StyleRefinement::default().bg(gpui::transparent_black()).text_color(theme.code);
-    view.selectable(true).inline_code_style(code)
 }
 
 /// Text as it is, in a box that scrolls.
@@ -2098,19 +2245,20 @@ fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::A
         .child(SelectableText::new(id, text))
 }
 
-fn user_message(key: u64, files: Vec<AnyElement>, text: SharedString, theme: Theme) -> impl IntoElement {
-    let bubble = (!text.is_empty()).then(|| {
-        div()
-            .min_w_0()
-            .max_w(px(620.))
-            .px_3()
-            .py_2()
-            .rounded_md()
-            .bg(theme.raised)
-            .child(SelectableText::new(("message", key), text))
+fn user_message(
+    files: Vec<AnyElement>,
+    text: Option<SelectableText>,
+    buttons: Option<Div>,
+    theme: Theme,
+) -> impl IntoElement {
+    let bubble = text.map(|text| {
+        div().min_w_0().max_w(rems(38.75)).px_3().py_2().rounded_md().bg(theme.raised).child(text)
     });
-    // A row of its own keeps the text from being cut off in a narrow tile.
-    let bubble = bubble.map(|bubble| div().flex().w_full().justify_end().child(bubble));
+    let buttons = buttons.map(|it| it.invisible().group_hover("question", |style| style.visible()));
+    // The buttons have their place even if they aren't there, or the text would move when they come. A row
+    // of its own keeps the text from being cut off in a narrow tile.
+    let place = div().flex_1().min_w(rems(3.5)).flex().justify_end().items_center().pr_1().children(buttons);
+    let bubble = bubble.map(|bubble| div().group("question").flex().w_full().child(place).child(bubble));
     div().flex().flex_col().items_end().gap_2().children(files).children(bubble)
 }
 

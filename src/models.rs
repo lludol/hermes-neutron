@@ -7,7 +7,7 @@ use crate::{
 };
 use gpui::{
     App, Context, Entity, EventEmitter, FontWeight, Global, ScrollStrategy, SharedString,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    UniformListScrollHandle, Window, div, prelude::*, rems, uniform_list,
 };
 use gpui_kit::component::{
     Icon, IconName, Sizable,
@@ -322,7 +322,7 @@ impl ModelPicker {
     }
 
     fn row(&self, index: usize, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let line = div().h(px(30.)).w_full().flex().items_center().gap_2().px_2();
+        let line = div().h(rems(1.875)).w_full().flex().items_center().gap_2().px_2();
         let (choice, provider, is_favorite, is_available) = match &self.rows[index] {
             Row::Header(name) => {
                 let name = div().text_xs().font_weight(FontWeight::SEMIBOLD).child(name.clone());
@@ -366,7 +366,7 @@ impl ModelPicker {
             .child(
                 div()
                     .flex_none()
-                    .max_w(px(120.))
+                    .max_w(rems(7.5))
                     .truncate()
                     .text_xs()
                     .text_color(theme.muted)
@@ -392,8 +392,8 @@ impl Render for ModelPicker {
             }),
         );
         div()
-            .w(px(420.))
-            .h(px(400.))
+            .w(rems(26.25))
+            .h(rems(25.))
             .flex()
             .flex_col()
             .gap_2()

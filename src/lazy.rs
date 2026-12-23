@@ -28,6 +28,16 @@ impl Heights {
             *height = None;
         }
     }
+
+    /// The height of everything above a block, as far as it is known.
+    pub fn above(&self, index: usize) -> Pixels {
+        self.heights.iter().take(index).flatten().fold(px(0.), |sum, height| sum + *height)
+    }
+
+    /// All blocks may have other heights now.
+    pub fn forget_all(&mut self) {
+        self.heights.fill(None);
+    }
 }
 
 /// The indices of the blocks that touch `view`, where the first one starts at `top`.

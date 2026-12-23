@@ -1,19 +1,27 @@
 //! What the user chose on the settings page for the whole app.
 
-use crate::store;
-use gpui::{App, Global};
+use crate::{
+    store,
+    theme::{self, TEXT_SIZE},
+};
+use gpui::{App, Global, SharedString};
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     /// Chats show what Hermes thinks and which tools it uses.
     pub shows_steps: bool,
+    /// Without one, it is that of the system.
+    pub main_font: Option<SharedString>,
+    pub code_font: Option<SharedString>,
+    /// The size of most text, in pixels. Everything else grows with it.
+    pub font_size: u8,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { shows_steps: true }
+        Self { shows_steps: true, main_font: None, code_font: None, font_size: TEXT_SIZE }
     }
 }
 
@@ -26,13 +34,16 @@ impl Preferences {
     }
 
     pub fn of(cx: &App) -> Self {
-        *cx.global()
+        cx.global::<Self>().clone()
     }
 
-    /// Takes them over everywhere, and keeps them for the next launch.
-    pub fn change(self, cx: &mut App) {
-        cx.set_global(self);
-        store::save_preferences(self);
+    /// Changes some of them everywhere, and keeps them for the next launch.
+    pub fn change(cx: &mut App, change: impl FnOnce(&mut Self)) {
+        let mut new = Self::of(cx);
+        change(&mut new);
+        cx.set_global(new.clone());
+        store::save_preferences(new);
+        theme::install_text(cx);
     }
 }
 
@@ -43,6 +54,8 @@ mod tests {
     #[test]
     fn missing_ones_have_their_defaults() {
         assert_eq!(serde_json::from_str::<Preferences>("{}").unwrap(), Preferences::default());
-        assert!(!serde_json::from_str::<Preferences>(r#"{"shows_steps": false}"#).unwrap().shows_steps);
+        let some: Preferences =
+            serde_json::from_str(r#"{"shows_steps": false, "code_font": "Mono"}"#).unwrap();
+        assert!(!some.shows_steps && some.code_font.is_some() && some.main_font.is_none());
     }
 }

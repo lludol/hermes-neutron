@@ -49,10 +49,13 @@ fn problems(file: &str, line: &str) -> Vec<String> {
 
 #[test]
 fn the_app_keeps_to_its_style() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut paths = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
     let mut found = Vec::new();
-    for entry in fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
+    while let Some(path) = paths.pop() {
+        if path.is_dir() {
+            paths.extend(fs::read_dir(path).unwrap().map(|entry| entry.unwrap().path()));
+            continue;
+        }
         let file = path.file_name().unwrap().to_str().unwrap().to_owned();
         for (index, line) in fs::read_to_string(&path).unwrap().lines().enumerate() {
             let problems = problems(&file, line);

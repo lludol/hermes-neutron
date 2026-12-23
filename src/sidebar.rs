@@ -11,16 +11,16 @@ use crate::{
     store,
     tags::{self, Tag},
     theme::{
-        BAR_HEIGHT, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, small_text_width,
-        status_dot, title_tooltip,
+        BAR_HEIGHT, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, scaled,
+        small_text_width, status_dot, title_tooltip,
     },
     tiles::{DragLabel, Dragged},
 };
 use futures::future::join_all;
 use gpui::{
     AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, HighlightStyle, MouseButton,
-    MouseMoveEvent, Pixels, ScrollStrategy, SharedString, StyledText, Task, UniformListScrollHandle,
-    WeakEntity, Window, div, prelude::*, px, uniform_list,
+    MouseMoveEvent, Pixels, Rems, ScrollStrategy, SharedString, StyledText, Task, UniformListScrollHandle,
+    WeakEntity, Window, div, prelude::*, px, rems, uniform_list,
 };
 use gpui_kit::component::{
     Disableable, Icon, IconName, Selectable, Sizable,
@@ -38,7 +38,7 @@ use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
 const DEFAULT_WIDTH: Pixels = px(380.);
 const MIN_WIDTH: Pixels = px(220.);
 const MAX_WIDTH: Pixels = px(800.);
-const ROW_HEIGHT: Pixels = px(36.);
+const ROW_HEIGHT: Rems = rems(2.25);
 
 /// The room that the chat keeps in a narrow window.
 const CHAT_WIDTH: Pixels = px(340.);
@@ -1127,7 +1127,7 @@ impl Sidebar {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(28.))
+            .h(rems(1.75))
             .mx_2()
             .px_2()
             .rounded_md()
@@ -1191,7 +1191,7 @@ impl Sidebar {
         let mark = Self::mark(status, is_missed, theme);
         let is_selected = self.selected.as_ref() == Some(&row.key);
         let color = theme.tag(row.hue);
-        let is_narrow = self.width < TAG_WIDTH;
+        let is_narrow = self.width < scaled(TAG_WIDTH, cx);
         let tag = self.tag(row).map(|tag| {
             let color = theme.tag(tag.hue());
             match is_narrow {
@@ -1200,7 +1200,7 @@ impl Sidebar {
                     .flex_none()
                     .px_1p5()
                     .rounded_sm()
-                    .line_height(px(20.))
+                    .line_height(rems(1.25))
                     .text_xs()
                     .text_color(color)
                     .bg(color.opacity(0.15))
@@ -1245,10 +1245,10 @@ impl Sidebar {
             };
             let hits = snippet.hits.iter().map(|range| (range.clone(), hit));
             let text = StyledText::new(snippet.text.clone()).with_highlights(hits);
-            div().truncate().text_xs().line_height(px(15.)).text_color(theme.muted).child(text)
+            div().truncate().text_xs().line_height(rems(0.9375)).text_color(theme.muted).child(text)
         });
         let title_line = div().truncate().child(row.title.clone());
-        let title_line = if snippet.is_some() { title_line.line_height(px(17.)) } else { title_line };
+        let title_line = if snippet.is_some() { title_line.line_height(rems(1.0625)) } else { title_line };
         let is_leaving = self.leaving.contains(&row.key);
         let is_pinned = row.is_pinned;
         let this = cx.weak_entity();
@@ -1307,7 +1307,7 @@ impl Sidebar {
                         .children(tag)
                         .child(
                             // One width for all times, so that the tags line up.
-                            div().flex().flex_none().justify_end().min_w(px(30.)).text_xs().map(|end| {
+                            div().flex().flex_none().justify_end().min_w(rems(1.875)).text_xs().map(|end| {
                                 match status {
                                     Status::Working => end.text_color(theme.accent).child("Working"),
                                     Status::Waiting => end.text_color(theme.warning).child("Waiting"),

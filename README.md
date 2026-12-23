@@ -40,8 +40,21 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `session.interrupt` | Stopping Hermes |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |
 | `model.options`, `session.mutate` | Changing the model of a chat |
+| `session.mutate` | Editing your last message, or sending it again |
 | `approval.respond`, `clarify.respond` | Permissions and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
+| `client.capabilities`, `device.*` | Commands on your computer, see below |
+
+## Commands on your computer
+
+Hermes can run commands on the computer that the app runs on. This is off, and you turn it on for one chat with the screen button below the message. Then:
+
+- You see every command and allow it once, or refuse it. There is no "always allow".
+- Only that chat can ask. It has a connection of its own, and the other chats don't know of your computer.
+- Its other tools, such as those that write files, are refused.
+- It ends, with everything that still runs, when you turn it off, close the tab or the app, or lose the connection.
+
+A command that you allow has all your rights. The app shows what Hermes says it will run, so it can't protect you from a Hermes machine that somebody else controls. It needs `bash`, so it doesn't work on Windows.
 
 ## Run it
 
@@ -66,6 +79,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
 - **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes and its other apps don't get to know it.
+- **Fonts, text size** and whether steps are shown are in `~/.config/hermes-neutron/preferences.json`.
 - **Open chats** (their ids and titles), the width of the sidebar and whether the pinned chats are open are in `~/.local/state/hermes-neutron`.
 
 `cargo test` runs the tests, which need no gateway. Only Linux is tested.

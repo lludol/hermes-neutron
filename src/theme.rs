@@ -7,15 +7,24 @@
 //! else, and GPUI Kit's larger ones for what floats above the window. A round dot is a status, and a square
 //! one is a profile.
 
+use crate::preferences::Preferences;
 use gpui::{
-    AnyView, App, Div, Hsla, Pixels, SharedString, Svg, TimedTransformation, Transformation, Window,
-    WindowAppearance, div, hsla, prelude::*, px, rems, rgb, svg,
+    AnyView, App, Div, Hsla, Pixels, Rems, SharedString, StyleRefinement, Svg, TimedTransformation,
+    Transformation, Window, WindowAppearance, div, font, hsla, prelude::*, px, rems, rgb, svg,
 };
-use gpui_kit::component::{self as kit, Icon, tooltip::Tooltip};
-use std::time::Duration;
+use gpui_kit::{
+    base::TextViewStyle,
+    component::{self as kit, ActiveTheme, Icon, tooltip::Tooltip},
+};
+use std::{ops::RangeInclusive, time::Duration};
 
 /// The bars at the top of the list and of the chats, which form one line.
-pub const BAR_HEIGHT: Pixels = px(40.);
+pub const BAR_HEIGHT: Rems = rems(2.5);
+
+/// The size of `text_sm`, which most text has, in pixels.
+pub const TEXT_SIZE: u8 = 14;
+
+pub const TEXT_SIZES: RangeInclusive<u8> = 12..=20;
 
 const LOADER_TURN: Duration = Duration::from_millis(900);
 
@@ -35,6 +44,18 @@ pub fn archive_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/archive.svg"))
 }
 
+pub fn monitor_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/monitor.svg"))
+}
+
+pub fn pencil_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/pencil.svg"))
+}
+
+pub fn retry_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/rotate-ccw.svg"))
+}
+
 pub fn stop_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/stop.svg"))
 }
@@ -46,30 +67,58 @@ pub fn small_text_width(text: SharedString, window: &Window) -> Pixels {
     window.text_system().shape_line(text, size, &[run], None).width
 }
 
+/// A size that grows with the text, for what can't be given in rems.
+pub fn scaled(size: Pixels, cx: &App) -> Pixels {
+    size * (f32::from(cx.theme().font_size) / 16.)
+}
+
+/// Gives the user's fonts and text size to the whole app. Everything that is sized in rems follows.
+pub fn install_text(cx: &mut App) {
+    let preferences = Preferences::of(cx);
+    let text_size = preferences.font_size.clamp(*TEXT_SIZES.start(), *TEXT_SIZES.end());
+    // The user may have removed them since.
+    let main_font = preferences.main_font.filter(|name| is_installed(name, cx));
+    let code_font = preferences.code_font.filter(|name| is_installed(name, cx));
+    let scale = f32::from(text_size) / f32::from(TEXT_SIZE);
+    let default = kit::Theme::default();
+    kit::Theme::update(cx, |theme| {
+        theme.font_size = default.font_size * scale;
+        theme.mono_font_size = default.mono_font_size * scale;
+        theme.font_family = main_font.unwrap_or(default.font_family);
+        theme.mono_font_family = code_font.unwrap_or(default.mono_font_family);
+    });
+}
+
+/// Whether there is a font with this name. Others are drawn in the same font as a name that nothing has.
+fn is_installed(name: &SharedString, cx: &App) -> bool {
+    let text = cx.text_system();
+    text.resolve_font(&font(name.clone())) != text.resolve_font(&font("No font has this name"))
+}
+
 /// Shows a chat's whole title, for where there isn't enough room for it.
 pub fn title_tooltip(title: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |window, cx| {
         let title = title.clone();
-        Tooltip::element(move |_, _| div().max_w(px(420.)).child(title.clone())).build(window, cx)
+        Tooltip::element(move |_, _| div().max_w(rems(26.25)).child(title.clone())).build(window, cx)
     }
 }
 
 /// A round dot for a status.
 pub fn status_dot(color: Hsla) -> Div {
-    div().flex_none().size(px(8.)).rounded_full().bg(color)
+    div().flex_none().size(rems(0.5)).rounded_full().bg(color)
 }
 
 /// A square dot for a profile.
 pub fn profile_dot(color: Hsla) -> Div {
-    div().flex_none().size(px(8.)).rounded(px(2.)).bg(color)
+    div().flex_none().size(rems(0.5)).rounded(px(2.)).bg(color)
 }
 
 /// The place of a small icon before a line of text, so that such lines start at the same place.
 pub fn icon_slot() -> Div {
-    div().flex().flex_none().items_center().justify_center().w(px(16.))
+    div().flex().flex_none().items_center().justify_center().w(rems(1.))
 }
 
-/// A turning circle that shows that something is going on.
+/// A turning circle that shows that something is going on. Its size is in pixels if the text has its usual one.
 ///
 /// GPUI turns it in the picture that it already has. The spinner of GPUI Kit draws its whole view again for
 /// every frame of the screen, which costs a lot while Hermes works.
@@ -78,7 +127,7 @@ pub fn loader(size: f32, color: Hsla) -> Svg {
     svg()
         .data(include_bytes!("../assets/loader-circle.svg"))
         .flex_none()
-        .size(px(size))
+        .size(rems(size / 16.))
         .text_color(color)
         .with_timed_transformation(turning.with_max_fps(LOADER_FPS))
 }
@@ -154,6 +203,36 @@ impl Theme {
         }
     }
 
+    /// Text on `highlight`, which is a light color in both modes.
+    pub fn on_highlight(self) -> Hsla {
+        rgb(0x11111b).into()
+    }
+
+    /// The style of Markdown whose words have the color `text`.
+    ///
+    /// GPUI Kit's own style has one mistake: it reckons with cells whose padding is that of the usual text
+    /// size, and so breaks their words at any other size. It is right if the style names the padding.
+    pub fn markdown(self, text: Hsla) -> TextViewStyle {
+        let corners = StyleRefinement::default().rounded_md();
+        TextViewStyle::default()
+            .with_foreground(text)
+            .with_muted_foreground(self.muted)
+            .with_link(self.accent)
+            .with_link_hover(self.accent)
+            .with_selection(self.accent.opacity(0.3))
+            .with_code_background(self.raised)
+            .with_border(self.border)
+            .with_code_block(corners.clone())
+            .with_table(corners)
+            .with_table_head(StyleRefinement::default().bg(self.raised).text_color(self.text))
+            .with_table_cell(StyleRefinement::default().px_3())
+            // GPUI Kit draws the background of code between words too low, so it has none.
+            .with_inline_code_style(
+                StyleRefinement::default().bg(gpui::transparent_black()).text_color(self.code),
+            )
+            .with_dark(self.is_dark)
+    }
+
     /// Gives these colors to GPUI Kit's widgets.
     pub fn install(self, cx: &mut App) {
         let mode = if self.is_dark { kit::ThemeMode::Dark } else { kit::ThemeMode::Light };
@@ -203,6 +282,7 @@ impl Theme {
             colors.button_foreground = self.text;
             colors.selection = self.accent.opacity(0.3);
         });
+        install_text(cx);
     }
 }
 
@@ -250,6 +330,7 @@ mod tests {
                     assert!(contrast >= 4.5, "{name} in {mode} mode has only {contrast:.2}");
                 }
             }
+            assert!(contrast(theme.on_highlight(), theme.highlight) >= 4.5, "in {mode} mode");
             for hue in 0..360 {
                 let color = theme.tag(hue as f32 / 360.);
                 let contrast = contrast(color, theme.panel.blend(color.opacity(0.15)));

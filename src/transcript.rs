@@ -88,9 +88,20 @@ pub struct Prompt {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum PromptKind {
-    Approval { command: String, description: String },
-    Question { text: String, is_multiple: bool },
+    Approval {
+        command: String,
+        description: String,
+    },
+    Question {
+        text: String,
+        is_multiple: bool,
+    },
     Secret(Secret),
+    /// Hermes wants to run a command on the user's computer.
+    Command {
+        text: String,
+        summary: String,
+    },
 }
 
 /// What the user types for Hermes and not for its model.
@@ -109,10 +120,18 @@ pub enum Secret {
 }
 
 impl Prompt {
+    pub fn is_command(&self) -> bool {
+        matches!(self.kind, PromptKind::Command { .. })
+    }
+
     /// Reads a request of the gateway, unless it is one that this app leaves to others.
     fn parse_request(request: &Value) -> Option<Self> {
         let text = |key| string(&request["params"], key).to_owned();
         let secret = match string(request, "method") {
+            "device.authorize" => {
+                let kind = PromptKind::Command { text: text("detail"), summary: text("summary") };
+                return Self::of_request(request, kind);
+            }
             "sudo" => Secret::Sudo { command: text("command") },
             "secret" => Secret::Variable { name: text("env_var"), text: text("prompt") },
             "vault.unlock_prompt" => Secret::Unlock { vault: text("display_name") },
@@ -120,8 +139,12 @@ impl Prompt {
             "vault.save_login" => Secret::Login { site: text("site"), origin: text("origin") },
             _ => return None,
         };
+        Self::of_request(request, PromptKind::Secret(secret))
+    }
+
+    fn of_request(request: &Value, kind: PromptKind) -> Option<Self> {
         let id = request["id"].as_str()?.to_owned();
-        Some(Self { id, generation: 0, kind: PromptKind::Secret(secret), choices: Vec::new() })
+        Some(Self { id, generation: 0, kind, choices: Vec::new() })
     }
 
     fn parse(value: &Value) -> Option<Self> {
@@ -283,8 +306,11 @@ impl Transcript {
     /// the gateway still has them.
     pub fn join(&mut self, snapshot: &Value, events: &[Event], last_user_message: Option<f64>) {
         self.generation = snapshot["execution_generation"].as_u64();
-        self.prompts = list(&snapshot["prompts"]).filter_map(Prompt::parse).collect();
-        self.prompts.extend(list(&snapshot["open_requests"]).filter_map(Prompt::parse_request));
+        // Hermes doesn't repeat commands for this computer, and nobody else can answer them.
+        self.prompts.retain(Prompt::is_command);
+        self.prompts.extend(list(&snapshot["prompts"]).filter_map(Prompt::parse));
+        let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
+        self.prompts.extend(requests.filter(|it| !it.is_command()));
         self.sending = None;
         self.queued.clear();
         self.follow_queue(snapshot);
@@ -341,6 +367,23 @@ impl Transcript {
         self.phase = Phase::Sending;
         self.started_at = Some(now);
         vec![self.push(Item::User(text))]
+    }
+
+    /// Forgets the last message of the user and all that came after it.
+    pub fn rewind(&mut self) {
+        if let Some((index, _)) = self.last_question() {
+            self.entries.truncate(index);
+        }
+        self.segment = None;
+        self.thinking = None;
+    }
+
+    /// The last message of the user, with its place among the entries.
+    pub fn last_question(&self) -> Option<(usize, &str)> {
+        self.entries.iter().enumerate().rev().find_map(|(index, entry)| match &entry.item {
+            Item::User(text) => Some((index, text.as_str())),
+            _ => None,
+        })
     }
 
     /// The gateway has the message, and calls it `id`.
@@ -762,6 +805,14 @@ impl Tool {
 /// The time of the last message of the user among stored rows.
 pub fn last_user_message(rows: &[Value]) -> Option<f64> {
     rows.iter().rev().find(|row| string(row, "role") == "user")?["timestamp"].as_f64()
+}
+
+/// The last message of the user among stored rows, with the gateway's number for it.
+pub fn last_question(rows: &[Value]) -> Option<(i64, String)> {
+    rows.iter().rev().find_map(|row| match items_of(row).pop() {
+        Some(Item::User(text)) => Some((row["row_id"].as_i64()?, text)),
+        _ => None,
+    })
 }
 
 /// The entries of one stored row.

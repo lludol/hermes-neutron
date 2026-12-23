@@ -28,7 +28,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Take every color from `Theme` in `src/theme.rs`. No hex values anywhere else.
 - `text` is for what the user reads, `muted` for what goes with it, `accent` for what is active or running, `success`, `warning` and `error` only for these meanings.
-- `highlight` is for areas and stars, never for text, since it can't be read in light mode.
+- `highlight` is for areas and stars, never for text, since it can't be read in light mode. Text on it has the color `on_highlight()`.
 - Text needs a contrast of at least 4.5 to what is behind it.
 - `background` is behind the chat, `panel` behind the list, bars and boxes, `raised` behind the user's messages and code, `hover` under the pointer.
 - GPUI Kit's widgets get their colors in `Theme::install`. If one of them has a strange color, fix it there.
@@ -42,6 +42,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 ### Text
 
 - `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog.
+- The user chooses the fonts and the size. So code has the font `cx.theme().mono_font_family`, and all sizes are in `rems` or in steps like `gap_2`, never in pixels, or they don't grow with the text.
+- Markdown has the style `theme.markdown(..)`.
 - Titles are `SEMIBOLD`. The name in a tool row is `MEDIUM`. Nothing else is bold.
 - Text that may not fit is cut off with `truncate` and shown whole in a tooltip.
 
@@ -83,5 +85,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Passwords are only in the keyring of the system. Never write one to a file, a log or an error, and neither the address of the socket, which has a ticket in it.
 - What the user types because Hermes asks for a secret stays in `src/secret.rs`, goes out with `Gateway::respond`, and is forgotten.
+- Commands on the user's computer go through `src/device.rs`, which only runs what has a grant, and `ChatView::answer_command` is the only place that gives one, after a click. Keep it at one grant for each click, for one chat, with a connection and a device id of its own. Never save the access, and never turn it on without `ask::confirm`.
+- The card shows the whole command, also letters that can't be seen. Neither commands nor their output get into a log.
 - Only HTTPS, except for this computer.
 - This repository is public: no real addresses, names, chats or logins in code, tests, pictures or commits.

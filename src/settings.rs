@@ -4,16 +4,25 @@ use crate::{
     api::{Client, Session, SignInError},
     ask,
     config::{self, Machine},
+    fonts::{self, Font, Kind},
     preferences::Preferences,
-    theme::{Theme, loader, status_dot},
+    theme::{TEXT_SIZE, TEXT_SIZES, Theme, loader, status_dot},
 };
-use gpui::{Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, px};
+use gpui::{Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
+    ActiveTheme, Disableable, Icon, IconName, IndexPath, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
+    searchable_list::{SearchableListItem, SearchableVec},
+    select::{Select, SelectEvent, SelectState},
     switch::Switch,
 };
+
+/// Longer lists can be searched.
+const MAX_WITHOUT_SEARCH: usize = 15;
+
+/// Letters that some fonts draw nearly the same.
+const CODE_SAMPLE: &str = "let total = 0O + 1lI; // => != {}";
 
 pub enum MachineState {
     Connecting,
@@ -38,6 +47,31 @@ pub struct SettingsView {
     /// Changes can't be saved.
     is_locked: bool,
     form: Option<Form>,
+    /// The lists of fonts for text and for code, once they are read.
+    fonts: Option<[Entity<Choices<Font>>; 2]>,
+    size: Entity<Choices<TextSize>>,
+}
+
+/// A list that can be searched.
+type Choices<T> = SelectState<SearchableVec<T>>;
+
+/// A size of the text in a list.
+#[derive(Clone)]
+struct TextSize(u8);
+
+impl SearchableListItem for TextSize {
+    type Value = u8;
+
+    fn title(&self) -> SharedString {
+        match self.0 {
+            TEXT_SIZE => format!("{TEXT_SIZE} (default)").into(),
+            size => size.to_string().into(),
+        }
+    }
+
+    fn value(&self) -> &u8 {
+        &self.0
+    }
 }
 
 struct Form {
@@ -57,7 +91,12 @@ impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
     pub fn new(is_first_machine: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mut this = Self { machines: Vec::new(), problem: None, is_locked: false, form: None };
+        let size = Preferences::of(cx).font_size;
+        let sizes = TEXT_SIZES.map(TextSize).collect();
+        let size = choices(sizes, &size, window, cx, |it, size| it.font_size = size);
+        let mut this =
+            Self { machines: Vec::new(), problem: None, is_locked: false, form: None, fonts: None, size };
+        this.read_fonts(window, cx);
         if is_first_machine {
             this.edit(None, window, cx);
         }
@@ -75,6 +114,51 @@ impl SettingsView {
         self.problem = problem;
         self.is_locked = is_locked;
         cx.notify();
+    }
+
+    fn read_fonts(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let reading = cx.background_spawn(async { fonts::installed() });
+        cx.spawn_in(window, async move |this, cx| {
+            let all = reading.await;
+            this.update_in(cx, |this, window, cx| {
+                let preferences = Preferences::of(cx);
+                // The one in use stays in its list, whatever it is.
+                let list = |kind, used: &Option<SharedString>| {
+                    all.iter().filter(|font| font.is(kind) || font.value() == used).cloned().collect()
+                };
+                let (text, code) = (&preferences.main_font, &preferences.code_font);
+                let (sans, mono) = (list(Kind::Sans, text), list(Kind::Mono, code));
+                let text = choices(sans, text, window, cx, |it, font| it.main_font = font);
+                let code = choices(mono, code, window, cx, |it, font| it.code_font = font);
+                this.fonts = Some([text, code]);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// How the whole app looks.
+    fn appearance(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let place = || div().w(rems(16.)).flex_none();
+        let list = |index: usize| match &self.fonts {
+            Some(lists) => {
+                let list = Select::new(&lists[index]).small().search_placeholder("Search fonts");
+                place().child(list).into_any_element()
+            }
+            None => loader(12., theme.muted).into_any_element(),
+        };
+        let size = Select::new(&self.size).small();
+        let sample = div().font_family(cx.theme().mono_font_family.clone()).child(CODE_SAMPLE);
+        let line = || div().border_b_1().border_color(theme.border);
+        let card = card(theme).flex().flex_col().gap_3();
+        div().flex().flex_col().gap_4().child(section("Appearance", None, theme)).child(
+            card.child(choice("Font", "For everything but code.", list(0), theme))
+                .child(line())
+                .child(choice("Code font", sample, list(1), theme))
+                .child(line())
+                .child(choice("Text size", "Everything else grows with it.", place().child(size), theme)),
+        )
     }
 
     /// Shows the form for a machine, or for a new one.
@@ -313,7 +397,7 @@ impl Render for SettingsView {
         div().id("settings").size_full().overflow_y_scroll().bg(theme.background).child(
             div()
                 .w_full()
-                .max_w(px(640.))
+                .max_w(rems(40.))
                 .mx_auto()
                 .p_5()
                 .flex()
@@ -361,7 +445,9 @@ impl Render for SettingsView {
                         ),
                     )
                 })
-                .when(!self.machines.is_empty(), |page| page.child(chats(theme, cx).pt_4())),
+                .when(!self.machines.is_empty(), |page| {
+                    page.child(self.appearance(theme, cx).pt_4()).child(chats(theme, cx).pt_4())
+                }),
         )
     }
 }
@@ -378,28 +464,49 @@ fn chats(theme: Theme, cx: &mut Context<SettingsView>) -> Div {
     let preferences = Preferences::of(cx);
     let switch = Switch::new("steps").checked(preferences.shows_steps).on_change(cx.listener(
         move |_, shows_steps: &bool, _, cx| {
-            Preferences { shows_steps: *shows_steps }.change(cx);
+            Preferences::change(cx, |it| it.shows_steps = *shows_steps);
             cx.notify();
         },
     ));
     let about = "What Hermes does between its messages. Without it, a chat only says that Hermes works.";
-    div().flex().flex_col().gap_4().child(section("Chats", None, theme)).child(
-        card(theme)
-            .flex()
-            .items_center()
-            .gap_4()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child("Show thoughts and tool calls")
-                    .child(div().text_xs().text_color(theme.muted).child(about)),
-            )
-            .child(switch),
-    )
+    let row = choice("Show thoughts and tool calls", about, switch, theme);
+    div().flex().flex_col().gap_4().child(section("Chats", None, theme)).child(card(theme).child(row))
+}
+
+/// Something that the user can choose, with what it means below its name.
+fn choice(name: &'static str, about: impl IntoElement, control: impl IntoElement, theme: Theme) -> Div {
+    let about = div().text_xs().text_color(theme.muted).child(about);
+    let text = div().flex_1().min_w_0().flex().flex_col().gap_1().child(name).child(about);
+    div().flex().items_center().gap_4().child(text).child(control)
+}
+
+/// A list to choose from. What the user picks counts at once.
+fn choices<T: SearchableListItem + 'static>(
+    all: Vec<T>,
+    current: &T::Value,
+    window: &mut Window,
+    cx: &mut Context<SettingsView>,
+    choose: fn(&mut Preferences, T::Value),
+) -> Entity<Choices<T>> {
+    // The user may have removed a font since, and then has the default, which comes first.
+    let is_known = all.iter().any(|it| it.value() == current);
+    let has_search = all.len() > MAX_WITHOUT_SEARCH;
+    let list = cx.new(|cx| {
+        let mut list = SelectState::new(SearchableVec::new(all), None, window, cx).searchable(has_search);
+        list.set_selected_index(Some(IndexPath::default()), window, cx);
+        if is_known {
+            list.set_selected_value(current, window, cx);
+        }
+        list
+    });
+    cx.subscribe(&list, move |_, _, SelectEvent::Confirm(picked), cx| {
+        if let Some(picked) = picked.clone() {
+            Preferences::change(cx, |it| choose(it, picked));
+            cx.notify();
+        }
+    })
+    .detach();
+    list
 }
 
 fn card(theme: Theme) -> Div {

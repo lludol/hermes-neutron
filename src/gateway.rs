@@ -1,6 +1,9 @@
 //! The live connection to the Hermes gateway: JSON-RPC over one WebSocket.
 
-use crate::transcript::{Event, REQUEST};
+use crate::{
+    device,
+    transcript::{Event, REQUEST},
+};
 use anyhow::{Context, Result, anyhow, bail};
 use async_channel::{Receiver, Sender};
 use async_io::Timer;
@@ -156,6 +159,18 @@ impl Gateway {
     /// Answers a request of Hermes. The value may be a password, so it must not get into an error.
     pub fn respond(&self, id: &str, value: &str) {
         let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"value": value}});
+        self.outgoing.try_send(answer.to_string()).ok();
+    }
+
+    /// Answers a request that is about this computer.
+    pub fn settle(&self, id: &str, result: Result<Value, device::Refusal>) {
+        let answer = match result {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
+            Err(refusal) => {
+                let error = json!({"code": refusal.code(), "message": refusal.message()});
+                json!({"jsonrpc": "2.0", "id": id, "error": error})
+            }
+        };
         self.outgoing.try_send(answer.to_string()).ok();
     }
 

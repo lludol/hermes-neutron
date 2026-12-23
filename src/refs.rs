@@ -199,6 +199,50 @@ pub fn split_message(text: &str) -> (Vec<String>, String) {
     (files, lines.join("\n").trim().to_owned())
 }
 
+/// A file that Hermes already has, as a message names it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Kept {
+    pub path: String,
+    /// Hermes sees it, and doesn't only know where it is.
+    pub is_seen: bool,
+}
+
+impl Kept {
+    /// How a message to Hermes names it.
+    pub fn reference(&self) -> String {
+        match self.path.contains(char::is_whitespace) {
+            true => file_reference(&self.path),
+            false => format!("@file:{}", self.path),
+        }
+    }
+
+    /// How a message that is shown names it.
+    pub fn shown(&self) -> String {
+        if self.is_seen { image_reference(&self.path) } else { file_reference(&self.path) }
+    }
+
+    pub fn image_type(&self) -> &'static str {
+        match extension(&self.path).as_str() {
+            "jpg" | "jpeg" => "image/jpeg",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "bmp" => "image/bmp",
+            _ => "image/png",
+        }
+    }
+}
+
+/// Splits a stored message of the user into its files and its own words, to send them again.
+pub fn split_kept(text: &str) -> (Vec<Kept>, String) {
+    const LEADS: [&str; 5] = ["[Image attached at: ", "@image:", "@image:`", "@image:\"", "@image:'"];
+    let (files, words) = split_message(text);
+    let kept = files.into_iter().map(|path| {
+        let is_seen = LEADS.iter().any(|lead| text.contains(&format!("{lead}{path}")));
+        Kept { path, is_seen }
+    });
+    (kept.collect(), words)
+}
+
 /// The path of a reference at the start of `text`, and what comes after it.
 fn reference(text: &str) -> Option<(&str, &str)> {
     let value = text.strip_prefix("@file:").or_else(|| text.strip_prefix("@image:"))?;
@@ -322,6 +366,18 @@ impl Parts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_the_files_of_a_message() {
+        let text = "[Image attached at: /srv/a.jpg]\n@file:notes.txt @file:`my list.png`\n\nCompare them";
+        let (kept, words) = split_kept(text);
+        assert_eq!(words, "Compare them");
+        let kept = kept.iter().map(|it| (it.reference(), it.is_seen)).collect::<Vec<_>>();
+        let expected =
+            [("@file:/srv/a.jpg", true), ("@file:notes.txt", false), ("@file:`my list.png`", false)];
+        assert_eq!(kept, expected.map(|(name, is_seen)| (name.to_owned(), is_seen)));
+        assert_eq!(split_kept("Just words"), (vec![], "Just words".into()));
+    }
 
     #[test]
     fn finds_blocks_of_code() {

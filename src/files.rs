@@ -8,7 +8,7 @@ use crate::{
     theme::{Theme, image_icon, loader},
 };
 use anyhow::{Context as _, Result};
-use gpui::{AnyElement, App, Context, Render, SharedString, Window, div, img, prelude::*, px};
+use gpui::{AnyElement, App, Context, Render, SharedString, Window, div, img, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
 use std::{
     collections::HashMap,
@@ -217,7 +217,7 @@ impl Files {
             .flex()
             .items_center()
             .gap_3()
-            .w(px(420.))
+            .w(rems(26.25))
             .max_w_full()
             .px_3()
             .py_2()

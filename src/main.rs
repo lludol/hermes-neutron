@@ -4,7 +4,9 @@ mod ask;
 mod attachment;
 mod chat;
 mod config;
+mod device;
 mod files;
+mod fonts;
 mod gateway;
 mod highlight;
 mod layout;
@@ -16,6 +18,7 @@ mod refs;
 mod secret;
 mod seen;
 mod settings;
+mod shell;
 mod sidebar;
 mod snippet;
 mod store;
@@ -43,7 +46,11 @@ fn main() {
             highlight::init(cx);
             preferences::Preferences::init(cx);
             workspace::bind_keys(cx);
-            cx.on_app_quit(|_| store::finish()).detach();
+            cx.on_app_quit(|_| {
+                device::end_all();
+                store::finish()
+            })
+            .detach();
             cx.set_app_identity("hermes-neutron", "Hermes");
             let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
             let options = WindowOptions {
