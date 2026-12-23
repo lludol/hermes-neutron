@@ -49,23 +49,24 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 
 ## Commands on your computer
 
-Hermes can run commands on the computer that the app runs on. This is off, and you turn it on for one chat with the screen button below the message. Hermes can also ask for it in a chat when it needs your computer, and you allow or refuse that there. Then:
+Hermes can run commands on the computer that the app runs on, and use its screen. This is off, and you turn it on for one chat with the screen button below the message. Hermes can also ask for it in a chat when it needs your computer, and you allow or refuse that there. Then:
 
-- You see every command and allow it once, or refuse it. There is no "always allow", and to turn it on allows no command yet.
+- The app asks once for the chat. After that, commands and the screen work there without another question from the app. Hermes itself still asks about commands that it finds dangerous, unless you turned its approvals off (`/yolo`).
+- A line above the message says that the chat can control your computer, for as long as it can. “End access” in it ends that at once.
 - It is only for that chat. Another one has to ask you first.
 - Its other tools, such as those that write files, are refused.
 - It ends, with everything that still runs, when you turn it off, close the tab or the app, or lose the connection. It is never saved.
 
 So that Hermes can ask, the app tells each of your machines about your computer when it connects: its name, system and processor, your user name, your home folder and the one for temporary files, your shell, the version of the app, and an id that stays the same. All chats of the machine know this, also those that you never let use the computer, and so may the provider of their model. If you don't want that, turn off "Let Hermes ask for this computer" in the settings. No chat can use it then, and new chats don't learn of it. Chats that knew it already may keep what they were told, and their model may still see it. The app still sends the id, to say that this is off.
 
-A command that you allow has all your rights. The app shows what Hermes says it will run, so it can't protect you from a Hermes machine that somebody else controls. It needs `bash`, so it doesn't work on Windows.
+Commands have all your rights, and the app doesn't show them to you before they run. So it can't protect you from a Hermes machine that somebody else controls, or from a model that was tricked. It needs `bash`, so it doesn't work on Windows.
 
 ### Your screen
 
 Hermes can also look at your windows, click and type. This works on Linux, with Hermes 1.0.8, if [`cua-driver`](https://github.com/trycua/cua) is in `~/.local/bin`, in your `PATH`, or where Hermes installs it (`~/.hermes/tools`). Start the app again after you install it. Hermes 1.0.8 is made for version 0.76.3.
 
-- It is asked about on its own, also in a chat that may use your computer. You allow it for 10 minutes, for that chat, and “Your screen” below the message ends it at once. Commands are still asked about one by one.
-- The app runs only what Hermes needs for the screen, which it writes itself. Hermes can't click or type in the app, so it can't allow itself anything there.
+- It comes with the same “Allow” as commands, and ends with it.
+- For the screen, the app runs only what Hermes needs for it, which it writes itself, and no click or key goes to the app. This doesn't hold for commands, which can do all that you can.
 - What it sees goes to your Hermes machine and to the provider of its model. What it types is as powerful as what you type, for example in a terminal.
 
 On Hyprland, the driver alone sees windows and presses some buttons. To type and to click anywhere, it needs its [plugin](https://github.com/trycua/cua/tree/main/libs/cua-driver/hyprland-plugin), built with `-DCUA_HYPRLAND_INPUT=ON` for your exact version of Hyprland, and built again after each update of it. It types into the window in front only if your keyboard layout gives the same characters as the plain US one: `us` and `us(altgr-intl)` do, `us(intl)` with its dead keys doesn't.

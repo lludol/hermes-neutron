@@ -1,8 +1,8 @@
 //! Commands that Hermes runs on this computer, for the chats that the user allows it to.
 //!
 //! Hermes knows this computer in all chats of a connection, so that it can ask. To know it is no permission:
-//! this file decides which chat a request is for, and what runs. Only what comes with a grant runs, only an
-//! answer of the user makes one, and it counts only in the chat that has the access it was made with.
+//! this file decides which chat a request is for, and what runs. The user allows it for a chat, or not. Only a
+//! chat that has this access gets grants, and only what comes with one runs, in the chat that it was made for.
 
 use crate::{screen, shell, store};
 use anyhow::{Context, Result};
@@ -14,12 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long commands may start that belong to what the user allowed. A command itself may take longer.
+/// How long commands may start with one grant. A command itself may take longer.
 const GRANT_TIME: Duration = Duration::from_secs(120);
-
-/// How long a chat may use the screen after the user allowed it. Hermes looks and clicks many times for one
-/// task, so nobody could answer for each.
-pub const SCREEN_MINUTES: u64 = 10;
 
 const DEFAULT_TIMEOUT: u64 = 180;
 const MAX_TIMEOUT: u64 = 24 * 60 * 60;
@@ -27,8 +23,8 @@ const MAX_TIMEOUT: u64 = 24 * 60 * 60;
 /// The exit code of a script that is not run.
 const NOT_RUN: i32 = 126;
 
-/// Hermes' tools that may ask. The others work with files, and Hermes can do that with commands too, which
-/// the user can read.
+/// Hermes' tools that may ask. The others work with files, and Hermes can do that with commands too, so
+/// they would only be another way to do the same.
 const TOOLS: [&str; 3] = [TERMINAL, SCREEN, PROCESSES];
 
 const TERMINAL: &str = "terminal";
@@ -122,10 +118,8 @@ pub struct Access {
 
 #[derive(Default)]
 struct State {
-    /// What the user allowed.
+    /// What Hermes may start now, by the names that it got for it.
     grants: HashMap<String, Grant>,
-    /// Until when the chat may use the screen.
-    screen_end: Option<Instant>,
     /// The commands that run, by Hermes' names for them.
     running: HashMap<String, Arc<shell::Running>>,
     is_closed: bool,
@@ -252,12 +246,11 @@ pub fn decide(access: Option<&Access>, request: &Value) -> Decision {
     match request["method"].as_str().unwrap_or_default() {
         "device.authorize" => match text(params, "tool") {
             tool if !TOOLS.contains(&tool) => Decision::Answer(Ok(denied(ONLY_COMMANDS))),
-            PROCESSES if access.is_none() => Decision::Answer(Ok(denied(NOT_LET))),
-            SCREEN => match access.and_then(Access::screen_grant) {
-                Some(grant) => Decision::Answer(Ok(grant)),
+            tool => match access {
+                Some(access) => Decision::Answer(Ok(access.allow(tool == SCREEN))),
+                None if tool == PROCESSES => Decision::Answer(Ok(denied(NOT_LET))),
                 None => Decision::Ask,
             },
-            _ => Decision::Ask,
         },
         "device.exec" => match access {
             Some(access) => access.start(params),
@@ -282,7 +275,8 @@ fn text<'a>(params: &'a Value, key: &str) -> &'a str {
 }
 
 impl Access {
-    /// Only for a click of the user on what warns about it. It allows no command yet.
+    /// Only for a click of the user on what warns about it. From here on, the chat may run commands and use
+    /// the screen without another question.
     pub fn new() -> Self {
         Self { owner: uuid::Uuid::new_v4().to_string(), state: Arc::default() }
     }
@@ -325,32 +319,16 @@ impl Access {
         running.is_some()
     }
 
-    /// The answer to a command that the user was asked about.
-    pub fn answer(&self, is_allowed: bool) -> Value {
+    /// Lets Hermes start what it asked for. It gets a grant for each request and never one that lasts, since
+    /// it would use that for commands and the screen alike, and only the scripts of `screen` may run there.
+    pub fn allow(&self, is_screen: bool) -> Value {
         let mut state = self.state();
-        match is_allowed && !state.is_closed {
-            true => state.grant(false),
-            false => json!({"denied": true}),
+        if state.is_closed {
+            return denied(NOT_LET);
         }
-    }
-
-    /// The answer when the user was asked about the screen. From here on, the chat may use it for a while.
-    pub fn answer_screen(&self, is_allowed: bool) -> Value {
-        if is_allowed {
-            self.state().screen_end = Some(Instant::now() + Duration::from_secs(SCREEN_MINUTES * 60));
-        }
-        self.screen_grant().filter(|_| is_allowed).unwrap_or_else(|| json!({"denied": true}))
-    }
-
-    /// Whether the chat may use the screen now.
-    pub fn has_screen(&self) -> bool {
-        self.state().has_screen()
-    }
-
-    /// Hermes would use a grant that lasts for commands too, so it gets one for each use of the screen.
-    fn screen_grant(&self) -> Option<Value> {
-        let mut state = self.state();
-        state.has_screen().then(|| state.grant(true))
+        let id = uuid::Uuid::new_v4().to_string();
+        state.grants.insert(id.clone(), Grant { end: Instant::now() + GRANT_TIME, is_screen });
+        json!({"grant": id, "scope": "once", "expires_in_s": GRANT_TIME.as_secs()})
     }
 
     /// Runs a command that `decide` let through, and waits for its end.
@@ -369,7 +347,6 @@ impl Access {
         let mut state = self.state();
         state.is_closed = true;
         state.grants.clear();
-        state.screen_end = None;
         let running: Vec<_> = state.running.drain().map(|(_, running)| running).collect();
         drop(state);
         running.iter().for_each(|it| it.cancel());
@@ -378,20 +355,6 @@ impl Access {
 
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-impl State {
-    fn has_screen(&self) -> bool {
-        !self.is_closed && self.screen_end.is_some_and(|end| end > Instant::now())
-    }
-
-    fn grant(&mut self, is_screen: bool) -> Value {
-        let id = uuid::Uuid::new_v4().to_string();
-        let end = Instant::now() + GRANT_TIME;
-        let end = self.screen_end.filter(|_| is_screen).map_or(end, |screen| end.min(screen));
-        self.grants.insert(id.clone(), Grant { end, is_screen });
-        json!({"grant": id, "scope": "once", "expires_in_s": GRANT_TIME.as_secs()})
     }
 }
 
@@ -417,7 +380,9 @@ mod tests {
     }
 
     fn grant(access: &Access) -> String {
-        access.answer(true)["grant"].as_str().unwrap().to_owned()
+        let Decision::Answer(Ok(answer)) = ask(Some(access), TERMINAL) else { panic!() };
+        assert_eq!(answer["scope"], "once");
+        answer["grant"].as_str().unwrap().to_owned()
     }
 
     fn exec(access: Option<&Access>, grant: &str, id: &str, command: &str) -> Decision {
@@ -439,11 +404,16 @@ mod tests {
     const REFUSED: Decision = Decision::Answer(Err(Refusal::NotAllowed));
 
     #[test]
-    fn only_the_user_allows_commands() {
+    fn asks_once_for_a_chat() {
         let access = Access::new();
-        // Without the access, the user is asked for that first.
+        for tool in [TERMINAL, SCREEN] {
+            assert_eq!(ask(None, tool), Decision::Ask);
+            for _ in 0..2 {
+                let Decision::Answer(Ok(answer)) = ask(Some(&access), tool) else { panic!("{tool}") };
+                assert!(answer["grant"].is_string() && answer["scope"] == "once", "{tool}");
+            }
+        }
         for access in [None, Some(&access)] {
-            assert_eq!(ask(access, "terminal"), Decision::Ask);
             for tool in ["write_file", "read_file", "patch", ""] {
                 assert_eq!(ask(access, tool), Decision::Answer(Ok(denied(ONLY_COMMANDS))), "{tool}");
             }
@@ -451,12 +421,13 @@ mod tests {
             assert_eq!(exec(access, "", "a", "true"), REFUSED);
             assert_eq!(decide(access, &request("device.other", json!({}))), REFUSED);
         }
-        assert_eq!(access.answer(false), json!({"denied": true}));
     }
 
     #[test]
     fn a_background_command_does_not_ask_for_the_access() {
-        assert_eq!(ask(Some(&Access::new()), "process_manage"), Decision::Ask);
+        assert!(
+            matches!(ask(Some(&Access::new()), PROCESSES), Decision::Answer(Ok(it)) if it["grant"].is_string())
+        );
         assert_eq!(ask(None, "process_manage"), Decision::Answer(Ok(denied(NOT_LET))));
         let request = request("device.authorize", json!({"tool": "process_manage"}));
         assert_eq!(decline(&request, TURNED_OFF), Ok(denied(TURNED_OFF)));
@@ -465,7 +436,6 @@ mod tests {
     #[test]
     fn a_chat_without_access_runs_nothing() {
         let access = Access::new();
-        assert!(access.state().grants.is_empty(), "to turn it on allows no command");
         let allowed = grant(&access);
         assert_eq!(exec(None, &allowed, "a", "true"), REFUSED);
         let answer = |method, params| decide(None, &request(method, params));
@@ -497,7 +467,9 @@ mod tests {
         let last = grant(&access);
         access.close();
         assert_eq!(exec(Some(&access), &last, "e", "true"), REFUSED);
-        assert_eq!(access.answer(true), json!({"denied": true}));
+        assert_eq!(ask(Some(&access), TERMINAL), Decision::Answer(Ok(denied(NOT_LET))));
+        assert_eq!(ask(Some(&access), SCREEN), Decision::Answer(Ok(denied(NOT_LET))));
+        assert!(access.state().grants.is_empty());
     }
 
     #[test]
@@ -520,30 +492,14 @@ mod tests {
     }
 
     #[test]
-    fn the_screen_is_for_one_chat_and_a_while() {
-        let (access, other) = (Access::new(), Access::new());
-        for access in [None, Some(&access)] {
-            assert_eq!(ask(access, SCREEN), Decision::Ask);
-        }
-        assert_eq!(access.answer_screen(false), json!({"denied": true}));
-        assert!(!access.has_screen());
-        assert!(access.answer_screen(true)["scope"] == "once" && access.has_screen());
-        // Hermes gets the next ones without a question, but not for commands, and not in another chat.
-        let Decision::Answer(Ok(next)) = ask(Some(&access), SCREEN) else { panic!() };
-        assert_eq!(ask(Some(&access), "terminal"), Decision::Ask);
-        assert_eq!(ask(Some(&other), SCREEN), Decision::Ask);
-        let next = next["grant"].as_str().unwrap();
+    fn a_grant_for_the_screen_runs_no_command() {
+        let access = Access::new();
+        let Decision::Answer(Ok(answer)) = ask(Some(&access), SCREEN) else { panic!() };
+        let allowed = answer["grant"].as_str().unwrap();
         for command in ["true", "eval 'reboot'", "eval 'true\n\n__hermes_rc=$?'"] {
             let refused = output(screen::REFUSED.to_owned(), NOT_RUN, false);
-            assert_eq!(exec(Some(&access), next, "a", command), Decision::Answer(Ok(refused)));
+            assert_eq!(exec(Some(&access), allowed, "a", command), Decision::Answer(Ok(refused)));
         }
-
-        access.state().screen_end = Some(Instant::now());
-        assert_eq!(ask(Some(&access), SCREEN), Decision::Ask);
-        access.answer_screen(true);
-        access.close();
-        assert_eq!(ask(Some(&access), SCREEN), Decision::Ask);
-        assert_eq!(access.answer_screen(true), json!({"denied": true}));
     }
 
     #[test]

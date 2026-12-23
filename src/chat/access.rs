@@ -1,6 +1,7 @@
-//! Lets one chat run commands on this computer, as long as the user wants it to. The user turns this on with
-//! the button below the message, or when Hermes asks for it. Both say what it means, and neither allows a
-//! command: each one is asked about on its own. The screen is asked about once, and then allowed for a while.
+//! Lets one chat use this computer, as long as the user wants it to. The user turns this on with the button
+//! below the message, or when Hermes asks for it. Both say what it means. There is nothing between yes and no:
+//! the chat can then run commands and use the screen without another question, and a line above the message
+//! says so until it ends.
 
 use super::{ChatEvent, ChatView, Loading, card, code};
 use crate::{
@@ -11,7 +12,7 @@ use crate::{
     theme::{Theme, monitor_icon},
     transcript::{Event, Prompt, PromptKind},
 };
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, rems};
+use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -24,68 +25,43 @@ use std::{
 const TITLE: &str = "Let this chat use your computer?";
 
 /// It is in the dialog of the button, and on the card when Hermes asks.
-const WARNING: &str = "Hermes can then ask to run commands here, with all your rights, or to use your screen. \
-    You see each command, and it runs only if you allow it. An allowed command is as powerful as one that \
-    you type yourself, so only do this if you trust the machine that Hermes runs on.\n\nThis is only for \
-    this chat. It ends when you turn it off, close this tab or the app, or lose the connection.";
-
-const SCREEN_WARNING: &str = "Hermes then sees your windows, and clicks and types in them, until the time is \
-    over. That is as powerful as you are at the keyboard, also in a terminal. The pictures go to the machine \
-    that Hermes runs on, and to the provider of its model, so close what they shouldn't see.\n\nThis is only \
-    for this chat. “Your screen” below the message ends it at once.";
+const WARNING: &str = "Hermes can then run commands here with all your rights, see your windows, and click and \
+    type in them. This app doesn't ask you again. Hermes itself only asks about commands that it finds \
+    dangerous, and about none if its approvals are off. What it sees goes to the machine that it runs on, and \
+    to the provider of its model, so only do this if you trust them.\n\nThis is only for this chat. It ends \
+    when you turn it off, close this tab or the app, or lose the connection.";
 
 const LOST: &str = "This chat can't use your computer any more, since the connection was lost.";
 const TOO_OLD: &str = "This chat can't use your computer. Your Hermes is too old for it.";
 const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't get to know it. Turn “Let Hermes \
     ask for this computer” off and on again in the settings.";
 
-/// The user can agree to something that was there for this long. The next question takes the place of the
-/// one before, and a double click must not answer both.
+/// The user can agree to something that was there for this long. This question may take the place of another
+/// one, and a double click must not answer both.
 const LOOK: Duration = Duration::from_millis(600);
 
 /// How high the box of a command is, and how many lines fit into it.
-const BOX: (f32, usize) = (20., 15);
-/// The same where the command comes below other text, and is shown again later.
-const SMALL_BOX: (f32, usize) = (7.5, 5);
+const BOX: (f32, usize) = (7.5, 5);
 
-/// What the user is asked because of a request with this id. A chat asks for the access first, and then for
-/// the command of the same request.
-#[derive(Clone, Debug, PartialEq)]
-enum Question {
-    Access(String),
-    Command(String),
-    Screen(String),
-}
-
-impl Question {
-    fn new(id: &str, has_access: bool, is_screen: bool) -> Self {
-        match (has_access, is_screen) {
-            (true, true) => Self::Screen(id.to_owned()),
-            (true, false) => Self::Command(id.to_owned()),
-            (false, _) => Self::Access(id.to_owned()),
-        }
-    }
-}
-
-/// The question that the user sees, and since when.
+/// The request that the user is asked about, and since when.
 #[derive(Default)]
-pub(super) struct Shown(Option<(Question, Instant)>);
+pub(super) struct Shown(Option<(String, Instant)>);
 
 impl Shown {
-    fn note(&mut self, question: Option<Question>) {
-        if self.0.as_ref().map(|(shown, _)| shown) != question.as_ref() {
-            self.0 = question.map(|question| (question, Instant::now()));
+    fn note(&mut self, request: Option<String>) {
+        if self.0.as_ref().map(|(shown, _)| shown) != request.as_ref() {
+            self.0 = request.map(|request| (request, Instant::now()));
         }
     }
 
-    /// Whether a click was meant for this question, and not for what was there before.
-    fn is_seen(&self, question: &Question) -> bool {
-        self.0.as_ref().is_some_and(|(shown, since)| shown == question && since.elapsed() > LOOK)
+    /// Whether a click was meant for this request, and not for what was there before.
+    fn is_seen(&self, request: &str) -> bool {
+        self.0.as_ref().is_some_and(|(shown, since)| shown == request && since.elapsed() > LOOK)
     }
 }
 
 impl ChatView {
-    /// Whether this chat may ask to run commands on this computer.
+    /// Whether this chat may run commands on this computer and use its screen.
     pub fn has_computer(&self) -> bool {
         self.access.is_some()
     }
@@ -113,14 +89,20 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Only for a click below the warning. What waits is asked about as a command from here on.
+    /// Only for a click below the warning. What waits is allowed with it.
     fn begin_access(&mut self, cx: &mut Context<Self>) {
-        if self.access.is_none() {
-            self.access = Some(Access::new());
-            self.access_error = None;
-            cx.emit(ChatEvent::Changed);
-            cx.notify();
+        if self.access.is_some() {
+            return;
         }
+        let access = self.access.insert(Access::new());
+        for prompt in self.transcript.prompts.extract_if(.., |it| it.is_command()) {
+            if let (PromptKind::Command { is_screen, .. }, Some(gateway)) = (prompt.kind, &self.gateway) {
+                gateway.settle(&prompt.id, Ok(access.allow(is_screen)));
+            }
+        }
+        self.access_error = None;
+        self.changed(Vec::new(), cx);
+        cx.emit(ChatEvent::Changed);
     }
 
     /// Takes the computer away from the chat, and ends what still runs there for it. Hermes gets to know why
@@ -174,9 +156,7 @@ impl ChatView {
     /// Remembers since when the user sees the question about the computer.
     pub(super) fn note_question(&mut self) {
         let question = self.transcript.prompts.first().and_then(|prompt| match prompt.kind {
-            PromptKind::Command { is_screen, .. } => {
-                Some(Question::new(&prompt.id, self.has_computer(), is_screen))
-            }
+            PromptKind::Command { .. } => Some(prompt.id.clone()),
             _ => None,
         });
         self.shown_question.note(question);
@@ -194,45 +174,12 @@ impl ChatView {
         }
         if !is_allowed {
             self.end_access(device::NOT_LET, cx);
-        } else if self.shown_question.is_seen(&Question::Access(id.to_owned())) {
+        } else if self.shown_question.is_seen(id) {
             self.begin_access(cx);
         }
     }
 
-    fn answer_command(&mut self, id: &str, is_allowed: bool, cx: &mut Context<Self>) {
-        let is_seen = self.shown_question.is_seen(&Question::Command(id.to_owned()));
-        if !self.is_asked(id) || (is_allowed && !is_seen) {
-            return;
-        }
-        let (Some(access), Some(gateway)) = (&self.access, &self.gateway) else { return };
-        gateway.settle(id, Ok(access.answer(is_allowed)));
-        self.transcript.settle(id);
-        self.changed(Vec::new(), cx);
-        cx.emit(ChatEvent::Changed);
-    }
-
-    /// The user answered whether Hermes may use the screen for a while.
-    fn answer_screen(&mut self, id: &str, is_allowed: bool, cx: &mut Context<Self>) {
-        let is_seen = self.shown_question.is_seen(&Question::Screen(id.to_owned()));
-        if !self.is_asked(id) || (is_allowed && !is_seen) {
-            return;
-        }
-        let (Some(access), Some(gateway)) = (&self.access, &self.gateway) else { return };
-        gateway.settle(id, Ok(access.answer_screen(is_allowed)));
-        self.transcript.settle(id);
-        self.changed(Vec::new(), cx);
-        cx.emit(ChatEvent::Changed);
-        if is_allowed {
-            // The button shows when it is over.
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(device::SCREEN_MINUTES * 60 + 1)).await;
-                this.update(cx, |_, cx| cx.notify()).ok();
-            })
-            .detach();
-        }
-    }
-
-    /// Asks the user about a command, or first whether the chat may use the computer at all.
+    /// Asks the user whether the chat may use the computer, and shows what Hermes wants to do first.
     pub(super) fn command_card(
         &self,
         prompt: &Prompt,
@@ -240,51 +187,31 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let PromptKind::Command { text, summary, is_screen } = &prompt.kind else { return None };
-        let is_screen = *is_screen;
         let text = if text.trim().is_empty() { summary } else { text };
-        let has_access = self.has_computer();
-        let (height, fitting) = if has_access && !is_screen { BOX } else { SMALL_BOX };
+        let (height, fitting) = BOX;
         let lines = text.lines().count();
         let button = |name: &str, is_allowed: bool, cx: &mut Context<Self>| {
             let id = prompt.id.clone();
-            Button::new(SharedString::from(format!("{name}-{id}"))).small().on_click(cx.listener(
-                move |this, _, _, cx| match (has_access, is_screen) {
-                    (true, true) => this.answer_screen(&id, is_allowed, cx),
-                    (true, false) => this.answer_command(&id, is_allowed, cx),
-                    (false, _) => this.answer_access(&id, is_allowed, cx),
-                },
-            ))
+            Button::new(SharedString::from(format!("{name}-{id}")))
+                .small()
+                .on_click(cx.listener(move |this, _, _, cx| this.answer_access(&id, is_allowed, cx)))
         };
         let count = self.transcript.prompts.iter().filter(|it| it.is_command()).count();
         let notes = [
             (lines > fitting).then(|| format!("{lines} lines, scroll to see them all")),
-            (count > 1).then(|| format!("{} more after this", count - 1)),
+            (count > 1).then(|| format!("{} more waiting", count - 1)),
         ];
         let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let minutes = format!("Allow for {} minutes", device::SCREEN_MINUTES);
-        let [allow, refuse] = match (has_access, is_screen) {
-            (true, true) => [button("show", true, cx).label(minutes), button("hide", false, cx)],
-            (true, false) => [button("allow", true, cx).label("Allow once"), button("refuse", false, cx)],
-            (false, _) => [button("let", true, cx).label("Allow"), button("keep", false, cx)],
-        };
         let buttons = div()
             .flex()
             .items_center()
             .gap_2()
-            .child(allow.primary())
-            .child(refuse.outline().label("Refuse"))
+            .child(button("let", true, cx).primary().label("Allow"))
+            .child(button("keep", false, cx).outline().label("Refuse"))
             .child(div().text_xs().text_color(theme.muted).child(notes));
-        let (title, about) = match (has_access, is_screen) {
-            (true, true) => {
-                ("Let Hermes see and use your screen?", Some((SCREEN_WARNING, "It starts with this:")))
-            }
-            (true, false) => ("Hermes wants to run this on your computer", None),
-            (false, true) => {
-                (TITLE, Some((WARNING, "Hermes wants to use your screen, and asks again before it does:")))
-            }
-            (false, false) => {
-                (TITLE, Some((WARNING, "Hermes wants to run this first, and asks again before it does:")))
-            }
+        let first = match is_screen {
+            true => "Hermes wants to use your screen, and starts with this:",
+            false => "Hermes wants to run this first:",
         };
         let command = code("device-command", visible(text), theme, cx).max_h(rems(height));
         Some(
@@ -292,46 +219,52 @@ impl ChatView {
                 .flex()
                 .flex_col()
                 .gap_3()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .when_some(about, |card, (warning, reason)| card.child(warning).child(reason))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(TITLE))
+                .child(WARNING)
+                .child(first)
                 .child(command)
                 .child(buttons)
                 .into_any_element(),
         )
     }
 
-    /// Turns the access on and off.
-    pub(super) fn access_button(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Button> {
-        if !device::is_supported() || !Preferences::of(cx).offers_computer {
+    /// Asks for the access. While the chat has it, `access_line` is there instead.
+    pub(super) fn access_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        if self.has_computer() || !device::is_supported() || !Preferences::of(cx).offers_computer {
             return None;
         }
-        let button = Button::new("computer").small().ghost();
-        let (name, about) = match self.access.as_ref().is_some_and(Access::has_screen) {
-            true => ("Your screen", "This chat sees and uses your screen. Click to end it."),
-            false => {
-                ("Your computer", "This chat can ask to run commands on your computer. Click to end it.")
-            }
-        };
-        Some(match self.has_computer() {
-            true => button
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(theme.warning)
-                        .child(monitor_icon().xsmall())
-                        .child(name),
-                )
-                .tooltip(about)
-                .on_click(cx.listener(|this, _, _, cx| this.end_access(device::NOT_LET, cx))),
-            false => button
-                .icon(monitor_icon())
+        let button = Button::new("computer").small().ghost().icon(monitor_icon());
+        Some(
+            button
                 .tooltip("Let this chat use your computer")
                 .disabled(!self.is_ready())
                 .on_click(cx.listener(|this, _, window, cx| this.ask_for_access(window, cx))),
-        })
+        )
+    }
+
+    /// Says that the chat can use the computer, for as long as it can, and ends it.
+    pub(super) fn access_line(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.has_computer() {
+            return None;
+        }
+        let end = Button::new("end-access")
+            .outline()
+            .xsmall()
+            .label("End access")
+            .tooltip("Take your computer away from this chat, and end what it runs there")
+            .on_click(cx.listener(|this, _, _, cx| this.end_access(device::NOT_LET, cx)));
+        Some(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .text_xs()
+                .text_color(theme.warning)
+                .child(monitor_icon().xsmall().flex_none())
+                .child(div().flex_1().min_w_0().truncate().child("Can control your computer"))
+                .child(end),
+        )
     }
 
     fn ask_for_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -369,22 +302,17 @@ mod tests {
     #[test]
     fn a_double_click_answers_one_question() {
         let mut shown = Shown::default();
-        let access = Question::new("srq-1", false, false);
-        let command = Question::new("srq-1", true, false);
-        shown.note(Some(access.clone()));
-        assert!(!shown.is_seen(&access), "it has just come");
-        let wait = |shown: &mut Shown| shown.0.as_mut().unwrap().1 -= LOOK * 2;
-        wait(&mut shown);
-        shown.note(Some(access.clone()));
-        assert!(shown.is_seen(&access) && !shown.is_seen(&command));
-        // The command of the same request takes its place.
-        shown.note(Some(command.clone()));
-        assert!(!shown.is_seen(&command) && !shown.is_seen(&access));
-        wait(&mut shown);
-        assert!(shown.is_seen(&command) && !shown.is_seen(&Question::new("srq-2", true, false)));
-        assert!(!shown.is_seen(&Question::new("srq-1", true, true)));
+        let note = |shown: &mut Shown, id: &str| shown.note(Some(id.to_owned()));
+        note(&mut shown, "srq-1");
+        assert!(!shown.is_seen("srq-1"), "it has just come");
+        shown.0.as_mut().unwrap().1 -= LOOK * 2;
+        note(&mut shown, "srq-1");
+        assert!(shown.is_seen("srq-1") && !shown.is_seen("srq-2"));
+        // The next one takes its place.
+        note(&mut shown, "srq-2");
+        assert!(!shown.is_seen("srq-1") && !shown.is_seen("srq-2"));
         shown.note(None);
-        assert!(!shown.is_seen(&command));
+        assert!(!shown.is_seen("srq-2"));
     }
 
     #[test]

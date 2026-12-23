@@ -1965,9 +1965,10 @@ impl ChatView {
             .p_2()
             .rounded_md()
             .border_1()
-            .border_color(theme.border)
+            .border_color(if self.has_computer() { theme.warning.opacity(0.5) } else { theme.border })
             .bg(theme.panel)
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
+            .children(self.access_line(theme, cx))
             .children(self.editing_line(theme, cx))
             .children(self.attachments(theme, cx))
             .child(
@@ -1995,7 +1996,7 @@ impl ChatView {
                     .tooltip("Attach files")
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
-            .children(self.access_button(theme, cx))
+            .children(self.access_button(cx))
             .child(div().flex_1().min_w_0().flex().child(self.model_button(theme, cx)))
             .child(match can_stop {
                 true => Button::new("stop")
