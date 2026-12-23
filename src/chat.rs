@@ -19,7 +19,7 @@ use crate::{
     projects::Home,
     refs::{self, Kept, Part},
     secret::{self, Fields, SecretEvent},
-    theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon},
+    theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon, title_tooltip},
     transcript::{
         self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
         Transcript,
@@ -1503,14 +1503,11 @@ impl ChatView {
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, cx),
             Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
-            Item::Notice(text) => div()
-                .flex()
-                .justify_center()
-                .text_center()
-                .text_xs()
-                .text_color(theme.muted)
-                .child(text.clone())
-                .into_any_element(),
+            Item::Notice(text) => {
+                let line = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
+                let line = line.tooltip(title_tooltip(text.clone().into())).child(text.clone());
+                div().flex().justify_center().child(line).into_any_element()
+            }
             Item::Error(text) => card(theme.error)
                 .text_color(theme.error)
                 .child(SelectableText::new(("error", key), text.clone()))

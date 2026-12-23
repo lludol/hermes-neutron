@@ -3,10 +3,16 @@
 
 use crate::device;
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{HashSet, VecDeque},
+};
 
 /// The most text that a tool call shows when it is open, in bytes.
 const MAX_DETAIL: usize = 16 * 1024;
+
+/// The most text of a notice, in characters. It is one line, and a tooltip shows all of it.
+const MAX_NOTICE: usize = 500;
 
 /// The kind of the event that a request of the gateway becomes.
 pub const REQUEST: &str = "server.request";
@@ -52,6 +58,7 @@ pub enum Item {
     Assistant(String),
     Thinking(String),
     Tool(Tool),
+    /// One line about what happened. `notice` makes it from what Hermes says.
     Notice(String),
     Error(String),
 }
@@ -195,7 +202,7 @@ impl Queued {
         let item = if string(row, "display_kind") == "hidden" {
             Item::Notice("Setup note".into())
         } else if row["automation"] == Value::Bool(true) {
-            Item::Notice(text)
+            notice(&brief(&text))
         } else {
             Item::User(text)
         };
@@ -598,7 +605,7 @@ impl Transcript {
             self.generation = Some(generation);
         }
         match event.kind.as_str() {
-            "message.start" => self.start(event.message.as_deref()),
+            "message.start" => self.start(event.message.as_deref(), string(payload, "display_text")),
             "message.delta" => self.reply_delta(payload),
             "message.interim" => self.reply_part_ends(payload),
             // A message that never had a turn, such as a cancelled one. The current turn goes on.
@@ -727,8 +734,9 @@ impl Transcript {
         })
     }
 
-    /// A turn starts, which answers the message that the gateway calls `id`.
-    fn start(&mut self, id: Option<&str>) -> Vec<Change> {
+    /// A turn starts, which answers the message that the gateway calls `id`. If that is one of Hermes itself,
+    /// `card` can say in a few words what it is about.
+    fn start(&mut self, id: Option<&str>, card: &str) -> Vec<Change> {
         let was_sending = self.phase == Phase::Sending;
         self.sending = None;
         self.phase = Phase::Working;
@@ -743,7 +751,8 @@ impl Transcript {
             // It may have started before the gateway told what it calls it.
             Some(_) => {
                 let find = |id: Option<&str>| self.queued.iter().position(|it| it.id.as_deref() == id);
-                find(id).or_else(|| find(None))
+                // What the user sent has no card.
+                find(id).or_else(|| find(None).filter(|_| card.is_empty()))
             }
             None => Some(0),
         };
@@ -751,13 +760,13 @@ impl Transcript {
             Some(Queued { item: Item::Notice(text), .. }) => {
                 // The stored rows say how Hermes shows it.
                 self.is_stale = true;
-                vec![self.push(Item::Notice(one_line(&text)))]
+                vec![self.push(notice(if card.is_empty() { &text } else { card }))]
             }
             Some(queued) => vec![self.push(queued.item)],
             None => {
                 // The turn came from somewhere else, and its message is only in the stored rows.
                 self.is_stale = true;
-                Vec::new()
+                if card.is_empty() { Vec::new() } else { vec![self.push(notice(card))] }
             }
         }
     }
@@ -841,7 +850,7 @@ impl Transcript {
         }
         let warning = string(payload, "warning");
         if !warning.is_empty() {
-            changes.push(self.push(Item::Notice(warning.to_owned())));
+            changes.push(self.push(notice(warning)));
         }
         changes
     }
@@ -988,8 +997,7 @@ fn items_of(row: &Value) -> Vec<Item> {
         "hidden" => return Vec::new(),
         _ => {
             let shown = string(&row["display_metadata"], "display_text");
-            let shown = one_line(if shown.is_empty() { &text } else { shown });
-            return vec![Item::Notice(shown)];
+            return vec![if shown.is_empty() { notice(&brief(&text)) } else { notice(shown) }];
         }
     }
     let mut items = Vec::new();
@@ -1009,9 +1017,37 @@ fn items_of(row: &Value) -> Vec<Item> {
         }
         _ if text.is_empty() => {}
         "user" => items.push(Item::User(text)),
-        _ => items.push(Item::Notice(one_line(&text))),
+        _ => items.push(notice(&text)),
     }
     items
+}
+
+/// One line of a sensible length, whatever Hermes sends.
+fn notice(text: &str) -> Item {
+    let mut line = one_line(text);
+    if let Some((end, _)) = line.char_indices().nth(MAX_NOTICE) {
+        line.truncate(end);
+        line.push('…');
+    }
+    Item::Notice(line)
+}
+
+/// What a message is about that Hermes wrote for its model, which can have the whole output of a command. It
+/// is only for where Hermes doesn't say it itself. What isn't known here stays as it is.
+fn brief(text: &str) -> Cow<'_, str> {
+    let start = text.trim_start().lines().next().unwrap_or_default().to_lowercase();
+    // Hermes puts its own messages in brackets.
+    if !start.starts_with('[') {
+        return text.into();
+    }
+    let has = |words: &str| start.contains(words);
+    match () {
+        _ if has("background processes") => "Background commands finished".into(),
+        _ if has("background process") && has("exit code") => "Background command finished".into(),
+        _ if has("background process") => "News from a background command".into(),
+        _ if has("delegation") => "News from a subagent".into(),
+        _ => text.into(),
+    }
 }
 
 fn segment_id(payload: &Value) -> (String, u64) {
@@ -1270,6 +1306,80 @@ mod tests {
         chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
         chat.apply(&start("id-two"));
         assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::User("two".into())), 0));
+    }
+
+    /// What Hermes tells its model when a command in the background ends.
+    fn long_message() -> String {
+        let output = "test search::case ... ok\n".repeat(200);
+        format!(
+            "[IMPORTANT: Background process p1 completed normally (exit code 0).\nCommand: make\nOutput:\n{output}]"
+        )
+    }
+
+    fn wake() -> Value {
+        let mut wake = waiting("wake", "queued");
+        wake["automation"] = true.into();
+        wake["text"] = long_message().into();
+        wake
+    }
+
+    #[test]
+    fn a_message_of_hermes_itself_is_short() {
+        let start = |payload| Event { message: Some("id-wake".into()), ..event("message.start", payload) };
+        let card = json!({"display_kind": "process_complete", "display_text": "Finished:\n make", "text": long_message()});
+        for (payload, shown) in [(card.clone(), "Finished: make"), (json!({}), "Background command finished")]
+        {
+            let mut chat = working();
+            chat.apply(&event("session.info", json!({"running": true, "pending": [wake()]})));
+            assert_eq!(queue(&chat), [("Background command finished", Some("id-wake"))]);
+            chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+            chat.apply(&start(payload));
+            assert_eq!(items(&chat).pop(), Some(Item::Notice(shown.into())));
+            assert!(chat.queued.is_empty() && chat.is_stale);
+        }
+        // It never waited here, and must not take the place of what the user sent.
+        let mut chat = working();
+        chat.send("two", "two".into(), 2.);
+        chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+        chat.apply(&start(card));
+        assert_eq!(items(&chat).pop(), Some(Item::Notice("Finished: make".into())));
+        assert_eq!(queue(&chat), [("two", None)]);
+    }
+
+    #[test]
+    fn says_what_a_message_of_hermes_is_about() {
+        assert_eq!(brief(&long_message()), "Background command finished");
+        assert_eq!(
+            brief("[IMPORTANT: 2 background processes completed. Look"),
+            "Background commands finished"
+        );
+        assert_eq!(
+            brief("[Background process p1 heartbeat #2 — still running"),
+            "News from a background command"
+        );
+        assert_eq!(brief("[ASYNC DELEGATION COMPLETE — d1]\nGoal: x"), "News from a subagent");
+        assert_eq!(brief("[Something new]"), "[Something new]");
+        assert_eq!(brief("The background process (exit code 1)"), "The background process (exit code 1)");
+    }
+
+    #[test]
+    fn a_notice_is_one_line_with_a_limit() {
+        let length = |item: &Item| match item {
+            Item::Notice(text) if !text.contains('\n') => text.chars().count(),
+            other => panic!("{other:?}"),
+        };
+        let long = "é\n".repeat(5000);
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            json!({"role": "user", "text": long, "display_kind": "note"}),
+            json!({"role": "user", "text": "", "display_kind": "note", "display_metadata": {"display_text": long}}),
+            json!({"role": "system", "text": long}),
+            json!({"role": "user", "text": long_message(), "display_kind": "note"}),
+        ]);
+        chat.apply(&event("message.complete", json!({"text": "", "status": "complete", "warning": long})));
+        let lengths: Vec<_> = items(&chat).iter().map(length).collect();
+        assert_eq!(lengths, [501, 501, 501, 27, 501]);
+        assert_eq!(notice(&"x".repeat(MAX_NOTICE)), Item::Notice("x".repeat(MAX_NOTICE)));
     }
 
     /// A turn that the gateway lost.
