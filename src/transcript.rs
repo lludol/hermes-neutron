@@ -207,6 +207,30 @@ impl Queued {
     }
 }
 
+/// A turn that Hermes may not have finished. New messages wait until the user has seen it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Lost {
+    pub id: String,
+    /// The turn's own, which can differ from the chat's current one.
+    pub generation: Option<u64>,
+    /// The user can't dismiss it yet, since it may still run.
+    pub is_held: bool,
+    /// Why it couldn't be dismissed.
+    pub error: Option<String>,
+}
+
+impl Lost {
+    fn parse(row: &Value) -> Self {
+        let generation = row["execution_generation"].as_u64();
+        Self {
+            id: string(row, "admission_id").to_owned(),
+            generation,
+            is_held: generation.is_none() || !row["detached_hold"].is_null(),
+            error: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum Phase {
     #[default]
@@ -247,6 +271,7 @@ pub struct Transcript {
     pub queued: VecDeque<Queued>,
     /// Another app stopped a turn and the messages after it, until someone resumes them.
     pub is_paused: bool,
+    pub lost: Option<Lost>,
     /// The message that is sent and whose turn hasn't started: its submission, and its id once known.
     sending: Option<(String, Option<String>)>,
     pub generation: Option<u64>,
@@ -313,6 +338,9 @@ impl Transcript {
         self.prompts.extend(requests.filter(|it| !it.is_command()));
         self.sending = None;
         self.queued.clear();
+        if !snapshot["pending"].is_array() {
+            self.lost = None;
+        }
         self.follow_queue(snapshot);
         self.status = None;
         if !snapshot["running"].as_bool().unwrap_or(false) {
@@ -356,10 +384,10 @@ impl Transcript {
         }
     }
 
-    /// Shows a message that the user sends. It waits if a turn is running or others wait already.
+    /// Shows a message that the user sends. It waits if a turn is running or lost, or others wait already.
     pub fn send(&mut self, submission: &str, text: String, now: f64) -> Vec<Change> {
         let submission = submission.to_owned();
-        if self.phase != Phase::Idle || !self.queued.is_empty() {
+        if self.phase != Phase::Idle || self.lost.is_some() || !self.queued.is_empty() {
             self.queued.push_back(Queued { submission, id: None, item: Item::User(text), is_listed: false });
             return Vec::new();
         }
@@ -415,7 +443,22 @@ impl Transcript {
     fn follow_queue(&mut self, state: &Value) {
         let Some(rows) = state["pending"].as_array() else { return };
         self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
+        let before = self.lost.take();
+        self.lost = rows.iter().find(|row| string(row, "status") == "unknown").map(Lost::parse);
+        if let (Some(lost), Some(before)) = (&mut self.lost, before)
+            && lost.id == before.id
+            && !lost.is_held
+        {
+            lost.error = before.error;
+        }
         let known = std::mem::take(&mut self.queued);
+        // Hermes can answer several messages in one turn, whose start names only the first. The others are
+        // among the stored rows.
+        let has_started = |it: &Queued| {
+            rows.iter()
+                .any(|row| string(row, "input_id") == it.submission && string(row, "status") == "started")
+        };
+        self.is_stale |= known.iter().any(has_started);
         for row in rows.iter().filter(|row| string(row, "status") == "queued") {
             let mut queued = Queued::parse(row);
             if self.sending.as_ref().is_some_and(|it| it.0 == queued.submission) {
@@ -429,6 +472,18 @@ impl Transcript {
         }
         let is_known = |it: &Queued| rows.iter().any(|row| string(row, "input_id") == it.submission);
         self.queued.extend(known.into_iter().filter(|it| !it.is_listed && !is_known(it)));
+    }
+
+    /// The user has seen that this turn is lost, so what waits can run.
+    pub fn dismissed(&mut self, id: &str) {
+        self.lost.take_if(|it| it.id == id);
+    }
+
+    /// The gateway didn't let the user dismiss this turn.
+    pub fn dismiss_failed(&mut self, id: &str, error: String) {
+        if let Some(lost) = self.lost.as_mut().filter(|it| it.id == id && !it.is_held) {
+            lost.error = Some(error);
+        }
     }
 
     /// Takes back a message that the gateway didn't accept.
@@ -545,11 +600,14 @@ impl Transcript {
 
     /// What Hermes does now, or nothing if it is idle. It names the tools only if the user wants to see them.
     pub fn activity(&self, names_tools: bool) -> Option<String> {
-        if self.phase == Phase::Idle {
+        if self.phase == Phase::Idle && (self.lost.is_none() || self.queued.is_empty()) {
             return None;
         }
         if !self.prompts.is_empty() {
             return Some("Waiting for your answer".into());
+        }
+        if let Some(lost) = &self.lost {
+            return Some(if lost.is_held { "Waiting" } else { "Waiting for you" }.into());
         }
         let running: Vec<_> = self
             .entries
@@ -1113,6 +1171,144 @@ mod tests {
         chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
         chat.apply(&start("id-two"));
         assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::User("two".into())), 0));
+    }
+
+    /// A turn that the gateway lost.
+    fn lost(name: &str, generation: Option<u64>) -> Value {
+        let mut row = waiting(name, "unknown");
+        row["execution_generation"] = generation.into();
+        row
+    }
+
+    fn info(pending: Value) -> Event {
+        event("session.info", json!({"running": false, "pending": pending}))
+    }
+
+    #[test]
+    fn follows_a_lost_turn() {
+        let mut chat = Transcript::default();
+        let pending = json!([waiting("old", "terminal"), lost("one", Some(3)), lost("two", Some(4))]);
+        chat.join(&json!({"execution_generation": 9, "pending": pending}), &[], None);
+        // It has the turn's own generation, and not the one of the chat.
+        let one = Lost { id: "id-one".into(), generation: Some(3), is_held: false, error: None };
+        assert_eq!((chat.generation, chat.lost.as_ref()), (Some(9), Some(&one)));
+        assert!(chat.queued.is_empty());
+        // News about something else leaves it as it is.
+        chat.apply(&event("session.info", json!({"running": false})));
+        assert_eq!(chat.lost, Some(one));
+        chat.apply(&info(json!([lost("two", Some(4))])));
+        assert_eq!(chat.lost.as_ref().unwrap().generation, Some(4));
+        // The answer about the first one comes late.
+        chat.dismissed("id-one");
+        assert!(chat.lost.is_some());
+        chat.dismissed("id-two");
+        assert_eq!(chat.lost, None);
+        chat.apply(&info(json!([lost("three", Some(5))])));
+        assert!(chat.lost.is_some());
+        chat.apply(&info(json!([])));
+        assert_eq!(chat.lost, None);
+        // A snapshot without a queue has no lost turn either.
+        chat.apply(&info(json!([lost("four", Some(6))])));
+        chat.join(&json!({"running": false}), &[], None);
+        assert_eq!(chat.lost, None);
+    }
+
+    #[test]
+    fn a_lost_turn_can_be_held() {
+        let mut chat = Transcript::default();
+        let mut row = lost("one", Some(3));
+        row["detached_hold"] = json!({"first_detected_at": 1., "check_deadline_at": 2., "remaining_s": 1.});
+        chat.apply(&info(json!([row, waiting("two", "queued")])));
+        assert!(chat.lost.as_ref().unwrap().is_held);
+        assert_eq!(chat.activity(true).unwrap(), "Waiting");
+        chat.apply(&info(json!([lost("one", Some(3)), waiting("two", "queued")])));
+        assert!(!chat.lost.as_ref().unwrap().is_held);
+        assert_eq!(chat.activity(true).unwrap(), "Waiting for you");
+        // Hermes can't be told about a turn without its generation.
+        chat.apply(&info(json!([lost("one", None)])));
+        assert!(chat.lost.as_ref().unwrap().is_held);
+    }
+
+    #[test]
+    fn a_message_behind_a_lost_turn_runs_once() {
+        let start = Event { message: Some("id-two".into()), ..event("message.start", json!({})) };
+        let two = vec![Item::User("two".into())];
+        let behind = info(json!([lost("one", Some(3)), waiting("two", "queued")]));
+        // The app knows about the lost turn when the user sends the message.
+        let mut chat = Transcript::default();
+        chat.apply(&info(json!([lost("one", Some(3))])));
+        assert_eq!(chat.activity(true), None);
+        assert_eq!(chat.send("two", "two".into(), 1.), []);
+        assert_eq!((chat.phase, chat.activity(true).unwrap().as_str()), (Phase::Idle, "Waiting for you"));
+        chat.accepted("two", "id-two");
+        chat.apply(&behind);
+        assert_eq!(queue(&chat), [("two", Some("id-two"))]);
+        chat.dismissed("id-one");
+        chat.apply(&info(json!([waiting("two", "queued")])));
+        assert_eq!(chat.apply(&start), [Change::Added]);
+        assert_eq!((chat.phase, items(&chat), chat.queued.len()), (Phase::Working, two.clone(), 0));
+        // It learns of it only later.
+        let mut chat = Transcript::default();
+        chat.send("two", "two".into(), 1.);
+        chat.accepted("two", "id-two");
+        chat.apply(&behind);
+        assert_eq!((chat.phase, chat.activity(true).unwrap().as_str()), (Phase::Sending, "Waiting for you"));
+        chat.dismissed("id-one");
+        assert_eq!(chat.apply(&start), []);
+        assert_eq!((chat.phase, items(&chat), chat.queued.len()), (Phase::Working, two, 0));
+    }
+
+    #[test]
+    fn messages_that_run_as_one_turn_do_not_vanish() {
+        let mut chat = Transcript::default();
+        chat.apply(&info(json!([lost("one", Some(3))])));
+        for name in ["two", "three"] {
+            chat.send(name, name.into(), 1.);
+            chat.accepted(name, &format!("id-{name}"));
+        }
+        chat.apply(&info(json!([
+            lost("one", Some(3)),
+            waiting("two", "queued"),
+            waiting("three", "queued")
+        ])));
+        chat.dismissed("id-one");
+        chat.apply(&info(json!([waiting("two", "queued"), waiting("three", "queued")])));
+        chat.apply(&Event { message: Some("id-two".into()), ..event("message.start", json!({})) });
+        // The first one is shown already, and is no reason to read the chat again.
+        let running = |pending: Value| event("session.info", json!({"running": true, "pending": pending}));
+        chat.apply(&running(json!([waiting("two", "started"), waiting("three", "queued")])));
+        assert_eq!((chat.is_stale, queue(&chat)), (false, vec![("three", Some("id-three"))]));
+        chat.apply(&running(json!([waiting("two", "started"), waiting("three", "started")])));
+        assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("two".into())], 0));
+        // The end of the turn reads the stored rows, which have both.
+        chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
+        assert_eq!((chat.phase, chat.is_stale), (Phase::Idle, true));
+    }
+
+    #[test]
+    fn an_error_belongs_to_one_lost_turn() {
+        let error = |chat: &Transcript| chat.lost.as_ref().and_then(|it| it.error.clone());
+        let one = json!([lost("one", Some(3))]);
+        let mut held = one.clone();
+        held[0]["detached_hold"] = json!({"remaining_s": 1.});
+        let mut chat = Transcript::default();
+        chat.apply(&info(one.clone()));
+        chat.dismiss_failed("id-one", "No.".into());
+        // The chat is read again after an error.
+        chat.join(&json!({"pending": one}), &[], None);
+        assert_eq!(error(&chat).unwrap(), "No.");
+        chat.apply(&info(json!([lost("two", Some(4))])));
+        assert_eq!(error(&chat), None);
+        chat.dismiss_failed("id-one", "No.".into());
+        assert_eq!(error(&chat), None);
+        // It is over once the turn was held.
+        chat.apply(&info(one.clone()));
+        chat.dismiss_failed("id-one", "No.".into());
+        chat.apply(&info(held));
+        chat.dismiss_failed("id-one", "No.".into());
+        assert_eq!(error(&chat), None);
+        chat.apply(&info(one));
+        assert_eq!(error(&chat), None);
     }
 
     #[test]

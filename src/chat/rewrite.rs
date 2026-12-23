@@ -59,7 +59,8 @@ impl Expected {
 impl ChatView {
     /// Whether Hermes can forget the last message now.
     fn can_rewrite(&self) -> bool {
-        let is_free = self.transcript.phase == Phase::Idle && self.transcript.queued.is_empty();
+        let chat = &self.transcript;
+        let is_free = chat.phase == Phase::Idle && chat.queued.is_empty() && chat.lost.is_none();
         is_free && self.is_ready() && self.editing.is_none() && !self.key.is_new()
     }
 
