@@ -13,18 +13,15 @@ use crate::{
         job::{Outcome, Routine, Run, State, target_name},
         schedule::when,
     },
-    theme::{Theme, icon_slot, loader, profile_hue, title_tooltip},
+    theme::{Theme, icon_slot, loader, profile_hue, selectable, title_tooltip},
 };
 use gpui::{
     AnyElement, Context, Div, Entity, EventEmitter, FocusHandle, FontWeight, SharedString, Task, Window, div,
     prelude::*, rems,
 };
-use gpui_kit::{
-    base::SelectableText,
-    component::{
-        Disableable, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
-    },
+use gpui_kit::component::{
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
 };
 use jiff::Timestamp;
 
@@ -276,7 +273,7 @@ impl RoutineView {
                     .child(self.key.profile.clone()),
             )
             .children(state);
-        let title = SelectableText::new("routine-title", self.title.to_string());
+        let title = selectable("routine-title", self.title.to_string());
         div()
             .flex()
             .flex_col()
@@ -291,7 +288,7 @@ impl RoutineView {
         if let Some((issue, reason)) = routine.issue(Timestamp::now()).filter(|_| self.status == Status::Idle)
         {
             let reason = (!reason.is_empty()).then(|| {
-                let reason = SelectableText::new("reason", reason.to_owned());
+                let reason = selectable("reason", reason.to_owned());
                 // An error can be the whole output of a program.
                 div().id("reason-box").max_h(rems(12.5)).overflow_y_scroll().child(reason)
             });
@@ -330,7 +327,7 @@ impl RoutineView {
         rows.extend(routine.extras.iter().cloned());
         let rows = rows.into_iter().enumerate().map(|(index, (label, value))| {
             let label = div().flex_none().w(rems(8.)).text_color(theme.muted).child(label);
-            let value = SelectableText::new(("detail", index), value);
+            let value = selectable(("detail", index), value);
             div().flex().items_start().gap_2().child(label).child(div().flex_1().min_w_0().child(value))
         });
         div().flex().flex_col().gap_1().children(rows)
@@ -428,7 +425,7 @@ impl RoutineView {
 
     fn page(&self, routine: &Routine, theme: Theme, cx: &mut Context<Self>) -> Div {
         let instruction = (!routine.prompt.is_empty()).then(|| {
-            let text = SelectableText::new("instruction", routine.prompt.clone());
+            let text = selectable("instruction", routine.prompt.clone());
             let text = div().id("instruction-box").max_h(rems(20.)).overflow_y_scroll().child(text);
             let text = div().p_3().rounded_md().bg(theme.raised).child(text);
             div().flex().flex_col().gap_2().child(heading("Instruction")).child(text)

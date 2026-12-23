@@ -13,7 +13,7 @@ const ALLOWED: [(&str, &[&str]); 5] = [
 ];
 
 /// What may only be used in one file, and what to use instead.
-const ONLY_IN: [(&str, &str, &str); 9] = [
+const ONLY_IN: [(&str, &str, &str); 10] = [
     ("rgb(", "theme.rs", "a color of `Theme`"),
     ("rgba(", "theme.rs", "a color of `Theme`"),
     ("hsla(", "theme.rs", "a color of `Theme`"),
@@ -23,6 +23,7 @@ const ONLY_IN: [(&str, &str, &str); 9] = [
     ("open_alert_dialog(", "ask.rs", "a function of `ask`"),
     ("Spinner", "theme.rs", "`loader`"),
     ("ShimmerText", "theme.rs", "`loader`"),
+    ("SelectableText::new(", "theme.rs", "`selectable`"),
 ];
 
 /// What is wrong with a line of a file.
@@ -77,6 +78,7 @@ fn finds_what_breaks_the_style() {
         "let color = rgb(0xff0000);",
         "window.open_dialog(cx, build)",
         "Spinner::new()",
+        "SelectableText::new(id, text)",
     ];
     for line in wrong {
         assert_eq!(problems("chat.rs", line).len(), 1, "{line}");

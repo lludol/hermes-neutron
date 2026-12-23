@@ -9,12 +9,12 @@
 
 use crate::preferences::Preferences;
 use gpui::{
-    AnyElement, AnyView, App, Div, FontWeight, Global, Hsla, Pixels, Rems, Rgba, SharedString,
+    AnyElement, AnyView, App, Div, ElementId, FontWeight, Global, Hsla, Pixels, Rems, Rgba, SharedString,
     StyleRefinement, Svg, TextStyle, TimedTransformation, Transformation, Window, WindowAppearance, div,
     font, hsla, prelude::*, px, rems, rgb, svg,
 };
 use gpui_kit::{
-    base::TextViewStyle,
+    base::{SelectableText, TextViewStyle},
     component::{
         self as kit, ActiveTheme, Icon,
         highlighter::{SyntaxColors, ThemeStyle},
@@ -174,6 +174,14 @@ pub fn icon_slot() -> BesideText {
 /// the letters stand below the middle of their line. How far depends on the font.
 pub fn beside_text() -> BesideText {
     BesideText(div().flex().flex_none().items_center())
+}
+
+/// Plain text that the user can select, together with the replies around it.
+///
+/// It says that it stands where it is drawn, as replies do. Otherwise GPUI Kit takes it for the first text of
+/// all, and a selection from one reply to another skips it, or copies it before them.
+pub fn selectable(id: impl Into<ElementId>, text: impl Into<SharedString>) -> SelectableText {
+    SelectableText::new(id, text).in_paint_order()
 }
 
 /// The button at the top right of a code block. It is on the same line as the first line of the code, so the
