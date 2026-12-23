@@ -610,6 +610,10 @@ impl ChatView {
                 this.is_reading = false;
                 match opened {
                     Ok(opened) => this.show(opened, cx),
+                    Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::is_not_found) => {
+                        this.loading = Loading::Failed("Hermes doesn't have this chat any more.".into());
+                        this.chat_is_gone(cx);
+                    }
                     Err(error) => this.loading = Loading::Failed(error.to_string().into()),
                 }
                 // Hermes may have asked for the computer meanwhile.

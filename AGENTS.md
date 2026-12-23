@@ -67,7 +67,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Above the line are the pinned chats and the projects, and below it all other chats, the most recent first. A chat of a project is in both places, so that nothing that happens hides in a closed project.
 - What opens and closes is a line like `pins_line`. It takes one line when it is closed, and buttons in it only show under the pointer.
-- What a profile has is hidden with it everywhere: ask `is_shown` before you list something new.
+- What a profile has is hidden with it everywhere: ask `is_shown` before you list something new. Only a message that wasn't sent is always listed.
 - A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs. A group has none, since the app does nothing with it that isn't in the group itself.
 - A button with a menu has what the menu is for in its id, never only its place. GPUI Kit keeps an open menu by the id, and it would stay for another chat or project.
 - Moving a chat to a project doesn't change the folder that Hermes works in.
@@ -107,8 +107,10 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The card belongs to the last turn only. Once something came after it, it is one line. The whole error is always behind “Details” or in the tooltip.
 - “Retry” makes Hermes forget the message and sends it again with its files: one click sends once, and nothing does it by itself, also not after the reset or a lost connection.
 - Hermes can't do both in one step, for a changed message neither. What the user wrote is always in one place: in the chat, in the message box, or in `src/chat/resend.rs`. That is on the disk before Hermes is asked to forget anything, and until the rows of the chat say that Hermes has the message. If it has neither the old nor the new one, a card shows it until the user decides, and the list says “Not sent”.
+- Such a message always has a row. If its chat isn't in the list, since it has no other message, was deleted elsewhere, is in the archive or belongs to a hidden profile, the row is above the pinned chats (`src/sidebar/unsent.rs`).
+- Only a clear refusal means that Hermes did nothing: `Refusal::is_sure`.
 - Nothing is forgotten that came after the failed turn, nor an answer. Hermes doesn't list the messages that it writes to itself, so a reply can be to one of those: `has_only_failed` in `src/transcript.rs`. Where it isn't sure, there is no “Retry”.
-- A reply that is only too long is no reason to throw it away. It has “Continue”, which sends a normal message.
+- Hermes says `truncated` for many reasons, so the card only says that the reply isn't complete. If something was written or done, it has “Continue”, which sends a normal message, and otherwise “Retry”.
 - While Hermes tries again by itself, the line of what it does says so, and there is no button.
 - A page to pay on is opened only if Hermes gives one, and only with `https`.
 

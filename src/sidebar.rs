@@ -3,6 +3,7 @@
 mod menu;
 mod profiles;
 mod projects;
+mod unsent;
 
 pub use menu::add_chat_menu;
 
@@ -244,6 +245,8 @@ pub struct Sidebar {
     shows_all_projects: bool,
     /// What is above the list.
     lines: Vec<Line>,
+    /// The chats with a message that wasn't sent, if they aren't in the list.
+    unsent: Vec<Row>,
     /// The machines and profiles whose chats the user doesn't want to see.
     hidden: HashSet<Origin>,
     /// The machines and profiles that have chats.
@@ -272,7 +275,7 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
-        cx.observe_global::<Resends>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Resends>(|this, cx| this.find(cx)).detach();
         cx.subscribe(&search, |this, _, event, cx| {
             if let InputEvent::Change = event {
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -310,6 +313,7 @@ impl Sidebar {
             open_projects: store::open_projects().into_iter().collect(),
             shows_all_projects: false,
             lines: Vec::new(),
+            unsent: Vec::new(),
             hidden: store::hidden_profiles().into_iter().collect(),
             origins: HashSet::new(),
             hits: Vec::new(),
@@ -708,6 +712,7 @@ impl Sidebar {
         (self.pins, self.shown, self.total) = (pins, shown, total);
         if has_groups {
             self.group();
+            self.list_unsent(cx);
         }
         self.arrange();
         cx.notify();

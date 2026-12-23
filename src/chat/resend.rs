@@ -28,6 +28,10 @@ pub const SETTLED: f64 = 60.;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resend {
     pub chat: ChatKey,
+    /// How the chat was called, since Hermes may not list it any more. A field that comes later needs a default,
+    /// or else the copies of an earlier version couldn't be read.
+    #[serde(default)]
+    pub title: SharedString,
     /// The earlier message, by its row.
     pub row: i64,
     /// The revision of the chat that Hermes was asked to change. It never changes another one. Without it, Hermes
@@ -39,7 +43,7 @@ pub struct Resend {
     pub files: Vec<File>,
     /// The message names all of its files, so that it can go out.
     pub is_whole: bool,
-    /// The user changed it, so the earlier message has other words.
+    /// The user changed it, and has to get it back if Hermes still has the earlier message.
     pub is_edited: bool,
     /// When it went out, in seconds since the Unix epoch. Without it, Hermes surely doesn't have it.
     pub sent_at: Option<f64>,
@@ -68,6 +72,8 @@ pub enum Stage {
     Old,
     /// Hermes has neither of them. Before it is settled, the new one can still arrive.
     Missing { is_settled: bool },
+    /// Hermes doesn't have the chat any more.
+    Gone,
 }
 
 /// Which of the two messages the chat has.
@@ -135,10 +141,37 @@ impl Resend {
     /// What the list says about its chat, if the user has to look at it.
     pub fn mark(&self) -> Option<&'static str> {
         match self.stage {
-            Stage::Missing { is_settled: true } => Some("Not sent"),
+            Stage::Missing { is_settled: true } | Stage::Gone => Some("Not sent"),
+            // The edit is only here.
+            Stage::Old if self.is_edited => Some("Not sent"),
             Stage::Missing { is_settled: false } | Stage::Unclear => Some("Not sent?"),
             Stage::Going | Stage::Old => None,
         }
+    }
+
+    /// Hermes surely did nothing of what it was asked last. Before that, it may have been asked the same for the
+    /// revision `earlier`, which can still happen. Returns whether the copy isn't needed any more. If the user
+    /// changed the message, that is so only as long as `is_shown`.
+    pub fn refused(&mut self, earlier: Option<u64>, is_shown: bool) -> bool {
+        (self.stage, self.revision) = (Stage::Unclear, earlier);
+        earlier.is_none() && (is_shown || !self.is_edited)
+    }
+
+    /// The user doesn't want to change the message any more. The copy stays while Hermes can still forget the
+    /// earlier one. Returns whether it isn't needed any more.
+    pub fn cancel(&mut self, revision: Option<u64>) -> bool {
+        self.is_edited = false;
+        self.stage == Stage::Old && self.is_over(revision)
+    }
+
+    /// Hermes says that it has forgotten a message. Returns whether the rows have to be read for it, also if
+    /// that is going on, since they can be older.
+    pub fn forgotten(&mut self, row: i64) -> bool {
+        let is_it = self.row == row && matches!(self.stage, Stage::Old | Stage::Unclear);
+        if is_it {
+            self.stage = Stage::Unclear;
+        }
+        is_it
     }
 }
 
@@ -167,6 +200,10 @@ impl Resends {
         cx.global::<Self>().0.iter().find(|it| it.chat == *chat)
     }
 
+    pub fn all(cx: &App) -> &[Resend] {
+        &cx.global::<Self>().0
+    }
+
     /// Takes a new copy instead of the one that the chat has. Nothing may be forgotten before it is saved.
     pub fn start(new: Resend, files: Bytes, cx: &mut App) -> impl Future<Output = Result<()>> + use<> {
         let all = &mut cx.global_mut::<Self>().0;
@@ -182,6 +219,27 @@ impl Resends {
             change(it);
         }
         Box::pin(store::save_resends(all.clone(), Bytes::new()))
+    }
+
+    /// Hermes has refused what the app is at. See `Resend::refused`.
+    pub fn refused(chat: &ChatKey, earlier: Option<u64>, cx: &mut App) {
+        let copy = Self::of(chat, cx).filter(|it| it.stage == Stage::Going).map(|it| it.id().to_owned());
+        Self::settle(chat, copy, cx, |copy| copy.refused(earlier, true));
+    }
+
+    /// Changes a copy, and takes it away if `change` says that it isn't needed any more.
+    pub fn settle(
+        chat: &ChatKey,
+        id: Option<String>,
+        cx: &mut App,
+        change: impl FnOnce(&mut Resend) -> bool,
+    ) {
+        let Some(id) = id else { return };
+        let mut is_done = false;
+        drop(Self::change(chat, &id, cx, |copy| is_done = change(copy)));
+        if is_done {
+            Self::end(chat, &id, cx);
+        }
     }
 
     /// The app is done with a copy, and only the rows of the chat can say what became of the message.
@@ -223,6 +281,7 @@ mod tests {
         let message = json!({"session_id": "c", "profile": "p", "submission_id": "new", "text": text});
         Resend {
             chat,
+            title: "Roof".into(),
             row: ROW,
             revision: Some(7),
             message,
@@ -304,6 +363,52 @@ mod tests {
         // The clock was set back meanwhile.
         assert!(!it.found(Found::Neither, Some(8), 10.));
         assert_eq!(it.stage, Stage::Missing { is_settled: true });
+    }
+
+    #[test]
+    fn says_so_wherever_the_user_has_to_look() {
+        let mark = |stage, is_edited| Resend { stage, is_edited, ..resend("Read it") }.mark();
+        assert_eq!(mark(Stage::Gone, false), Some("Not sent"));
+        // Hermes has the message, but not what the user made of it.
+        assert_eq!((mark(Stage::Old, false), mark(Stage::Old, true)), (None, Some("Not sent")));
+        assert_eq!(mark(Stage::Going, true), None);
+    }
+
+    #[test]
+    fn goes_away_when_hermes_refuses() {
+        let going = |is_edited| Resend { is_edited, ..resend("Read it") };
+        assert!(going(false).refused(None, true) && going(false).refused(None, false));
+        // What the user changed is in the message box, or only here if the chat was left.
+        assert!(going(true).refused(None, true));
+        let mut left = going(true);
+        assert!(!left.refused(None, false) && !left.found(Found::Old, Some(7), 1000.));
+        assert!(left.is_over(Some(7)), "it isn't needed once it is back in the message box");
+        // Hermes may still do what it was asked before.
+        let mut again = Resend { revision: Some(9), ..going(false) };
+        assert!(!again.refused(Some(7), true));
+        assert_eq!((again.stage, again.revision), (Stage::Unclear, Some(7)));
+    }
+
+    #[test]
+    fn a_cancelled_edit_does_not_come_back() {
+        let mut it = Resend { is_edited: true, stage: Stage::Old, ..resend("Read them") };
+        assert!(!it.cancel(Some(7)), "Hermes can still forget the old message");
+        assert!(!it.is_edited && it.mark().is_none());
+        let saved: Resend = serde_json::from_str(&serde_json::to_string(&it).unwrap()).unwrap();
+        assert!(!saved.is_edited);
+        let mut late = it.clone();
+        assert!(!late.found(Found::Neither, Some(8), 1000.) && late.mark().is_some());
+        assert!(it.found(Found::Old, Some(8), 1000.));
+        let mut over = Resend { is_edited: true, stage: Stage::Old, ..resend("Read them") };
+        assert!(over.cancel(Some(8)));
+    }
+
+    #[test]
+    fn looks_again_if_the_message_goes_meanwhile() {
+        let at = |stage| Resend { stage, ..resend("Read it") };
+        assert!(at(Stage::Old).forgotten(ROW) && !at(Stage::Old).forgotten(ROW + 1));
+        assert!(at(Stage::Unclear).forgotten(ROW), "the rows that are being read can be older");
+        assert!(!at(Stage::Going).forgotten(ROW) && !at(Stage::Missing { is_settled: true }).forgotten(ROW));
     }
 
     /// Goes through all orders in which the app can end, answers can be lost and Hermes can be late.
