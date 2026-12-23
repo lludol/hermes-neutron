@@ -73,7 +73,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 ### The rail and the inbox
 
-- The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has.
+- The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
 - A count on an icon is the number of green dots in its list, and never something else.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
 
@@ -126,7 +126,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - What Hermes does on the user's computer goes through `src/device.rs`, which only runs what has a grant. The user allows it for a chat, or not: there is one question, and nothing in between, such as a time limit or a question for each command.
 - `Access::allow` is the only place that makes a grant, one for each request and only for the chat with the access. Never give Hermes one with the scope `session`: it would use it for commands and the screen alike. A grant for the screen runs only what `src/screen.rs` knows and writes itself, never the text of Hermes. Before you add a tool of the driver there, make sure that it can't run programs, read or write files, or reach the window of this app.
 - Hermes knows this computer in all chats, unless the user turns that off in the settings. That is no permission: a chat has no access until the user gives it to this one chat. Only `ChatView::begin_access` does it, after a click in the dialog of the button (`ask::confirm`) or on the card when Hermes asks. Both show the same `WARNING`. Never save the access. It ends with “End access”, the switch in the settings, the tab, the connection and the app, and with it all that still runs. Without it, only the tools `terminal` and `computer_use` may ask for it.
-- If a chat with the access isn't done (`ChatView::is_using_computer`), the app asks before it closes the window or the tab, and before it archives or deletes the chat. The text is `ask::what_ends`. To cancel keeps everything as it is. Otherwise all closes at once.
+- If a chat with the access isn't done (`ChatView::is_using_computer`), the app asks before it closes the window or the tab, and before it archives or deletes the chat or removes its machine. The text is `ask::what_ends`. To cancel keeps everything as it is. Otherwise all closes at once.
 - As long as a chat has the access, `ChatView::access_line` says so above the message, and its tab has the sign. Never hide them.
 - Each `device.*` request gets exactly one answer, from the chat that `device::route` finds by session and profile, or from the workspace if there is none. A chat never answers for another one.
 - The description of this computer goes to Hermes only, and never into a log or an error.

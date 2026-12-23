@@ -184,9 +184,10 @@ impl Groups {
     }
 
     /// Whether any Hermes that is connected knows groups. If the page `is_open`, it stays while a connection
-    /// is lost.
+    /// is lost, and it is there in any case for a message that the user has to decide about.
     pub fn is_available(&self, is_open: bool) -> bool {
         self.machines.iter().any(|it| it.has_groups == Some(true) && (is_open || it.gateway.is_some()))
+            || self.rows.iter().any(|room| self.is_undecided(room))
     }
 
     /// How many rooms have the dot for something new.
@@ -319,7 +320,9 @@ impl Groups {
     /// Remembers that the user sees what is in the rooms in view.
     fn mark_seen(&mut self) {
         let before = self.seen.clone();
-        for room in self.rows.iter().filter(|room| self.in_view.contains(&room.key.id)) {
+        let in_view = self.rows.iter().filter(|room| self.in_view.contains(&room.key.id));
+        // Nobody knows which Hermes a lost one belongs to.
+        for room in in_view.filter(|room| !room.is_lost()) {
             self.seen.mark(&room.seen_key(), room.updated_at);
         }
         if self.seen != before {
@@ -491,12 +494,16 @@ impl Groups {
         change: impl FnOnce(&mut Outbox) -> T,
         cx: &mut Context<Self>,
     ) -> T {
+        let before = self.outbox.state(room);
         let result = change(&mut self.outbox);
         if self.outbox.saved() != self.unfinished.unsent {
             self.save_unfinished();
         }
-        self.arrange(cx);
-        cx.emit(GroupsEvent::Sending(room.clone()));
+        // Each answer about a room in view comes here, and most say nothing new.
+        if self.outbox.state(room) != before {
+            self.arrange(cx);
+            cx.emit(GroupsEvent::Sending(room.clone()));
+        }
         result
     }
 

@@ -273,6 +273,8 @@ impl Workspace {
                     let key = tab.key(cx);
                     (key.machine.clone(), key.profile.clone())
                 });
+                // A group can be open without its machine.
+                let current = current.filter(|(machine, _)| self.host(machine).is_some());
                 let Some((machine, profile)) = current.or_else(|| self.sidebar.read(cx).usual_profile())
                 else {
                     return;
@@ -505,6 +507,7 @@ impl Workspace {
                 self.connect(machine.clone(), Some(session.clone()), cx);
                 self.save_machines(cx);
             }
+            SettingsEvent::Remove(machine) => self.remove_machine(machine, window, cx),
             SettingsEvent::Removed(id) => {
                 let Some(index) = self.hosts.iter().position(|host| host.machine.id == *id) else { return };
                 let host = self.hosts.remove(index);
@@ -526,6 +529,8 @@ impl Workspace {
                     self.tiles.update(cx, |tiles, cx| tiles.remove(&chat.into(), window, cx));
                 }
                 for room in self.rooms_of(id, cx) {
+                    // Another machine may lead to it too.
+                    self.leave_room(&room, cx);
                     self.tiles.update(cx, |tiles, cx| tiles.remove(&room.into(), window, cx));
                 }
                 self.kept.retain(|chat| chat.read(cx).key.machine != *id);

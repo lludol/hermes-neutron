@@ -160,6 +160,13 @@ impl Outbox {
         self.0.get(room)
     }
 
+    /// All that can change of a message while it is here, to tell whether something did.
+    pub fn state(&self, room: &str) -> Option<impl PartialEq + use<>> {
+        let message = self.get(room)?;
+        let Message { unsent, stage, why, is_doubtful, is_checked, .. } = message;
+        Some((unsent.clone(), *stage, why.clone(), *is_doubtful, *is_checked))
+    }
+
     /// The messages that wait for the user, whatever is open or listed.
     pub fn undecided(&self) -> impl Iterator<Item = &Message> {
         self.0.values().filter(|message| message.is_undecided())
@@ -396,6 +403,25 @@ mod tests {
         // The database of Hermes was restored from an old copy.
         outbox.check(ROOM, &mark, 3);
         assert_eq!((stage(&outbox), outbox.saved().len()), (Some(Stage::Unknown), 1));
+    }
+
+    #[test]
+    fn a_question_that_says_nothing_new_changes_nothing() {
+        let mut outbox = outbox("a", "Hi", 5);
+        outbox.go(ROOM, "a", Vec::new(), 1000.);
+        outbox.answer(ROOM, "a", Answer::Unknown);
+        // Hermes is asked again and again while the room is in view.
+        let mut ask = |now| {
+            let (before, mark) = (outbox.state(ROOM), outbox.mark(ROOM, now).unwrap());
+            outbox.check(ROOM, &mark, 5);
+            outbox.state(ROOM) != before
+        };
+        assert!(!ask(1002.));
+        assert!(ask(1000. + SETTLED), "it can be dismissed from now on");
+        assert!(!ask(1002. + SETTLED));
+        let before = outbox.state(ROOM);
+        outbox.take(ROOM);
+        assert!(outbox.state(ROOM) != before);
     }
 
     #[test]

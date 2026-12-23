@@ -2,7 +2,6 @@
 
 use crate::{
     api::{Client, Session, SignInError},
-    ask,
     config::{self, Machine},
     device,
     fonts::{self, Font, Kind},
@@ -37,6 +36,8 @@ pub enum SettingsEvent {
         machine: Machine,
         session: Session,
     },
+    /// The user wants to remove a machine, and has to be asked first.
+    Remove(Machine),
     /// The machine with this id.
     Removed(SharedString),
     /// The user chose whether Hermes gets to know this computer.
@@ -329,13 +330,8 @@ impl SettingsView {
         };
         let edit = button("edit")
             .on_click(cx.listener(move |this, _, window, cx| this.edit(Some(edited.clone()), window, cx)));
-        let remove = button("remove").on_click(cx.listener(move |_, _, window, cx| {
-            let (this, id) = (cx.weak_entity(), removed.id.clone());
-            let text =
-                format!("This will remove “{}” from this app. Its chats stay on the machine.", removed.name);
-            ask::confirm("Remove machine?", text, "Remove", window, cx, move |cx| {
-                this.update(cx, |this, cx| this.remove(&id, cx)).ok();
-            });
+        let remove = button("remove").on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(SettingsEvent::Remove(removed.clone()));
         }));
         let buttons = div().flex().flex_none().gap_2();
         let buttons = buttons.child(edit.outline().label("Edit")).child(remove.outline().label("Remove"));
@@ -366,7 +362,7 @@ impl SettingsView {
             .child(buttons)
     }
 
-    fn remove(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+    pub fn remove(&mut self, id: &SharedString, cx: &mut Context<Self>) {
         // Its form has nothing left to edit.
         self.form.take_if(|form| form.old.as_ref().is_some_and(|old| old.id == *id));
         cx.emit(SettingsEvent::Removed(id.clone()));

@@ -1,8 +1,8 @@
 //! What the app asks before chats lose the access to the computer while they aren't done. To close the window,
-//! or to archive or delete a chat, ends its access, and with it all that the chat still runs here.
+//! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
 
 use super::Workspace;
-use crate::{ask, chat::ChatRef};
+use crate::{ask, chat::ChatRef, config::Machine};
 use gpui::{App, Context, Window};
 use std::rc::{Rc, Weak};
 
@@ -84,6 +84,22 @@ impl Workspace {
         } else {
             remove(cx);
         }
+    }
+
+    /// Removes a machine from the app, if the user agrees.
+    pub(super) fn remove_machine(&self, machine: &Machine, window: &mut Window, cx: &mut Context<Self>) {
+        let mut text =
+            format!("This will remove “{}” from this app. Its chats stay on the machine.", machine.name);
+        let chats = self.open_chats_of(&machine.id, cx).into_iter();
+        let chats = chats.filter(|chat| chat.read(cx).is_using_computer());
+        let titles = chats.map(|chat| chat.read(cx).title().clone()).collect::<Vec<_>>();
+        if !titles.is_empty() {
+            text += &format!("\n\n{}", ask::what_ends(&titles));
+        }
+        let (settings, id) = (self.settings.as_ref().map(|it| it.downgrade()), machine.id.clone());
+        ask::confirm("Remove machine?", text, "Remove", window, cx, move |cx| {
+            settings.as_ref().and_then(|it| it.update(cx, |settings, cx| settings.remove(&id, cx)).ok());
+        });
     }
 }
 
