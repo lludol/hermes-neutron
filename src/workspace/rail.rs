@@ -3,7 +3,7 @@
 use super::Workspace;
 use crate::{
     sidebar::ROW_HEIGHT,
-    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon},
+    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon},
 };
 use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
@@ -15,6 +15,7 @@ pub(super) enum Section {
     Chats,
     Groups,
     Inbox,
+    Routines,
 }
 
 impl Section {
@@ -23,6 +24,7 @@ impl Section {
             Self::Chats => "Chats",
             Self::Groups => "Groups",
             Self::Inbox => "Inbox",
+            Self::Routines => "Routines",
         }
     }
 
@@ -31,6 +33,7 @@ impl Section {
             Self::Chats => chats_icon(),
             Self::Groups => groups_icon(),
             Self::Inbox => Icon::new(IconName::Inbox),
+            Self::Routines => routines_icon(),
         }
     }
 }
@@ -43,6 +46,8 @@ pub(super) struct Unread {
     groups: Option<usize>,
     /// There is none if no Hermes has an inbox.
     inbox: Option<usize>,
+    /// Whether any Hermes has routines. What they bring is counted in the inbox.
+    has_routines: bool,
 }
 
 impl Workspace {
@@ -50,7 +55,8 @@ impl Workspace {
     fn sections(&self) -> Vec<(Section, usize)> {
         let groups = self.unread.groups.map(|count| (Section::Groups, count));
         let inbox = self.unread.inbox.map(|count| (Section::Inbox, count));
-        [Some((Section::Chats, self.unread.chats)), groups, inbox].into_iter().flatten().collect()
+        let routines = self.unread.has_routines.then_some((Section::Routines, 0));
+        [Some((Section::Chats, self.unread.chats)), groups, inbox, routines].into_iter().flatten().collect()
     }
 
     /// Takes over what is unread.
@@ -63,6 +69,7 @@ impl Workspace {
             chats: self.sidebar.read(cx).missed(),
             groups: has_groups.then(|| groups.unread()),
             inbox: has_inbox.then(|| inbox.unread()),
+            has_routines: self.routines.read(cx).is_available(self.section == Section::Routines),
         };
         if self.unread != unread {
             self.unread = unread;
@@ -70,6 +77,7 @@ impl Workspace {
         }
         if !self.sections().iter().any(|(section, _)| *section == self.section) {
             self.section = Section::Chats;
+            self.routines.update(cx, |routines, cx| routines.set_in_view(false, cx));
             cx.notify();
         }
     }
@@ -82,6 +90,8 @@ impl Workspace {
         }
         // The section that the user left may be gone.
         self.count(cx);
+        let is_in_view = self.section == Section::Routines;
+        self.routines.update(cx, |routines, cx| routines.set_in_view(is_in_view, cx));
         cx.notify();
     }
 

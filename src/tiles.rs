@@ -1,4 +1,4 @@
-//! The open chats and groups, as tabs in tiles that can be dragged, split and resized.
+//! The open chats, groups and routines, as tabs in tiles that can be dragged, split and resized.
 
 use crate::{
     ask,
@@ -6,10 +6,12 @@ use crate::{
     groups::rooms::RoomRef,
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
     room::RoomView,
-    sidebar::{Sidebar, add_chat_menu},
+    routine::RoutineView,
+    routines::RoutineRef,
+    sidebar::{Sidebar, add_chat_menu, add_read_item},
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
-        profile_hue, terminal_icon, title_tooltip,
+        profile_hue, routines_icon, terminal_icon, title_tooltip,
     },
 };
 use gpui::{
@@ -40,6 +42,7 @@ const EDGE: f32 = 0.25;
 pub enum Tab {
     Chat(Entity<ChatView>),
     Room(Entity<RoomView>),
+    Routine(Entity<RoutineView>),
 }
 
 impl From<Entity<ChatView>> for Tab {
@@ -54,18 +57,31 @@ impl From<Entity<RoomView>> for Tab {
     }
 }
 
+impl From<Entity<RoutineView>> for Tab {
+    fn from(routine: Entity<RoutineView>) -> Self {
+        Self::Routine(routine)
+    }
+}
+
 impl Tab {
     pub fn chat(&self) -> Option<&Entity<ChatView>> {
         match self {
             Self::Chat(chat) => Some(chat),
-            Self::Room(_) => None,
+            Self::Room(_) | Self::Routine(_) => None,
         }
     }
 
     pub fn room(&self) -> Option<&Entity<RoomView>> {
         match self {
             Self::Room(room) => Some(room),
-            Self::Chat(_) => None,
+            Self::Chat(_) | Self::Routine(_) => None,
+        }
+    }
+
+    pub fn routine(&self) -> Option<&Entity<RoutineView>> {
+        match self {
+            Self::Routine(routine) => Some(routine),
+            Self::Chat(_) | Self::Room(_) => None,
         }
     }
 
@@ -73,6 +89,7 @@ impl Tab {
         match self {
             Self::Chat(chat) => &chat.read(cx).key,
             Self::Room(room) => &room.read(cx).key,
+            Self::Routine(routine) => &routine.read(cx).key,
         }
     }
 
@@ -80,6 +97,7 @@ impl Tab {
         match self {
             Self::Chat(chat) => chat.read(cx).title().clone(),
             Self::Room(room) => room.read(cx).title().clone(),
+            Self::Routine(routine) => routine.read(cx).title().clone(),
         }
     }
 
@@ -87,6 +105,7 @@ impl Tab {
         match self {
             Self::Chat(chat) => chat.read(cx).status(),
             Self::Room(room) => room.read(cx).sign(cx),
+            Self::Routine(routine) => routine.read(cx).status(),
         }
     }
 
@@ -94,6 +113,7 @@ impl Tab {
         match self {
             Self::Chat(chat) => chat.entity_id(),
             Self::Room(room) => room.entity_id(),
+            Self::Routine(routine) => routine.entity_id(),
         }
     }
 
@@ -102,6 +122,7 @@ impl Tab {
         let view = match self {
             Self::Chat(chat) => chat.clone().into_any_element(),
             Self::Room(room) => room.clone().into_any_element(),
+            Self::Routine(routine) => routine.clone().into_any_element(),
         };
         let view = div().size_full().child(view).on_mouse_down(MouseButton::Left, |_, window, cx| {
             // Buttons, links and inputs keep a press for themselves. Any other begins a selection of text.
@@ -116,6 +137,7 @@ impl Tab {
         match self {
             Self::Chat(chat) => chat.update(cx, |chat, cx| chat.focus(window, cx)),
             Self::Room(room) => room.update(cx, |room, cx| room.focus(window, cx)),
+            Self::Routine(routine) => routine.update(cx, |routine, cx| routine.focus(window, cx)),
         }
     }
 }
@@ -130,52 +152,66 @@ fn unselect_input(window: &mut Window, cx: &mut App) {
     }
 }
 
-/// What a tab showed, for the next launch. The two are told apart by their fields.
+/// What a tab showed, for the next launch. They are told apart by their fields.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TabRef {
     Room(RoomRef),
+    Routine(RoutineRef),
     Chat(ChatRef),
 }
 
 impl TabRef {
+    fn key(&self) -> &ChatKey {
+        match self {
+            Self::Chat(chat) => &chat.key,
+            Self::Room(room) => &room.room,
+            Self::Routine(routine) => &routine.routine,
+        }
+    }
+
+    pub fn is_chat(&self) -> bool {
+        matches!(self, Self::Chat(_))
+    }
+
+    pub fn is_routine(&self) -> bool {
+        matches!(self, Self::Routine(_))
+    }
+
     pub fn into_chat(self) -> Option<ChatRef> {
         match self {
             Self::Chat(chat) => Some(chat),
-            Self::Room(_) => None,
+            Self::Room(_) | Self::Routine(_) => None,
         }
     }
 }
 
-/// Puts the groups back between the chats. The whole arrangement is in a file of its own, and is old if a
-/// version that knows only chats ran since then. Then the groups come after its chats.
-pub fn with_groups(chats: Layout<ChatRef>, whole: Option<Layout<TabRef>>) -> Layout<TabRef> {
-    let Some(whole) = whole else { return chats.filter_map(|chat| Some(TabRef::Chat(chat))) };
-    let is_current = {
-        let known = whole.tabs().filter_map(|tab| match tab {
-            TabRef::Chat(chat) => Some(&chat.key),
-            TabRef::Room(_) => None,
-        });
-        known.eq(chats.tabs().map(|chat| &chat.key))
-    };
-    if is_current {
+/// Puts back what a version that wrote `saved` didn't know, from the `whole` arrangement, which is in a file of its
+/// own. That is old if such a version ran since then. Then what it didn't know comes after its tabs.
+pub fn restore(
+    saved: Layout<TabRef>,
+    whole: Option<Layout<TabRef>>,
+    is_known: fn(&TabRef) -> bool,
+) -> Layout<TabRef> {
+    let Some(whole) = whole else { return saved };
+    if whole.tabs().filter(|tab| is_known(tab)).map(TabRef::key).eq(saved.tabs().map(TabRef::key)) {
         return whole;
     }
-    let mut layout = chats.filter_map(|chat| Some(TabRef::Chat(chat)));
+    let mut layout = saved;
     let shown = layout.shown().cloned();
-    let rooms = whole.tabs().filter(|tab| matches!(tab, TabRef::Room(_)));
-    rooms.for_each(|room| layout.add(room.clone()));
+    whole.tabs().filter(|tab| !is_known(tab)).for_each(|tab| layout.add(tab.clone()));
     if let Some(shown) = shown {
         layout.show(&shown);
     }
     layout
 }
 
-/// What the user drags: a tab, or a chat or a group from a list.
+/// What the user drags: a tab, or something from a list.
 pub enum Dragged {
     Tab(Tab, SharedString),
     Chat(ChatRef),
     Room(RoomRef),
+    Routine(RoutineRef),
 }
 
 /// The border after a child of a split.
@@ -210,7 +246,7 @@ pub enum TilesEvent {
     Changed,
     /// The tab isn't open any more.
     Closed(Tab),
-    /// A chat or a group of a list was dropped on a tile.
+    /// Something from a list was dropped on a tile.
     Dropped(TabRef, TileId, Place),
 }
 
@@ -256,6 +292,10 @@ impl Tiles {
         self.layout.tabs().filter_map(Tab::room).cloned().collect()
     }
 
+    pub fn routines(&self) -> Vec<Entity<RoutineView>> {
+        self.layout.tabs().filter_map(Tab::routine).cloned().collect()
+    }
+
     /// What is shown in the active tile.
     pub fn active(&self) -> Option<&Tab> {
         self.layout.shown()
@@ -270,6 +310,11 @@ impl Tiles {
     pub fn show(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.layout.show(tab);
         self.changed(window, cx);
+        // It may be in view already, but the user wants to read it now.
+        if let Some(chat) = tab.chat() {
+            let key = chat.read(cx).key.clone();
+            self.sidebar.update(cx, |sidebar, cx| sidebar.opened(&key, cx)).ok();
+        }
     }
 
     /// Shows the next tab, or the one before.
@@ -279,7 +324,7 @@ impl Tiles {
         }
     }
 
-    /// Opens a chat or a group in a new tab of the active tile. It takes the place of a new chat that is still empty.
+    /// Opens something in a new tab of the active tile. It takes the place of a new chat that is still empty.
     pub fn open(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         if !self.active().and_then(Tab::chat).is_some_and(|active| active.read(cx).is_blank(cx)) {
             self.layout.add(tab);
@@ -390,6 +435,9 @@ impl Tiles {
             Dragged::Tab(tab, _) => self.place(tab.clone(), tile, place, window, cx),
             Dragged::Chat(chat) => cx.emit(TilesEvent::Dropped(TabRef::Chat(chat.clone()), tile, place)),
             Dragged::Room(room) => cx.emit(TilesEvent::Dropped(TabRef::Room(room.clone()), tile, place)),
+            Dragged::Routine(routine) => {
+                cx.emit(TilesEvent::Dropped(TabRef::Routine(routine.clone()), tile, place));
+            }
         }
         cx.notify();
     }
@@ -549,7 +597,7 @@ impl Tiles {
         // An open menu stays with its id, and must go when another chat is shown.
         let button = Button::new(("chat-menu", chat.entity_id())).ghost().small().icon(IconName::Ellipsis);
         let button = button.tooltip("Archive, rename and more").disabled(is_new);
-        let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, chat_menu(chat, &self.sidebar));
+        let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, chat_menu(chat, &self.sidebar, false));
         div()
             .flex()
             .flex_none()
@@ -586,12 +634,15 @@ impl Tiles {
             Status::Idle if tab.room().is_some() => {
                 groups_icon().xsmall().text_color(theme.muted).into_any_element()
             }
+            Status::Idle if tab.routine().is_some() => {
+                routines_icon().xsmall().text_color(theme.muted).into_any_element()
+            }
             Status::Idle => profile_dot(color).into_any_element(),
         };
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet, and what can be done with a group is in the group.
         let has_menu = tab.chat().filter(|chat| !chat.read(cx).key.is_new());
-        let menu = has_menu.map(|chat| chat_menu(chat, &self.sidebar));
+        let menu = has_menu.map(|chat| chat_menu(chat, &self.sidebar, true));
         let (shown, middle, closed, id_of_menu) = (tab.clone(), tab.clone(), tab.clone(), tab.id());
         div()
             .id(("tab", tab.id()))
@@ -631,6 +682,7 @@ impl Tiles {
                     Dragged::Tab(_, title) => title.clone(),
                     Dragged::Chat(chat) => chat.title.clone(),
                     Dragged::Room(room) => room.title.clone(),
+                    Dragged::Routine(routine) => routine.title.clone(),
                 };
                 cx.new(|_| DragLabel(title))
             })
@@ -692,15 +744,17 @@ fn line_below(theme: Theme) -> Div {
     div().absolute().bottom_0().left_0().w_full().h(px(1.)).bg(theme.border)
 }
 
-/// The menu that a chat has in the list too.
+/// The menu that a chat has in the list too. Only that of a right-click can mark it as unread.
 fn chat_menu(
     chat: &Entity<ChatView>,
     sidebar: &WeakEntity<Sidebar>,
+    is_right_click: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<> {
     let (chat, sidebar) = (chat.clone(), sidebar.clone());
     move |menu, window, cx| {
         let view = chat.read(cx);
         let (named, status) = (ChatRef { key: view.key.clone(), title: view.title().clone() }, view.status());
+        let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
         add_chat_menu(menu, &sidebar, &named, status, window, cx)
     }
 }
@@ -740,6 +794,11 @@ mod tests {
         serde_json::from_value(json!({"room": key, "title": "A group"})).unwrap()
     }
 
+    fn routine(id: &str) -> TabRef {
+        let key = json!({"machine": "m", "profile": "default", "id": id});
+        serde_json::from_value(json!({"routine": key, "title": "A routine"})).unwrap()
+    }
+
     fn layout(tabs: &[TabRef]) -> Layout<TabRef> {
         let mut layout = Layout::default();
         tabs.iter().for_each(|tab| layout.add(tab.clone()));
@@ -747,12 +806,49 @@ mod tests {
     }
 
     #[test]
-    fn tells_chats_and_groups_apart() {
+    fn tells_the_tabs_apart() {
         assert!(matches!(chat("1"), TabRef::Chat(_)) && matches!(room("1"), TabRef::Room(_)));
-        for tab in [chat("1"), room("1")] {
+        assert!(matches!(routine("1"), TabRef::Routine(_)));
+        for tab in [chat("1"), room("1"), routine("1")] {
             let saved = serde_json::to_value(&tab).unwrap();
             assert_eq!(serde_json::from_value::<TabRef>(saved).unwrap(), tab);
         }
+    }
+
+    /// The tabs of the version that knew groups and no routines.
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(untagged)]
+    enum EarlierTab {
+        Room(RoomRef),
+        Chat(ChatRef),
+    }
+
+    fn with_groups(chats: Layout<ChatRef>, whole: Option<Layout<TabRef>>) -> Layout<TabRef> {
+        restore(chats.filter_map(|chat| Some(TabRef::Chat(chat))), whole, TabRef::is_chat)
+    }
+
+    fn without_routines(whole: Layout<TabRef>) -> Layout<TabRef> {
+        whole.filter_map(|tab| (!tab.is_routine()).then_some(tab))
+    }
+
+    #[test]
+    fn a_version_without_routines_keeps_its_groups() {
+        let whole = layout(&[chat("1"), room("a"), routine("r"), chat("2")]);
+        let saved = serde_json::to_value(without_routines(whole.clone())).unwrap();
+        let read: Layout<EarlierTab> = serde_json::from_value(saved).unwrap();
+        assert_eq!(read.tabs().count(), 3);
+        let with_routines = |saved, whole| restore(saved, whole, |tab| !tab.is_routine());
+        // Nothing happened since then.
+        assert!(with_routines(without_routines(whole.clone()), Some(whole.clone())) == whole);
+        // The first launch after an update has no such file.
+        let saved = layout(&[chat("1"), room("a")]);
+        assert!(with_routines(saved.clone(), None) == saved);
+        // The earlier version ran again, and closed a chat and opened a group.
+        let saved = layout(&[chat("1"), room("a"), room("b")]);
+        let merged = with_routines(saved, Some(whole));
+        let tabs: Vec<_> = merged.tabs().cloned().collect();
+        assert_eq!(tabs, [chat("1"), room("a"), room("b"), routine("r")]);
+        assert_eq!(merged.shown(), Some(&room("b")));
     }
 
     #[test]
@@ -769,7 +865,8 @@ mod tests {
         let merged = with_groups(chats.clone(), Some(whole));
         let mut tabs: Vec<_> = merged.tabs().cloned().collect();
         assert_eq!(merged.shown(), Some(&chat("3")));
-        assert!(tabs.contains(&room("a")) && tabs.contains(&chat("2")) && tabs.len() == 3);
+        assert!(tabs.contains(&room("a")) && tabs.contains(&chat("2")));
+        assert_eq!(tabs.len(), 3);
         // The first launch after an update has no such file.
         tabs = with_groups(chats, None).tabs().cloned().collect();
         assert_eq!(tabs, [chat("2"), chat("3")]);

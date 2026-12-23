@@ -2,7 +2,14 @@
 //! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
 
 use super::Workspace;
-use crate::{ask, chat::ChatRef, config::Machine};
+use crate::{
+    ask,
+    chat::{
+        ChatRef,
+        resend::{Resends, Stage},
+    },
+    config::Machine,
+};
 use gpui::{App, Context, Window};
 use std::rc::{Rc, Weak};
 
@@ -90,6 +97,17 @@ impl Workspace {
     pub(super) fn remove_machine(&self, machine: &Machine, window: &mut Window, cx: &mut Context<Self>) {
         let mut text =
             format!("This will remove “{}” from this app. Its chats stay on the machine.", machine.name);
+        let copies = Resends::all(cx).iter().filter(|copy| copy.chat.machine == machine.id);
+        // Those that the app is just sending may not arrive any more.
+        let copies = copies.filter(|copy| copy.mark().is_some() || copy.stage == Stage::Going);
+        let copies = copies.collect::<Vec<_>>();
+        let are_sure = copies.iter().all(|copy| copy.mark() == Some("Not sent"));
+        let open = self.tiles.read(cx).routines();
+        let forms = open.iter().chain(&self.unsaved).map(|routine| routine.read(cx));
+        let forms = forms.filter(|it| it.key.machine == machine.id && it.is_dirty(cx)).count();
+        if let Some(lost) = what_is_lost(copies.len(), are_sure, forms) {
+            text += &format!("\n\n{lost}");
+        }
         let chats = self.open_chats_of(&machine.id, cx).into_iter();
         let chats = chats.filter(|chat| chat.read(cx).is_using_computer());
         let titles = chats.map(|chat| chat.read(cx).title().clone()).collect::<Vec<_>>();
@@ -103,9 +121,38 @@ impl Workspace {
     }
 }
 
+/// Says what is only here, and goes with a machine. If the messages aren't all `are_sure`, Hermes may have some.
+fn what_is_lost(messages: usize, are_sure: bool, forms: usize) -> Option<String> {
+    let about = match (messages, are_sure) {
+        (1, true) => "that wasn't sent",
+        (_, true) => "that weren't sent",
+        (_, false) => "that may not have arrived",
+    };
+    let noun = if messages == 1 { "message" } else { "messages" };
+    let messages = (messages > 0).then(|| format!("{messages} {noun} {about} will be lost."));
+    let noun = if forms == 1 { "routine" } else { "routines" };
+    let forms =
+        (forms > 0).then(|| format!("What you changed in {forms} {noun} isn't saved, and will be lost."));
+    let lost = messages.into_iter().chain(forms).collect::<Vec<_>>();
+    (!lost.is_empty()).then(|| lost.join(" "))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Question;
+    use super::{Question, what_is_lost};
+
+    #[test]
+    fn says_what_is_lost_with_a_machine() {
+        let lost = |messages, are_sure, forms| what_is_lost(messages, are_sure, forms).unwrap_or_default();
+        assert_eq!(what_is_lost(0, true, 0), None);
+        assert_eq!(lost(1, true, 0), "1 message that wasn't sent will be lost.");
+        assert_eq!(lost(2, true, 0), "2 messages that weren't sent will be lost.");
+        assert_eq!(lost(1, false, 0), "1 message that may not have arrived will be lost.");
+        assert_eq!(lost(0, true, 1), "What you changed in 1 routine isn't saved, and will be lost.");
+        let both = "3 messages that may not have arrived will be lost. What you changed in 2 routines isn't \
+                    saved, and will be lost.";
+        assert_eq!(lost(3, false, 2), both);
+    }
 
     #[test]
     fn a_question_is_open_as_long_as_its_dialog() {

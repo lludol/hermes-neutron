@@ -237,16 +237,6 @@ impl Kept {
     pub fn shown(&self) -> String {
         if self.is_seen { image_reference(&self.path) } else { file_reference(&self.path) }
     }
-
-    pub fn image_type(&self) -> &'static str {
-        match extension(&self.path).as_str() {
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "webp" => "image/webp",
-            "bmp" => "image/bmp",
-            _ => "image/png",
-        }
-    }
 }
 
 /// Splits a stored message of the user into its files and its own words, to send them again.

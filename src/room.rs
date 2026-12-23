@@ -236,7 +236,7 @@ impl RoomView {
         self.groups.read(cx).outbox().get(&self.key.id)
     }
 
-    fn is_live(&self) -> bool {
+    pub fn is_live(&self) -> bool {
         self.gateway.is_some() && self.is_read
     }
 

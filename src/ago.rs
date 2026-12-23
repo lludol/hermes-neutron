@@ -1,6 +1,30 @@
-//! How long ago something happened, in a few characters.
+//! How the app writes times and days.
 
+use jiff::{
+    Timestamp,
+    civil::{Date, DateTime},
+    tz::TimeZone,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// The days of a week as cron counts them.
+pub const WEEKDAYS: [&str; 7] =
+    ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+pub const MONTHS: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
 
 /// The current time in seconds since the Unix epoch, as the gateway counts it.
 pub fn now() -> f64 {
@@ -19,6 +43,52 @@ pub fn ago(then: f64, now: f64) -> String {
     }
 }
 
+/// The zone of this computer.
+pub fn user_zone() -> TimeZone {
+    TimeZone::system()
+}
+
+pub fn clock(hour: usize, minute: usize) -> String {
+    format!("{hour:02}:{minute:02}")
+}
+
+pub fn date_and_time(time: DateTime) -> String {
+    let month = &MONTHS[time.month() as usize - 1][..3];
+    let clock = clock(time.hour() as usize, time.minute() as usize);
+    format!("{} {month} {} at {clock}", time.day(), time.year())
+}
+
+/// A point in time for a person, such as `Today at 14:00` or `Mon 3 Feb at 09:00`.
+pub fn when(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
+    let [time, now] = [time, now].map(|it| it.to_zoned_datetime(user.clone()).datetime());
+    let clock = clock(time.hour() as usize, time.minute() as usize);
+    let is = |date: Result<Date, jiff::Error>| date.is_ok_and(|date| date == time.date());
+    if time.date() == now.date() {
+        return format!("Today at {clock}");
+    }
+    if is(now.date().tomorrow()) {
+        return format!("Tomorrow at {clock}");
+    }
+    if is(now.date().yesterday()) {
+        return format!("Yesterday at {clock}");
+    }
+    if time.year() != now.year() {
+        return date_and_time(time);
+    }
+    let weekday = &WEEKDAYS[time.weekday().to_sunday_zero_offset() as usize][..3];
+    format!("{weekday} {} {} at {clock}", time.day(), &MONTHS[time.month() as usize - 1][..3])
+}
+
+/// How long it still takes, in a few characters, such as `in 5m` or `in 3d`.
+pub fn until(time: Timestamp, now: Timestamp) -> String {
+    match (time.as_second() - now.as_second()) / 60 {
+        ..1 => "now".into(),
+        minutes @ 1..60 => format!("in {minutes}m"),
+        minutes @ 60..1440 => format!("in {}h", minutes / 60),
+        minutes => format!("in {}d", minutes / 1440),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -34,5 +104,23 @@ mod tests {
         assert_eq!(after(86399.), "23h");
         assert_eq!(after(86400.), "1d");
         assert_eq!(after(400. * 86400.), "400d");
+    }
+
+    #[test]
+    fn says_when_something_is() {
+        let at = |time: &str| time.parse::<Timestamp>().unwrap();
+        let (berlin, now) = (TimeZone::get("Europe/Berlin").unwrap(), at("2026-02-03T09:00:00Z"));
+        let is = |time: &str, expected: &str| assert_eq!(when(at(time), now, &berlin), expected);
+        is("2026-02-03T13:00:00Z", "Today at 14:00");
+        // It is the next day there already.
+        is("2026-02-03T23:30:00Z", "Tomorrow at 00:30");
+        is("2026-02-02T08:05:00Z", "Yesterday at 09:05");
+        is("2026-02-09T08:00:00Z", "Mon 9 Feb at 09:00");
+        is("2027-02-09T08:00:00Z", "9 Feb 2027 at 09:00");
+
+        let second = |second: i64| Timestamp::from_second(second).unwrap();
+        let until = |seconds: i64| until(second(1000 + seconds), second(1000));
+        let texts = [-500, 59, 60, 3600, 7100, 90000].map(until);
+        assert_eq!(texts, ["now", "now", "in 1m", "in 1h", "in 1h", "in 1d"]);
     }
 }

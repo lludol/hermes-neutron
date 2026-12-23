@@ -50,6 +50,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Markdown has the style `theme.markdown(..)`.
 - Titles are `SEMIBOLD`. The name of a profile before a title is too. The name in a tool row is `MEDIUM`. Nothing else is bold.
 - Text that may not fit is cut off with `truncate` and shown whole in a tooltip.
+- Times and days are written by `src/ago.rs` only, so that they have the same words everywhere: “Tomorrow at 09:00”, “in 5m”.
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
 
@@ -67,16 +68,34 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Above the line are the pinned chats and the projects, and below it all other chats, the most recent first. A chat of a project is in both places, so that nothing that happens hides in a closed project.
 - What opens and closes is a line like `pins_line`. It takes one line when it is closed, and buttons in it only show under the pointer.
-- What a profile has is hidden with it everywhere: ask `is_shown` before you list something new.
-- A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs. A group has none, since the app does nothing with it that isn't in the group itself.
+- What a profile has is hidden with it everywhere: ask `is_shown` before you list something new. Only a message that wasn't sent is always listed.
+- A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs. Only a right-click also has `add_read_item`, which marks it as read or unread. A group has none, since the app does nothing with it that isn't in the group itself.
 - A button with a menu has what the menu is for in its id, never only its place. GPUI Kit keeps an open menu by the id, and it would stay for another chat or project.
 - Moving a chat to a project doesn't change the folder that Hermes works in.
+- What Hermes is told about reading is decided in `src/sidebar/reads.rs` only: once for each change, and never for a chat that the user didn't look at. It fails without a message, unless the user marked the chat.
+- A chat only counts as read, here and for Hermes, while its newest messages are on the screen in a window in use, with nothing in front of them, and only up to what was there: `Workspace::look`. If the app isn't sure, the chat stays unread, since a dot too many costs a look, and one too few loses an answer. Before Hermes is told, `Client::mark_read` asks whether the chat has news.
+- A chat that is marked as unread stays so until the user opens it again or writes in it, also if it is in view.
+- The clock of a machine can differ from the one of this computer. So compare the times of its chats only with each other, never with `now()`.
 
 ### The rail and the inbox
 
 - The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
-- A count on an icon is the number of green dots in its list, and never something else.
+- A count on an icon is the number of round dots in its list, and never something else. The routines have none, since what they bring is counted in the inbox.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
+
+### Routines
+
+- What the API of Hermes calls `cron` is a routine everywhere in the app. The calls and what their answers mean are in `src/routines/calls.rs`.
+- A run costs money. “Run now” is sent once for each click and never again by itself, also if no answer comes. Then the app says that it may have started. The same holds for making a routine.
+- No other click starts a run without saying so. Hermes may run a routine at once when it is resumed or gets another schedule: if it was due while it was paused, or if its last run failed long ago for its period. `Due::next` in `src/routines/due.rs` is the only place that knows these rules. The preview, the times and the questions all come from it, and the app looks once more right before it sends the change.
+- “Run now” also resumes a paused routine, so its button says so. If the routine was paused elsewhere meanwhile, nothing is sent.
+- An attempt that Hermes refused because a run goes on isn't a run, and says nothing about the routine.
+- For Hermes, the profile in a call is only a hint: it takes a routine with the same id from any other. So each change goes through `calls::change`, which looks first whether the profile still has it.
+- Hermes is asked for the routines only of profiles that are in view or open, when it says that something changed. It says so only for the profile it was started with, and for runs that have a chat. So the app also asks a while after a run was due, and more often only while one runs.
+- Only what the user changed goes out when a routine is saved, and the form names what it doesn't show. So a routine keeps its scripts, models, skills and conditions.
+- A new routine that follows the clock gets the time zone of the user, and one that is there keeps its own. If Hermes can't be told the zone, the form says whose clock it is before it is saved, and shows no next run. If that isn't the zone of the user, the app says so. Times of runs are always for the clock of the user.
+- A schedule that `src/routines/schedule.rs` can't read is shown as Hermes wrote it, without a guess. The same goes for expressions that Hermes reads in its own way, such as a range from a value to itself.
+- What was written in a form stays when its tab is closed, until it is saved or cancelled or the app ends.
 
 ### Groups
 
@@ -90,7 +109,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A message that wasn't sent, or may not have arrived, stays in the outbox until the user decides. Until then its group has the dot and says so in the list, also after a start and if Hermes has the group no more. It can be dismissed only if Hermes was asked for the log a minute after it went out: a question can overtake a message there, and words that are sent again as a new message cost money twice.
 - Hermes is asked about a group when it says that it changed. Only one in view is asked about from time to time, as a backstop, and none that was ended.
 - A question of an agent shows its avatar, its handle and its machine, since the name alone doesn't say where a command would run.
-- `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`.
+- `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`, and the one with all tabs in `layout-routines.json`. A new kind of tab needs a file of its own again.
 
 ### Signs
 
@@ -98,6 +117,21 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Only a tag is a badge, and a row has one at most. A profile is its name in its color, or a square dot where there is no space for the name. If there are several machines, their names are before it in `faint`. Each of the two has its own column.
 - `loader()` means that Hermes, its subagents or the app are working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
 - `terminal_icon()` and “Running” mean that only commands still run in the background, and Hermes does nothing. Such a command can be a server that runs forever, so the sign never moves, and a dot for something new comes before it.
+- If the last turn of a chat failed, its row says “Limit” or “Failed” in `warning` in place of the time, and its dot has that color too. Only the chats that the app follows can say so, since the lists of Hermes don't.
+
+### Failed turns
+
+- Why a turn failed comes from the fields of Hermes (`src/failure.rs`), and never from words in the text of the error. What Hermes doesn't say stays as it is, in `Item::Error`.
+- The card belongs to the last turn only. Once something came after it, it is one line. The whole error is always behind “Details” or in the tooltip.
+- “Retry” makes Hermes forget the message and sends it again with its files: one click sends once, and nothing does it by itself, also not after the reset or a lost connection.
+- Hermes can't do both in one step, for a changed message neither. What the user wrote is always in one place: in the chat, in the message box, or in `src/chat/resend.rs`. That is on the disk before Hermes is asked to forget anything, and until the rows of the chat say that Hermes has the message. If it has neither the old nor the new one, a card shows it until the user decides, and the list says “Not sent”.
+- Such a message always has a row. If its chat isn't in the list, since it has no other message, was deleted elsewhere, is in the archive or belongs to a hidden profile, the row is above the pinned chats (`src/sidebar/unsent.rs`).
+- Only a clear refusal means that Hermes did nothing: `Refusal::is_sure`.
+- Nothing is forgotten that came after the failed turn, nor an answer. Hermes doesn't list the messages that it writes to itself, so a reply can be to one of those: `has_only_failed` in `src/transcript.rs`. Where it isn't sure, there is no “Retry”.
+- The first message of a run of a routine is what the routine says. It is never changed or sent again, since that would take it out of the run and wouldn't run the routine: `src/chat/run.rs`. The card says so, and where the app doesn't know yet whether it is a run, the buttons wait.
+- Hermes says `truncated` for many reasons, so the card only says that the reply isn't complete. If something was written or done, it has “Continue”, which sends a normal message, and otherwise “Retry”.
+- While Hermes tries again by itself, the line of what it does says so, and there is no button.
+- A page to pay on is opened only if Hermes gives one, and only with `https`.
 
 ### Buttons and questions
 
