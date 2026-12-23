@@ -2267,7 +2267,7 @@ fn is_step(item: &Item) -> bool {
 
 /// The centered column that everything in the chat keeps to.
 fn column() -> Div {
-    div().w_full().max_w(rems(48.75)).mx_auto()
+    div().w_full().max_w(rems(57.)).mx_auto()
 }
 
 fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
@@ -2303,9 +2303,8 @@ fn user_message(
     buttons: Option<Div>,
     theme: Theme,
 ) -> impl IntoElement {
-    let bubble = text.map(|text| {
-        div().min_w_0().max_w(rems(38.75)).px_3().py_2().rounded_md().bg(theme.raised).child(text)
-    });
+    let bubble = text
+        .map(|text| div().min_w_0().max_w(rems(45.)).px_3().py_2().rounded_md().bg(theme.raised).child(text));
     let buttons = buttons.map(|it| it.invisible().group_hover("question", |style| style.visible()));
     // The buttons have their place even if they aren't there, or the text would move when they come. A row
     // of its own keeps the text from being cut off in a narrow tile.

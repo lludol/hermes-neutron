@@ -1,6 +1,6 @@
 //! What is above the list of all chats: the pinned ones, and the projects with their chats.
 
-use super::{Action, Origin, ROW_HEIGHT, Sidebar, SidebarEvent};
+use super::{Action, Origin, OriginWidths, ROW_HEIGHT, Sidebar, SidebarEvent};
 use crate::{
     ago::now,
     chat::{ChatKey, ChatRef},
@@ -11,7 +11,7 @@ use crate::{
 };
 use futures::future::join_all;
 use gpui::{
-    AnyElement, Context, Div, IntoElement, Pixels, SharedString, WeakEntity, Window, div, prelude::*, px,
+    AnyElement, Context, Div, IntoElement, SharedString, WeakEntity, Window, div, prelude::*, px,
     uniform_list,
 };
 use gpui_kit::component::{
@@ -162,7 +162,7 @@ impl Sidebar {
     /// The pinned chats and the projects, which stay above the list.
     pub(super) fn above(
         &self,
-        origin_width: Pixels,
+        widths: OriginWidths,
         window: &Window,
         theme: Theme,
         cx: &mut Context<Self>,
@@ -185,9 +185,7 @@ impl Sidebar {
                             None => div().into_any_element(),
                         },
                         Some(Line::Chat(index_of_row)) => match this.rows.get(*index_of_row) {
-                            Some(row) => {
-                                this.row(index, row, origin_width, now, theme, cx).into_any_element()
-                            }
+                            Some(row) => this.row(index, row, widths, now, theme, cx).into_any_element(),
                             None => div().into_any_element(),
                         },
                         Some(Line::Nothing) => {

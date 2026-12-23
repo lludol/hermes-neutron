@@ -9,8 +9,9 @@
 
 use crate::preferences::Preferences;
 use gpui::{
-    AnyView, App, Div, Hsla, Pixels, Rems, SharedString, StyleRefinement, Svg, TimedTransformation,
-    Transformation, Window, WindowAppearance, div, font, hsla, prelude::*, px, rems, rgb, svg,
+    AnyView, App, Div, FontWeight, Hsla, Pixels, Rems, SharedString, StyleRefinement, Svg, TextStyle,
+    TimedTransformation, Transformation, Window, WindowAppearance, div, font, hsla, prelude::*, px, rems,
+    rgb, svg,
 };
 use gpui_kit::{
     base::TextViewStyle,
@@ -64,10 +65,11 @@ pub fn stop_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/stop.svg"))
 }
 
-/// How wide a text is in `text_xs`.
-pub fn small_text_width(text: SharedString, window: &Window) -> Pixels {
+/// How wide a text is in `text_xs`, and in a weight if it has its own.
+pub fn small_text_width(text: SharedString, weight: Option<FontWeight>, window: &Window) -> Pixels {
     let size = rems(0.75).to_pixels(window.rem_size());
-    let run = window.text_style().to_run(text.len());
+    let style = window.text_style();
+    let run = TextStyle { font_weight: weight.unwrap_or(style.font_weight), ..style }.to_run(text.len());
     window.text_system().shape_line(text, size, &[run], None).width
 }
 
@@ -145,6 +147,8 @@ pub struct Theme {
     pub accent: Hsla,
     pub text: Hsla,
     pub muted: Hsla,
+    /// Gray, for what matters less than `muted`. It is as light as text can be.
+    pub faint: Hsla,
     pub error: Hsla,
     pub warning: Hsla,
     /// Like `warning`, for areas and stars. Text in it is hard to read.
@@ -170,6 +174,7 @@ impl Theme {
                 accent: color(0x1a5ae0),
                 text: color(0x4c4f69),
                 muted: color(0x5c5f77),
+                faint: color(0x686868),
                 error: color(0xcb0e36),
                 warning: color(0x8f5100),
                 highlight: color(0xdf8e1d),
@@ -186,6 +191,7 @@ impl Theme {
                 accent: color(0x89b4fa),
                 text: color(0xcdd6f4),
                 muted: color(0x9399b2),
+                faint: color(0x828282),
                 error: color(0xf38ba8),
                 warning: color(0xf9e2af),
                 highlight: color(0xf9e2af),
@@ -323,6 +329,7 @@ mod tests {
             let texts = [
                 ("text", theme.text),
                 ("muted", theme.muted),
+                ("faint", theme.faint),
                 ("accent", theme.accent),
                 ("error", theme.error),
                 ("warning", theme.warning),

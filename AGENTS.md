@@ -44,7 +44,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog.
 - The user chooses the fonts and the size. So code has the font `cx.theme().mono_font_family`, and all sizes are in `rems` or in steps like `gap_2`, never in pixels, or they don't grow with the text.
 - Markdown has the style `theme.markdown(..)`.
-- Titles are `SEMIBOLD`. The name in a tool row is `MEDIUM`. Nothing else is bold.
+- Titles are `SEMIBOLD`. The name of a profile before a title is too. The name in a tool row is `MEDIUM`. Nothing else is bold.
 - Text that may not fit is cut off with `truncate` and shown whole in a tooltip.
 
 ### Space
@@ -65,7 +65,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ### Signs
 
 - A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.
-- Only a tag is a badge, and a row has one at most. A profile is its name in its color, after that of its machine if there are several, or a square dot where there is no space for the name.
+- Only a tag is a badge, and a row has one at most. A profile is its name in its color, or a square dot where there is no space for the name. If there are several machines, their names are before it in `faint`. Each of the two has its own column.
 - `loader()` means that Hermes or the app is working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
 
 ### Buttons and questions

@@ -66,9 +66,14 @@ const TAG_DELAYS: [Duration; 2] = [Duration::from_secs(6), Duration::from_secs(1
 const TAG_WIDTH: Pixels = px(330.);
 
 /// The most of a row that the names of the machine and the profile take.
-const MAX_ORIGIN: f32 = 0.35;
+const MAX_ORIGIN: f32 = 0.4;
 
-/// What is between them. Its spaces have to keep their width.
+/// The part of that which a machine with a long name can always have.
+const MACHINE_SHARE: f32 = 0.45;
+
+const PROFILE_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+/// What is between them in a tooltip. Its spaces have to keep their width.
 const SEPARATOR: &str = "\u{a0}·\u{a0}";
 
 /// How often the times of the last updates are drawn again, and the tags are read.
@@ -215,6 +220,14 @@ impl Row {
     fn chat(&self) -> ChatRef {
         ChatRef { key: self.key.clone(), title: self.title.clone() }
     }
+}
+
+/// How much space the names before a title have.
+#[derive(Clone, Copy)]
+struct OriginWidths {
+    /// If there are several machines.
+    machine: Option<Pixels>,
+    profile: Pixels,
 }
 
 pub struct Sidebar {
@@ -1143,19 +1156,24 @@ impl Sidebar {
         })
     }
 
-    /// The width of the names before all titles, so that the titles line up.
-    fn origin_width(&self, window: &Window) -> Pixels {
-        let widths = self.origins.iter().map(|(id, profile)| {
-            let machine = self.sources.iter().find(|source| source.id == *id);
-            let text: SharedString = match machine.filter(|_| self.sources.len() > 1) {
-                Some(machine) => format!("{}{SEPARATOR}{profile}", machine.name).into(),
-                None => profile.clone(),
-            };
-            small_text_width(text, window)
-        });
-        let widest = widths.fold(px(0.), Pixels::max);
-        // The parts are drawn one by one, which can take a little more.
-        (widest.ceil() + px(2.)).min(self.width * MAX_ORIGIN)
+    /// The widths of the names before all titles, so that each kind of name has its own column.
+    fn origin_widths(&self, window: &Window) -> OriginWidths {
+        let widest = |names: &mut dyn Iterator<Item = &SharedString>, weight| {
+            let widths = names.map(|name| small_text_width(name.clone(), weight, window));
+            // Rounded up, or the widest name could be cut off.
+            widths.fold(px(0.), Pixels::max).ceil() + px(1.)
+        };
+        let max = self.width * MAX_ORIGIN;
+        let profile = widest(&mut self.origins.iter().map(|(_, profile)| profile), Some(PROFILE_WEIGHT));
+        if self.sources.len() < 2 {
+            return OriginWidths { machine: None, profile: profile.min(max) };
+        }
+        let shown = self.sources.iter().filter(|source| self.origins.iter().any(|(id, _)| *id == source.id));
+        let machine = widest(&mut shown.map(|source| &source.name), None);
+        // If there isn't enough space, each has at least its share, and what the other one leaves.
+        let share = max * MACHINE_SHARE;
+        let machine = machine.min(share.max(max - profile));
+        OriginWidths { machine: Some(machine), profile: profile.min(max - machine) }
     }
 
     /// What the row shows before the title.
@@ -1188,7 +1206,7 @@ impl Sidebar {
         &self,
         index: usize,
         row: &Row,
-        origin_width: Pixels,
+        widths: OriginWidths,
         now: f64,
         theme: Theme,
         cx: &mut Context<Self>,
@@ -1222,21 +1240,15 @@ impl Sidebar {
         let machine = source.filter(|_| has_machines).map(|source| source.name.clone());
         let origin = match is_narrow {
             true => profile_dot(color),
-            false => div()
-                .flex()
-                .flex_none()
-                .w(origin_width)
-                .text_xs()
-                .children(
-                    machine
-                        .clone()
-                        .map(|name| div().min_w_0().truncate().text_color(theme.muted).child(name)),
-                )
-                .when(has_machines, |origin| {
-                    origin.child(div().flex_none().text_color(theme.muted).child(SEPARATOR))
-                })
-                // If there isn't enough space, both are cut off.
-                .child(div().min_w_0().truncate().text_color(color).child(row.key.profile.clone())),
+            false => {
+                let names = div().flex().flex_none().gap_2().text_xs();
+                let machine = widths.machine.map(|width| {
+                    let name = div().flex_none().w(width).truncate().text_color(theme.faint);
+                    name.children(machine.clone())
+                });
+                let profile = div().flex_none().w(widths.profile).truncate().font_weight(PROFILE_WEIGHT);
+                names.children(machine).child(profile.text_color(color).child(row.key.profile.clone()))
+            }
         };
         let tooltip = match (is_narrow, machine) {
             (false, _) => row.title.clone(),
@@ -1380,7 +1392,7 @@ impl Render for Sidebar {
         let width = self.width(window);
         let count = self.shown.len();
         let hits = self.new_hits();
-        let origin_width = self.origin_width(window);
+        let widths = self.origin_widths(window);
         let has_title = self.searching.is_some() || !hits.is_empty();
         let nothing = match (count, &self.archived) {
             _ if count > 0 || has_title => None,
@@ -1403,7 +1415,7 @@ impl Render for Sidebar {
                     };
                     row.map_or_else(
                         || div().into_any_element(),
-                        |row| this.row(index, row, origin_width, now, theme, cx).into_any_element(),
+                        |row| this.row(index, row, widths, now, theme, cx).into_any_element(),
                     )
                 };
                 range.map(item).collect::<Vec<_>>()
@@ -1434,7 +1446,7 @@ impl Render for Sidebar {
                 };
                 Some(div().flex_none().px_4().pb_2().text_xs().text_color(theme.error).child(error))
             }))
-            .children(self.above(origin_width, window, theme, cx))
+            .children(self.above(widths, window, theme, cx))
             .children(nothing)
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
             .children(self.notice(theme, cx))
