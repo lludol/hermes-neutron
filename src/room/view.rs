@@ -584,7 +584,7 @@ impl RoomView {
         let members = self.room.as_ref().map(|room| &room.members[..]).unwrap_or_default();
         // Each answer costs money, so it stands there before the message is sent.
         let audience = (self.is_live() && self.state.status.is_some())
-            .then(|| SharedString::from(self.state.audience(members, &text)));
+            .then(|| SharedString::from(self.state.audience(members, &text, self.thread().is_none())));
         let audience = audience.map(|audience| {
             let names = mentioned(members, &text);
             let names = if names.is_empty() { members.iter().collect() } else { names };

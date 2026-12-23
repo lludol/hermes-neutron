@@ -59,7 +59,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 
 In a group, you talk with two to six agents, and they see what the others say. This needs a Hermes with groups, such as 1.0.8. The page of the groups is only there if one of your machines knows them.
 
-- Every agent that is asked answers, and each answer costs money. The line below your message says who will be asked. Type `@` and choose an agent, such as `@work`, to ask only this one.
+- Every agent that is asked answers, and each answer costs money. The line below your message says who will be asked at first, and these agents can ask others. Type `@` and choose an agent, such as `@work`, to ask only this one.
 - The agents can be on different machines, if all of these are connected in the app when you make the group. One machine keeps the group and asks the others, so it must be able to reach them, and they need a public address and their API server for that. If a part of this fails, the app takes back what is there already.
 - For each agent of another machine, that machine gives the one with the group a permission to ask it. The app hands it over and keeps it nowhere. It works for a day, and the machines renew it for up to 30 days. The app renews it too when you write.
 - Agents in a group can't use your computer.

@@ -66,7 +66,7 @@ fn word_at(text: &str, cursor: usize) -> Option<(usize, &str)> {
 }
 
 /// The agents whose name or handle has a word that begins like this, the closest first. `None` is for all
-/// agents together.
+/// agents together. It costs the most, so it is the last one, unless the user wrote its whole handle.
 fn fitting<'a>(members: &'a [Member], query: &str) -> Vec<Option<&'a Member>> {
     let query = query.to_lowercase();
     let begins = |text: &str| {
@@ -80,6 +80,7 @@ fn fitting<'a>(members: &'a [Member], query: &str) -> Vec<Option<&'a Member>> {
         match () {
             // Hermes would ask this one if the message was sent now.
             _ if handle == query => Some(0),
+            _ if choice.is_none() => (begins(&handle) || begins(name)).then_some(3),
             _ if handle.starts_with(&query) => Some(1),
             _ if begins(&handle) || begins(name) => Some(2),
             _ => None,
@@ -109,12 +110,16 @@ fn insertion(
 ) -> (Range<usize>, String) {
     let rest = &text[cursor..];
     let whole = cursor + rest.find(|it| !is_in_handle(it)).unwrap_or(rest.len());
-    // The cursor can be within a handle, which goes as a whole. Any other word after it stays.
-    let is_handle = match &mentions(members, &text[start..whole])[..] {
-        [(range, Named::Handle(_) | Named::Everyone)] => range.end == whole - start,
+    let is_handle = |word: &&str| match &mentions(members, word)[..] {
+        [(range, Named::Handle(_) | Named::Everyone)] => range.end == word.len(),
         _ => false,
     };
-    let end = if is_handle { whole } else { cursor };
+    // The cursor can be within a handle, which goes as a whole, but not a point after it. Any other word after
+    // the cursor stays, and so does each one if the `@` was only just written before it.
+    let word = &text[start..whole];
+    let words = [word, word.trim_end_matches(['.', ':', '_', '-'])];
+    let found = words.into_iter().find(is_handle).filter(|_| cursor > start + 1);
+    let end = found.map_or(cursor, |word| cursor.max(start + word.len()));
     let has_space = text[end..].starts_with(' ');
     (start..end + usize::from(has_space), format!("@{handle} "))
 }
@@ -424,6 +429,20 @@ mod tests {
     }
 
     #[test]
+    fn everyone_comes_after_all_agents_that_fit() {
+        let row = |handle: &str, name: &str| {
+            json!({"member_id": handle, "profile": handle, "handle": handle, "display_name": name,
+                "target": {"kind": "local"}})
+        };
+        let members = members(&json!([row("research", "Alice"), row("shop", "Allan")]));
+        let find = |query: &str| fitting(&members, query).into_iter().map(handle).collect::<Vec<_>>();
+        assert_eq!(find("a"), ["research", "shop", "all"]);
+        assert_eq!(find("al"), ["research", "shop", "all"]);
+        assert_eq!(find("all"), ["all", "shop"], "the whole word is what Hermes takes for all");
+        assert_eq!(find("ali"), ["research"]);
+    }
+
+    #[test]
     fn puts_the_handle_in() {
         let members = room().members;
         let put = |text: &str| {
@@ -444,5 +463,10 @@ mod tests {
         assert_eq!(put("Ask @her|mes-server now"), "Ask @hermes |now", "within another handle");
         assert_eq!(put("Ask @her|mit now"), "Ask @hermes |mit now", "not a handle");
         assert_eq!(put("@|@hermes-server"), "@hermes |@hermes-server");
+        assert_eq!(put("@|all files are ready"), "@hermes |all files are ready", "a word of the user");
+        assert_eq!(put("@|hermes-server is slow"), "@hermes |hermes-server is slow");
+        assert_eq!(put("Ask @her|mes. Then"), "Ask @hermes |. Then", "the point isn't a part of the handle");
+        assert_eq!(put("Ask @her|mes-server: go"), "Ask @hermes |: go");
+        assert_eq!(put("Ask @hermes-|"), "Ask @hermes |", "nothing before the cursor stays");
     }
 }
