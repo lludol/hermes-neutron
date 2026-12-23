@@ -19,7 +19,10 @@ use crate::{
     projects::Home,
     refs::{self, Kept, Part},
     secret::{self, Fields, SecretEvent},
-    theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon, title_tooltip},
+    theme::{
+        Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, paperclip_icon,
+        stop_icon, title_tooltip,
+    },
     transcript::{
         self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
         Transcript,
@@ -330,7 +333,7 @@ impl ChatView {
         .detach();
         let files = cx.new(|cx| Files::new(key.profile.clone(), cx));
         files.update(cx, |files, _| files.set_chat(&key.id));
-        cx.observe(&files, |_, _, cx| cx.notify()).detach();
+        cx.observe(&files, |this, _, cx| this.redraw(cx)).detach();
         cx.observe_global::<Preferences>(|this, cx| {
             // The steps take space or not, and the text may have another size.
             this.replies.values().for_each(|reply| reply.heights.borrow_mut().forget_all());
@@ -1491,9 +1494,11 @@ impl ChatView {
                     let is_text = |index: usize| matches!(parts[index], ReplyPart::Text { .. });
                     let block = match &parts[index] {
                         ReplyPart::Text { state, colors, .. } => TextView::new(state)
-                            .style(theme.markdown(theme.text))
+                            .style(theme.markdown(theme.text).with_code_block(code_block_with_button()))
                             .shared_code_block_highlighter(colors.painter(cx))
-                            .code_block_actions(|block, _, _| Clipboard::new("copy").value(block.code()))
+                            .code_block_actions(|block, _, _| {
+                                code_block_button(Clipboard::new("copy").value(block.code()))
+                            })
                             .into_any_element(),
                         ReplyPart::File(path) => file(path, false),
                         ReplyPart::Remote(url) => file(url, true),
@@ -1569,9 +1574,11 @@ impl ChatView {
             )
             .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
             .child(
-                Icon::new(if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
-                    .xsmall()
-                    .text_color(theme.muted),
+                beside_text().child(
+                    Icon::new(if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                        .xsmall()
+                        .text_color(theme.muted),
+                ),
             )
     }
 

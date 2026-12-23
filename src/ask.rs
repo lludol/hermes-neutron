@@ -7,6 +7,10 @@ use gpui_kit::component::{
     input::{Input, InputState},
 };
 
+/// How many chats a question names, and how many letters of a title it shows.
+const MAX_NAMED: usize = 5;
+const MAX_TITLE: usize = 60;
+
 /// Asks in a dialog, and calls `act` if the user agrees. Enter and Escape cancel.
 pub fn confirm(
     title: &'static str,
@@ -32,6 +36,27 @@ pub fn confirm(
                 true
             })
     });
+}
+
+/// Says what is lost if these chats lose the access to the computer now, for a question.
+pub fn what_ends(titles: &[SharedString]) -> String {
+    let names = titles.iter().take(MAX_NAMED).map(|title| match title.char_indices().nth(MAX_TITLE) {
+        Some((end, _)) => format!("“{}…”", title[..end].trim_end()),
+        None => format!("“{title}”"),
+    });
+    let mut names = names.collect::<Vec<_>>();
+    if titles.len() > MAX_NAMED {
+        names.push(format!("and {} more", titles.len() - MAX_NAMED));
+    }
+    let (who, whose) = match &names[..] {
+        [name] => (format!("{name} isn't done, and has access to your computer. "), "this chat runs"),
+        _ => {
+            let names = names.join("\n");
+            (format!("These chats aren't done, and have access to your computer:\n{names}\n\n"), "they run")
+        }
+    };
+    let lost = "This ends the access and everything that";
+    format!("{who}{lost} {whose} on it. What isn't finished is lost.")
 }
 
 /// Asks for a name in a dialog, and calls `act` with it. Enter agrees, and Escape cancels.
@@ -67,4 +92,38 @@ pub fn name(
         input.focus(window, cx);
         input.select_all(window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_which_chats_lose_something() {
+        let end = "on it. What isn't finished is lost.";
+        assert_eq!(
+            what_ends(&["Tidy up".into()]),
+            format!(
+                "“Tidy up” isn't done, and has access to your computer. This ends the access and everything \
+                that this chat runs {end}"
+            )
+        );
+        assert_eq!(
+            what_ends(&["Tidy up".into(), "Tests".into()]),
+            format!(
+                "These chats aren't done, and have access to your computer:\n“Tidy up”\n“Tests”\n\nThis ends \
+                the access and everything that they run {end}"
+            )
+        );
+    }
+
+    #[test]
+    fn a_question_stays_short() {
+        let titles = (1..=8).map(|index| format!("Chat {index}").into()).collect::<Vec<_>>();
+        let text = what_ends(&titles);
+        assert!(text.contains("“Chat 5”\nand 3 more\n"));
+        assert!(!text.contains("Chat 6"));
+        let text = what_ends(&["é".repeat(300).into()]);
+        assert!(text.starts_with(&format!("“{}…”", "é".repeat(MAX_TITLE))));
+    }
 }

@@ -1,9 +1,13 @@
 //! The window's content: the rail, the list of chats or the inbox, the open chats or the settings, and a live
 //! connection to each machine.
 
+mod closing;
 mod rail;
 
-use self::rail::{Section, Unread};
+use self::{
+    closing::Question,
+    rail::{Section, Unread},
+};
 use crate::{
     api::Session,
     chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status},
@@ -11,6 +15,7 @@ use crate::{
     device::{self, Route},
     gateway::{self, Gateway, Offer},
     inbox::{Inbox, InboxEvent},
+    layout::Layout,
     preferences::Preferences,
     settings::{MachineState, SettingsEvent, SettingsView},
     sidebar::{Sidebar, SidebarEvent, Statuses},
@@ -111,6 +116,8 @@ pub struct Workspace {
     drafts: HashMap<ChatKey, SharedString>,
     /// The notifications that may still be there.
     notified: HashSet<SharedString>,
+    /// Asks whether to close the window.
+    closing: Question,
     saving: Task<()>,
 }
 
@@ -160,6 +167,10 @@ impl Workspace {
             let shown = sidebar.read(cx).choices();
             this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
             this.count(cx);
+            if this.section == Section::Inbox {
+                // Below the inbox is what the list says.
+                cx.notify();
+            }
         })
         .detach();
         cx.observe(&inbox, |this, _, cx| this.count(cx)).detach();
@@ -184,14 +195,15 @@ impl Workspace {
         });
 
         Self::listen(window, cx);
+        Self::listen_to_close(window, cx);
         let mut this = Self {
             window: window.window_handle(),
             hosts: Vec::new(),
+            tiles: cx.new(|_| Tiles::new(Layout::default(), sidebar.downgrade())),
             sidebar,
             inbox,
             section: Section::Chats,
             unread: Unread::default(),
-            tiles: cx.new(|_| Tiles::default()),
             settings: None,
             problem: None,
             is_file_broken: false,
@@ -199,6 +211,7 @@ impl Workspace {
             ahead: Vec::new(),
             drafts: HashMap::new(),
             notified: HashSet::new(),
+            closing: Question::default(),
             saving: Task::ready(()),
         };
         match store::machines() {
@@ -307,7 +320,7 @@ impl Workspace {
             let is_known = self.hosts.iter().any(|host| host.machine.id == chat.key.machine);
             is_known.then(|| self.new_chat(chat, window, cx))
         });
-        self.tiles = cx.new(|_| Tiles::new(layout));
+        self.tiles = cx.new(|_| Tiles::new(layout, self.sidebar.downgrade()));
         self.mark_active(cx);
     }
 
@@ -380,6 +393,7 @@ impl Workspace {
                 self.drafts.remove(key);
                 self.chats_changed(&key.machine, cx);
             }
+            SidebarEvent::Remove { chat, is_deleted } => self.remove_chat(chat, *is_deleted, window, cx),
             SidebarEvent::Refresh => self.wake_all(),
         }
     }
@@ -1208,12 +1222,26 @@ impl Render for Workspace {
         let theme = Theme::of(window.appearance());
         let sidebar = self.sidebar.read(cx);
         let is_resizing = sidebar.is_resizing();
+        let width = sidebar.width(window);
         // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
-        let list_style = StyleRefinement::default().flex_none().h_full().w(sidebar.width(window));
+        let list_style = StyleRefinement::default().flex_none().h_full().w(width);
         let edge = self.sidebar.update(cx, |sidebar, cx| sidebar.edge(theme, cx));
         let list = match self.section {
             Section::Chats => self.sidebar.clone().cached(list_style).into_any_element(),
-            Section::Inbox => self.inbox.clone().cached(list_style).into_any_element(),
+            Section::Inbox => {
+                // A chat can also be changed while the list isn't there to say what didn't work.
+                let notice = self.sidebar.update(cx, |sidebar, cx| sidebar.notice(theme, cx));
+                let inbox = div().flex_1().min_h_0().child(self.inbox.clone().cached(list_style));
+                div()
+                    .w(width)
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.panel)
+                    .child(inbox)
+                    .children(notice)
+                    .into_any_element()
+            }
         };
         div()
             .size_full()

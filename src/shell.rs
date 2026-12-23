@@ -177,6 +177,13 @@ mod system {
         Ok(End { output: text, code, is_cut })
     }
 
+    /// Whether a script of an owner still runs, or something that it left in the background.
+    pub fn has_any(owner: &str) -> bool {
+        let all = lock(&SESSIONS).clone();
+        let mut sessions = all.into_iter().filter(|(it, _)| it == owner).map(|(_, session)| session);
+        sessions.any(|session| members(session).next().is_some())
+    }
+
     /// Ends everything that the scripts of an owner left running.
     pub fn end_of(owner: &str) {
         end_where(|it| it == owner);
@@ -363,6 +370,10 @@ mod system {
 
     pub fn run(_: &Script, _: &Running, _: &str) -> io::Result<End> {
         Err(io::ErrorKind::Unsupported.into())
+    }
+
+    pub fn has_any(_: &str) -> bool {
+        false
     }
 
     pub fn end_of(_: &str) {}

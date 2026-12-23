@@ -3,14 +3,14 @@
 //! the chat can then run commands and use the screen without another question, and a line above the message
 //! says so until it ends.
 
-use super::{ChatEvent, ChatView, Loading, card, code};
+use super::{ChatEvent, ChatView, Loading, Status, card, code};
 use crate::{
     ask,
     device::{self, Access, Candidate, Decision},
     gateway::Offer,
     preferences::Preferences,
     theme::{Theme, icon_slot, monitor_icon},
-    transcript::{Event, Prompt, PromptKind},
+    transcript::{Event, Phase, Prompt, PromptKind},
 };
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
@@ -64,6 +64,14 @@ impl ChatView {
     /// Whether this chat may run commands on this computer and use its screen.
     pub fn has_computer(&self) -> bool {
         self.access.is_some()
+    }
+
+    /// Whether something would be lost if the chat lost the access to this computer now.
+    pub fn is_using_computer(&self) -> bool {
+        let is_turn_on = self.transcript.lost.is_none() && self.transcript.phase != Phase::Idle;
+        let is_busy = is_turn_on || self.background.status() != Status::Idle;
+        // It looks at the processes last, since that takes longest.
+        self.access.as_ref().is_some_and(|access| is_busy || access.is_running())
     }
 
     /// Says for which requests this chat is the right one.

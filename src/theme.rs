@@ -9,9 +9,9 @@
 
 use crate::preferences::Preferences;
 use gpui::{
-    AnyView, App, Div, FontWeight, Hsla, Pixels, Rems, SharedString, StyleRefinement, Svg, TextStyle,
-    TimedTransformation, Transformation, Window, WindowAppearance, div, font, hsla, prelude::*, px, rems,
-    rgb, svg,
+    AnyElement, AnyView, App, Div, FontWeight, Hsla, Pixels, Rems, SharedString, StyleRefinement, Svg,
+    TextStyle, TimedTransformation, Transformation, Window, WindowAppearance, div, font, hsla, prelude::*,
+    px, rems, rgb, svg,
 };
 use gpui_kit::{
     base::TextViewStyle,
@@ -29,6 +29,16 @@ pub const RAIL_WIDTH: Rems = rems(3.);
 pub const TEXT_SIZE: u8 = 14;
 
 pub const TEXT_SIZES: RangeInclusive<u8> = 12..=20;
+
+/// The space above and below the code of a block, and the height of its lines.
+const CODE_PADDING: Rems = rems(0.875);
+const CODE_LINE: Rems = rems(1.3);
+
+/// How far GPUI Kit keeps the button of a code block from its top and its right side.
+const CODE_BUTTON_INSET: Rems = rems(0.5);
+
+/// An `xsmall` button.
+const CODE_BUTTON: Rems = rems(1.25);
 
 const LOADER_TURN: Duration = Duration::from_millis(900);
 
@@ -136,8 +146,75 @@ pub fn profile_dot(color: Hsla) -> Div {
 }
 
 /// The place of a small icon before a line of text, so that such lines start at the same place.
-pub fn icon_slot() -> Div {
-    div().flex().flex_none().items_center().justify_center().w(rems(1.))
+pub fn icon_slot() -> BesideText {
+    beside_text().justify_center().w(rems(1.))
+}
+
+/// Puts a sign at the height of the letters of the text beside it.
+///
+/// In a row that centers what is in it, a sign alone is too high: what is centered of a text is its line, and
+/// the letters stand below the middle of their line. How far depends on the font.
+pub fn beside_text() -> BesideText {
+    BesideText(div().flex().flex_none().items_center())
+}
+
+/// The button at the top right of a code block. It is on the same line as the first line of the code, so the
+/// block needs the style [`code_block_with_button`].
+pub fn code_block_button(button: impl IntoElement) -> Div {
+    // The middle of this is the middle of the line.
+    let height = (CODE_PADDING.0 - CODE_BUTTON_INSET.0) * 2. + CODE_LINE.0;
+    div().flex().items_center().h(rems(height)).child(beside_text().child(button))
+}
+
+/// A code block that keeps the place of its button free, also next to long lines.
+pub fn code_block_with_button() -> StyleRefinement {
+    StyleRefinement::default()
+        .rounded_md()
+        .py(CODE_PADDING)
+        .pr(rems(CODE_BUTTON_INSET.0 * 2. + CODE_BUTTON.0))
+        .line_height(CODE_LINE)
+}
+
+#[derive(IntoElement)]
+pub struct BesideText(Div);
+
+impl ParentElement for BesideText {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.0.extend(elements);
+    }
+}
+
+impl Styled for BesideText {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.0.style()
+    }
+}
+
+impl RenderOnce for BesideText {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        let style = window.text_style();
+        let size = style.font_size.to_pixels(window.rem_size());
+        let text = window.text_system();
+        let font = text.resolve_font(&style.font());
+        let shift = letters_below_middle(
+            text.ascent(font, size),
+            text.descent(font, size),
+            text.cap_height(font, size),
+            text.x_height(font, size),
+        );
+        self.0.relative().top(shift)
+    }
+}
+
+/// How far the middle of the letters is below the middle of their line. The middle of the letters is between
+/// that of the capitals and that of the small ones.
+fn letters_below_middle(ascent: Pixels, descent: Pixels, capital: Pixels, small: Pixels) -> Pixels {
+    // Some fonts don't say how high their letters are.
+    if capital <= px(0.) || small <= px(0.) {
+        return px(0.);
+    }
+    let baseline = (ascent - descent.abs()) / 2.;
+    baseline - (capital + small) / 4.
 }
 
 /// A turning circle that shows that something is going on. Its size is in pixels if the text has its usual one.
@@ -364,5 +441,19 @@ mod tests {
                 assert!(contrast >= 4.5, "A tag of hue {hue} in {mode} mode has only {contrast:.2}");
             }
         }
+    }
+
+    #[test]
+    fn a_sign_is_as_high_as_the_letters() {
+        let middle = |ascent, descent, capital, small| {
+            f32::from(letters_below_middle(px(ascent), px(descent), px(capital), px(small)))
+        };
+        // Capitals from 3 to 13 and small letters from 6 to 13 in a line of 16, whose middle is 8.
+        assert_eq!(middle(13., 3., 10., 7.), 0.75);
+        // Some systems count what is below the letters as negative.
+        assert_eq!(middle(13., -3., 10., 7.), 0.75);
+        // Nothing moves if the font doesn't say how high its letters are.
+        assert_eq!(middle(13., 3., 0., 7.), 0.);
+        assert_eq!(middle(13., 3., 10., 0.), 0.);
     }
 }

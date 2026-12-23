@@ -5,7 +5,7 @@ use super::{ChatEvent, ChatView, Loading, Phase, Status, elapsed};
 use crate::{
     ago::now,
     ask, gateway,
-    theme::{Theme, icon_slot, loader, stop_icon, subagent_icon, terminal_icon, title_tooltip},
+    theme::{Theme, beside_text, icon_slot, loader, stop_icon, subagent_icon, terminal_icon, title_tooltip},
     transcript::Event,
     work::{self, Counts, Job, Kind, Work},
 };
@@ -203,7 +203,7 @@ impl ChatView {
             })
             .child(icon_slot().child(icon))
             .child(div().flex_1().min_w_0().truncate().child(summary))
-            .children(has_list.then(|| Icon::new(chevron).xsmall()));
+            .children(has_list.then(|| beside_text().child(Icon::new(chevron).xsmall())));
         let list = is_open.then(|| {
             let rows = self.background.work.jobs().iter().map(|job| self.job(job, theme, cx));
             let rows = rows.collect::<Vec<_>>();

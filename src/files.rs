@@ -1,24 +1,41 @@
 //! The files in a chat's messages: images are shown, and other files can be opened or saved.
 
+mod transfer;
+
+pub use transfer::{Transfer, end_all};
+
 use crate::{
     api::{self, Session},
     attachment::Attachment,
     picture::Picture,
     refs, store,
-    theme::{Theme, image_icon, loader},
+    theme::{Theme, image_icon, loader, title_tooltip},
 };
-use anyhow::{Context as _, Result};
-use gpui::{AnyElement, App, Context, Render, SharedString, Window, div, img, prelude::*, rems};
-use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
+use anyhow::{Context as _, Result, anyhow};
+use futures::channel::oneshot;
+use gpui::{AnyElement, App, Context, Rems, Render, SharedString, Window, div, img, prelude::*, rems};
+use gpui_kit::component::{
+    Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+};
 use std::{
     collections::HashMap,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
+use transfer::Meter;
 
 /// The largest image that is fetched only to be shown.
 const MAX_IMAGE: u64 = 25 * 1024 * 1024;
+
+/// How often the progress of a download is read.
+const TICK: Duration = Duration::from_millis(250);
+
+/// Enough for the name and one more line, so that nothing moves when a download starts or ends.
+const ROW_HEIGHT: Rems = rems(3.5);
 
 pub struct Files {
     session: Option<Session>,
@@ -36,6 +53,18 @@ struct RemoteFile {
     copy: Option<PathBuf>,
     saved: Option<PathBuf>,
     state: State,
+    download: Option<Download>,
+}
+
+/// A download that the user has asked for, and so waits for.
+struct Download {
+    transfer: Transfer,
+    target: Target,
+    started: Instant,
+    meter: Meter,
+    /// Whether it takes long enough to show its progress, and a way to end it.
+    is_slow: bool,
+    progress: Option<SharedString>,
 }
 
 #[derive(Default, PartialEq)]
@@ -66,8 +95,14 @@ enum Fetched {
 
 impl Files {
     pub fn new(profile: SharedString, cx: &mut Context<Self>) -> Self {
-        // The window keeps the pixels of images until it is told otherwise.
-        cx.on_release(|this, cx| this.drop_pictures(cx)).detach();
+        cx.on_release(|this, cx| {
+            // Nothing opens after its chat is closed. What the user saves still gets its file.
+            let downloads = this.files.values().filter_map(|file| file.download.as_ref());
+            downloads.filter(|it| it.target == Target::Program).for_each(|it| it.transfer.cancel());
+            // The window keeps the pixels of images until it is told otherwise.
+            this.drop_pictures(cx);
+        })
+        .detach();
         Self { session: None, profile, chat: String::new(), files: HashMap::new() }
     }
 
@@ -89,6 +124,7 @@ impl Files {
             copy: attachment.path.clone(),
             saved: None,
             state: State::Done,
+            download: None,
         };
         self.files.insert(attachment.key.clone(), file);
     }
@@ -112,12 +148,37 @@ impl Files {
             chat: self.chat.clone(),
             path: path.to_owned(),
             target,
+            transfer: Transfer::new(),
         };
         let path = path.to_owned();
+        let transfer = request.transfer.clone();
+        if target != Target::Message {
+            file.download = Some(Download {
+                transfer: transfer.clone(),
+                target,
+                started: Instant::now(),
+                meter: Meter::default(),
+                is_slow: false,
+                progress: None,
+            });
+            Self::watch(path.clone(), transfer.clone(), cx);
+        }
+        let (sender, result) = oneshot::channel();
+        let run = move || _ = sender.send(request.run());
+        match target {
+            Target::Message => cx.background_spawn(async move { run() }).detach(),
+            // It can take long, and must not keep the threads of the app from others.
+            Target::Program | Target::Downloads => _ = thread::spawn(run),
+        }
         cx.spawn(async move |this, cx| {
-            let result = cx.background_spawn(async move { request.run() }).await;
+            let result = result.await.unwrap_or_else(|_| Err(anyhow!("The download failed. Try it again.")));
             this.update(cx, |this, cx| {
                 let Some(file) = this.files.get_mut(&path) else { return };
+                // The user may have started another one since.
+                if transfer.is_cancelled() {
+                    return;
+                }
+                file.download = None;
                 file.state = State::Done;
                 match result {
                     Ok(Fetched::Picture(picture)) => file.picture = Some(picture),
@@ -133,6 +194,40 @@ impl Files {
             .ok();
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Reads the progress of a download until it ends.
+    fn watch(path: String, transfer: Transfer, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let is_running = this.update(cx, |this, cx| {
+                    let file = this.files.get_mut(&path).and_then(|file| file.download.as_mut());
+                    let Some(download) = file.filter(|it| it.transfer == transfer) else { return false };
+                    let time = download.started.elapsed().as_secs_f64();
+                    let progress = download.meter.read(&transfer, time).map(SharedString::from);
+                    let is_slow = Meter::is_slow(time);
+                    if (download.is_slow, &download.progress) != (is_slow, &progress) {
+                        (download.is_slow, download.progress) = (is_slow, progress);
+                        cx.notify();
+                    }
+                    true
+                });
+                if !is_running.unwrap_or(false) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn cancel(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(file) = self.files.get_mut(path) else { return };
+        let Some(download) = file.download.take() else { return };
+        download.transfer.cancel();
+        file.state = State::Done;
+        cx.background_spawn(async move { download.transfer.clean_up() }).detach();
         cx.notify();
     }
 
@@ -188,7 +283,15 @@ impl Files {
         };
         let mut buttons = div().flex().flex_none().gap_2();
         if is_busy {
-            buttons = buttons.child(loader(12., theme.accent));
+            let cancel = file.download.as_ref().filter(|it| it.is_slow).map(|_| {
+                Button::new(SharedString::from(format!("cancel-{id}")))
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::Close).text_color(theme.muted))
+                    .tooltip("Cancel")
+                    .on_click(on_click(path, Self::cancel))
+            });
+            buttons = buttons.items_center().child(loader(12., theme.accent)).children(cancel);
         } else if is_remote {
             let show = on_click(path, |this, path, cx| this.fetch(path, Target::Message, cx));
             buttons = buttons.child(button("show", "Show").on_click(show));
@@ -207,7 +310,9 @@ impl Files {
                 }
             };
         }
+        let progress = file.download.as_ref().and_then(|it| it.progress.clone());
         let note = match &file.state {
+            State::Busy => progress.map(|progress| (progress, theme.muted)),
             State::Failed(error) => Some((error.clone(), theme.error)),
             _ if file.saved.is_some() => Some(("Saved in your downloads".into(), theme.success)),
             _ => None,
@@ -219,8 +324,9 @@ impl Files {
             .gap_3()
             .w(rems(26.25))
             .max_w_full()
+            .min_h(ROW_HEIGHT)
             .px_3()
-            .py_2()
+            .py_1p5()
             .rounded_md()
             .border_1()
             .border_color(theme.border)
@@ -230,9 +336,23 @@ impl Files {
                     .small()
                     .text_color(theme.muted),
             )
-            .child(div().flex_1().min_w_0().child(div().truncate().child(name)).children(
-                note.map(|(note, color)| div().whitespace_normal().text_xs().text_color(color).child(note)),
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().line_height(rems(1.375)).child(name))
+                    .children(note.map(|(note, color)| {
+                        let line = div().text_xs().line_height(rems(1.125)).text_color(color);
+                        // Only progress changes all the time, and must not take another line.
+                        match is_busy {
+                            true => {
+                                let line = line.id("progress").truncate().child(note.clone());
+                                line.tooltip(title_tooltip(note)).into_any_element()
+                            }
+                            false => line.whitespace_normal().child(note).into_any_element(),
+                        }
+                    })),
+            )
             .child(buttons)
             .into_any_element()
     }
@@ -251,6 +371,7 @@ struct Request {
     chat: String,
     path: String,
     target: Target,
+    transfer: Transfer,
 }
 
 impl Request {
@@ -273,18 +394,14 @@ impl Request {
                 store::create_private_folder(&folder)?;
                 let path = folder.join(safe_name(&self.path));
                 // A copy that is already there stays whole until the new one is.
-                let new = folder.join(format!(".{}", uuid::Uuid::new_v4()));
-                self.write_to(&new)?;
-                fs::rename(&new, &path)?;
+                self.load(&folder, |new| Ok(fs::rename(new, &path)?))?;
                 Ok(Fetched::Copy(path))
             }
             Target::Downloads => {
                 let default = || Some(dirs::home_dir()?.join("Downloads"));
                 let folder = dirs::download_dir().or_else(default).context("There is no home folder.")?;
                 fs::create_dir_all(&folder)?;
-                let path = free_path(&folder, &safe_name(&self.path))?;
-                self.write_to(&path)?;
-                Ok(Fetched::Saved(path))
+                self.load(&folder, |new| keep(new, &folder, &safe_name(&self.path))).map(Fetched::Saved)
             }
         }
     }
@@ -296,16 +413,19 @@ impl Request {
         format!("{:016x}", hasher.finish())
     }
 
-    fn write_to(&self, path: &Path) -> Result<()> {
-        let result = self.session.run_on_file(|client| {
-            let mut output = File::create(path)?;
-            client.download(&self.profile, &self.chat, &self.path, u64::MAX, &mut output)
-        });
-        if result.is_err() {
-            // Half a file is worse than none.
-            fs::remove_file(path).ok();
-        }
-        result
+    /// Loads the file under a hidden name into the folder, where `keep` then gives it its own.
+    fn load<T>(&self, folder: &Path, keep: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        let part = folder.join(format!(".hermes-{}.part", uuid::Uuid::new_v4()));
+        let load = |part: &Path| {
+            // This runs again after a new login.
+            self.session.run_on_file(|client| match self.transfer.open(part) {
+                Ok(mut output) => {
+                    client.download_file(&self.profile, &self.chat, &self.path, &self.transfer, &mut output)
+                }
+                Err(error) => Ok(Err(error)),
+            })?
+        };
+        self.transfer.run(part, load, keep)
     }
 }
 
@@ -314,6 +434,16 @@ fn safe_name(path: &str) -> String {
     let name = refs::name(path).replace(|it: char| it.is_control() || "<>:\"|?*".contains(it), "_");
     let name = name.trim_start_matches('.').trim_end_matches(['.', ' ']);
     if name.is_empty() { "file".into() } else { name.into() }
+}
+
+/// Gives a file its name in the folder, or a similar one if that is taken.
+fn keep(file: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
+    let path = free_path(folder, name)?;
+    if let Err(error) = fs::rename(file, &path) {
+        fs::remove_file(&path).ok();
+        return Err(error).with_context(|| format!("Can't write to {}", folder.display()));
+    }
+    Ok(path)
 }
 
 /// Makes a new empty file, so that no other file is replaced.

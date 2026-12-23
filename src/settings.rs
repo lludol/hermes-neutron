@@ -7,7 +7,7 @@ use crate::{
     device,
     fonts::{self, Font, Kind},
     preferences::Preferences,
-    theme::{TEXT_SIZE, TEXT_SIZES, Theme, loader, status_dot},
+    theme::{TEXT_SIZE, TEXT_SIZES, Theme, beside_text, loader, status_dot},
 };
 use gpui::{Context, Div, Entity, EventEmitter, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
@@ -322,7 +322,7 @@ impl SettingsView {
                             .items_center()
                             .gap_2()
                             .text_xs()
-                            .child(status_dot(color))
+                            .child(beside_text().child(status_dot(color)))
                             .child(div().min_w_0().child(status)),
                     ),
             )

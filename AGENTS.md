@@ -52,7 +52,9 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Steps are 4, 8, 12, 16, 20 and 24 pixels. Between things in a row: `gap_2`. Between parts of a box: `gap_3`. In a box: `p_3`.
 - Things below each other start and end at the same place. In the list, rows and the search box have 8 pixels around them, and their content starts at 16.
-- An icon before a line of text goes into `icon_slot()`, so that the texts line up.
+- An icon before a line of text goes into `icon_slot()`, so that the texts line up. Any other sign beside a text goes into `beside_text()`. Both put it at the height of the letters, which stand lower than the middle of their line.
+- A line at the edge of a bar is a child at that edge, and not a border, which would take space and move the text.
+- A row that changes while the user looks at it, such as one of a download, keeps its height.
 - The bars at the top are all `BAR_HEIGHT` high, and form one line.
 - The chat keeps to `column()`.
 
@@ -61,6 +63,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Above the line are the pinned chats and the projects, and below it all other chats, the most recent first. A chat of a project is in both places, so that nothing that happens hides in a closed project.
 - What opens and closes is a line like `pins_line`. It takes one line when it is closed, and buttons in it only show under the pointer.
 - What a profile has is hidden with it everywhere: ask `is_shown` before you list something new.
+- A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs.
+- A button with a menu has what the menu is for in its id, never only its place. GPUI Kit keeps an open menu by the id, and it would stay for another chat or project.
 - Moving a chat to a project doesn't change the folder that Hermes works in.
 
 ### The rail and the inbox
@@ -82,6 +86,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
 - To refuse or cancel never stands between two ways to agree.
 - What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
+- What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
 - Labels are short and in plain words: a verb for a button, no exclamation marks.
 
@@ -103,6 +108,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - What Hermes does on the user's computer goes through `src/device.rs`, which only runs what has a grant. The user allows it for a chat, or not: there is one question, and nothing in between, such as a time limit or a question for each command.
 - `Access::allow` is the only place that makes a grant, one for each request and only for the chat with the access. Never give Hermes one with the scope `session`: it would use it for commands and the screen alike. A grant for the screen runs only what `src/screen.rs` knows and writes itself, never the text of Hermes. Before you add a tool of the driver there, make sure that it can't run programs, read or write files, or reach the window of this app.
 - Hermes knows this computer in all chats, unless the user turns that off in the settings. That is no permission: a chat has no access until the user gives it to this one chat. Only `ChatView::begin_access` does it, after a click in the dialog of the button (`ask::confirm`) or on the card when Hermes asks. Both show the same `WARNING`. Never save the access. It ends with “End access”, the switch in the settings, the tab, the connection and the app, and with it all that still runs. Without it, only the tools `terminal` and `computer_use` may ask for it.
+- If a chat with the access isn't done (`ChatView::is_using_computer`), the app asks before it closes the window or the tab, and before it archives or deletes the chat. The text is `ask::what_ends`. To cancel keeps everything as it is. Otherwise all closes at once.
 - As long as a chat has the access, `ChatView::access_line` says so above the message, and its tab has the sign. Never hide them.
 - Each `device.*` request gets exactly one answer, from the chat that `device::route` finds by session and profile, or from the workspace if there is none. A chat never answers for another one.
 - The description of this computer goes to Hermes only, and never into a log or an error.

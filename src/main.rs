@@ -53,6 +53,7 @@ fn main() {
             workspace::bind_keys(cx);
             cx.on_app_quit(|_| {
                 device::end_all();
+                files::end_all();
                 store::finish()
             })
             .detach();

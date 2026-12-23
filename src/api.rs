@@ -2,6 +2,7 @@
 
 use crate::{
     config::{Config, is_local},
+    files::Transfer,
     projects::Location,
     refs,
     seen::Reading,
@@ -37,6 +38,9 @@ const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
 
 /// Files can be large, and connections slow.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a download may stand still.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The gateway's username and password login.
 const PASSWORD_PROVIDER: &str = "basic";
@@ -463,6 +467,35 @@ impl Client {
             .call()?;
         io::copy(&mut answer.body_mut().with_config().limit(max_size).reader(), output)?;
         Ok(())
+    }
+
+    /// Reads a file of any size, as long as something comes. An error inside is one of the file, and not of
+    /// the way to Hermes.
+    pub fn download_file(
+        &self,
+        profile: &str,
+        chat: &str,
+        path: &str,
+        transfer: &Transfer,
+        output: &mut impl Write,
+    ) -> Result<Result<()>, ureq::Error> {
+        let mut answer = self
+            .agent
+            .get(format!("{}/api/fs/download", self.url))
+            .query("path", path)
+            .query("profile", profile)
+            .query("session_id", chat)
+            // The size of a file that something on the way makes smaller says nothing.
+            .header("Accept-Encoding", "identity")
+            .config()
+            .timeout_global(None)
+            .timeout_connect(Some(READ_TIMEOUT))
+            .timeout_per_read(Some(READ_TIMEOUT))
+            .build()
+            .call()?;
+        // Hermes doesn't know the size if the file is on another machine.
+        let total = answer.body().content_length();
+        Ok(transfer.copy(total, &mut answer.body_mut().with_config().limit(u64::MAX).reader(), output))
     }
 
     /// Stores an image for a message.
