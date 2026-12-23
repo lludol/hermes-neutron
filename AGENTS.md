@@ -102,6 +102,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A group is named by its id alone, since two connections can lead to the same one, and it is shown once. All calls for it name the profile that stores it, which can be another one than those of its agents.
 - An agent is named by its `member_id`, never by its profile: two can both be `default`, on two machines. Its color comes from `rooms::members`, which keeps the colors of a group far apart.
 - Who says something is told by a name and by the letters of `avatar`, and never by a color alone. Messages of the same agent in a row have one name above them. Names come from other machines, so they go through `rooms::clean`.
+- An `@` at the start of a word opens the list of the agents, and so does the button: `src/room/mention.rs`. While it is open, Enter takes an agent and never sends. The list only writes text. Who is asked comes from `mentions` in `src/room/state.rs`, which reads the text as Hermes does, and the line below the box says it before anything goes out.
+- In a message of the user, the handle of a member has the color of this agent. Nothing else has one, since a color says that this agent was asked.
 - Links in what an agent writes there open only web pages, and no text names a file on a machine.
 - The log shows what was said, and one line for what the user has to know. What only Hermes needs stays out of it: `kind` in `src/room/log.rs`.
 - Each answer costs money. A message has one id from the start, and is sent again only by a click, with the same id. Nothing in a group is ever tried again by itself.

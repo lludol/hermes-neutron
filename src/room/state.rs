@@ -5,7 +5,7 @@ use crate::{
     groups::rooms::{self, Member},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 /// The answer of `groups.state`.
 #[derive(Debug, Default)]
@@ -194,8 +194,17 @@ impl State {
     }
 }
 
-/// The members that a message names, as Hermes reads it. There are none if it asks nobody in particular.
-pub fn mentioned<'a>(members: &'a [Member], text: &str) -> Vec<&'a Member> {
+/// Whom a mention in a message names.
+#[derive(Debug, PartialEq)]
+pub enum Named<'a> {
+    Everyone,
+    Handle(&'a Member),
+    /// By the name of its profile.
+    Profile(&'a Member),
+}
+
+/// What names somebody in a message, and where it stands, as Hermes reads it.
+pub fn mentions<'a>(members: &'a [Member], text: &str) -> Vec<(Range<usize>, Named<'a>)> {
     let is_same = |one: &str, other: &str| one.to_lowercase() == other.to_lowercase();
     // A member on the machine of the room can be called by its profile too, if nobody else can.
     let aliases = |member: &Member| match (&member.peer, &*member.profile) {
@@ -204,30 +213,43 @@ pub fn mentioned<'a>(members: &'a [Member], text: &str) -> Vec<&'a Member> {
         (None, profile) => vec![profile.to_owned()],
     };
     let find = |name: &str| {
-        let by_handle = members.iter().position(|member| is_same(&member.handle, name));
-        by_handle.or_else(|| {
-            let has_alias = |member: &Member| aliases(member).iter().any(|alias| is_same(alias, name));
-            let mut found = members.iter().enumerate().filter(|(_, member)| has_alias(member));
-            let first = found.next().map(|(index, _)| index);
-            first.filter(|_| found.next().is_none())
+        if is_same(name, "all") || is_same(name, "everyone") {
+            return Some(Named::Everyone);
+        }
+        let by_handle = members.iter().find(|member| is_same(&member.handle, name));
+        by_handle.map(Named::Handle).or_else(|| {
+            let has_alias = |member: &&Member| aliases(member).iter().any(|alias| is_same(alias, name));
+            let mut found = members.iter().filter(has_alias);
+            let first = found.next();
+            first.filter(|_| found.next().is_none()).map(Named::Profile)
         })
     };
-    let mut is_named = vec![false; members.len()];
-    for (index, _) in text.match_indices('@') {
+    let named = text.match_indices('@').filter_map(|(index, _)| {
         let rest = &text[index + 1..];
-        let is_part = |it: char| it.is_ascii_alphanumeric() || "._:-".contains(it);
-        let name = &rest[..rest.find(|it| !is_part(it)).unwrap_or(rest.len())];
-        if !name.starts_with(|it: char| it.is_ascii_alphanumeric()) {
-            continue;
-        }
-        if is_same(name, "all") || is_same(name, "everyone") {
-            return members.iter().collect();
-        }
-        if let Some(index) = find(name) {
-            is_named[index] = true;
-        }
+        let name = &rest[..rest.find(|it| !is_in_handle(it)).unwrap_or(rest.len())];
+        let is_name = name.starts_with(|it: char| it.is_ascii_alphanumeric());
+        Some((index..index + 1 + name.len(), find(name).filter(|_| is_name)?))
+    });
+    named.collect()
+}
+
+/// Whether Hermes takes a letter after an `@` as a part of the name.
+pub fn is_in_handle(letter: char) -> bool {
+    letter.is_ascii_alphanumeric() || "._:-".contains(letter)
+}
+
+/// The members that a message asks, as Hermes reads it. There are none if it asks nobody in particular.
+pub fn mentioned<'a>(members: &'a [Member], text: &str) -> Vec<&'a Member> {
+    let named = mentions(members, text);
+    if named.iter().any(|(_, named)| *named == Named::Everyone) {
+        return members.iter().collect();
     }
-    members.iter().zip(is_named).filter(|(_, is_named)| *is_named).map(|(member, _)| member).collect()
+    let is_named = |member: &&Member| {
+        let is_it =
+            |named: &Named| matches!(named, Named::Handle(it) | Named::Profile(it) if it.id == member.id);
+        named.iter().any(|(_, named)| is_it(named))
+    };
+    members.iter().filter(is_named).collect()
 }
 
 #[cfg(test)]
@@ -315,6 +337,12 @@ mod tests {
         assert_eq!(ids("@all @hermes"), ["default", "hermes-server"]);
         // Hermes takes the point as a part of the name.
         assert_eq!(ids("mail me at a@b.c, @hermes."), [""; 0]);
+
+        let text = "Ask @Hermes-Server, @default and me@b.c, or @all.";
+        let found = mentions(&members, text).into_iter().map(|(range, named)| (&text[range], named));
+        let expected =
+            [("@Hermes-Server", Named::Handle(&members[1])), ("@default", Named::Profile(&members[0]))];
+        assert_eq!(found.collect::<Vec<_>>(), expected, "the point is a part of the last one");
 
         let audience = |context: Value, text: &str| {
             State::parse(&json!({"room": {}, "context": context})).audience(&members, text)

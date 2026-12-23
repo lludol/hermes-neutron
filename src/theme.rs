@@ -750,11 +750,14 @@ mod tests {
                     let contrast = contrast(color, behind.blend(color.opacity(0.15)));
                     assert!(contrast >= 4.5, "A tag of hue {hue} of {set} has only {contrast:.2}");
                 }
-                let contrast = contrast(color, theme.background);
-                assert!(
-                    contrast >= 4.5,
-                    "The name of an agent with hue {hue} of {set} has only {contrast:.2}"
-                );
+                // Its name above what it says, and its handle in a message of the user.
+                for behind in [theme.background, theme.raised] {
+                    let contrast = contrast(color, behind);
+                    assert!(
+                        contrast >= 4.5,
+                        "The name of an agent with hue {hue} of {set} has only {contrast:.2}"
+                    );
+                }
             }
         }
     }
