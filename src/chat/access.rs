@@ -161,11 +161,11 @@ impl ChatView {
         }
     }
 
-    /// Remembers since when the user sees the question about the computer or about scheduled jobs.
+    /// Remembers since when the user sees a question that a click can agree to.
     pub(super) fn note_question(&mut self) {
         let question = self.transcript.prompts.first().and_then(|prompt| match prompt.kind {
-            PromptKind::Command { .. } | PromptKind::Schedule { .. } => Some(prompt.id.clone()),
-            _ => None,
+            PromptKind::Question { .. } | PromptKind::Secret(_) => None,
+            _ => Some(prompt.id.clone()),
         });
         self.shown_question.note(question);
     }

@@ -44,6 +44,7 @@ pub(super) struct Group {
 /// A line above the list.
 #[derive(Clone, Copy)]
 pub(super) enum Line {
+    Unsent(usize),
     Pins,
     Project(usize),
     Chat(usize),
@@ -81,6 +82,7 @@ impl Sidebar {
     pub fn set_gateway(&mut self, id: &SharedString, gateway: Option<Arc<Gateway>>, cx: &mut Context<Self>) {
         if let Some(source) = self.source(id) {
             source.gateway = gateway;
+            self.connection_changed(id, cx);
             self.read_projects(id, cx);
         }
     }
@@ -136,6 +138,7 @@ impl Sidebar {
         if self.is_searching || self.archived.is_some() {
             return;
         }
+        self.lines.extend((0..self.unsent.len()).map(Line::Unsent));
         if !self.pins.is_empty() {
             self.lines.push(Line::Pins);
             if !self.are_pins_closed {
@@ -179,6 +182,10 @@ impl Sidebar {
                 let now = now();
                 let line = |index: usize| -> AnyElement {
                     match this.lines.get(index) {
+                        Some(Line::Unsent(place)) => match this.unsent.get(*place) {
+                            Some(row) => this.row(index, row, widths, now, theme, cx).into_any_element(),
+                            None => div().into_any_element(),
+                        },
                         Some(Line::Pins) => this.pins_line(theme, cx).into_any_element(),
                         Some(Line::Project(index)) => match this.groups.get(*index) {
                             Some(group) => this.project_line(*index, group, theme, cx).into_any_element(),

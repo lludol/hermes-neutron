@@ -19,8 +19,8 @@ use std::{
     time::Duration,
 };
 use ureq::{
-    Agent, Body,
-    http::{Response, Uri},
+    Agent, AsSendBody, Body,
+    http::{self, Method, Response, Uri},
 };
 
 /// The most rows that the gateway returns at once.
@@ -104,7 +104,7 @@ impl Chat {
     }
 
     pub fn reading(&self) -> Reading {
-        Reading { is_unread: self.unread == Some(true), read_at: self.last_read_at.unwrap_or(0.) }
+        Reading::new(self.unread, self.last_read_at)
     }
 
     pub fn location(&self) -> Location {
@@ -158,6 +158,9 @@ pub struct Upload {
     pub mime_type: String,
 }
 
+/// A chat isn't marked as read, since it has something that the user hasn't seen.
+pub const HAS_NEWS: &str = "has_news";
+
 /// What the gateway says to a change of a chat, or why it refuses.
 pub type Change = Result<(), String>;
 
@@ -169,8 +172,13 @@ struct Version {
 }
 
 fn chat_url(gateway: &str, chat: &str) -> String {
-    let mut url = format!("{gateway}/api/sessions/");
-    for byte in chat.bytes() {
+    format!("{gateway}/api/sessions/{}", escape(chat))
+}
+
+/// Makes a text one part of an address.
+pub fn escape(text: &str) -> String {
+    let mut url = String::new();
+    for byte in text.bytes() {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => url.push(byte.into()),
             _ => url.push_str(&format!("%{byte:02X}")),
@@ -192,6 +200,11 @@ fn outcome(mut answer: Response<Body>) -> Result<Result<Value, String>, ureq::Er
     Ok(Err(answer["detail"].as_str().map_or_else(|| format!("error {}", status.as_u16()), str::to_owned)))
 }
 
+/// An older Hermes may ignore that a chat is marked.
+fn is_marked(answer: Value) -> Change {
+    answer.get("unread").map(drop).ok_or_else(|| "not_found".into())
+}
+
 fn is_outdated(refusal: &str) -> bool {
     matches!(refusal, "revision_conflict" | "stale_generation")
 }
@@ -207,6 +220,16 @@ pub fn fetch_public(url: &str, max_size: u64) -> Result<Vec<u8>> {
     let mut answer = agent.get(url).call().map_err(|error| anyhow!("Can't get the image: {error}"))?;
     let body = answer.body_mut().with_config().limit(max_size).read_to_vec();
     body.map_err(|error| anyhow!("Can't get the image: {error}"))
+}
+
+/// A request to a part of the API that this file doesn't know.
+pub struct Request {
+    pub method: Method,
+    /// With the query, and without the address of the machine.
+    pub path: String,
+    pub body: Option<Value>,
+    /// How long the answer may take, if that is longer than usual.
+    pub patience: Option<Duration>,
 }
 
 /// A signed-in client, which holds the session's cookies in memory only. Clones share them.
@@ -291,6 +314,31 @@ impl Client {
         Ok(chats.into_iter().filter(|chat| !chat.archived).collect())
     }
 
+    /// When a chat last changed, and whether it was read. The time is missing if Hermes is too old for that.
+    pub fn reading(&self, profile: &str, chat: &str) -> Result<(Option<f64>, Reading), ureq::Error> {
+        // The rest of the answer isn't quite like a chat of the list.
+        #[derive(Deserialize)]
+        struct Details {
+            last_active: Option<f64>,
+            unread: Option<bool>,
+            last_read_at: Option<f64>,
+        }
+        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", profile);
+        let details: Details = request.call()?.body_mut().read_json()?;
+        Ok((details.last_active, Reading::new(details.unread, details.last_read_at)))
+    }
+
+    /// Whether a chat is the run of a routine. That stays so when the user goes on with it.
+    pub fn is_run(&self, profile: &str, chat: &str) -> Result<bool, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Details {
+            source: Option<String>,
+        }
+        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", profile);
+        let details: Details = request.call()?.body_mut().read_json()?;
+        Ok(details.source.as_deref() == Some("cron"))
+    }
+
     /// Searches in the messages of a profile, also in those of its archived chats.
     pub fn search(&self, profile: &str, text: &str) -> Result<Vec<Hit>, ureq::Error> {
         #[derive(Deserialize)]
@@ -371,6 +419,42 @@ impl Client {
         Ok(self.change(profile, chat, json!({"pinned": is_pinned}))?.map(drop))
     }
 
+    /// Marks a chat as unread, or as read if there is what the user saw of it, as for `mark_read`.
+    pub fn mark(
+        &self,
+        profile: &str,
+        chat: &str,
+        is_unread: bool,
+        seen: Option<(f64, bool)>,
+    ) -> Result<Change, ureq::Error> {
+        match seen {
+            _ if is_unread => self.mark_unread(profile, chat),
+            Some((updated_at, was_unread)) => self.mark_read(profile, chat, updated_at, was_unread),
+            None => Ok(Err("not_found".into())),
+        }
+    }
+
+    fn mark_unread(&self, profile: &str, chat: &str) -> Result<Change, ureq::Error> {
+        Ok(self.change(profile, chat, json!({"unread": true}))?.and_then(is_marked))
+    }
+
+    /// Marks a chat as read if the last change in it is the one that the user saw. Hermes only knows “up to now”, and
+    /// would take what came later for read too. `was_unread` says whether the user saw it after somebody marked it.
+    fn mark_read(
+        &self,
+        profile: &str,
+        chat: &str,
+        updated_at: f64,
+        was_unread: bool,
+    ) -> Result<Change, ureq::Error> {
+        let check = || {
+            let (changed_at, reading) = self.reading(profile, chat)?;
+            let is_seen = changed_at.is_some_and(|time| time <= updated_at);
+            Ok(is_seen && (was_unread || reading != Reading::Unread))
+        };
+        Ok(self.change_if(profile, chat, json!({"unread": false}), check)?.and_then(is_marked))
+    }
+
     pub fn rename(&self, profile: &str, chat: &str, title: &str) -> Result<Change, ureq::Error> {
         Ok(self.change(profile, chat, json!({"title": title}))?.map(drop))
     }
@@ -388,12 +472,28 @@ impl Client {
     }
 
     fn change(&self, profile: &str, chat: &str, change: Value) -> Result<Result<Value, String>, ureq::Error> {
+        self.change_if(profile, chat, change, || Ok(true))
+    }
+
+    /// Changes a chat unless `check` finds news in it. What a turn from an app adds between the check and the change
+    /// makes a new version, so the change is refused. Messages from a messenger or the command line don't, and one that
+    /// comes in these few milliseconds is missed.
+    fn change_if(
+        &self,
+        profile: &str,
+        chat: &str,
+        change: Value,
+        check: impl Fn() -> Result<bool, ureq::Error>,
+    ) -> Result<Result<Value, String>, ureq::Error> {
         let mut tries = 0;
         loop {
             let version = match self.version(profile, chat)? {
                 Ok(version) => version,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            if !check()? {
+                return Ok(Err(HAS_NEWS.into()));
+            }
             let mut body = change.clone();
             body["profile"] = profile.into();
             body["request_id"] = version.request.into();
@@ -429,6 +529,39 @@ impl Client {
         }
         let answer = request.config().http_status_as_error(false).build().call()?;
         Ok(outcome(answer)?.map(drop))
+    }
+
+    /// Sends a request once, and returns the status with the answer, which is empty if it can't be read. An ended
+    /// login stays an error.
+    pub fn send(&self, request: &Request) -> Result<(u16, Value), ureq::Error> {
+        let url = format!("{}{}", self.url, request.path);
+        let builder = http::Request::builder().method(request.method.clone()).uri(url);
+        let mut answer = match &request.body {
+            Some(body) => {
+                let builder = builder.header("content-type", "application/json");
+                self.run(builder.body(body.to_string())?, request.patience)?
+            }
+            None => self.run(builder.body(())?, request.patience)?,
+        };
+        match answer.status().as_u16() {
+            401 => Err(ureq::Error::StatusCode(401)),
+            status => {
+                let body = answer.body_mut().read_to_string()?;
+                Ok((status, serde_json::from_str(&body).unwrap_or_default()))
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        request: http::Request<impl AsSendBody>,
+        patience: Option<Duration>,
+    ) -> Result<Response<Body>, ureq::Error> {
+        let mut config = self.agent.configure_request(request).http_status_as_error(false);
+        if let Some(patience) = patience {
+            config = config.timeout_global(Some(patience)).timeout_connect(Some(Duration::from_secs(30)));
+        }
+        self.agent.run(config.build())
     }
 
     /// The version of a chat that a change is for.
@@ -742,5 +875,83 @@ mod tests {
         );
         assert!(requests[1].contains("offset=0") && requests[1].to_lowercase().contains("cookie: s=1"));
         assert!(requests[2].contains("offset=500"));
+    }
+
+    /// A gateway that gives these answers one after another, and then returns the requests.
+    fn gateway(answers: Vec<(u16, Value)>) -> (Client, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let answer = |(status, answer): (u16, Value)| {
+                let mut stream = listener.accept().unwrap().0;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    assert_ne!(reader.read_line(&mut head).unwrap(), 0);
+                }
+                let length = head.lines().find_map(|line| {
+                    line.to_lowercase().strip_prefix("content-length:")?.trim().parse().ok()
+                });
+                let mut body = vec![0; length.unwrap_or(0)];
+                reader.read_exact(&mut body).unwrap();
+                let answer = answer.to_string();
+                let length = answer.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} -\r\nConnection: close\r\nContent-Length: {length}\r\n\r\n{answer}"
+                )
+                .unwrap();
+                head + &String::from_utf8(body).unwrap()
+            };
+            answers.into_iter().map(answer).collect()
+        });
+        (Client { agent: Agent::new_with_defaults(), url }, server)
+    }
+
+    fn snapshot(revision: u64) -> (u16, Value) {
+        (200, json!({"exists": true, "runtime_revision": revision, "runtime_generation": 1}))
+    }
+
+    fn details(updated_at: f64, read_at: f64) -> (u16, Value) {
+        (200, json!({"last_active": updated_at, "last_read_at": read_at, "unread": updated_at > read_at}))
+    }
+
+    #[test]
+    fn does_not_mark_what_the_user_has_not_seen() {
+        // Something happened after the last list, or somebody marked the chat as unread.
+        for (now, was_unread) in
+            [(details(20., 5.), false), (details(20., 0.), true), (details(10., 0.), false)]
+        {
+            let (client, server) = gateway(vec![snapshot(3), now]);
+            assert_eq!(client.mark_read("p", "a", 10., was_unread).unwrap(), Err(HAS_NEWS.into()));
+            let requests = server.join().unwrap();
+            // What changes after the first answer is refused, so the order matters.
+            assert!(requests[0].starts_with("GET /api/sessions/a/mutation-snapshot"));
+            assert!(requests[1].starts_with("GET /api/sessions/a?"));
+        }
+    }
+
+    #[test]
+    fn never_marks_a_chat_as_unread_that_the_user_read() {
+        // It isn't in the list any more, so nobody knows what the user saw.
+        let client = Client { agent: Agent::new_with_defaults(), url: "http://127.0.0.1:9".into() };
+        assert!(matches!(client.mark("p", "a", false, None), Ok(Err(_))));
+    }
+
+    #[test]
+    fn looks_again_if_a_chat_changes_while_it_is_marked() {
+        let conflict = (409, json!({"detail": "revision_conflict"}));
+        let answers = vec![snapshot(3), details(10., 5.), conflict.clone(), snapshot(4), details(20., 5.)];
+        let (client, server) = gateway(answers);
+        assert_eq!(client.mark_read("p", "a", 10., false).unwrap(), Err(HAS_NEWS.into()));
+        let requests = server.join().unwrap();
+        assert!(requests[2].starts_with("PATCH ") && requests[2].contains(r#""expected_revision": 3"#));
+
+        // Something else changed.
+        let done = (200, json!({"ok": true, "unread": false}));
+        let answers = vec![snapshot(3), details(10., 0.), conflict, snapshot(4), details(10., 0.), done];
+        let (client, server) = gateway(answers);
+        assert_eq!(client.mark_read("p", "a", 10., true).unwrap(), Ok(()));
+        assert!(server.join().unwrap()[5].contains(r#""expected_revision": 4"#));
     }
 }

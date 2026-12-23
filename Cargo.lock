@@ -3174,6 +3174,7 @@ dependencies = [
  "gpui-kit",
  "gpui_platform",
  "image",
+ "jiff 1.1.1",
  "mimalloc",
  "rustix",
  "serde",

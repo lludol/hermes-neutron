@@ -26,9 +26,11 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `GET /api/profiles` | The profiles that a new chat can have |
 | `GET /api/profiles/sessions` | The chats of all profiles, with the pinned and the archived ones |
 | `GET /api/sessions/search` | Finding chats by their messages |
-| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, and moving it to a project |
+| `GET /api/sessions/{id}` | Whether an older chat was read in another app, whether a chat has news before it is marked as read, and whether it is a run of a routine |
+| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
+| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, pausing and deleting them |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 
@@ -49,7 +51,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
 | `model.options`, `session.mutate` | Changing the model of a chat |
 | `session.mutate` | Editing your last message, or sending it again |
-| `approval.respond`, `clarify.respond` | Permissions and questions |
+| `approval.respond`, `clarify.respond` | Permissions, new routines that Hermes suggests, and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |
 
@@ -109,10 +111,11 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Machines**, without their passwords, are in `~/.config/hermes-neutron/machines.json`.
 - **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
 - **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads.
-- **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes and its other apps don't get to know it.
+- **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes is told which chats you read, so that its other apps know it too.
 - **When you last saw which group** is in `seen-groups.json` in the same folder. A message to a group that wasn't sent or may not have arrived, and groups of several machines that aren't complete yet, are in `groups.json` there, until that is settled.
+- **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
 - **Colors, light or dark mode, fonts, text size**, whether steps are shown and whether Hermes may ask for your computer are in `~/.config/hermes-neutron/preferences.json`.
-- **Open chats and groups** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
+- **Open chats, groups and routines** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 
 `cargo test` runs the tests, which need no gateway. Only Linux is tested.

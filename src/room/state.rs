@@ -99,7 +99,10 @@ fn can_allow(request: &str, approval: &Value) -> bool {
     // A label such as `<tool> (…)` is no command. What it stands for is in the description.
     let label = command.strip_prefix('<').and_then(|rest| rest.split_once("> ("));
     let is_label = label.is_some_and(|(name, _)| !name.is_empty() && !name.contains('>'));
+    // Hermes wants to know which of several routines to save, and takes no such answer from a group.
+    let has_choice = approval["jobs"].as_array().is_some_and(|jobs| !jobs.is_empty());
     !request.is_empty()
+        && !has_choice
         && is_same(&approval["request_id"])
         && is_same(&approval["prompt_id"])
         && is_offered
@@ -268,6 +271,7 @@ mod tests {
             json!({"request_id": ""}),
             json!({"request_id": "r2"}),
             json!({"prompt_id": "r2"}),
+            json!({"jobs": [{"index": 1, "name": "News"}, {"index": 2, "name": "Tea"}]}),
         ];
         for change in wrong {
             assert!(!is_allowed(change.clone()), "{change}");

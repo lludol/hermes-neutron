@@ -79,6 +79,11 @@ impl Catalog {
         self.providers.iter().find(|it| it.slug == *slug).map_or_else(|| slug.clone(), |it| it.name.clone())
     }
 
+    /// The same, if the user is signed in to it.
+    pub fn name_of(&self, slug: &str) -> Option<SharedString> {
+        self.providers.iter().find(|it| it.slug == slug).map(|it| it.name.clone())
+    }
+
     /// The favorites, and then all models by provider. Only what has all words of `search` is there.
     fn rows(&self, favorites: &[String], search: &str) -> Vec<Row> {
         let words: Vec<_> = search.split_whitespace().map(str::to_lowercase).collect();

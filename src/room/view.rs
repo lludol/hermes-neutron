@@ -10,8 +10,8 @@ use crate::{
     ago::now,
     attachment::readable_size,
     chat::{
-        ReplyPart, Status, card, chip, code, column, elapsed, failure, remove, reply_text, user_message,
-        visible,
+        ReplyPart, Status, card, chip, code, column, elapsed, failure, remove, reply_text, unsent_card,
+        user_message, visible,
     },
     groups::rooms::Member,
     lazy::LazyColumn,
@@ -276,13 +276,13 @@ impl RoomView {
         let buttons = div().flex().flex_wrap().items_center().gap_2();
         let title = |text: String| self.asker(&decision.member, text, theme, cx);
         let is_known = self.room.as_ref().is_some_and(|room| room.member(&decision.member).is_some());
-        let card = card(theme.highlight).flex().flex_col().gap_3();
+        let card = card(theme.highlight).min_h_0().flex().flex_col().gap_3();
         let stop =
             || button("stop-work", "Stop").outline().on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
         Some(match decision.kind {
             Asked::Approval { command, description, can_allow, .. } => {
                 let note = match is_known {
-                    true => "This app can't show all of what it wants to do, so you can only refuse it here.",
+                    true => "This can't be allowed in a group, so you can only refuse it here.",
                     false => "This app doesn't know who asks, so you can only refuse it here.",
                 };
                 let can_allow = can_allow && is_known;
@@ -292,7 +292,7 @@ impl RoomView {
                     .when(!description.is_empty(), |card| card.child(visible(&description)))
                     .when(!command.is_empty(), |card| {
                         let id = SharedString::from(format!("command-{id}"));
-                        card.child(code(id, visible(&command), theme, cx).max_h(rems(12.5)))
+                        card.child(code(id, visible(&command), theme, cx).min_h(rems(3.)).max_h(rems(12.5)))
                     })
                     .when(!can_allow, |card| card.child(div().text_xs().text_color(theme.muted).child(note)))
                     .child(buttons.children(allow).child(deny).children(more))
@@ -367,20 +367,8 @@ impl RoomView {
             .label("Dismiss")
             .disabled(!can_give_up)
             .on_click(cx.listener(|this, _, window, cx| this.give_up(window, cx)));
-        Some(
-            card(theme.highlight)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .children(why.map(|why| div().text_color(theme.error).child(why)))
-                .when(!text.is_empty(), |card| {
-                    let text = selectable("unsent", text);
-                    card.child(div().id("unsent-box").max_h(rems(7.5)).overflow_y_scroll().child(text))
-                })
-                .child(about)
-                .child(div().flex().gap_2().children(copy).children(again).child(dismiss)),
-        )
+        let buttons = copy.into_iter().chain(again).chain([dismiss]).collect();
+        Some(unsent_card(title, why, String::new(), text, about, buttons, theme))
     }
 
     /// What goes on now, a line for each agent that works.
@@ -722,8 +710,10 @@ impl Render for RoomView {
             }))
             .child(body)
             .child(
-                div().flex_none().px_5().pb_4().pt_1().child(
+                // A high card gives way as in a chat, so that the message box stays in a low tile.
+                div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
                     column()
+                        .min_h_0()
                         .flex()
                         .flex_col()
                         .gap_2()
