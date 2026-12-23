@@ -126,6 +126,8 @@ pub enum ChatEvent {
     Failed,
     /// Hermes waits for the user.
     Asks,
+    /// The user wrote something.
+    Sent,
     /// The chat was read, or its access to this computer changed.
     Changed,
 }
@@ -422,6 +424,14 @@ impl ChatView {
     /// The status, unless the chat isn't connected and so may miss a change.
     pub fn live_status(&self) -> Option<Status> {
         (self.subscription.is_some() && self.loading == Loading::Done).then(|| self.status())
+    }
+
+    /// Whether the messages that are drawn are the newest ones. Those that were read ahead can be old.
+    pub fn shows_newest(&self, cx: &gpui::App) -> bool {
+        self.live_status().is_some()
+            && !self.transcript.is_stale
+            && self.formatting.is_none()
+            && !self.scroller.read(cx).is_scrolled_up()
     }
 
     /// A new chat that nobody has written in.
@@ -995,6 +1005,7 @@ impl ChatView {
         if !self.is_ready() || (text.is_empty() && !has_more) {
             return;
         }
+        cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
             if self.answering.is_some() {
                 return;

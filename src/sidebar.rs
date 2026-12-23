@@ -3,23 +3,26 @@
 mod menu;
 mod profiles;
 mod projects;
+mod reading;
+mod reads;
 
-pub use menu::add_chat_menu;
+pub use menu::{add_chat_menu, add_read_item};
 
 use self::{
     profiles::Origin,
     projects::{Group, Line},
+    reads::Reads,
 };
 use crate::{
     ago::{ago, now},
-    api::{Chat, Hit, Session},
+    api::{Chat, ChatList, HAS_NEWS, Hit, Session},
     ask,
     chat::{ChatKey, ChatRef, Status},
     config::Machine,
     gateway::Gateway,
     origin::{self, OriginWidths},
     projects::{Home, Location, Projects},
-    seen::{Reading, Seen},
+    seen::Reading,
     snippet::Snippet,
     store,
     tags::{self, Tag},
@@ -94,6 +97,8 @@ pub enum SidebarEvent {
     Remove { chat: ChatRef, is_deleted: bool },
     /// The chat was archived or deleted.
     Removed(ChatKey),
+    /// Hermes has the chat as unread now, or as read.
+    Marked { key: ChatKey, is_unread: bool },
     /// The user wants everything to be tried again now.
     Refresh,
 }
@@ -131,6 +136,10 @@ struct Source {
     is_loading: bool,
     /// An update of the most recent chats is on its way.
     is_updating: bool,
+    /// How many of these updates Hermes is being asked for.
+    asking: usize,
+    /// The profiles and ids of the chats that changed since the last one.
+    changed: HashSet<(SharedString, String)>,
     /// What Hermes last said about its chats, by their profile.
     statuses: HashMap<SharedString, Statuses>,
     /// What goes on in them besides the turns.
@@ -253,7 +262,13 @@ pub struct Sidebar {
     selected: Option<ChatKey>,
     /// The chats that the user sees now.
     in_view: Vec<ChatKey>,
-    seen: Seen,
+    /// Those whose messages the user really sees now.
+    on_screen: Vec<ChatKey>,
+    reads: Reads,
+    /// The titles of the chats that the user marked while Hermes was being told something else.
+    wanted: HashMap<ChatKey, SharedString>,
+    /// Waits until Hermes can be told more of what the user read.
+    telling: Task<()>,
     width: Pixels,
     is_resizing: bool,
     hovering: Task<()>,
@@ -313,7 +328,10 @@ impl Sidebar {
             scroll: UniformListScrollHandle::new(),
             selected: None,
             in_view: Vec::new(),
-            seen: store::seen().unwrap_or_default(),
+            on_screen: Vec::new(),
+            reads: Reads::new(store::seen().unwrap_or_default()),
+            wanted: HashMap::new(),
+            telling: Task::ready(()),
             width: store::sidebar_width().map_or(DEFAULT_WIDTH, px).clamp(MIN_WIDTH, MAX_WIDTH),
             is_resizing: false,
             hovering: Task::ready(()),
@@ -326,9 +344,6 @@ impl Sidebar {
 
     /// Adds a machine, or takes over its new name. Its chats come when there is a session.
     pub fn set_machine(&mut self, machine: &Machine, cx: &mut Context<Self>) {
-        if self.seen.add_machine(&machine.id, now()) {
-            store::save_seen(self.seen.clone());
-        }
         match self.source(&machine.id) {
             Some(source) => source.name = machine.name.clone(),
             None => self.sources.push(Source {
@@ -339,6 +354,8 @@ impl Sidebar {
                 error: None,
                 is_loading: false,
                 is_updating: false,
+                asking: 0,
+                changed: HashSet::new(),
                 statuses: HashMap::new(),
                 work: HashMap::new(),
                 followed: HashMap::new(),
@@ -356,8 +373,8 @@ impl Sidebar {
         self.sources.retain(|source| source.id != *id);
         self.retain(|row| row.key.machine != *id);
         self.reading_archived.remove(id);
-        self.seen.remove_machine(id);
-        store::save_seen(self.seen.clone());
+        self.reads.remove_machine(id);
+        self.save_seen();
         self.find(cx);
     }
 
@@ -505,6 +522,7 @@ impl Sidebar {
                     .filter(|row| this.sources.iter().any(|it| it.id == row.key.machine))
                     .collect();
                 sort(&mut this.hits);
+                this.update_hits();
                 cx.notify();
             })
             .ok();
@@ -529,7 +547,7 @@ impl Sidebar {
         source.is_loading = true;
         cx.notify();
         session.retry();
-        let id = id.clone();
+        let (id, asked_at) = (id.clone(), Instant::now());
         cx.spawn(async move |this, cx| {
             let (chats, profiles) = (session.clone(), session.clone());
             let chats = cx.background_spawn(async move { chats.run(|client| client.chats()) });
@@ -546,10 +564,17 @@ impl Sidebar {
                         let failed = list.failed_profiles.join(", ");
                         source.error =
                             (!failed.is_empty()).then(|| format!("Hermes couldn't read: {failed}").into());
+                        if let Some(newest) = newest(&list) {
+                            this.reads.add_machine(&id, newest);
+                        }
                         this.rows.retain(|row| row.key.machine != id);
-                        this.merge(list.chats.iter().map(|chat| Row::new(&id, chat)).collect(), cx);
+                        let rows = list.chats.iter().map(|chat| Row::new(&id, chat)).collect();
+                        this.merge(&id, rows, asked_at, cx);
                     }
-                    Err(error) => source.error = Some(error.to_string().into()),
+                    Err(error) => {
+                        source.error = Some(error.to_string().into());
+                        this.reads.list_failed(&id);
+                    }
                 }
                 cx.notify();
             })
@@ -630,26 +655,31 @@ impl Sidebar {
         });
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(UPDATE_DELAY).await;
-            this.update(cx, |this, _| {
+            let changed = this.update(cx, |this, _| {
                 // What changes from here on needs another update.
-                if let Some(source) = this.source(&id) {
-                    source.is_updating = false;
-                }
-            })
-            .ok();
-            let recent =
-                cx.background_spawn(async move { session.run(|client| client.recent_chats()) }).await;
+                let source = this.source(&id)?;
+                (source.is_updating, source.asking) = (false, source.asking + 1);
+                Some(std::mem::take(&mut source.changed))
+            });
+            let Ok(Some(changed)) = changed else { return };
+            let asked_at = Instant::now();
+            let asking = session.clone();
+            let recent = cx.background_spawn(async move { asking.run(|client| client.recent_chats()) }).await;
             this.update(cx, |this, cx| {
+                let Some(source) = this.source(&id) else { return };
+                source.asking = source.asking.saturating_sub(1);
                 // A failure leaves the list as it is, and the chat says when the connection is lost.
-                if let Ok(recent) = recent
-                    && this.source(&id).is_some()
-                {
+                if recent.is_err() {
+                    this.reads.list_failed(&id);
+                }
+                if let Ok(recent) = recent {
                     // All pinned ones are among these.
                     this.rows
                         .iter_mut()
                         .filter(|row| row.key.machine == id)
                         .for_each(|row| row.is_pinned = false);
-                    this.merge(recent.iter().map(|chat| Row::new(&id, chat)).collect(), cx);
+                    this.merge(&id, recent.iter().map(|chat| Row::new(&id, chat)).collect(), asked_at, cx);
+                    this.read_older(&id, session, changed, &recent, cx);
                 }
             })
             .ok();
@@ -657,15 +687,17 @@ impl Sidebar {
         .detach();
     }
 
-    /// Adds chats, which replace their older versions.
-    fn merge(&mut self, mut new: Vec<Row>, cx: &mut Context<Self>) {
+    /// Adds chats of a list that a machine was asked for at `asked_at`, which replace their older versions.
+    fn merge(&mut self, id: &SharedString, mut new: Vec<Row>, asked_at: Instant, cx: &mut Context<Self>) {
         self.gone.retain(|_, since| since.elapsed() < GONE_TIME);
         new.retain(|row| !self.gone.contains_key(&row.key));
+        for row in &mut new {
+            row.reading = self.reads.correct(&row.key, row.reading, asked_at);
+        }
         let known: HashSet<_> = new.iter().map(|row| row.key.clone()).collect();
         self.rows.retain(|row| !known.contains(&row.key));
         self.rows.splice(0..0, new);
-        // What happens in front of the user is no news later.
-        self.mark_seen(self.in_view.clone());
+        self.watch(id, asked_at, cx);
         sort(&mut self.rows);
         self.find(cx);
         cx.emit(SidebarEvent::Listed);
@@ -713,40 +745,6 @@ impl Sidebar {
         self.sources.iter().find(|source| source.id == row.key.machine)?.tag(row)
     }
 
-    /// Remembers that the user saw all there is in these chats.
-    fn mark_seen(&mut self, keys: Vec<ChatKey>) {
-        let keys: Vec<_> = keys.into_iter().filter(|key| !key.is_new()).collect();
-        if keys.is_empty() {
-            return;
-        }
-        let mut has_changed = false;
-        for row in self.rows.iter().filter(|row| keys.contains(&row.key)) {
-            let updated_at = row.updated_at.unwrap_or(0.);
-            if self.seen.is_missed(&row.key, updated_at, row.reading) {
-                self.seen.mark(&row.key, updated_at.max(now()));
-                has_changed = true;
-            }
-        }
-        if has_changed {
-            store::save_seen(self.seen.clone());
-        }
-    }
-
-    /// Takes over which chats the user sees now.
-    pub fn set_in_view(&mut self, keys: Vec<ChatKey>, cx: &mut Context<Self>) {
-        if self.in_view == keys {
-            return;
-        }
-        // The list can be a little behind, so a chat that the user leaves counts as seen up to now.
-        let left = std::mem::replace(&mut self.in_view, keys);
-        for key in left.iter().chain(&self.in_view) {
-            self.seen.mark(key, now());
-        }
-        store::save_seen(self.seen.clone());
-        self.mark_seen(self.in_view.clone());
-        cx.notify();
-    }
-
     /// The profiles whose chats Hermes can be asked about.
     pub fn profiles(&self, machine: &SharedString) -> Vec<SharedString> {
         self.sources.iter().find(|it| it.id == *machine).map_or(Vec::new(), |it| self.profiles_of(it))
@@ -775,6 +773,7 @@ impl Sidebar {
             source.statuses.insert(profile, statuses);
         }
         if has_changed {
+            self.tell(cx);
             cx.notify();
         }
     }
@@ -788,6 +787,7 @@ impl Sidebar {
     ) {
         if let Some(source) = self.source(machine).filter(|source| source.work != work) {
             source.work = work;
+            self.tell(cx);
             cx.notify();
         }
     }
@@ -800,6 +800,7 @@ impl Sidebar {
     ) {
         if let Some(source) = self.source(machine).filter(|source| source.followed != followed) {
             source.followed = followed;
+            self.tell(cx);
             cx.notify();
         }
     }
@@ -848,8 +849,8 @@ impl Sidebar {
 
     /// Whether something happened in a chat that the user hasn't seen.
     fn is_missed(&self, row: &Row) -> bool {
-        self.seen.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading)
-            && !self.in_view.contains(&row.key)
+        let is_on_screen = self.on_screen.contains(&row.key);
+        self.reads.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading, is_on_screen)
     }
 
     /// How many chats have the dot for that in the list.
@@ -1039,6 +1040,10 @@ impl Sidebar {
     /// Marks the active chat.
     pub fn select(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
         if self.selected != key {
+            // The user came back to its tile.
+            if let Some(key) = &key {
+                self.opened(key, cx);
+            }
             self.selected = key;
             cx.notify();
         }
@@ -1341,7 +1346,10 @@ impl Sidebar {
                         ),
                 ),
         )
-        .context_menu(move |menu, window, cx| menu::add_chat_menu(menu, &this, &chat, status, window, cx))
+        .context_menu(move |menu, window, cx| {
+            let menu = add_read_item(menu, &this, &chat, cx);
+            add_chat_menu(menu, &this, &chat, status, window, cx)
+        })
     }
 }
 
@@ -1444,6 +1452,7 @@ fn sort(rows: &mut [Row]) {
 /// Why the gateway refuses to change a chat.
 fn reason(refusal: &str) -> String {
     match refusal {
+        HAS_NEWS => "It has something new.".into(),
         "session_busy" => "Hermes works in it. Stop it first.".into(),
         "revision_conflict" | "stale_generation" => "It just changed. Look at it, and then try again.".into(),
         "invalid_project" => "Hermes doesn't have this project any more.".into(),
@@ -1462,9 +1471,25 @@ fn simplified(text: &str) -> String {
     text.nfd().filter(|it| !is_combining_mark(*it)).flat_map(char::to_lowercase).collect()
 }
 
+/// The last change in the first list of a machine, if it has the chats of all profiles.
+fn newest(list: &ChatList) -> Option<f64> {
+    let times = list.chats.iter().filter_map(Chat::updated_at);
+    list.failed_profiles.is_empty().then(|| times.fold(0., f64::max))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Sidebar, Status, reason, simplified};
+    use super::{ChatList, Sidebar, Status, newest, reason, simplified};
+
+    #[test]
+    fn a_first_list_with_gaps_does_not_say_what_is_old() {
+        let chat = serde_json::from_str(r#"{"id":"1","last_active":20.5}"#).unwrap();
+        let mut list = ChatList { chats: vec![chat], failed_profiles: Vec::new() };
+        assert_eq!(newest(&list), Some(20.5));
+        list.failed_profiles.push("work".into());
+        assert_eq!(newest(&list), None);
+        assert_eq!(newest(&ChatList::default()), Some(0.));
+    }
 
     #[test]
     fn a_command_in_the_background_does_not_hide_what_is_new() {

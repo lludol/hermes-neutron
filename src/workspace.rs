@@ -109,6 +109,8 @@ pub struct Workspace {
     section: Section,
     unread: Unread,
     tiles: Entity<Tiles>,
+    /// The tabs whose newest messages were drawn last, in a window in use and with nothing in front of them.
+    drawn: Vec<Tab>,
     /// It is shown instead of the tiles.
     settings: Option<Entity<SettingsView>>,
     /// Why the machines can't be saved or read.
@@ -192,6 +194,7 @@ impl Workspace {
         cx.observe(&routines, |this, _, cx| this.count(cx)).detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
+            this.look(window, cx);
             if window.is_window_active() {
                 // The user is here, so nothing has to be announced any more.
                 for tag in this.notified.drain() {
@@ -222,6 +225,7 @@ impl Workspace {
             routines,
             section: Section::Chats,
             unread: Unread::default(),
+            drawn: Vec::new(),
             settings: None,
             problem: None,
             is_file_broken: false,
@@ -423,6 +427,9 @@ impl Workspace {
                 self.drafts.remove(key);
                 self.chats_changed(&key.machine, cx);
             }
+            SidebarEvent::Marked { key, is_unread } => {
+                self.inbox.update(cx, |inbox, cx| inbox.marked(key, *is_unread, cx));
+            }
             SidebarEvent::Remove { chat, is_deleted } => self.remove_chat(chat, *is_deleted, window, cx),
             SidebarEvent::Refresh => self.wake_all(),
         }
@@ -499,7 +506,7 @@ impl Workspace {
                 self.tiles.update(cx, |tiles, cx| tiles.place(routine.into(), *tile, *place, window, cx));
             }
             TilesEvent::Dropped(TabRef::Chat(chat), tile, place) => {
-                self.inbox.update(cx, |inbox, cx| inbox.read_item(&chat.key, cx));
+                self.inbox.update(cx, |inbox, _| inbox.read_item(&chat.key));
                 let open = self.find(&chat.key, cx);
                 let chat = open.unwrap_or_else(|| self.new_chat(chat.clone(), window, cx));
                 self.tiles.update(cx, |tiles, cx| tiles.place(chat.into(), *tile, *place, window, cx));
@@ -653,6 +660,31 @@ impl Workspace {
         });
     }
 
+    /// The tabs that the user sees now. One that was just opened comes with the next frame.
+    fn on_screen<'a>(&'a self, cx: &Context<Self>) -> impl Iterator<Item = &'a Tab> + use<'a> {
+        let in_view = self.tiles.read(cx).in_view();
+        self.drawn.iter().filter(move |tab| in_view.contains(tab))
+    }
+
+    /// Takes over what the user sees. This comes with each frame, since many things can hide a chat: the settings, a
+    /// dialog, another window, a lost connection, or that it isn't loaded yet.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut drawn = Vec::new();
+        if window.is_window_active() && self.settings.is_none() && !window.has_active_dialog(cx) {
+            drawn = self.tiles.read(cx).in_view();
+            drawn.retain(|tab| match tab {
+                Tab::Chat(chat) => chat.read(cx).shows_newest(cx),
+                Tab::Room(room) => room.read(cx).is_live(),
+                // Nothing in it counts as read or unread.
+                Tab::Routine(_) => false,
+            });
+        }
+        if self.drawn != drawn {
+            self.drawn = drawn;
+            cx.defer_in(window, |this, _, cx| this.mark_active(cx));
+        }
+    }
+
     fn mark_active(&self, cx: &mut Context<Self>) {
         let tiles = self.tiles.read(cx);
         let (chat, room) = match tiles.active() {
@@ -660,16 +692,18 @@ impl Workspace {
             Some(Tab::Room(room)) => (None, Some(room.read(cx).key.clone())),
             Some(Tab::Routine(_)) | None => (None, None),
         };
-        let in_view = tiles.in_view();
-        let in_view = in_view.iter().filter_map(Tab::chat).map(|chat| chat.read(cx).key.clone()).collect();
+        let key_of = |chat: &Entity<ChatView>| chat.read(cx).key.clone();
+        let in_view = tiles.in_view().iter().filter_map(Tab::chat).map(key_of).collect();
+        let on_screen = self.on_screen(cx).filter_map(Tab::chat).map(key_of).collect();
         self.mark_rooms(room, cx);
         self.mark_routines(cx);
         let key = chat;
         self.inbox.update(cx, |inbox, cx| inbox.select(key.clone(), cx));
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.select(key, cx);
-            sidebar.set_in_view(in_view, cx);
+            sidebar.set_in_view(in_view, on_screen, cx);
         });
+        self.inbox.update(cx, |inbox, cx| inbox.read_seen(cx));
         for host in &self.hosts {
             self.update_followed(&host.machine.id, cx);
         }
@@ -987,6 +1021,10 @@ impl Workspace {
                     this.mark_active(cx);
                     return this.save_chats(cx);
                 }
+                ChatEvent::Sent => {
+                    let key = chat.read(cx).key.clone();
+                    return this.sidebar.update(cx, |sidebar, cx| sidebar.opened(&key, cx));
+                }
                 ChatEvent::Changed => {
                     // The tab shows some of it.
                     this.tiles.update(cx, |_, cx| cx.notify());
@@ -1107,7 +1145,9 @@ impl Workspace {
                 host.ask_work.try_send(()).ok();
             }
         }
+        self.sidebar.update(cx, |sidebar, _| sidebar.heard(id, &events));
         for event in events.iter().filter(|event| event.kind == "sessions.changed") {
+            self.sidebar.update(cx, |sidebar, _| sidebar.changed(id, &event.payload));
             self.inbox.update(cx, |inbox, cx| inbox.update_soon(id, &event.payload, cx));
             self.routines.update(cx, |routines, cx| routines.chats_changed(id, &event.payload, cx));
         }
@@ -1299,6 +1339,7 @@ impl Connection {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.look(window, cx);
         let theme = Theme::of(cx);
         let sidebar = self.sidebar.read(cx);
         let is_resizing = sidebar.is_resizing();

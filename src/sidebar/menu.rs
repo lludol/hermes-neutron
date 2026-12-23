@@ -86,6 +86,27 @@ pub fn add_chat_menu(
     menu.item(rename).item(archive).item(delete)
 }
 
+/// Adds a way to mark a chat as unread, or as read if it is unread. It is only in the menus of a right-click. Nothing
+/// is added where that isn't possible: in the archive, for a new chat, and with an older Hermes.
+pub fn add_read_item(
+    menu: PopupMenu,
+    sidebar: &WeakEntity<Sidebar>,
+    chat: &ChatRef,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let state = sidebar.read_with(cx, |this, _| {
+        let is_unread = this.can_mark(&chat.key).filter(|_| !this.known_of(&chat.key).is_archived)?;
+        Some((is_unread, this.is_marking(&chat.key)))
+    });
+    let Ok(Some((is_unread, is_marking))) = state else { return menu };
+    let label = if is_unread { "Mark as read" } else { "Mark as unread" };
+    let (sidebar, chat) = (sidebar.clone(), chat.clone());
+    let item = PopupMenuItem::new(label).disabled(is_marking).on_click(move |_, _, cx| {
+        sidebar.update(cx, |this, cx| this.mark_chat(chat.clone(), !is_unread, cx)).ok();
+    });
+    menu.item(item)
+}
+
 impl Sidebar {
     fn known_of(&self, key: &ChatKey) -> Known {
         Known::of(key, &self.rows, self.archived.as_deref(), &self.hits, self.leaving.contains(key))

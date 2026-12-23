@@ -8,7 +8,7 @@ use crate::{
     room::RoomView,
     routine::RoutineView,
     routines::RoutineRef,
-    sidebar::{Sidebar, add_chat_menu},
+    sidebar::{Sidebar, add_chat_menu, add_read_item},
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
         profile_hue, routines_icon, terminal_icon, title_tooltip,
@@ -310,6 +310,11 @@ impl Tiles {
     pub fn show(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.layout.show(tab);
         self.changed(window, cx);
+        // It may be in view already, but the user wants to read it now.
+        if let Some(chat) = tab.chat() {
+            let key = chat.read(cx).key.clone();
+            self.sidebar.update(cx, |sidebar, cx| sidebar.opened(&key, cx)).ok();
+        }
     }
 
     /// Shows the next tab, or the one before.
@@ -592,7 +597,7 @@ impl Tiles {
         // An open menu stays with its id, and must go when another chat is shown.
         let button = Button::new(("chat-menu", chat.entity_id())).ghost().small().icon(IconName::Ellipsis);
         let button = button.tooltip("Archive, rename and more").disabled(is_new);
-        let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, chat_menu(chat, &self.sidebar));
+        let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, chat_menu(chat, &self.sidebar, false));
         div()
             .flex()
             .flex_none()
@@ -637,7 +642,7 @@ impl Tiles {
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet, and what can be done with a group is in the group.
         let has_menu = tab.chat().filter(|chat| !chat.read(cx).key.is_new());
-        let menu = has_menu.map(|chat| chat_menu(chat, &self.sidebar));
+        let menu = has_menu.map(|chat| chat_menu(chat, &self.sidebar, true));
         let (shown, middle, closed, id_of_menu) = (tab.clone(), tab.clone(), tab.clone(), tab.id());
         div()
             .id(("tab", tab.id()))
@@ -739,15 +744,17 @@ fn line_below(theme: Theme) -> Div {
     div().absolute().bottom_0().left_0().w_full().h(px(1.)).bg(theme.border)
 }
 
-/// The menu that a chat has in the list too.
+/// The menu that a chat has in the list too. Only that of a right-click can mark it as unread.
 fn chat_menu(
     chat: &Entity<ChatView>,
     sidebar: &WeakEntity<Sidebar>,
+    is_right_click: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<> {
     let (chat, sidebar) = (chat.clone(), sidebar.clone());
     move |menu, window, cx| {
         let view = chat.read(cx);
         let (named, status) = (ChatRef { key: view.key.clone(), title: view.title().clone() }, view.status());
+        let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
         add_chat_menu(menu, &sidebar, &named, status, window, cx)
     }
 }

@@ -80,7 +80,7 @@ impl Workspace {
                 this.tiles.update(cx, |tiles, cx| tiles.close(&tab, window, cx));
             }
             RoutineEvent::Open(chat) => {
-                this.inbox.update(cx, |inbox, cx| inbox.read_item(&chat.key, cx));
+                this.inbox.update(cx, |inbox, _| inbox.read_item(&chat.key));
                 this.open(chat, window, cx);
             }
         })

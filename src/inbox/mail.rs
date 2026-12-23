@@ -64,6 +64,13 @@ pub fn merge<'a>(boxes: impl Iterator<Item = &'a [Item]>) -> Vec<Item> {
     all
 }
 
+/// The unread items that were still running in the last list.
+pub fn just_finished(old: &[Item], new: &[Item]) -> Vec<ChatKey> {
+    let was_running = |item: &&Item| old.iter().any(|it| it.key == item.key && it.is_running);
+    let finished = new.iter().filter(|item| item.is_unread && !item.is_running).filter(was_running);
+    finished.map(|item| item.key.clone()).collect()
+}
+
 /// What the user has read here, and when Hermes knew it, if it does already. A list that was asked for
 /// before that may still have it as unread.
 #[derive(Default)]
@@ -81,7 +88,8 @@ impl Reads {
         self.0.insert(key.clone(), Some(now));
     }
 
-    pub fn refused(&mut self, key: &ChatKey) {
+    /// Hermes refused it, or the user marked it as unread.
+    pub fn unread(&mut self, key: &ChatKey) {
         self.0.remove(key);
     }
 
@@ -214,6 +222,18 @@ mod tests {
     }
 
     #[test]
+    fn finds_what_just_finished() {
+        let done = [item("work", "a", 1.), item("work", "b", 1.)];
+        let mut old = done.clone();
+        old[0].is_running = true;
+        assert_eq!(just_finished(&old, &done), [done[0].key.clone()]);
+        // It was marked as unread, or is new.
+        assert_eq!(just_finished(&done, &done), []);
+        assert_eq!(just_finished(&[], &done), []);
+        assert_eq!(just_finished(&old, &old), []);
+    }
+
+    #[test]
     fn an_old_list_does_not_undo_what_was_read() {
         let (mut reads, start) = (Reads::default(), Instant::now());
         let at = |seconds| start + Duration::from_secs(seconds);
@@ -236,7 +256,7 @@ mod tests {
         assert!(is_unread(&mut reads, "work", at(4)));
 
         reads.start(&key);
-        reads.refused(&key);
+        reads.unread(&key);
         assert!(is_unread(&mut reads, "work", at(1)));
     }
 
