@@ -262,6 +262,8 @@ pub enum Change {
     Added,
     /// The entry at this index has another text or state.
     Updated(usize),
+    /// The entry that was at this index is gone.
+    Removed(usize),
 }
 
 /// The part of the reply that is being written. The gateway numbers the parts and says where in one
@@ -287,8 +289,12 @@ pub struct Transcript {
     /// Another app stopped a turn and the messages after it, until someone resumes them.
     pub is_paused: bool,
     pub lost: Option<Lost>,
-    /// The message that is sent and whose turn hasn't started: its submission, and its id once known.
-    sending: Option<(String, Option<String>)>,
+    /// The message that is sent and whose turn hasn't started, with the key of its entry.
+    sending: Option<(Queued, u64)>,
+    /// What the gateway calls the message that the last turn answers.
+    turn: Option<String>,
+    /// The gateway tells its queue, and so what it calls a message before the turn of that message starts.
+    has_queue: bool,
     pub generation: Option<u64>,
     /// When the turn started, in seconds since the Unix epoch.
     pub started_at: Option<f64>,
@@ -429,9 +435,15 @@ impl Transcript {
         self.prompts.extend(list(&snapshot["prompts"]).filter_map(Prompt::parse));
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
-        self.sending = None;
-        self.queued.clear();
-        if !snapshot["pending"].is_array() {
+        self.turn = None;
+        self.has_queue = snapshot["pending"].is_array();
+        if self.has_queue {
+            // The gateway doesn't know what is still being sent. That comes, or it fails, which says so.
+            self.hold();
+            self.queued.retain(|it| it.id.is_none() && !it.is_listed);
+        } else {
+            self.sending = None;
+            self.queued.clear();
             self.lost = None;
         }
         self.follow_queue(snapshot);
@@ -480,15 +492,28 @@ impl Transcript {
 
     /// Shows a message that the user sends. It waits if a turn is running or lost, or others wait already.
     pub fn send(&mut self, submission: &str, text: String, now: f64) -> Vec<Change> {
-        let submission = submission.to_owned();
+        let message =
+            Queued { submission: submission.to_owned(), id: None, item: Item::User(text), is_listed: false };
         if self.phase != Phase::Idle || self.lost.is_some() || !self.queued.is_empty() {
-            self.queued.push_back(Queued { submission, id: None, item: Item::User(text), is_listed: false });
+            self.queued.push_back(message);
             return Vec::new();
         }
-        self.sending = Some((submission, None));
         self.phase = Phase::Sending;
         self.started_at = Some(now);
-        vec![self.push(Item::User(text))]
+        let change = self.push(message.item.clone());
+        self.sending = Some((message, self.next_key));
+        vec![change]
+    }
+
+    /// Another turn runs before that of the message being sent, which waits like the others from here on.
+    fn hold(&mut self) -> Option<Change> {
+        let (message, key) = self.sending.take()?;
+        // What the user sent after it stays behind it.
+        let place = self.queued.iter().position(|it| !it.is_listed).unwrap_or(self.queued.len());
+        self.queued.insert(place, message);
+        let index = self.entries.iter().position(|entry| entry.key == key)?;
+        self.entries.remove(index);
+        Some(Change::Removed(index))
     }
 
     /// Forgets the last message of the user and all that came after it.
@@ -509,18 +534,27 @@ impl Transcript {
     }
 
     /// The gateway has the message, and calls it `id`.
-    pub fn accepted(&mut self, submission: &str, id: &str) {
-        if let Some(queued) = self.queued.iter_mut().find(|it| it.submission == submission) {
-            queued.id = Some(id.to_owned());
-        } else if let Some(sending) = self.sending.as_mut().filter(|it| it.0 == submission) {
-            sending.1 = Some(id.to_owned());
+    pub fn accepted(&mut self, submission: &str, id: &str) -> Vec<Change> {
+        if let Some(index) = self.queued.iter().position(|it| it.submission == submission) {
+            self.queued[index].id = Some(id.to_owned());
+            if self.turn.as_deref() == Some(id)
+                && let Some(queued) = self.queued.remove(index)
+            {
+                // Its turn has started already, and nobody could tell that it was this one's.
+                self.is_stale = true;
+                return vec![self.push(queued.item)];
+            }
+        } else if let Some((sending, _)) = self.sending.as_mut().filter(|it| it.0.submission == submission) {
+            sending.id = Some(id.to_owned());
         }
+        Vec::new()
     }
 
     /// Takes a message out of the queue that will never run.
     pub fn cancelled(&mut self, id: &str) -> Vec<Change> {
         self.queued.retain(|it| it.id.as_deref() != Some(id));
-        if self.phase == Phase::Sending && self.sending.as_ref().is_some_and(|it| it.1.as_deref() == Some(id))
+        if self.phase == Phase::Sending
+            && self.sending.as_ref().is_some_and(|it| it.0.id.as_deref() == Some(id))
         {
             self.finish(ToolState::Stopped);
             return vec![self.push(Item::Notice("Cancelled".into()))];
@@ -536,6 +570,7 @@ impl Transcript {
     /// Takes over the gateway's queue, if `state` has it.
     fn follow_queue(&mut self, state: &Value) {
         let Some(rows) = state["pending"].as_array() else { return };
+        self.has_queue = true;
         self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
         let before = self.lost.take();
         self.lost = rows.iter().find(|row| string(row, "status") == "unknown").map(Lost::parse);
@@ -555,7 +590,10 @@ impl Transcript {
         self.is_stale |= known.iter().any(has_started);
         for row in rows.iter().filter(|row| string(row, "status") == "queued") {
             let mut queued = Queued::parse(row);
-            if self.sending.as_ref().is_some_and(|it| it.0 == queued.submission) {
+            if let Some((sending, _)) =
+                self.sending.as_mut().filter(|it| it.0.submission == queued.submission)
+            {
+                sending.id = queued.id;
                 continue;
             }
             // What the user sent here also names its files.
@@ -737,38 +775,55 @@ impl Transcript {
     /// A turn starts, which answers the message that the gateway calls `id`. If that is one of Hermes itself,
     /// `card` can say in a few words what it is about.
     fn start(&mut self, id: Option<&str>, card: &str) -> Vec<Change> {
+        // What the user sent has no card. If the gateway told its queue, it also told its name for a message.
+        let is_user = card.is_empty();
+        let is_named = |own: Option<&str>| match (own, id) {
+            (Some(own), Some(id)) => own == id,
+            (None, Some(_)) => is_user && !self.has_queue,
+            (_, None) => is_user,
+        };
+        let sending = self.sending.as_ref().filter(|_| self.phase == Phase::Sending);
+        let is_sending = sending.is_some_and(|it| is_named(it.0.id.as_deref()));
+        let index = match id {
+            Some(_) => {
+                let find = |id: Option<&str>| self.queued.iter().position(|it| it.id.as_deref() == id);
+                // It may have started before the gateway told what it calls it.
+                find(id).or_else(|| find(None).filter(|_| is_named(None)))
+            }
+            None => is_user.then_some(0),
+        };
+        let queued = index.filter(|_| !is_sending).and_then(|index| self.queued.remove(index));
         let was_sending = self.phase == Phase::Sending;
-        self.sending = None;
+        self.turn = id.map(str::to_owned);
         self.phase = Phase::Working;
         self.segment = None;
         self.thinking = None;
         self.status = None;
-        if was_sending {
+        if is_sending {
+            self.sending = None;
             return Vec::new();
         }
+        let mut changes = Vec::new();
+        if was_sending {
+            changes.extend(self.hold());
+        }
+        self.sending = None;
         self.started_at = Some(crate::ago::now());
-        let index = match id {
-            // It may have started before the gateway told what it calls it.
-            Some(_) => {
-                let find = |id: Option<&str>| self.queued.iter().position(|it| it.id.as_deref() == id);
-                // What the user sent has no card.
-                find(id).or_else(|| find(None).filter(|_| card.is_empty()))
-            }
-            None => Some(0),
-        };
-        match index.and_then(|index| self.queued.remove(index)) {
+        let item = match queued {
             Some(Queued { item: Item::Notice(text), .. }) => {
                 // The stored rows say how Hermes shows it.
                 self.is_stale = true;
-                vec![self.push(notice(if card.is_empty() { &text } else { card }))]
+                Some(notice(if is_user { &text } else { card }))
             }
-            Some(queued) => vec![self.push(queued.item)],
+            Some(queued) => Some(queued.item),
             None => {
                 // The turn came from somewhere else, and its message is only in the stored rows.
                 self.is_stale = true;
-                if card.is_empty() { Vec::new() } else { vec![self.push(notice(card))] }
+                (!is_user).then(|| notice(card))
             }
-        }
+        };
+        changes.extend(item.map(|item| self.push(item)));
+        changes
     }
 
     fn reply_delta(&mut self, payload: &Value) -> Vec<Change> {
@@ -1344,6 +1399,134 @@ mod tests {
         chat.apply(&start(card));
         assert_eq!(items(&chat).pop(), Some(Item::Notice("Finished: make".into())));
         assert_eq!(queue(&chat), [("two", None)]);
+    }
+
+    /// A command in the background ends while a message is sent, so Hermes answers that first.
+    #[test]
+    fn a_turn_of_hermes_is_not_taken_for_the_message_being_sent() {
+        let mut chat = sending();
+        chat.apply(&starts("id-wake", "Finished"));
+        chat.apply(&delta(1, 0, "It ended"));
+        let ended = [Item::Notice("Finished".into()), assistant("It ended")];
+        assert_eq!((items(&chat), queue(&chat)), (ended.to_vec(), vec![("one", None)]));
+        chat.apply(&event("message.complete", json!({"text": "It ended", "status": "complete"})));
+        assert!(chat.is_stale);
+        chat.apply(&running(json!([waiting("one", "queued")])));
+        chat.accepted("one", "id-one");
+        chat.apply(&starts("id-one", ""));
+        chat.apply(&running(json!([waiting("one", "started")])));
+        assert_eq!(items(&chat), [ended.to_vec(), vec![Item::User("one".into())]].concat());
+        assert!(chat.queued.is_empty());
+    }
+
+    /// The message `one` is sent in an idle chat.
+    fn sending() -> Transcript {
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": false, "pending": []}), &[], None);
+        chat.send("one", "one".into(), 1.);
+        chat
+    }
+
+    fn starts(id: &str, card: &str) -> Event {
+        Event { message: Some(id.into()), ..event("message.start", json!({"display_text": card})) }
+    }
+
+    fn running(pending: Value) -> Event {
+        event("session.info", json!({"running": true, "pending": pending}))
+    }
+
+    #[test]
+    fn a_sent_message_is_shown_once() {
+        let one = [Item::User("one".into())];
+        // The gateway says what it calls the message before its turn starts, and the receipt comes last.
+        let mut chat = sending();
+        chat.apply(&running(json!([waiting("one", "queued")])));
+        chat.apply(&starts("id-one", ""));
+        assert_eq!(chat.accepted("one", "id-one"), []);
+        assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, false));
+        // The receipt comes first.
+        let mut chat = sending();
+        chat.accepted("one", "id-one");
+        chat.apply(&starts("id-one", ""));
+        assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, false));
+        // An older gateway doesn't tell its queue.
+        let mut chat = Transcript::default();
+        chat.send("one", "one".into(), 1.);
+        chat.apply(&starts("id-one", ""));
+        chat.accepted("one", "id-one");
+        assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, false));
+        // The news about the queue came too late, so only the receipt says whose turn it is.
+        let mut chat = sending();
+        chat.apply(&starts("id-one", ""));
+        assert_eq!((items(&chat).len(), chat.queued.len()), (0, 1));
+        assert_eq!(chat.accepted("one", "id-one"), [Change::Added]);
+        assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, true));
+    }
+
+    #[test]
+    fn a_message_waits_for_a_turn_that_was_faster() {
+        // Hermes has no card for what a command wrote, and another app has none either.
+        for is_known in [false, true] {
+            let mut chat = sending();
+            if is_known {
+                chat.accepted("one", "id-one");
+            }
+            assert_eq!(chat.send("two", "two".into(), 2.), []);
+            assert_eq!(chat.apply(&starts("id-other", "")), [Change::Removed(0)]);
+            let own = is_known.then_some("id-one");
+            assert_eq!(queue(&chat), [("one", own), ("two", None)]);
+            assert!(chat.is_stale && items(&chat).is_empty());
+            // The stored rows are read when the turn ends, and don't have the message.
+            chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
+            chat.replace(&[json!({"role": "user", "text": "other"})]);
+            chat.accepted("one", "id-one");
+            chat.apply(&starts("id-one", ""));
+            assert_eq!(items(&chat), [Item::User("other".into()), Item::User("one".into())]);
+            assert_eq!(queue(&chat), [("two", None)]);
+        }
+    }
+
+    #[test]
+    fn a_message_that_waits_can_be_refused_or_cancelled() {
+        let mut chat = sending();
+        chat.apply(&starts("id-wake", "Finished"));
+        chat.send_failed("one", "No".into());
+        let failed = [Item::Notice("Finished".into()), Item::Error("No".into())];
+        assert_eq!((chat.phase, items(&chat), chat.queued.len()), (Phase::Working, failed.to_vec(), 0));
+        let mut chat = sending();
+        chat.apply(&starts("id-wake", "Finished"));
+        chat.accepted("one", "id-one");
+        chat.cancelled("id-one");
+        assert_eq!((chat.phase, items(&chat).len(), chat.queued.len()), (Phase::Working, 1, 0));
+    }
+
+    #[test]
+    fn a_lost_connection_keeps_what_is_being_sent() {
+        let snapshot = |pending: Value| json!({"running": false, "pending": pending});
+        for has_waited in [false, true] {
+            let mut chat = sending();
+            if has_waited {
+                chat.apply(&starts("id-wake", "Finished"));
+            }
+            chat.replace(&[]);
+            chat.join(&snapshot(json!([])), &[], None);
+            assert_eq!((chat.phase, items(&chat).len(), queue(&chat)), (Phase::Idle, 0, vec![("one", None)]));
+            // The gateway has it by now, and tells it again.
+            chat.join(&snapshot(json!([waiting("one", "queued")])), &[], None);
+            assert_eq!(queue(&chat), [("one", Some("id-one"))]);
+            chat.apply(&starts("id-one", ""));
+            assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("one".into())], 0));
+        }
+        // The old connection says that it failed.
+        let mut chat = sending();
+        chat.join(&snapshot(json!([])), &[], None);
+        chat.send_failed("one", "No".into());
+        assert_eq!((items(&chat), chat.queued.len()), (vec![Item::Error("No".into())], 0));
+        // Its turn has ended meanwhile, so the stored rows have it.
+        let mut chat = sending();
+        chat.accepted("one", "id-one");
+        chat.join(&snapshot(json!([])), &[], None);
+        assert!(chat.queued.is_empty());
     }
 
     #[test]

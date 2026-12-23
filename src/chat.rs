@@ -910,6 +910,14 @@ impl ChatView {
         for change in changes {
             match change {
                 Change::Added => added += 1,
+                Change::Removed(index) => {
+                    updated = updated
+                        .iter()
+                        .filter(|it| **it != index)
+                        .map(|it| it - usize::from(*it > index))
+                        .collect();
+                    self.scroller.update(cx, |scroller, cx| scroller.splice(index..index + 1, 0, cx));
+                }
                 Change::Updated(index) => {
                     updated.insert(index);
                 }
@@ -1045,7 +1053,8 @@ impl ChatView {
                 let error = match result {
                     Ok(receipt) => {
                         let id = receipt["admission_id"].as_str().unwrap_or_default();
-                        return this.transcript.accepted(&submission, id);
+                        let changes = this.transcript.accepted(&submission, id);
+                        return this.changed(changes, cx);
                     }
                     Err(error) => format!("Your message may not have been sent. {error}"),
                 };
