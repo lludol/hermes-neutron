@@ -53,6 +53,11 @@ const RESULTS = [
 ].map(([job_name, profile, age, preview, unread], index) => ({ profile, session_id: `run-${index}`, job_id: `job-${index}`, job_name,
   delivered_at: now() - age, preview, unread: Boolean(unread), running: false }));
 
+// The routines that they came from, which only have to be there for their icon.
+const ROUTINES = RESULTS.map(({ profile, job_id, job_name }) => ({ id: job_id, name: job_name, profile, prompt: "", enabled: true, state: "scheduled",
+  schedule: { kind: "cron", expr: "0 7 * * *" }, schedule_display: "0 7 * * *", next_run_at: new Date((now() + 9 * HOUR) * 1000).toISOString(),
+  last_run_at: null, last_status: null, deliver: "inbox" }));
+
 const user = text => ({ role: "user", text, row_kind: "message" });
 const thought = reasoning => ({ role: "assistant", text: "", reasoning, row_kind: "message" });
 const tool = (name, context, output) =>
@@ -121,6 +126,7 @@ const routes = {
   "/api/profiles": () => ({ profiles: PROFILES.map((name, index) => ({ name, is_default: !index })) }),
   "/api/plugins/chat-tags/tags": () =>
     ({ tags: Object.fromEntries(CHATS.filter(chat => chat.tag).map(chat => [chat.id, chat.tag])) }),
+  "/api/cron/jobs": query => ROUTINES.filter(routine => routine.profile === query.get("profile")),
   "/api/profiles/sessions": () => ({ sessions: CHATS, total: CHATS.length, errors: [] }),
 };
 
@@ -128,7 +134,7 @@ Bun.serve({
   hostname: "127.0.0.1",
   port: Number(process.env.PORT ?? 18700),
   async fetch(request, server) {
-    const { pathname } = new URL(request.url);
+    const { pathname, searchParams } = new URL(request.url);
     if (pathname === "/auth/password-login") {
       const { username, password } = await request.json();
       const ok = username === "demo" && password === "demo";
@@ -136,7 +142,7 @@ Bun.serve({
     }
     if (pathname === "/api/ws") return server.upgrade(request) ? undefined : new Response("", { status: 400 });
     const route = routes[pathname];
-    return route ? Response.json(route()) : Response.json({ detail: "Not Found" }, { status: 404 });
+    return route ? Response.json(route(searchParams)) : Response.json({ detail: "Not Found" }, { status: 404 });
   },
   websocket: {
     open(socket) {
