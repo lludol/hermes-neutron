@@ -22,6 +22,9 @@ use std::{ops::RangeInclusive, time::Duration};
 /// The bars at the top of the list and of the chats, which form one line.
 pub const BAR_HEIGHT: Rems = rems(2.5);
 
+/// The icons at the left of the window.
+pub const RAIL_WIDTH: Rems = rems(3.);
+
 /// The size of `text_sm`, which most text has, in pixels.
 pub const TEXT_SIZE: u8 = 14;
 
@@ -49,6 +52,10 @@ pub fn filter_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/list-filter.svg"))
 }
 
+pub fn chats_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/message-square.svg"))
+}
+
 pub fn monitor_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/monitor.svg"))
 }
@@ -63,6 +70,15 @@ pub fn retry_icon() -> Icon {
 
 pub fn stop_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/stop.svg"))
+}
+
+/// For a command in the background. It stands still, since a server can run forever.
+pub fn terminal_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/terminal.svg"))
+}
+
+pub fn subagent_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/bot.svg"))
 }
 
 /// How wide a text is in `text_xs`, and in a weight if it has its own.

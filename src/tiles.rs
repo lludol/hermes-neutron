@@ -3,7 +3,10 @@
 use crate::{
     chat::{ChatRef, ChatView, Status},
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
-    theme::{BAR_HEIGHT, Theme, icon_slot, loader, monitor_icon, profile_dot, profile_hue, title_tooltip},
+    theme::{
+        BAR_HEIGHT, Theme, icon_slot, loader, monitor_icon, profile_dot, profile_hue, terminal_icon,
+        title_tooltip,
+    },
 };
 use gpui::{
     Along, AnyElement, Axis, Context, CursorStyle, DragMoveEvent, Empty, Entity, EventEmitter, MouseButton,
@@ -364,6 +367,7 @@ impl Tiles {
             Status::Waiting => {
                 Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element()
             }
+            Status::Running => terminal_icon().xsmall().text_color(theme.accent).into_any_element(),
             Status::Idle => profile_dot(color).into_any_element(),
         };
         let (shown, middle, closed) = (chat.clone(), chat.clone(), chat.clone());

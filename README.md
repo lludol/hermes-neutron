@@ -37,7 +37,10 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `session.create`, `prompt.submit` | Starting a chat and sending messages |
 | `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live |
 | `session.active_list` | Showing where Hermes works or waits for you |
+| `subagent.roster`, `subagent.list`, `process.list` | Showing where subagents and background commands go on |
+| `subagent.interrupt`, `process.kill` | Stopping one of them |
 | `projects.list` | The projects, and where a new chat in one starts |
+| `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read |
 | `session.interrupt` | Stopping Hermes |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
@@ -83,7 +86,7 @@ cargo run --release
 
 To have it in the launcher of your Linux desktop, run `./install.sh`. It builds the app and puts it into `~/.local`, for your user only. Run it again after `git pull` to update, or `./install.sh remove` to take it away.
 
-The first launch asks for the address, username and password of a machine that runs Hermes. The gear above the list opens the settings later, to add, edit or remove machines.
+The first launch asks for the address, username and password of a machine that runs Hermes. The gear at the bottom left opens the settings later, to add, edit or remove machines.
 
 Only gateways that you host yourself, with a username and a password, work for now. The address must use https, except on this computer.
 

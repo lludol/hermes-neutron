@@ -9,9 +9,11 @@ mod files;
 mod fonts;
 mod gateway;
 mod highlight;
+mod inbox;
 mod layout;
 mod lazy;
 mod models;
+mod origin;
 mod picture;
 mod preferences;
 mod projects;
@@ -28,6 +30,7 @@ mod tags;
 mod theme;
 mod tiles;
 mod transcript;
+mod work;
 mod workspace;
 
 use gpui::{

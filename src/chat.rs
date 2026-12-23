@@ -1,6 +1,7 @@
 //! The open chat: its messages, what Hermes does now, its questions, and the composer.
 
 mod access;
+mod background;
 mod find;
 mod rewrite;
 
@@ -18,13 +19,15 @@ use crate::{
     projects::Home,
     refs::{self, Kept, Part},
     secret::{self, Fields, SecretEvent},
-    theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon},
+    theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon, title_tooltip},
     transcript::{
         self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
         Transcript,
     },
+    work,
 };
 use anyhow::{Result, anyhow, bail};
+use background::Background;
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
@@ -99,9 +102,13 @@ pub struct ChatRef {
 }
 
 /// What Hermes does in a chat.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// The later ones matter more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Status {
     Idle,
+    /// Only commands still run in the background. A server can do so forever.
+    Running,
+    /// The turn or a subagent goes on.
     Working,
     /// Hermes waits for the user.
     Waiting,
@@ -191,6 +198,7 @@ pub struct ChatView {
     shown: Option<Page>,
     /// Events that came while the chat was being read.
     early: Vec<Event>,
+    heard: Heard,
     older: Option<String>,
     /// Why older rows couldn't be read.
     older_error: Option<SharedString>,
@@ -204,6 +212,8 @@ pub struct ChatView {
     /// Where the user types what the first prompt asks for, if that is secret.
     fields: Option<Entity<Fields>>,
     is_stopping: bool,
+    /// What goes on besides the turn.
+    background: Background,
 }
 
 /// A reply as it is drawn.
@@ -260,9 +270,15 @@ struct Opened {
     snapshot: Value,
     subscription: Option<Subscription>,
     page: Page,
+    /// Those of the running turn.
     events: Vec<Event>,
+    /// Those that this app hasn't seen, if no turn runs.
+    missed: Vec<Event>,
     last_seq: u64,
 }
+
+/// The last event of a chat that this app has seen: the count that it belongs to, and its number there.
+type Heard = Option<(String, u64)>;
 
 #[derive(PartialEq)]
 pub struct Page {
@@ -366,6 +382,7 @@ impl ChatView {
             loading: Loading::Busy,
             shown: None,
             early: Vec::new(),
+            heard: None,
             older: None,
             older_error: None,
             is_reading: false,
@@ -375,6 +392,7 @@ impl ChatView {
             answering: None,
             fields: None,
             is_stopping: false,
+            background: Background::default(),
         }
     }
 
@@ -383,6 +401,10 @@ impl ChatView {
     }
 
     pub fn status(&self) -> Status {
+        self.turn_status().max(self.background.status())
+    }
+
+    fn turn_status(&self) -> Status {
         match (&self.transcript.lost, self.transcript.phase) {
             _ if !self.transcript.prompts.is_empty() => Status::Waiting,
             (Some(lost), _) if !lost.is_held => Status::Waiting,
@@ -456,16 +478,21 @@ impl ChatView {
         self.open(cx);
     }
 
-    /// Keeps the elapsed time right while Hermes works.
+    /// Whether an elapsed time is shown.
+    fn is_timed(&self) -> bool {
+        self.transcript.phase != Phase::Idle || self.background.is_timed()
+    }
+
+    /// Keeps the elapsed times right while Hermes works.
     fn tick(&mut self, cx: &mut Context<Self>) {
-        if self.ticking.is_some() || self.transcript.phase == Phase::Idle {
+        if self.ticking.is_some() || !self.is_timed() {
             return;
         }
         self.ticking = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let is_working = this.update(cx, |this, cx| {
-                    let is_working = this.transcript.phase != Phase::Idle && this.is_connected();
+                    let is_working = this.is_timed() && this.is_connected();
                     if is_working {
                         cx.notify();
                     } else {
@@ -484,6 +511,7 @@ impl ChatView {
         self.lose_access(cx);
         self.gateway = None;
         self.subscription = None;
+        self.background.clear();
         self.problem = problem;
         // The next connection reads the chat again.
         self.loading = Loading::Busy;
@@ -508,6 +536,7 @@ impl ChatView {
         self.end_access(device::NOT_OPEN, cx);
         self.gateway = None;
         self.subscription = None;
+        self.background.clear();
         let draft = match self.editing.take() {
             Some(editing) => editing.into_draft(),
             None => self.composer.read(cx).value(),
@@ -538,9 +567,10 @@ impl ChatView {
         let page = self.page_params(None);
         let since = self.params(json!({"last_sequence": 0}));
         self.set_older_error(None, cx);
+        let heard = self.heard.clone();
         let (sender, opened) = oneshot::channel();
         // It goes on if nobody waits any more, or else the subscription that it gets would never end.
-        let reading = async move { sender.send(read_chat(&gateway, resume, page, since).await).ok() };
+        let reading = async move { sender.send(read_chat(&gateway, resume, page, since, heard).await).ok() };
         cx.background_spawn(reading).detach();
         self.reading = cx.spawn(async move |this, cx| {
             let Ok(opened) = opened.await else { return };
@@ -560,7 +590,7 @@ impl ChatView {
     }
 
     fn show(&mut self, opened: Opened, cx: &mut Context<Self>) {
-        let Opened { snapshot, subscription, page, events, last_seq } = opened;
+        let Opened { snapshot, subscription, page, events, missed, last_seq } = opened;
         self.loading = Loading::Done;
         if let Some(id) = snapshot["session_id"].as_str() {
             self.session_id = id.to_owned();
@@ -574,13 +604,21 @@ impl ChatView {
         // What is right already stays as it is, with the user's place in it.
         let last_user_message = transcript::last_user_message(&page.rows);
         let is_same = self.shown.as_ref() == Some(&page) && !page.rows.is_empty();
+        self.transcript.take_missed(if missed.is_empty() { &events } else { &missed }, &page.rows);
         if !is_same {
             self.replace_rows(page, cx);
         }
         let shown = self.transcript.entries().len();
         self.transcript.join(&snapshot, &events, last_user_message);
+        for event in &events {
+            self.follow_work(event, cx);
+        }
+        self.read_work(cx);
+        self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), last_seq));
         for event in std::mem::take(&mut self.early) {
             if event.session_id == self.session_id && (event.seq > last_seq || event.is_uncounted()) {
+                self.remember(&event);
+                self.follow_work(&event, cx);
                 self.transcript.apply(&event);
                 self.model.follow(&event);
             }
@@ -807,16 +845,25 @@ impl ChatView {
         }
         let mut changes = Vec::new();
         let mut is_ours = false;
-        let before = self.status();
-        let was_idle = self.transcript.phase == Phase::Idle;
+        let mut has_work_changed = false;
+        let before = self.turn_status();
+        let phase = self.transcript.phase;
+        let was_idle = phase == Phase::Idle;
         let was_stopping = self.is_stopping;
         let mut has_failed = false;
-        for event in events.iter().filter(|event| event.session_id == self.session_id) {
-            is_ours = true;
+        let id = self.session_id.clone();
+        for event in events.iter().filter(|event| event.session_id == id) {
             if event.kind == "session.replay_gap" {
                 // The gateway gave up on us, so events are missing.
                 return self.open(cx);
             }
+            self.remember(event);
+            has_work_changed |= self.follow_work(event, cx);
+            if work::is_ours(event) {
+                // There can be many of them, and they change nothing else.
+                continue;
+            }
+            is_ours = true;
             has_failed |= event.kind == "error" || event.payload["status"] == "error";
             changes.extend(self.transcript.apply(event));
             self.model.follow(event);
@@ -824,7 +871,14 @@ impl ChatView {
         if is_ours {
             self.changed(changes, cx);
         }
-        match (before, self.status()) {
+        if has_work_changed {
+            self.tick(cx);
+            cx.notify();
+        }
+        if self.turn_changed(phase) {
+            self.read_work(cx);
+        }
+        match (before, self.turn_status()) {
             (Status::Idle | Status::Working, Status::Waiting) => cx.emit(ChatEvent::Asks),
             (Status::Working | Status::Waiting, Status::Idle) if has_failed => cx.emit(ChatEvent::Failed),
             // The user knows about a stop, and a message that waits starts the next turn at once.
@@ -840,6 +894,13 @@ impl ChatView {
         }
     }
 
+    /// Remembers how far the events were seen, so that those after it can be asked for.
+    fn remember(&mut self, event: &Event) {
+        if let Some((_, last)) = &mut self.heard {
+            *last = event.seq.max(*last);
+        }
+    }
+
     fn changed(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
         if !changes.is_empty() {
             self.shown = None;
@@ -849,6 +910,14 @@ impl ChatView {
         for change in changes {
             match change {
                 Change::Added => added += 1,
+                Change::Removed(index) => {
+                    updated = updated
+                        .iter()
+                        .filter(|it| **it != index)
+                        .map(|it| it - usize::from(*it > index))
+                        .collect();
+                    self.scroller.update(cx, |scroller, cx| scroller.splice(index..index + 1, 0, cx));
+                }
                 Change::Updated(index) => {
                     updated.insert(index);
                 }
@@ -984,7 +1053,8 @@ impl ChatView {
                 let error = match result {
                     Ok(receipt) => {
                         let id = receipt["admission_id"].as_str().unwrap_or_default();
-                        return this.transcript.accepted(&submission, id);
+                        let changes = this.transcript.accepted(&submission, id);
+                        return this.changed(changes, cx);
                     }
                     Err(error) => format!("Your message may not have been sent. {error}"),
                 };
@@ -1009,6 +1079,8 @@ impl ChatView {
         self.files.update(cx, |files, _| files.set_chat(&self.session_id));
         self.model.open(snapshot);
         self.subscription = subscription;
+        let seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
+        self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), seq));
         self.key.id = self.session_id.clone().into();
         cx.emit(ChatEvent::Created);
         cx.notify();
@@ -1383,7 +1455,7 @@ impl ChatView {
             return column().children(older).into_any_element();
         }
         let content = match &entry.item {
-            Item::User(text) => {
+            Item::User(text) | Item::Said(text) => {
                 let question = self.questions.entry(key).or_insert_with(|| {
                     let (files, text) = refs::split_message(text);
                     Question { files: files.into(), text: text.into() }
@@ -1440,14 +1512,11 @@ impl ChatView {
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, cx),
             Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
-            Item::Notice(text) => div()
-                .flex()
-                .justify_center()
-                .text_center()
-                .text_xs()
-                .text_color(theme.muted)
-                .child(text.clone())
-                .into_any_element(),
+            Item::Notice(text) => {
+                let line = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
+                let line = line.tooltip(title_tooltip(text.clone().into())).child(text.clone());
+                div().flex().justify_center().child(line).into_any_element()
+            }
             Item::Error(text) => card(theme.error)
                 .text_color(theme.error)
                 .child(SelectableText::new(("error", key), text.clone()))
@@ -1459,7 +1528,7 @@ impl ChatView {
         let entries = self.transcript.entries();
         let is_line_here = is_step(&entries[index].item);
         let is_after_line = shows_steps && index > 0 && is_step(&entries[index - 1].item);
-        let is_question = matches!(entries[index].item, Item::User(_));
+        let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
         column()
             .when(!is_line_here, |it| it.pb_3())
             // Each question starts a new part of the chat.
@@ -1610,14 +1679,14 @@ impl ChatView {
             .h(rems(1.75))
             .text_xs()
             .text_color(theme.muted)
-            .child(icon_slot().children(match self.status() {
+            .child(icon_slot().children(match self.turn_status() {
                 _ if is_offline => Some(loader(12., theme.warning).into_any_element()),
                 // Hermes does nothing until the user answers.
                 Status::Waiting => {
                     Some(Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element())
                 }
                 Status::Working => Some(loader(12., theme.accent).into_any_element()),
-                Status::Idle => None,
+                Status::Idle | Status::Running => None,
             }))
             .child(div().min_w_0().truncate().child(activity))
             .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)));
@@ -1671,6 +1740,8 @@ impl ChatView {
         let is_long = text.chars().count() > SHORT_QUEUED || message.text().trim().contains('\n');
         let is_open = is_long && self.open_queued.contains(&message.submission);
         let text = if is_open { refs::readable(message.text()) } else { text };
+        // What Hermes says is one line, as it is between the messages.
+        let lines = if matches!(message.item, Item::Notice(_)) { 1 } else { 2 };
         let submission = message.submission.clone();
         let id = message.id.clone();
         // The gateway can't be asked about a message that it doesn't have yet.
@@ -1711,7 +1782,7 @@ impl ChatView {
                     .flex_1()
                     .min_w_0()
                     .text_color(theme.text)
-                    .when(!is_open, |text| text.line_clamp(2).text_ellipsis())
+                    .when(!is_open, |text| text.line_clamp(lines).text_ellipsis())
                     .child(SharedString::from(text)),
             )
             .when(is_long, |row| {
@@ -1969,6 +2040,7 @@ impl ChatView {
             .bg(theme.panel)
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
             .children(self.access_line(theme, cx))
+            .children(self.work_line(theme, cx))
             .children(self.editing_line(theme, cx))
             .children(self.attachments(theme, cx))
             .child(
@@ -2215,7 +2287,13 @@ impl Reply {
     }
 }
 
-async fn read_chat(gateway: &Arc<Gateway>, resume: Value, page: Value, mut since: Value) -> Result<Opened> {
+async fn read_chat(
+    gateway: &Arc<Gateway>,
+    resume: Value,
+    page: Value,
+    mut since: Value,
+    heard: Heard,
+) -> Result<Opened> {
     let profile = resume["profile"].clone();
     // Both have to end even if one fails, since the first one subscribes.
     let (snapshot, page) = futures::join!(gateway.call("session.resume", resume), read_page(gateway, page));
@@ -2223,16 +2301,28 @@ async fn read_chat(gateway: &Arc<Gateway>, resume: Value, page: Value, mut since
     let subscription = Subscription::new(gateway, &snapshot, &profile);
     let page = page?;
     let mut last_seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
-    let mut events = Vec::new();
+    let (mut events, mut missed) = (Vec::new(), Vec::new());
+    let parse = |answer: Value| answer["events"].as_array().into_iter().flatten().map(Event::parse).collect();
     if snapshot["running"].as_bool().unwrap_or(false) {
         since["replay_epoch"] = snapshot["replay_epoch"].clone();
         // Without them, the text that is being written shows up when its turn ends.
-        if let Ok(replay) = gateway.call("session.events.since", since).await {
-            events = replay["events"].as_array().into_iter().flatten().map(Event::parse).collect();
+        if let Ok(replay) = gateway.call("session.events.since", since.clone()).await {
+            events = parse(replay);
             last_seq = events.iter().map(|event| event.seq).fold(last_seq, u64::max);
         }
     }
-    Ok(Opened { snapshot, subscription, page, events, last_seq })
+    // The results of tasks in the background are only among the events. Hermes gives none at all if it doesn't
+    // have all of them any more, so only those are asked for that are new here.
+    if let Some((epoch, seq)) = heard
+        && events.is_empty()
+        && snapshot["replay_epoch"] == epoch.as_str()
+        && seq < last_seq
+    {
+        since["replay_epoch"] = epoch.into();
+        since["last_sequence"] = seq.into();
+        missed = gateway.call("session.events.since", since).await.map(parse).unwrap_or_default();
+    }
+    Ok(Opened { snapshot, subscription, page, events, missed, last_seq })
 }
 
 /// Changes the chat itself. There is no answer if it has changed in a way that this app didn't know of. It
