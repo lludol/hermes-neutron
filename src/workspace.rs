@@ -1,22 +1,29 @@
-//! The window's content: the rail, the list of chats or the inbox, the open chats or the settings, and a live
-//! connection to each machine.
+//! The window's content: the rail, the list of chats, the groups or the inbox, what is open or the settings, and
+//! a live connection to each machine.
 
+mod closing;
 mod rail;
+mod rooms;
 
-use self::rail::{Section, Unread};
+use self::{
+    closing::Question,
+    rail::{Section, Unread},
+};
 use crate::{
     api::Session,
     chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status},
     config::{self, Machine},
     device::{self, Route},
     gateway::{self, Gateway, Offer},
+    groups::{Groups, rooms::RoomRef},
     inbox::{Inbox, InboxEvent},
+    layout::Layout,
     preferences::Preferences,
     settings::{MachineState, SettingsEvent, SettingsView},
     sidebar::{Sidebar, SidebarEvent, Statuses},
     store,
-    theme::Theme,
-    tiles::{Tiles, TilesEvent},
+    theme::{self, Theme},
+    tiles::{Tab, TabRef, Tiles, TilesEvent},
     transcript::{Event, REQUEST},
     work::{self, Counts, Overviews},
 };
@@ -93,7 +100,8 @@ pub struct Workspace {
     hosts: Vec<Host>,
     sidebar: Entity<Sidebar>,
     inbox: Entity<Inbox>,
-    /// Which of the two is shown.
+    groups: Entity<Groups>,
+    /// Which of these is shown.
     section: Section,
     unread: Unread,
     tiles: Entity<Tiles>,
@@ -111,6 +119,8 @@ pub struct Workspace {
     drafts: HashMap<ChatKey, SharedString>,
     /// The notifications that may still be there.
     notified: HashSet<SharedString>,
+    /// Asks whether to close the window.
+    closing: Question,
     saving: Task<()>,
 }
 
@@ -148,21 +158,28 @@ struct Host {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Theme::of(window.appearance()).install(cx);
-        cx.observe_window_appearance(window, |_, window, cx| Theme::of(window.appearance()).install(cx))
-            .detach();
+        theme::follow_system(window, cx);
+        theme::install_mode(cx);
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         cx.subscribe_in(&sidebar, window, Self::sidebar_event).detach();
         let inbox = cx.new(|cx| Inbox::new(sidebar.clone(), cx));
         cx.subscribe_in(&inbox, window, Self::inbox_event).detach();
+        let groups = cx.new(|cx| Groups::new(sidebar.clone(), cx));
+        cx.subscribe_in(&groups, window, Self::groups_event).detach();
         cx.observe(&sidebar, |this, sidebar, cx| {
             let shown = sidebar.read(cx).choices();
+            this.groups.update(cx, |groups, cx| groups.set_profiles(shown.clone(), cx));
             this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
             this.count(cx);
+            if this.section != Section::Chats {
+                // Below the other pages is what the list says.
+                cx.notify();
+            }
         })
         .detach();
         cx.observe(&inbox, |this, _, cx| this.count(cx)).detach();
+        cx.observe(&groups, |this, _, cx| this.count(cx)).detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
@@ -184,14 +201,16 @@ impl Workspace {
         });
 
         Self::listen(window, cx);
+        Self::listen_to_close(window, cx);
         let mut this = Self {
             window: window.window_handle(),
             hosts: Vec::new(),
+            tiles: cx.new(|_| Tiles::new(Layout::default(), sidebar.downgrade())),
             sidebar,
             inbox,
+            groups,
             section: Section::Chats,
             unread: Unread::default(),
-            tiles: cx.new(|_| Tiles::default()),
             settings: None,
             problem: None,
             is_file_broken: false,
@@ -199,6 +218,7 @@ impl Workspace {
             ahead: Vec::new(),
             drafts: HashMap::new(),
             notified: HashSet::new(),
+            closing: Question::default(),
             saving: Task::ready(()),
         };
         match store::machines() {
@@ -249,28 +269,32 @@ impl Workspace {
         self.close_settings(cx);
         match (shortcut, active) {
             (Shortcut::NewChat, active) => {
-                let current = active.map(|chat| {
-                    let key = &chat.read(cx).key;
+                let current = active.map(|tab| {
+                    let key = tab.key(cx);
                     (key.machine.clone(), key.profile.clone())
                 });
+                // A group can be open without its machine.
+                let current = current.filter(|(machine, _)| self.host(machine).is_some());
                 let Some((machine, profile)) = current.or_else(|| self.sidebar.read(cx).usual_profile())
                 else {
                     return;
                 };
                 self.open_new(machine, profile, window, cx);
             }
-            (Shortcut::Find, Some(chat)) => chat.update(cx, |chat, cx| chat.open_finder(window, cx)),
-            // The settings were in front of the chat.
-            (_, Some(chat)) if is_in_settings => {
-                self.tiles.update(cx, |tiles, cx| tiles.show(&chat, window, cx));
+            (Shortcut::Find, Some(Tab::Chat(chat))) => {
+                chat.update(cx, |chat, cx| chat.open_finder(window, cx));
             }
-            (Shortcut::CloseTab, Some(chat)) => {
-                self.tiles.update(cx, |tiles, cx| tiles.close(&chat, window, cx));
+            // The settings were in front of the chat.
+            (_, Some(tab)) if is_in_settings => {
+                self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
+            }
+            (Shortcut::CloseTab, Some(tab)) => {
+                self.tiles.update(cx, |tiles, cx| tiles.close(&tab, window, cx));
             }
             (Shortcut::Go { is_before }, Some(_)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
-            (_, None) => {}
+            (Shortcut::Find, Some(Tab::Room(_))) | (_, None) => {}
         }
     }
 
@@ -303,11 +327,15 @@ impl Workspace {
     /// Opens the chats of the last time.
     fn restore_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = store::layout() else { return };
-        let layout = layout.filter_map(|chat: ChatRef| {
-            let is_known = self.hosts.iter().any(|host| host.machine.id == chat.key.machine);
-            is_known.then(|| self.new_chat(chat, window, cx))
+        let layout = layout.filter_map(|tab: TabRef| {
+            let (TabRef::Chat(ChatRef { key, .. }) | TabRef::Room(RoomRef { room: key, .. })) = &tab;
+            self.host(&key.machine)?;
+            Some(match tab {
+                TabRef::Chat(chat) => Tab::Chat(self.new_chat(chat, window, cx)),
+                TabRef::Room(room) => Tab::Room(self.new_room(room, window, cx)),
+            })
         });
-        self.tiles = cx.new(|_| Tiles::new(layout));
+        self.tiles = cx.new(|_| Tiles::new(layout, self.sidebar.downgrade()));
         self.mark_active(cx);
     }
 
@@ -371,7 +399,7 @@ impl Workspace {
             SidebarEvent::Removed(key) => {
                 if let Some(chat) = self.find(key, cx) {
                     chat.update(cx, |chat, cx| chat.leave(cx));
-                    self.tiles.update(cx, |tiles, cx| tiles.remove(&chat, window, cx));
+                    self.tiles.update(cx, |tiles, cx| tiles.remove(&chat.into(), window, cx));
                 }
                 if let Some(index) = self.kept.iter().position(|chat| chat.read(cx).key == *key) {
                     self.kept.remove(index).update(cx, |chat, cx| chat.leave(cx));
@@ -380,6 +408,7 @@ impl Workspace {
                 self.drafts.remove(key);
                 self.chats_changed(&key.machine, cx);
             }
+            SidebarEvent::Remove { chat, is_deleted } => self.remove_chat(chat, *is_deleted, window, cx),
             SidebarEvent::Refresh => self.wake_all(),
         }
     }
@@ -402,10 +431,10 @@ impl Workspace {
         self.wake_all();
         self.close_settings(cx);
         if let Some(open) = self.find(&chat.key, cx) {
-            return self.tiles.update(cx, |tiles, cx| tiles.show(&open, window, cx));
+            return self.tiles.update(cx, |tiles, cx| tiles.show(&open.into(), window, cx));
         }
         let chat = self.new_chat(chat.clone(), window, cx);
-        self.tiles.update(cx, |tiles, cx| tiles.open(chat, window, cx));
+        self.tiles.update(cx, |tiles, cx| tiles.open(chat.into(), window, cx));
     }
 
     /// Shows an empty chat, which may be there already.
@@ -433,8 +462,9 @@ impl Workspace {
                 self.mark_active(cx);
                 self.save_chats(cx);
             }
-            TilesEvent::Closed(chat) if !chat.read(cx).can_be_kept() => self.leave(chat, cx),
-            TilesEvent::Closed(chat) => {
+            TilesEvent::Closed(Tab::Room(room)) => self.leave_room(room, cx),
+            TilesEvent::Closed(Tab::Chat(chat)) if !chat.read(cx).can_be_kept() => self.leave(chat, cx),
+            TilesEvent::Closed(Tab::Chat(chat)) => {
                 // Nobody would see what it does there.
                 chat.update(cx, |chat, cx| chat.close(cx));
                 self.kept.push(chat.clone());
@@ -444,11 +474,15 @@ impl Workspace {
                 }
                 self.chats_changed(&chat.read(cx).key.machine.clone(), cx);
             }
-            TilesEvent::Dropped(chat, tile, place) => {
+            TilesEvent::Dropped(TabRef::Room(room), tile, place) => {
+                let room = self.room(room, window, cx);
+                self.tiles.update(cx, |tiles, cx| tiles.place(room.into(), *tile, *place, window, cx));
+            }
+            TilesEvent::Dropped(TabRef::Chat(chat), tile, place) => {
                 self.inbox.update(cx, |inbox, cx| inbox.read_item(&chat.key, cx));
                 let open = self.find(&chat.key, cx);
                 let chat = open.unwrap_or_else(|| self.new_chat(chat.clone(), window, cx));
-                self.tiles.update(cx, |tiles, cx| tiles.place(chat, *tile, *place, window, cx));
+                self.tiles.update(cx, |tiles, cx| tiles.place(chat.into(), *tile, *place, window, cx));
             }
         }
     }
@@ -473,6 +507,7 @@ impl Workspace {
                 self.connect(machine.clone(), Some(session.clone()), cx);
                 self.save_machines(cx);
             }
+            SettingsEvent::Remove(machine) => self.remove_machine(machine, window, cx),
             SettingsEvent::Removed(id) => {
                 let Some(index) = self.hosts.iter().position(|host| host.machine.id == *id) else { return };
                 let host = self.hosts.remove(index);
@@ -491,13 +526,19 @@ impl Workspace {
                 .detach();
                 for chat in self.open_chats_of(id, cx) {
                     chat.update(cx, |chat, cx| chat.leave(cx));
-                    self.tiles.update(cx, |tiles, cx| tiles.remove(&chat, window, cx));
+                    self.tiles.update(cx, |tiles, cx| tiles.remove(&chat.into(), window, cx));
+                }
+                for room in self.rooms_of(id, cx) {
+                    // Another machine may lead to it too.
+                    self.leave_room(&room, cx);
+                    self.tiles.update(cx, |tiles, cx| tiles.remove(&room.into(), window, cx));
                 }
                 self.kept.retain(|chat| chat.read(cx).key.machine != *id);
                 self.ahead.retain(|ahead| ahead.key.machine != *id);
                 self.drafts.retain(|key, _| key.machine != *id);
                 self.sidebar.update(cx, |sidebar, cx| sidebar.remove_machine(id, cx));
                 self.inbox.update(cx, |inbox, cx| inbox.remove_machine(id, cx));
+                self.groups.update(cx, |groups, cx| groups.remove_machine(id, cx));
             }
             SettingsEvent::ComputerSwitched => self.switch_computer(cx),
             SettingsEvent::Closed => self.close_settings(cx),
@@ -571,10 +612,13 @@ impl Workspace {
         self.saving = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             let layout = this.read_with(cx, |this, cx| {
-                this.tiles.read(cx).layout().clone().filter_map(|chat| {
-                    let chat = chat.read(cx);
-                    let saved = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
-                    (!saved.key.is_new()).then_some(saved)
+                this.tiles.read(cx).layout().clone().filter_map(|tab| match tab {
+                    Tab::Room(room) => Some(TabRef::Room(room.read(cx).to_ref())),
+                    Tab::Chat(chat) => {
+                        let chat = chat.read(cx);
+                        let saved = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
+                        (!saved.key.is_new()).then_some(TabRef::Chat(saved))
+                    }
                 })
             });
             if let Ok(layout) = layout {
@@ -584,8 +628,16 @@ impl Workspace {
     }
 
     fn mark_active(&self, cx: &mut Context<Self>) {
-        let key = self.tiles.read(cx).active().map(|chat| chat.read(cx).key.clone());
-        let in_view = self.tiles.read(cx).in_view().iter().map(|chat| chat.read(cx).key.clone()).collect();
+        let tiles = self.tiles.read(cx);
+        let (chat, room) = match tiles.active() {
+            Some(Tab::Chat(chat)) => (Some(chat.read(cx).key.clone()), None),
+            Some(Tab::Room(room)) => (None, Some(room.read(cx).key.clone())),
+            None => (None, None),
+        };
+        let in_view = tiles.in_view();
+        let in_view = in_view.iter().filter_map(Tab::chat).map(|chat| chat.read(cx).key.clone()).collect();
+        self.mark_rooms(room, cx);
+        let key = chat;
         self.inbox.update(cx, |inbox, cx| inbox.select(key.clone(), cx));
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.select(key, cx);
@@ -922,37 +974,37 @@ impl Workspace {
                 ChatEvent::Asks => "Hermes needs your answer.",
             };
             if !window.is_window_active() {
-                this.notify(chat, text, cx);
+                let (tag, title) = (tag(&chat.read(cx).key), chat.read(cx).title().clone());
+                this.notify(tag, title, text, cx);
             }
         })
         .detach();
         chat
     }
 
-    /// Tells the user about a chat while the window isn't in use. The lock screen may show it, so it says
+    /// Tells the user about a chat or a group while the window isn't in use. The lock screen may show it, so it says
     /// nothing of what Hermes wrote.
-    fn notify(&mut self, chat: &Entity<ChatView>, text: &str, cx: &mut Context<Self>) {
-        let chat = chat.read(cx);
-        let tag = tag(&chat.key);
+    fn notify(&mut self, tag: SharedString, title: SharedString, text: &str, cx: &mut Context<Self>) {
         cx.show_system_notification(SystemNotification {
             tag: tag.clone(),
-            title: chat.title().clone(),
+            title,
             body: text.to_owned().into(),
             actions: Vec::new(),
         });
         self.notified.insert(tag);
     }
 
-    /// Shows the chat whose notification the user clicked, if it is still open.
+    /// Shows the chat or the group whose notification the user clicked, if it is still open.
     fn show_notified(&mut self, notified: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         let is_notified = |chat: &&Entity<ChatView>| tag(&chat.read(cx).key) == *notified;
-        if let Some(chat) = self.tiles.read(cx).chats().iter().find(is_notified) {
-            self.tiles.update(cx, |tiles, cx| tiles.show(chat, window, cx));
+        let open = self.tiles.read(cx).layout().tabs().find(|tab| tag(tab.key(cx)) == *notified).cloned();
+        if let Some(tab) = open {
+            self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
         } else if let Some(chat) = self.kept.iter().find(is_notified) {
             let chat = chat.read(cx);
             let chat = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
             let Some(chat) = self.take_kept(&chat, cx) else { return };
-            self.tiles.update(cx, |tiles, cx| tiles.open(chat, window, cx));
+            self.tiles.update(cx, |tiles, cx| tiles.open(chat.into(), window, cx));
         } else {
             return;
         }
@@ -979,8 +1031,12 @@ impl Workspace {
         for chat in self.open_chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
+        for room in self.rooms_of(id, cx) {
+            room.update(cx, |room, cx| room.connected(gateway.clone(), cx));
+        }
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
         self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, Some(gateway.clone()), cx));
+        self.groups.update(cx, |groups, cx| groups.set_gateway(id, Some(gateway.clone()), cx));
         self.ask_statuses(id, gateway.clone(), cx);
         self.ask_work(id, gateway, cx);
         self.read_recent_ahead(cx);
@@ -1002,6 +1058,10 @@ impl Workspace {
             sidebar.set_gateway(id, None, cx);
         });
         self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, None, cx));
+        self.groups.update(cx, |groups, cx| groups.set_gateway(id, None, cx));
+        for room in self.rooms_of(id, cx) {
+            room.update(cx, |room, cx| room.disconnected(problem.clone(), cx));
+        }
         for chat in self.chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.disconnected(problem.clone(), cx));
         }
@@ -1021,6 +1081,7 @@ impl Workspace {
         for event in events.iter().filter(|event| event.kind == "sessions.changed") {
             self.inbox.update(cx, |inbox, cx| inbox.update_soon(id, &event.payload, cx));
         }
+        self.rooms_changed(id, &events, cx);
         if events.iter().any(|event| event.kind == "projects.changed") {
             self.sidebar.update(cx, |sidebar, cx| sidebar.read_projects(id, cx));
         }
@@ -1205,15 +1266,32 @@ impl Connection {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+        let theme = Theme::of(cx);
         let sidebar = self.sidebar.read(cx);
         let is_resizing = sidebar.is_resizing();
+        let width = sidebar.width(window);
         // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
-        let list_style = StyleRefinement::default().flex_none().h_full().w(sidebar.width(window));
+        let list_style = StyleRefinement::default().flex_none().h_full().w(width);
         let edge = self.sidebar.update(cx, |sidebar, cx| sidebar.edge(theme, cx));
         let list = match self.section {
             Section::Chats => self.sidebar.clone().cached(list_style).into_any_element(),
-            Section::Inbox => self.inbox.clone().cached(list_style).into_any_element(),
+            section => {
+                let page = match section {
+                    Section::Groups => self.groups.clone().cached(list_style).into_any_element(),
+                    _ => self.inbox.clone().cached(list_style).into_any_element(),
+                };
+                // A chat can also be changed while the list isn't there to say what didn't work.
+                let notice = self.sidebar.update(cx, |sidebar, cx| sidebar.notice(theme, cx));
+                div()
+                    .w(width)
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.panel)
+                    .child(div().flex_1().min_h_0().child(page))
+                    .children(notice)
+                    .into_any_element()
+            }
         };
         div()
             .size_full()

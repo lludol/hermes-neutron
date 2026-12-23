@@ -81,6 +81,12 @@ let authors = db.authors(ids).await?;
 | Time to load | 2.1 s | 64 ms |`),
 ];
 
+// A group whose tab is behind that of the chat.
+const MEMBERS = ["work", "research", "personal"].map(profile =>
+  ({ member_id: profile, profile, handle: profile, target: { kind: "local", profile } }));
+const GROUP = { room_id: "demo-group", name: "Release of the shop", profile: "work", members: MEMBERS, authority_gateway_id: "demo",
+  authority_epoch: 1, revision: 1, created_at: now() - DAY, updated_at: now() - HOUR, disbanded_at: null, latest_seq: 0 };
+
 const MODEL = { model: "claude-sonnet-5-6", provider: "anthropic" };
 const state = { running: false, last_sequence: 0, replay_epoch: "demo", revision: 1, execution_generation: 0,
   pending: [], prompts: [], info: MODEL };
@@ -99,6 +105,12 @@ const methods = {
     const items = RESULTS.filter(result => result.profile === profile).map(({ profile, ...item }) => item);
     return { items, unread_count: items.filter(item => item.unread).length };
   },
+  "groups.capabilities": () => ({ driver: true, persistent_process: true, authority_gateway_id: "demo", methods: [], features: [],
+    max_log_limit: 500, seatable_profiles: PROFILES, room_link: { enabled: false } }),
+  "groups.list_all": () => ({ rooms: [GROUP], next_offset: null, unread_profiles: [] }),
+  "groups.state": () => ({ room: GROUP, change_events: true, driver_status: { running: true, working: false, blocked: false,
+    counts: { running: 0, queued: 0, indeterminate: 0, stopping: 0 }, pending_actions: [], member_activity: [], peer_routes: [] } }),
+  "groups.log": () => ({ events: [], cursor: 0, latest_seq: 0, has_more: false, authority: { gateway_id: "demo", epoch: 1 } }),
   "model.options": () => ({ ...MODEL, providers: [
     { slug: "anthropic", name: "Anthropic", authenticated: true, models: ["claude-opus-5-6", "claude-sonnet-5-6"] }] }),
 };

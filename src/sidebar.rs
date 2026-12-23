@@ -1,7 +1,10 @@
 //! The list of chats.
 
+mod menu;
 mod profiles;
 mod projects;
+
+pub use menu::add_chat_menu;
 
 use self::{
     profiles::Origin,
@@ -21,8 +24,8 @@ use crate::{
     store,
     tags::{self, Tag},
     theme::{
-        BAR_HEIGHT, RAIL_WIDTH, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, status_dot,
-        terminal_icon, title_tooltip,
+        BAR_HEIGHT, BesideText, RAIL_WIDTH, Theme, archive_icon, beside_text, icon_slot, loader, profile_dot,
+        profile_hue, status_dot, terminal_icon, title_tooltip,
     },
     tiles::{DragLabel, Dragged},
 };
@@ -87,6 +90,8 @@ pub enum SidebarEvent {
     New(SharedString, SharedString, Option<Home>),
     /// The pointer rests on a chat, which the user may open next.
     Hovered(ChatKey),
+    /// The user wants to archive a chat, or to delete it.
+    Remove { chat: ChatRef, is_deleted: bool },
     /// The chat was archived or deleted.
     Removed(ChatKey),
     /// The user wants everything to be tried again now.
@@ -996,7 +1001,7 @@ impl Sidebar {
     }
 
     /// The message below the list.
-    fn notice(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    pub fn notice(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let button = |id: &'static str, label: &'static str| Button::new(id).small().label(label);
         let close = |label| {
             button("close-notice", label).outline().on_click(cx.listener(|this, _, _, cx| {
@@ -1145,11 +1150,11 @@ impl Sidebar {
                 button("refresh", IconName::RefreshCw, "Refresh")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             )
-            .child(self.new_chat_button(theme, cx))
+            .child(self.new_chat_button(cx))
     }
 
     /// A button that opens a list of profiles, where a click starts a new chat.
-    fn new_chat_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn new_chat_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let choices = self.choices();
         let this = cx.weak_entity();
         let button = Button::new("new-chat").ghost().small().icon(IconName::Plus).tooltip("New chat");
@@ -1161,11 +1166,7 @@ impl Sidebar {
                     _ => machine_name.clone(),
                 });
                 for profile in profiles {
-                    let label = profile.clone();
-                    let color = theme.tag(profile_hue(profile));
-                    let item = PopupMenuItem::element(move |_, _| {
-                        div().flex().items_center().gap_2().child(profile_dot(color)).child(label.clone())
-                    });
+                    let item = profile_item(profile.clone());
                     let this = this.clone();
                     let (machine, profile) = (machine.clone(), profile.clone());
                     menu = menu.item(item.on_click(move |_, _, cx| {
@@ -1191,7 +1192,7 @@ impl Sidebar {
     }
 
     /// What the row shows before the title.
-    pub fn mark(status: Status, is_missed: bool, theme: Theme) -> Div {
+    pub fn mark(status: Status, is_missed: bool, theme: Theme) -> BesideText {
         let mark = icon_slot();
         if Self::has_dot(status, is_missed) {
             return mark.child(status_dot(theme.success));
@@ -1239,7 +1240,7 @@ impl Sidebar {
         let tag = self.tag(row).map(|tag| {
             let color = theme.tag(tag.hue());
             match is_narrow {
-                true => status_dot(color),
+                true => beside_text().child(status_dot(color)).into_any_element(),
                 false => div()
                     .flex_none()
                     .px_1p5()
@@ -1248,7 +1249,8 @@ impl Sidebar {
                     .text_xs()
                     .text_color(color)
                     .bg(color.opacity(0.15))
-                    .child(tag.name()),
+                    .child(tag.name())
+                    .into_any_element(),
             }
         });
         let machine = source.filter(|_| self.has_machines()).map(|source| source.name.clone());
@@ -1257,11 +1259,10 @@ impl Sidebar {
         let dragged = Dragged::Chat(row.chat());
         let title = row.title.clone();
         let chat = row.chat();
-        let old_name = if row.is_named { row.title.clone() } else { SharedString::default() };
         let snippet = row.snippet.as_ref().map(|snippet| {
             let hit = HighlightStyle {
                 color: Some(theme.text),
-                background_color: Some(theme.highlight.opacity(0.3)),
+                background_color: Some(theme.hit()),
                 ..HighlightStyle::default()
             };
             let hits = snippet.hits.iter().map(|range| (range.clone(), hit));
@@ -1271,7 +1272,6 @@ impl Sidebar {
         let title_line = div().truncate().child(row.title.clone());
         let title_line = if snippet.is_some() { title_line.line_height(rems(1.0625)) } else { title_line };
         let is_leaving = self.leaving.contains(&row.key);
-        let is_pinned = row.is_pinned;
         let this = cx.weak_entity();
         let item = div()
             .id(index)
@@ -1341,45 +1341,7 @@ impl Sidebar {
                         ),
                 ),
         )
-        .context_menu(move |menu, window, cx| {
-            let rename = PopupMenuItem::new("Rename…").on_click({
-                let (this, chat, name) = (this.clone(), chat.clone(), old_name.clone());
-                move |_, window, cx| ask_for_name(this.clone(), chat.clone(), name.clone(), window, cx)
-            });
-            let (label, action) = match is_archive {
-                true => ("Restore", Action::Restore),
-                false => ("Archive", Action::Archive),
-            };
-            let archive = PopupMenuItem::new(label).on_click({
-                let (this, chat) = (this.clone(), chat.clone());
-                move |_, _, cx| {
-                    this.update(cx, |this, cx| this.change(chat.clone(), action.clone(), cx)).ok();
-                }
-            });
-            let delete = PopupMenuItem::new("Delete…").danger().on_click({
-                let (this, chat) = (this.clone(), chat.clone());
-                move |_, window, cx| {
-                    ask_to_delete(this.clone(), chat.clone(), window, cx);
-                }
-            });
-            let pin = PopupMenuItem::new(if is_pinned { "Unpin" } else { "Pin" }).on_click({
-                let (this, chat) = (this.clone(), chat.clone());
-                move |_, _, cx| {
-                    this.update(cx, |this, cx| this.change(chat.clone(), Action::Pin(!is_pinned), cx)).ok();
-                }
-            });
-            let menu = match is_archive {
-                true => menu,
-                false => {
-                    let menu = menu.item(pin.disabled(is_leaving));
-                    projects::add_move_menu(menu, &this, &chat, window, cx)
-                }
-            };
-            // Hermes doesn't delete a chat that it works in.
-            menu.item(rename.disabled(is_leaving))
-                .item(archive.disabled(is_leaving))
-                .item(delete.disabled(is_leaving || status > Status::Running))
-        })
+        .context_menu(move |menu, window, cx| menu::add_chat_menu(menu, &this, &chat, status, window, cx))
     }
 }
 
@@ -1387,7 +1349,7 @@ impl EventEmitter<SidebarEvent> for Sidebar {}
 
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+        let theme = Theme::of(cx);
         let width = self.width(window);
         let count = self.shown.len();
         let hits = self.new_hits();
@@ -1452,11 +1414,12 @@ impl Render for Sidebar {
     }
 }
 
-fn ask_to_delete(sidebar: WeakEntity<Sidebar>, chat: ChatRef, window: &mut Window, cx: &mut App) {
-    let text = format!("This will permanently delete “{}”. This cannot be undone.", chat.title);
-    ask::confirm("Delete chat?", text, "Delete", window, cx, move |cx| {
-        sidebar.update(cx, |this, cx| this.change(chat.clone(), Action::Delete, cx)).ok();
-    });
+/// A profile in a menu, which asks for its color each time, since the colors can change while it is open.
+fn profile_item(profile: SharedString) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| {
+        let dot = profile_dot(Theme::of(cx).tag(profile_hue(&profile)));
+        div().flex().items_center().gap_2().child(beside_text().child(dot)).child(profile.clone())
+    })
 }
 
 fn ask_for_name(

@@ -3,14 +3,14 @@
 //! the chat can then run commands and use the screen without another question, and a line above the message
 //! says so until it ends.
 
-use super::{ChatEvent, ChatView, Loading, card, code};
+use super::{ChatEvent, ChatView, Loading, Status, card, code};
 use crate::{
     ask,
     device::{self, Access, Candidate, Decision},
     gateway::Offer,
     preferences::Preferences,
     theme::{Theme, icon_slot, monitor_icon},
-    transcript::{Event, Prompt, PromptKind},
+    transcript::{Event, Phase, Prompt, PromptKind},
 };
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
@@ -45,17 +45,17 @@ const BOX: (f32, usize) = (7.5, 5);
 
 /// The request that the user is asked about, and since when.
 #[derive(Default)]
-pub(super) struct Shown(Option<(String, Instant)>);
+pub struct Shown(Option<(String, Instant)>);
 
 impl Shown {
-    fn note(&mut self, request: Option<String>) {
+    pub fn note(&mut self, request: Option<String>) {
         if self.0.as_ref().map(|(shown, _)| shown) != request.as_ref() {
             self.0 = request.map(|request| (request, Instant::now()));
         }
     }
 
     /// Whether a click was meant for this request, and not for what was there before.
-    fn is_seen(&self, request: &str) -> bool {
+    pub fn is_seen(&self, request: &str) -> bool {
         self.0.as_ref().is_some_and(|(shown, since)| shown == request && since.elapsed() > LOOK)
     }
 }
@@ -64,6 +64,14 @@ impl ChatView {
     /// Whether this chat may run commands on this computer and use its screen.
     pub fn has_computer(&self) -> bool {
         self.access.is_some()
+    }
+
+    /// Whether something would be lost if the chat lost the access to this computer now.
+    pub fn is_using_computer(&self) -> bool {
+        let is_turn_on = self.transcript.lost.is_none() && self.transcript.phase != Phase::Idle;
+        let is_busy = is_turn_on || self.background.status() != Status::Idle;
+        // It looks at the processes last, since that takes longest.
+        self.access.as_ref().is_some_and(|access| is_busy || access.is_running())
     }
 
     /// Says for which requests this chat is the right one.
@@ -277,14 +285,16 @@ impl ChatView {
     }
 }
 
+/// Whether nobody can see a letter, or it changes how the others are seen.
+pub fn is_hidden(letter: char) -> bool {
+    let is_space = matches!(letter, '\n' | '\t');
+    let is_mark = matches!(letter as u32,
+        0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xe0000..=0xe007f);
+    (letter.is_control() && !is_space) || is_mark
+}
+
 /// The text with everything that could hide a part of it, such as letters that change the direction.
-fn visible(text: &str) -> String {
-    let is_hidden = |letter: char| {
-        let is_space = matches!(letter, '\n' | '\t');
-        let is_mark = matches!(letter as u32,
-            0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xe0000..=0xe007f);
-        (letter.is_control() && !is_space) || is_mark
-    };
+pub fn visible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for letter in text.chars() {
         match is_hidden(letter) {

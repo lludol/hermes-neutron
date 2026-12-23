@@ -133,8 +133,8 @@ fn hint(secret: &Secret) -> &'static str {
 }
 
 impl Render for Fields {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = Theme::of(window.appearance());
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
         let label = match &self.secret {
             Secret::Unlock { .. } => "Unlock",
             Secret::Login { .. } => "Save and sign in",

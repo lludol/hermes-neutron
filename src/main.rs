@@ -8,6 +8,7 @@ mod device;
 mod files;
 mod fonts;
 mod gateway;
+mod groups;
 mod highlight;
 mod inbox;
 mod layout;
@@ -18,6 +19,7 @@ mod picture;
 mod preferences;
 mod projects;
 mod refs;
+mod room;
 mod screen;
 mod secret;
 mod seen;
@@ -53,6 +55,7 @@ fn main() {
             workspace::bind_keys(cx);
             cx.on_app_quit(|_| {
                 device::end_all();
+                files::end_all();
                 store::finish()
             })
             .detach();

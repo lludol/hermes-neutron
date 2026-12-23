@@ -1,0 +1,329 @@
+//! What goes on in a group chat now, and who a message reaches.
+
+use crate::{
+    chat::Status,
+    groups::rooms::{self, Member},
+};
+use serde_json::Value;
+use std::collections::HashMap;
+
+/// The answer of `groups.state`.
+#[derive(Debug, Default)]
+pub struct State {
+    pub epoch: u64,
+    pub latest_seq: u64,
+    pub status: Option<Status>,
+    pub activity: Vec<Activity>,
+    pub decisions: Vec<Decision>,
+    /// How many times a discussion can be continued. An older Hermes can't.
+    pub most_continues: u64,
+    /// Hermes says when something changes, so it is hardly ever asked.
+    pub has_events: bool,
+    routes: HashMap<String, Route>,
+    routing: Routing,
+    /// Why the last try to start the agents failed.
+    pub error: Option<String>,
+}
+
+/// What a member does now.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Activity {
+    pub member: String,
+    pub is_waiting: bool,
+    pub is_stopping: bool,
+    pub tool: Option<String>,
+    pub started_at: Option<f64>,
+}
+
+/// What the user has to decide before a member goes on.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Decision {
+    pub member: String,
+    pub task: String,
+    /// The try that the answer is for.
+    pub generation: u64,
+    pub kind: Asked,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Asked {
+    Approval {
+        request: String,
+        command: String,
+        description: String,
+        /// Whether it shows what it would allow.
+        can_allow: bool,
+    },
+    /// A turn may not have ended well, and is only tried again if the user wants that.
+    Retry,
+    /// Something that this app doesn't know.
+    Other,
+}
+
+impl Decision {
+    /// Names it, so that an answer reaches only what the user saw.
+    pub fn id(&self) -> String {
+        let request = match &self.kind {
+            Asked::Approval { request, .. } => request,
+            _ => "",
+        };
+        format!("{}/{}/{}/{request}", self.member, self.task, self.generation)
+    }
+
+    fn parse(action: &Value) -> Self {
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let kind = match action["kind"].as_str() {
+            Some("approval") => {
+                let approval = &action["approval"];
+                let request = text(&action["request_id"]);
+                let (command, description) = (text(&approval["command"]), text(&approval["description"]));
+                let can_allow = can_allow(&request, approval);
+                Asked::Approval { request, command, description, can_allow }
+            }
+            Some("retry") => Asked::Retry,
+            _ => Asked::Other,
+        };
+        let generation = action["execution_generation"].as_u64().unwrap_or(0);
+        Self { member: text(&action["member_id"]), task: text(&action["task_id"]), generation, kind }
+    }
+}
+
+/// Whether an approval is for this request only, and shows all that it would allow. Otherwise the user can
+/// only refuse.
+fn can_allow(request: &str, approval: &Value) -> bool {
+    let is_same = |id: &Value| id.as_str().is_none_or(|id| id.is_empty() || id == request);
+    let is_offered =
+        approval["choices"].as_array().is_some_and(|choices| choices.iter().any(|choice| choice == "once"));
+    let command = approval["command"].as_str().unwrap_or_default().trim();
+    let has_description = approval["description"].as_str().is_some_and(|text| !text.trim().is_empty());
+    // A label such as `<tool> (…)` is no command. What it stands for is in the description.
+    let label = command.strip_prefix('<').and_then(|rest| rest.split_once("> ("));
+    let is_label = label.is_some_and(|(name, _)| !name.is_empty() && !name.contains('>'));
+    !request.is_empty()
+        && is_same(&approval["request_id"])
+        && is_same(&approval["prompt_id"])
+        && is_offered
+        && !command.is_empty()
+        && (!is_label || has_description)
+}
+
+/// Whether the machine with the room can reach a member on another one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Route {
+    Ready,
+    /// It was never connected to the room.
+    Missing,
+    /// The permission to ask it ran out.
+    Expired,
+    Unreachable,
+}
+
+/// Who answers a message that names nobody.
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Routing {
+    #[default]
+    Everyone,
+    Lead(String),
+    /// Hermes picks somebody.
+    Auto,
+}
+
+impl State {
+    pub fn parse(answer: &Value) -> Self {
+        let (room, driver, context) = (&answer["room"], &answer["driver_status"], &answer["context"]);
+        let array = |value: &Value| value.as_array().cloned().unwrap_or_default();
+        let activity = array(&driver["member_activity"]).into_iter().filter_map(|activity| {
+            Some(Activity {
+                member: activity["member_id"].as_str()?.to_owned(),
+                is_waiting: activity["status"] == "queued",
+                is_stopping: activity["status"] == "stopping",
+                tool: activity["tool"].as_str().and_then(rooms::clean),
+                started_at: activity["started_at"].as_f64(),
+            })
+        });
+        let routes = array(&driver["peer_routes"]).into_iter().filter_map(|route| {
+            let status = match route["status"].as_str()? {
+                "ready" => Route::Ready,
+                "needs_reauthorization" => Route::Expired,
+                _ => Route::Unreachable,
+            };
+            Some((route["member_id"].as_str()?.to_owned(), status))
+        });
+        let routing = match (context["routing"].as_str(), context["lead_member_id"].as_str()) {
+            (Some("lead"), Some(lead)) => Routing::Lead(lead.to_owned()),
+            (Some("auto"), _) => Routing::Auto,
+            _ => Routing::Everyone,
+        };
+        Self {
+            epoch: room["authority_epoch"].as_u64().unwrap_or(0),
+            latest_seq: room["latest_seq"].as_u64().unwrap_or(0),
+            status: driver.is_object().then(|| rooms::status(answer)),
+            activity: activity.collect(),
+            decisions: array(&driver["pending_actions"]).iter().map(Decision::parse).collect(),
+            most_continues: driver["max_continues"].as_u64().unwrap_or(0),
+            has_events: answer["change_events"] == true,
+            routes: routes.collect(),
+            routing,
+            error: driver["last_error"].as_str().and_then(rooms::clean),
+        }
+    }
+
+    pub fn route(&self, member: &Member) -> Route {
+        match member.peer {
+            None => Route::Ready,
+            Some(_) => self.routes.get(&member.id).copied().unwrap_or(Route::Missing),
+        }
+    }
+
+    /// Who will answer a message, in a few words. Each answer costs money.
+    pub fn audience(&self, members: &[Member], text: &str) -> String {
+        let mentioned = mentioned(members, text);
+        let name = |id: &str| members.iter().find(|it| it.id == id).map(|it| it.called.to_string());
+        match (&mentioned[..], &self.routing) {
+            ([], Routing::Lead(lead)) if name(lead).is_some() => {
+                format!("{} answers first", name(lead).unwrap_or_default())
+            }
+            ([], Routing::Auto) => "Hermes chooses who answers".into(),
+            ([one], _) => format!("Only {} is asked", one.called),
+            (some, _) if some.is_empty() || some.len() == members.len() => match members.len() {
+                2 => "Both agents are asked".into(),
+                count => format!("All {count} agents are asked"),
+            },
+            (some, _) => format!("{} of {} agents are asked", some.len(), members.len()),
+        }
+    }
+}
+
+/// The members that a message names, as Hermes reads it. There are none if it asks nobody in particular.
+pub fn mentioned<'a>(members: &'a [Member], text: &str) -> Vec<&'a Member> {
+    let is_same = |one: &str, other: &str| one.to_lowercase() == other.to_lowercase();
+    // A member on the machine of the room can be called by its profile too, if nobody else can.
+    let aliases = |member: &Member| match (&member.peer, &*member.profile) {
+        (Some(_), _) => vec![],
+        (None, "default") => vec!["default".to_owned(), "hermes".to_owned()],
+        (None, profile) => vec![profile.to_owned()],
+    };
+    let find = |name: &str| {
+        let by_handle = members.iter().position(|member| is_same(&member.handle, name));
+        by_handle.or_else(|| {
+            let has_alias = |member: &Member| aliases(member).iter().any(|alias| is_same(alias, name));
+            let mut found = members.iter().enumerate().filter(|(_, member)| has_alias(member));
+            let first = found.next().map(|(index, _)| index);
+            first.filter(|_| found.next().is_none())
+        })
+    };
+    let mut is_named = vec![false; members.len()];
+    for (index, _) in text.match_indices('@') {
+        let rest = &text[index + 1..];
+        let is_part = |it: char| it.is_ascii_alphanumeric() || "._:-".contains(it);
+        let name = &rest[..rest.find(|it| !is_part(it)).unwrap_or(rest.len())];
+        if !name.starts_with(|it: char| it.is_ascii_alphanumeric()) {
+            continue;
+        }
+        if is_same(name, "all") || is_same(name, "everyone") {
+            return members.iter().collect();
+        }
+        if let Some(index) = find(name) {
+            is_named[index] = true;
+        }
+    }
+    members.iter().zip(is_named).filter(|(_, is_named)| *is_named).map(|(member, _)| member).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::groups::rooms::tests::room;
+    use serde_json::json;
+
+    fn approval(change: Value) -> Decision {
+        let mut action = json!({
+            "kind": "approval", "member_id": "default", "task_id": "t", "execution_generation": 2,
+            "request_id": "r1", "approval": {"request_id": "r1", "command": "rm -r build",
+                "description": "Deletes files", "choices": ["once", "deny"]},
+        });
+        for (name, value) in change.as_object().unwrap() {
+            match name.as_str() {
+                "request_id" => action["request_id"] = value.clone(),
+                name => action["approval"][name] = value.clone(),
+            }
+        }
+        Decision::parse(&action)
+    }
+
+    #[test]
+    fn allows_only_what_it_shows() {
+        let is_allowed = |change: Value| match approval(change).kind {
+            Asked::Approval { can_allow, .. } => can_allow,
+            other => panic!("{other:?}"),
+        };
+        assert!(is_allowed(json!({})) && is_allowed(json!({"prompt_id": "r1"})));
+        assert!(is_allowed(json!({"command": "<deploy> (shop)"})), "the description says what it does");
+        let wrong = [
+            json!({"command": ""}),
+            json!({"command": " \n"}),
+            json!({"command": "<deploy> (shop)", "description": ""}),
+            json!({"choices": ["deny"]}),
+            json!({"choices": null}),
+            json!({"request_id": ""}),
+            json!({"request_id": "r2"}),
+            json!({"prompt_id": "r2"}),
+        ];
+        for change in wrong {
+            assert!(!is_allowed(change.clone()), "{change}");
+        }
+        assert_ne!(approval(json!({})).id(), approval(json!({"request_id": "r2"})).id());
+    }
+
+    #[test]
+    fn reads_what_the_members_do() {
+        let state = State::parse(&json!({
+            "room": {"authority_epoch": 3, "latest_seq": 191}, "change_events": true,
+            "driver_status": {
+                "working": true, "blocked": false, "counts": {}, "max_continues": 5, "last_error": null,
+                "pending_actions": [{"kind": "retry", "member_id": "default", "task_id": "t", "execution_generation": 1}],
+                "member_activity": [
+                    {"member_id": "default", "status": "running", "tool": "terminal", "started_at": 5.},
+                    {"member_id": "hermes-server", "status": "queued"}],
+                "peer_routes": [{"room_id": "room-1", "member_id": "hermes-server", "status": "needs_reauthorization"}],
+            },
+        }));
+        assert_eq!((state.epoch, state.latest_seq, state.most_continues), (3, 191, 5));
+        assert!(state.has_events && state.status == Some(Status::Waiting));
+        assert_eq!(state.decisions[0].kind, Asked::Retry);
+        assert_eq!(state.activity[0].tool.as_deref(), Some("terminal"));
+        assert!(!state.activity[0].is_waiting && state.activity[1].is_waiting);
+        let members = room().members;
+        assert_eq!(
+            members.iter().map(|it| state.route(it)).collect::<Vec<_>>(),
+            [Route::Ready, Route::Expired]
+        );
+
+        // The room is there, but nothing can work in it.
+        let state = State::parse(&json!({"room": {"latest_seq": 1}}));
+        assert!(state.status.is_none() && state.most_continues == 0 && !state.has_events);
+        assert_eq!(state.route(&members[1]), Route::Missing);
+    }
+
+    #[test]
+    fn says_who_is_asked() {
+        let members = room().members;
+        let ids = |text: &str| mentioned(&members, text).iter().map(|it| it.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids("Hi @hermes-server, and you?"), ["hermes-server"]);
+        assert_eq!(ids("@HERMES go"), ["default"]);
+        assert_eq!(ids("@default go"), ["default"], "the profile of the one on the room's machine");
+        assert_eq!(ids("@all @hermes"), ["default", "hermes-server"]);
+        // Hermes takes the point as a part of the name.
+        assert_eq!(ids("mail me at a@b.c, @hermes."), [""; 0]);
+
+        let audience = |context: Value, text: &str| {
+            State::parse(&json!({"room": {}, "context": context})).audience(&members, text)
+        };
+        assert_eq!(audience(Value::Null, "Hi"), "Both agents are asked");
+        assert_eq!(audience(json!({"routing": "auto"}), "Hi"), "Hermes chooses who answers");
+        let lead = json!({"routing": "lead", "lead_member_id": "default"});
+        assert_eq!(audience(lead.clone(), "Hi"), "Hermes · Home answers first");
+        assert_eq!(audience(lead.clone(), "@hermes-server"), "Only Hermes · Server is asked");
+        assert_eq!(audience(lead, "@all"), "Both agents are asked");
+    }
+}

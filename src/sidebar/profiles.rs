@@ -4,7 +4,7 @@ use super::{Sidebar, Source};
 use crate::{
     chat::ChatKey,
     store,
-    theme::{Theme, filter_icon, icon_slot, profile_dot, profile_hue},
+    theme::{Theme, beside_text, filter_icon, icon_slot, profile_dot, profile_hue},
 };
 use gpui::{
     AnyElement, Context, ElementId, IntoElement, ScrollStrategy, SharedString, div, prelude::*, px, rems,
@@ -85,7 +85,7 @@ impl Sidebar {
                     .items_center()
                     .gap_2()
                     .child(icon_slot().when(is_shown, |slot| slot.child(check)))
-                    .child(profile_dot(theme.tag(profile_hue(&origin.1))))
+                    .child(beside_text().child(profile_dot(theme.tag(profile_hue(&origin.1)))))
                     .child(div().truncate().child(origin.1.clone()))
                     .when(!is_shown, |name| name.text_color(theme.muted))
                     .when(!is_last, |name| {

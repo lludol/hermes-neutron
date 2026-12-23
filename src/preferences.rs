@@ -2,10 +2,11 @@
 
 use crate::{
     store,
-    theme::{self, TEXT_SIZE},
+    theme::{self, Mode, Palette, TEXT_SIZE},
 };
 use gpui::{App, Global, SharedString};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -14,6 +15,10 @@ pub struct Preferences {
     pub shows_steps: bool,
     /// Hermes gets to know this computer, so that chats can ask to use it.
     pub offers_computer: bool,
+    #[serde(deserialize_with = "known")]
+    pub palette: Palette,
+    #[serde(deserialize_with = "known")]
+    pub mode: Mode,
     /// Without one, it is that of the system.
     pub main_font: Option<SharedString>,
     pub code_font: Option<SharedString>,
@@ -26,11 +31,18 @@ impl Default for Preferences {
         Self {
             shows_steps: true,
             offers_computer: true,
+            palette: Palette::default(),
+            mode: Mode::default(),
             main_font: None,
             code_font: None,
             font_size: TEXT_SIZE,
         }
     }
+}
+
+/// The default instead of what this version doesn't know, or everything else in the file would be lost with it.
+fn known<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(from: D) -> Result<T, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(from)?).unwrap_or_default())
 }
 
 impl Global for Preferences {}
@@ -47,17 +59,23 @@ impl Preferences {
 
     /// Changes some of them everywhere, and keeps them for the next launch.
     pub fn change(cx: &mut App, change: impl FnOnce(&mut Self)) {
-        let mut new = Self::of(cx);
+        let old = Self::of(cx);
+        let mut new = old.clone();
         change(&mut new);
+        let has_new_mode = new.mode != old.mode;
         cx.set_global(new.clone());
         store::save_preferences(new);
         theme::install_text(cx);
+        theme::install_colors(cx);
+        if has_new_mode {
+            theme::install_mode(cx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::Preferences;
+    use super::{Mode, Palette, Preferences};
 
     #[test]
     fn missing_ones_have_their_defaults() {
@@ -66,5 +84,21 @@ mod tests {
             serde_json::from_str(r#"{"shows_steps": false, "code_font": "Mono"}"#).unwrap();
         assert!(some.offers_computer, "files of earlier versions don't have it");
         assert!(!some.shows_steps && some.code_font.is_some() && some.main_font.is_none());
+    }
+
+    #[test]
+    fn unknown_colors_lose_nothing_else() {
+        let read = |text: &str| serde_json::from_str::<Preferences>(text).unwrap();
+        let some = read(r#"{"palette": "paper", "mode": "dark", "font_size": 16}"#);
+        assert_eq!((some.palette, some.mode, some.font_size), (Palette::Paper, Mode::Dark, 16));
+        assert_eq!(read(&serde_json::to_string(&some).unwrap()), some);
+        for unknown in [r#""neon""#, "null", "7", "{}"] {
+            let text = format!(
+                r#"{{"palette": {unknown}, "mode": {unknown}, "main_font": "Sans", "font_size": 16}}"#
+            );
+            let some = read(&text);
+            assert_eq!((some.palette, some.mode), (Palette::Ink, Mode::Auto), "{unknown}");
+            assert_eq!((some.main_font.as_deref(), some.font_size), (Some("Sans"), 16), "{unknown}");
+        }
     }
 }

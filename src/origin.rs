@@ -1,7 +1,7 @@
 //! The names of the machine and the profile before a title in a list.
 
-use crate::theme::{Theme, profile_dot, scaled, small_text_width};
-use gpui::{App, Div, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
+use crate::theme::{Theme, beside_text, profile_dot, scaled, small_text_width};
+use gpui::{AnyElement, App, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
 
 /// In a narrower list, a tag is only a dot, to leave room for the title.
 const TAG_WIDTH: Pixels = px(330.);
@@ -57,17 +57,17 @@ impl OriginWidths {
         hue: f32,
         is_narrow: bool,
         theme: Theme,
-    ) -> Div {
+    ) -> AnyElement {
         let color = theme.tag(hue);
         if is_narrow {
-            return profile_dot(color);
+            return beside_text().child(profile_dot(color)).into_any_element();
         }
         let names = div().flex().flex_none().gap_2().text_xs();
         let machine = self
             .machine
             .map(|width| div().flex_none().w(width).truncate().text_color(theme.faint).children(machine));
         let name = div().flex_none().w(self.profile).truncate().font_weight(PROFILE_WEIGHT);
-        names.children(machine).child(name.text_color(color).child(profile.clone()))
+        names.children(machine).child(name.text_color(color).child(profile.clone())).into_any_element()
     }
 }
 

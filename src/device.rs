@@ -342,6 +342,11 @@ impl Access {
         Ok(output(end.output, end.code, end.is_cut))
     }
 
+    /// Whether something of the chat still runs, also in the background.
+    pub fn is_running(&self) -> bool {
+        !self.state().running.is_empty() || shell::has_any(&self.owner)
+    }
+
     /// Takes everything back, and ends what still runs, also in the background.
     pub fn close(&self) {
         let mut state = self.state();
@@ -489,6 +494,25 @@ mod tests {
         let cancel = request("device.cancel", json!({"exec_id": "a"}));
         assert_eq!(decide(Some(&other), &cancel), Decision::Answer(Ok(json!({"cancelled": true}))));
         assert_eq!(others.join().unwrap().unwrap()["exit_code"], 130);
+    }
+
+    #[test]
+    fn knows_what_still_runs() {
+        let (access, other) = (Access::new(), Access::new());
+        assert!(!access.is_running());
+        let runner = run_long(&access, "a");
+        assert!(access.is_running() && !other.is_running());
+        access.close();
+        runner.join().unwrap().unwrap();
+        assert!(!access.is_running());
+
+        // The command ends at once, and what it started goes on.
+        let command = "sleep 31.3 >/dev/null 2>&1 &";
+        let Decision::Run(command) = exec(Some(&other), &grant(&other), "a", command) else { panic!() };
+        assert_eq!(other.run(&command).unwrap()["exit_code"], 0);
+        assert_eq!(other.is_running(), cfg!(target_os = "linux"));
+        other.close();
+        assert!(!other.is_running());
     }
 
     #[test]
