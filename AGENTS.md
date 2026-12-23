@@ -72,7 +72,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A button with a menu has what the menu is for in its id, never only its place. GPUI Kit keeps an open menu by the id, and it would stay for another chat or project.
 - Moving a chat to a project doesn't change the folder that Hermes works in.
 - What Hermes is told about reading is decided in `src/sidebar/reads.rs` only: once for each change, and never for a chat that the user didn't look at. It fails without a message, unless the user marked the chat.
-- A chat that is marked as unread stays so until the user opens it again, also if it is in view.
+- A chat only counts as read, here and for Hermes, while its newest messages are on the screen in a window in use, with nothing in front of them, and only up to what was there: `Workspace::look`. If the app isn't sure, the chat stays unread, since a dot too many costs a look, and one too few loses an answer. Before Hermes is told, `Client::mark_read` asks whether the chat has news.
+- A chat that is marked as unread stays so until the user opens it again or writes in it, also if it is in view.
 - The clock of a machine can differ from the one of this computer. So compare the times of its chats only with each other, never with `now()`.
 
 ### The rail and the inbox

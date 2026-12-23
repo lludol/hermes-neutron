@@ -23,6 +23,7 @@ use gpui_kit::component::{
 };
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -96,8 +97,8 @@ pub struct Inbox {
     rows: Vec<Item>,
     reads: Reads,
     selected: Option<ChatKey>,
-    /// The chats that the user sees now.
-    in_view: Vec<ChatKey>,
+    /// Items that the user opened or that ended in view, until the user sees them.
+    unseen: HashSet<ChatKey>,
     /// What didn't work, which is said below the list.
     notice: Option<SharedString>,
     scroll: UniformListScrollHandle,
@@ -120,7 +121,7 @@ impl Inbox {
             rows: Vec::new(),
             reads: Reads::default(),
             selected: None,
-            in_view: Vec::new(),
+            unseen: HashSet::new(),
             notice: None,
             scroll: UniformListScrollHandle::new(),
         }
@@ -204,9 +205,8 @@ impl Inbox {
         self.arrange(cx);
     }
 
-    /// Marks the active chat, and takes over which ones the user sees.
-    pub fn select(&mut self, key: Option<ChatKey>, in_view: &[ChatKey], cx: &mut Context<Self>) {
-        self.in_view = in_view.to_vec();
+    /// Marks the active chat.
+    pub fn select(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
         if self.selected != key {
             self.selected = key;
             cx.notify();
@@ -359,9 +359,8 @@ impl Inbox {
         }
         let pause = mailbox.pace.pause;
         self.arrange(cx);
-        // The user watched how these ended.
-        watched.retain(|key| self.in_view.contains(key) && self.sidebar.read(cx).is_active());
-        watched.iter().for_each(|key| self.tell_read(key, true, cx));
+        self.unseen.extend(watched);
+        self.read_seen(cx);
         Some(pause)
     }
 
@@ -390,17 +389,24 @@ impl Inbox {
         }
     }
 
-    /// Marks an item as read that the user opens, if it is an unread one.
-    pub fn read_item(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
-        // Hermes learns it from the list of chats if the item is unread there, since the user opens it.
-        match self.sidebar.read(cx).can_mark(key) {
-            Some(true) => self.set_unread(key, false, cx),
-            _ => self.tell_read(key, false, cx),
-        }
+    /// Marks an item as read that the user opens, as soon as it is there.
+    pub fn read_item(&mut self, key: &ChatKey) {
+        self.unseen.insert(key.clone());
     }
 
-    /// Tells Hermes that an item is read. If `is_quiet`, a failure only brings the dot back.
-    fn tell_read(&mut self, key: &ChatKey, is_quiet: bool, cx: &mut Context<Self>) {
+    /// Marks the items as read that the user sees by now.
+    pub fn read_seen(&mut self, cx: &mut Context<Self>) {
+        let sidebar = self.sidebar.read(cx);
+        self.unseen.retain(|key| sidebar.is_in_view(key));
+        let seen: Vec<_> = self.unseen.extract_if(|key| sidebar.is_on_screen(key)).collect();
+        // Hermes learns it from the list of chats if the item is there too.
+        let (listed, others) = seen.into_iter().partition::<Vec<_>, _>(|key| sidebar.is_telling(key));
+        listed.iter().for_each(|key| self.set_unread(key, false, cx));
+        others.iter().for_each(|key| self.tell_read(key, cx));
+    }
+
+    /// Tells Hermes that an item is read.
+    fn tell_read(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
         let Some(item) = self.rows.iter().find(|item| item.key == *key && item.is_unread) else { return };
         let name = item.name.clone();
         let Some(gateway) = self.machine(&key.machine).and_then(|machine| machine.gateway.clone()) else {
@@ -409,9 +415,7 @@ impl Inbox {
         if !self.reads.start(key) {
             return;
         }
-        if !is_quiet {
-            self.notice = None;
-        }
+        self.notice = None;
         self.set_unread(key, false, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
@@ -421,9 +425,7 @@ impl Inbox {
                 let Err(error) = answer else { return this.reads.known(&key, Instant::now()) };
                 this.reads.unread(&key);
                 this.set_unread(&key, true, cx);
-                if !is_quiet {
-                    this.notice = Some(format!("Couldn't mark “{name}” as read. {}", reason(&error)).into());
-                }
+                this.notice = Some(format!("Couldn't mark “{name}” as read. {}", reason(&error)).into());
                 // It may have changed meanwhile, or be gone.
                 this.ask(&key.machine, &key.profile, UPDATE_DELAY, cx);
             })
@@ -538,7 +540,7 @@ impl Inbox {
                 cx.new(|_| DragLabel(label))
             })
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.read_item(&chat.key, cx);
+                this.read_item(&chat.key);
                 cx.emit(InboxEvent::Open(chat.clone()));
             }))
             .child(

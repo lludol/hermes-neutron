@@ -26,7 +26,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `GET /api/profiles` | The profiles that a new chat can have |
 | `GET /api/profiles/sessions` | The chats of all profiles, with the pinned and the archived ones |
 | `GET /api/sessions/search` | Finding chats by their messages |
-| `GET /api/sessions/{id}` | Whether an older chat was read in another app |
+| `GET /api/sessions/{id}` | Whether an older chat was read in another app, and whether a chat has news before it is marked as read |
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |

@@ -1,8 +1,11 @@
 //! What the user has read, and what of it Hermes has to be told.
 //!
-//! Hermes is told little: once when a chat with news comes into view, once when a turn is over that the user
+//! Hermes is told little: once when a chat with news comes on the screen, once when a turn is over that the user
 //! watched, and when the user leaves a chat. What it is told makes it say that the list changed, so nothing is told
 //! twice for the same change.
+//!
+//! A chat only counts as read if its newest messages were on the screen, and up to what was there. Where the app isn't
+//! sure, the chat stays unread: a dot too many costs a look, but one too few loses an answer.
 
 use crate::{
     chat::ChatKey,
@@ -33,8 +36,7 @@ pub struct Facts {
 #[derive(Clone, Copy, Debug)]
 pub struct Place {
     pub facts: Facts,
-    pub is_in_view: bool,
-    pub is_connected: bool,
+    pub is_on_screen: bool,
 }
 
 /// How Hermes took a message.
@@ -44,6 +46,8 @@ pub enum Answer {
     /// It would say the same again.
     Refused,
     Failed,
+    /// It has something that the user hasn't seen.
+    Outdated,
 }
 
 /// What to do after an answer.
@@ -100,6 +104,10 @@ struct Left {
 pub struct Reads {
     seen: Seen,
     has_changed: bool,
+    /// Machines with a connection, and since when if there was no list after that.
+    connected: HashMap<SharedString, Option<Instant>>,
+    /// Chats that the user opened, until they are on the screen.
+    opened: HashSet<ChatKey>,
     /// Chats in view that stay unread until the user opens them again.
     held: HashSet<ChatKey>,
     untold: HashMap<ChatKey, Untold>,
@@ -116,6 +124,8 @@ impl Reads {
         Self {
             seen,
             has_changed: false,
+            connected: HashMap::new(),
+            opened: HashSet::new(),
             held: HashSet::new(),
             untold: HashMap::new(),
             writes: HashMap::new(),
@@ -138,6 +148,8 @@ impl Reads {
     pub fn remove_machine(&mut self, id: &SharedString) {
         self.seen.remove_machine(id);
         self.has_changed = true;
+        self.connected.remove(id);
+        self.opened.retain(|key| key.machine != *id);
         self.held.retain(|key| key.machine != *id);
         self.untold.retain(|key, _| key.machine != *id);
         self.writes.retain(|key, _| key.machine != *id);
@@ -146,14 +158,31 @@ impl Reads {
         self.left.retain(|key, _| key.machine != *id);
     }
 
-    /// Whether the chat has something new for the user, or is marked as unread.
-    pub fn is_missed(&self, key: &ChatKey, updated_at: f64, reading: Reading, is_in_view: bool) -> bool {
-        self.held.contains(key) || !is_in_view && self.seen.is_missed(key, updated_at, reading)
+    pub fn connected(&mut self, machine: &SharedString, now: Instant) {
+        self.connected.insert(machine.clone(), Some(now));
     }
 
-    /// Whether the chat is in view and stays unread nevertheless.
-    pub fn is_held(&self, key: &ChatKey) -> bool {
-        self.held.contains(key)
+    pub fn disconnected(&mut self, machine: &SharedString) {
+        self.connected.remove(machine);
+        // Nobody hears any more what comes for them.
+        self.left.retain(|key, _| key.machine != *machine);
+    }
+
+    /// A list came that the machine was asked for at `asked_at`.
+    pub fn listed(&mut self, machine: &SharedString, asked_at: Instant) {
+        if let Some(since) = self.connected.get_mut(machine) {
+            *since = since.filter(|since| asked_at < *since);
+        }
+    }
+
+    /// Whether the chat has something new for the user, or is marked as unread.
+    pub fn is_missed(&self, key: &ChatKey, updated_at: f64, reading: Reading, is_on_screen: bool) -> bool {
+        self.held.contains(key) || !is_on_screen && self.seen.is_missed(key, updated_at, reading)
+    }
+
+    /// Whether Hermes is told that the user read the chat, or was since the last list.
+    pub fn is_telling(&self, key: &ChatKey) -> bool {
+        self.untold.contains_key(key) || self.writes.get(key).is_some_and(|write| !write.is_unread)
     }
 
     /// Whether Hermes is being told what the user wants.
@@ -186,6 +215,7 @@ impl Reads {
             }
         }
         if reading != Reading::Unread {
+            self.held.remove(key);
             self.has_changed |= self.seen.overrule(key, false);
         } else if !self.seen.is_overruled(key) {
             self.told.remove(key);
@@ -212,16 +242,29 @@ impl Reads {
         }
     }
 
-    /// The user opened a chat, which may have been in view before.
-    pub fn opened(&mut self, key: &ChatKey, facts: Option<Facts>) {
-        self.held.remove(key);
+    /// The user opened a chat, which may have been in view before. It counts once it is on the screen.
+    pub fn opened(&mut self, key: &ChatKey) {
+        self.opened.insert(key.clone());
+    }
+
+    /// The chat came on the screen, also because something that hid it is gone.
+    pub fn shown(&mut self, key: &ChatKey, facts: Facts) {
         self.left.remove(key);
-        if let Some(facts) = facts {
+        if self.opened.remove(key) {
+            self.held.remove(key);
             self.see(key, facts, true);
+        } else {
+            self.watched(key, facts);
         }
     }
 
-    /// A list came while the chat was in view.
+    /// The chat is in no tile any more.
+    pub fn closed(&mut self, key: &ChatKey) {
+        self.held.remove(key);
+        self.opened.remove(key);
+    }
+
+    /// A list came while the chat was on the screen.
     pub fn watched(&mut self, key: &ChatKey, facts: Facts) {
         if facts.reading == Reading::Unread && !self.seen.is_overruled(key) {
             // Somebody wants to come back to it, which must not be undone because it is still open here.
@@ -233,28 +276,40 @@ impl Reads {
         self.see(key, facts, false);
     }
 
-    /// The user left a chat. If `is_behind`, the list doesn't have all yet that the user saw, and `is_next`
-    /// says that it isn't asked for yet.
+    /// The chat isn't on the screen any more. If `is_open`, it is only hidden. If `is_behind`, the list doesn't have all
+    /// yet that the user saw, and `is_next` says that it isn't asked for yet.
     pub fn left(
         &mut self,
         key: &ChatKey,
         facts: Option<Facts>,
+        is_open: bool,
         is_behind: bool,
         is_next: bool,
         now: Instant,
     ) {
-        if self.held.remove(key) {
+        if self.held.contains(key) {
             return;
         }
         let Some(facts) = facts else { return };
-        self.see(key, facts, true);
+        self.see(key, facts, false);
         if let Some(untold) = self.untold.get_mut(key) {
-            untold.is_urgent = true;
+            untold.is_urgent |= !is_open;
         }
-        // The end of a turn that goes on is news.
-        if is_behind && !facts.is_busy {
+        // The end of a turn that goes on is news, and so is what came while there was no connection.
+        let is_sure = !facts.is_busy && self.is_up_to_date(&key.machine);
+        if is_behind && is_sure {
             self.left.insert(key.clone(), Left { at: now, is_next });
         }
+    }
+
+    /// Something came for a chat that the user may have left.
+    pub fn heard(&mut self, machine: &SharedString, id: &str) {
+        self.left.retain(|key, _| key.machine != *machine || key.id != id);
+    }
+
+    /// Whether the list has what happened before the connection was there.
+    fn is_up_to_date(&self, machine: &SharedString) -> bool {
+        self.connected.get(machine) == Some(&None)
     }
 
     /// Chats of a machine whose last changes the user saw, but the list didn't have them.
@@ -289,24 +344,26 @@ impl Reads {
     pub fn due(
         &mut self,
         now: Instant,
-        is_window_active: bool,
         find: impl Fn(&ChatKey) -> Option<Place>,
     ) -> (Vec<ChatKey>, Option<Duration>) {
         let (mut due, mut wait) = (Vec::new(), None::<Duration>);
-        let (seen, told, writes) = (&self.seen, &self.told, &self.writes);
+        let (seen, told, writes, connected) = (&self.seen, &self.told, &self.writes, &self.connected);
+        let left = &self.left;
         self.untold.retain(|key, untold| {
-            let Some(Place { facts, is_in_view, is_connected }) = find(key) else { return false };
+            let Some(Place { facts, is_on_screen }) = find(key) else { return false };
             let is_known = matches!(facts.reading, Reading::ReadAt(time) if facts.updated_at <= time);
             // Hermes would take what the user hasn't seen for read too.
-            let has_news = !is_in_view && seen.is_missed(key, facts.updated_at, facts.reading);
+            let has_news = !is_on_screen && seen.is_missed(key, facts.updated_at, facts.reading);
             if is_known || has_news {
                 return false;
             }
-            let is_waiting = is_in_view && !untold.is_urgent && facts.is_busy;
-            // Who isn't at this window may be at another computer, and miss it there.
-            let is_away = is_in_view && !is_window_active;
+            let is_waiting = is_on_screen && !untold.is_urgent && facts.is_busy;
+            // The chat may have been marked or gone on while there was no connection.
+            let is_up_to_date = connected.get(&key.machine) == Some(&None);
             let is_writing = writes.get(key).is_some_and(|write| write.known_at.is_none());
-            if !is_connected || is_waiting || is_away || is_writing {
+            // The next list has what the user saw last.
+            let is_behind = left.contains_key(key);
+            if !is_up_to_date || is_waiting || is_writing || is_behind {
                 return true;
             }
             let pause = told.get(key).filter(|_| !untold.is_urgent).map(|(_, at)| *at + PAUSE);
@@ -347,6 +404,7 @@ impl Reads {
         };
         self.untold.remove(key);
         self.left.remove(key);
+        self.opened.remove(key);
         let reading = if is_unread {
             self.told.remove(key);
             self.has_changed |= self.seen.overrule(key, false);
@@ -372,6 +430,10 @@ impl Reads {
 
     /// Hermes answered, or didn't.
     pub fn answered(&mut self, key: &ChatKey, answer: Answer, now: Instant) -> Next {
+        if answer == Answer::Outdated {
+            // Nobody knows whether the news came before the user left.
+            self.left.remove(key);
+        }
         let Some(mut write) = self.writes.remove(key) else { return Next::Nothing };
         if let Some((is_unread, before)) = write.next.take() {
             let write = Write { is_unread, before: Some(before), next: None, failures: 0, known_at: None };
@@ -396,7 +458,9 @@ impl Reads {
         }
         if answer == Answer::Refused {
             self.refused.insert(key.clone());
-        } else if let Some(pause) = RETRIES.get(write.failures) {
+        } else if answer == Answer::Failed
+            && let Some(pause) = RETRIES.get(write.failures)
+        {
             let untold = self.untold.entry(key.clone()).or_default();
             *untold = Untold { is_urgent: true, failures: write.failures + 1, again_at: Some(now + *pause) };
         }
@@ -422,8 +486,7 @@ mod tests {
         start: Instant,
         seconds: u64,
         is_in_view: bool,
-        is_active: bool,
-        is_connected: bool,
+        is_on_screen: bool,
         facts: Facts,
         /// How often Hermes was told something.
         writes: usize,
@@ -451,17 +514,28 @@ mod tests {
             self.time += 1.;
             self.read_at = Some(if is_unread { 0. } else { self.time });
         }
+
+        /// The app says that the user read it, as `Client::mark_read` does.
+        fn mark_read(&mut self, facts: Facts) -> Answer {
+            let is_marked = self.reading() == Reading::Unread && facts.reading != Reading::Unread;
+            if self.updated_at > facts.updated_at || is_marked {
+                return Answer::Outdated;
+            }
+            self.mark(false);
+            Answer::Done
+        }
     }
 
     impl App {
-        /// An app that has the first list.
+        /// An app that is connected and has the first list.
         fn new(hermes: &Hermes) -> Self {
             let facts = Facts { updated_at: hermes.updated_at, reading: hermes.reading(), is_busy: false };
             let mut reads = Reads::new(Seen::default());
             reads.add_machine("m", hermes.updated_at);
             let start = Instant::now();
-            let (is_in_view, is_active, is_connected) = (false, true, true);
-            Self { reads, start, seconds: 0, is_in_view, is_active, is_connected, facts, writes: 0 }
+            reads.connected(&"m".into(), start);
+            reads.listed(&"m".into(), start);
+            Self { reads, start, seconds: 0, is_in_view: false, is_on_screen: false, facts, writes: 0 }
         }
 
         fn now(&self) -> Instant {
@@ -476,7 +550,8 @@ mod tests {
         fn take(&mut self, updated_at: f64, reading: Reading, asked_at: Instant) {
             let reading = self.reads.correct(&key(), reading, asked_at);
             self.facts = Facts { updated_at, reading, ..self.facts };
-            if self.is_in_view {
+            self.reads.listed(&"m".into(), asked_at);
+            if self.is_on_screen {
                 self.reads.watched(&key(), self.facts);
             }
             self.reads.listed_after(&key(), Some(self.facts), asked_at);
@@ -487,21 +562,57 @@ mod tests {
             self.take(hermes.updated_at, hermes.reading(), self.now());
         }
 
-        fn open(&mut self) {
+        /// The user opens the chat, whose messages aren't there yet.
+        fn click(&mut self) {
             self.is_in_view = true;
-            self.reads.opened(&key(), Some(self.facts));
+            self.reads.opened(&key());
+        }
+
+        fn show(&mut self) {
+            self.is_on_screen = true;
+            self.reads.shown(&key(), self.facts);
+        }
+
+        fn open(&mut self) {
+            self.click();
+            self.show();
+        }
+
+        /// Something is in front of the chat, or it isn't connected any more.
+        fn hide(&mut self) {
+            if std::mem::take(&mut self.is_on_screen) {
+                self.reads.left(&key(), Some(self.facts), self.is_in_view, false, false, self.now());
+            }
         }
 
         fn leave(&mut self) {
             self.is_in_view = false;
-            self.reads.left(&key(), Some(self.facts), false, false, self.now());
+            self.hide();
+            self.reads.closed(&key());
+        }
+
+        /// The user goes to another chat before the list has what was on the screen.
+        fn leave_before_the_list(&mut self) {
+            (self.is_in_view, self.is_on_screen) = (false, false);
+            self.reads.left(&key(), Some(self.facts), false, true, true, self.now());
+            self.reads.closed(&key());
+        }
+
+        fn disconnect(&mut self) {
+            self.reads.disconnected(&"m".into());
+            self.hide();
+        }
+
+        fn connect(&mut self) {
+            self.wait(1);
+            self.reads.connected(&"m".into(), self.now());
         }
 
         /// Whether Hermes is told something now.
         fn is_due(&mut self) -> bool {
-            let (facts, is_in_view, is_connected) = (self.facts, self.is_in_view, self.is_connected);
-            let place = |_: &ChatKey| Some(Place { facts, is_in_view, is_connected });
-            let due = !self.reads.due(self.now(), self.is_active, place).0.is_empty();
+            let (facts, is_on_screen) = (self.facts, self.is_on_screen);
+            let place = |_: &ChatKey| Some(Place { facts, is_on_screen });
+            let due = !self.reads.due(self.now(), place).0.is_empty();
             if due {
                 self.reads.tell_read(&key(), self.facts.updated_at, self.now());
                 self.writes += 1;
@@ -513,8 +624,8 @@ mod tests {
         fn sync(&mut self, hermes: &mut Hermes) -> bool {
             let is_due = self.is_due();
             if is_due {
-                hermes.mark(false);
-                assert_eq!(self.reads.answered(&key(), Answer::Done, self.now()), Next::Nothing);
+                let answer = hermes.mark_read(self.facts);
+                assert_eq!(self.reads.answered(&key(), answer, self.now()), Next::Nothing);
             }
             self.list(hermes);
             is_due
@@ -529,7 +640,7 @@ mod tests {
 
         fn has_dot(&self) -> bool {
             let Facts { updated_at, reading, .. } = self.facts;
-            self.reads.is_missed(&key(), updated_at, reading, self.is_in_view)
+            self.reads.is_missed(&key(), updated_at, reading, self.is_on_screen)
         }
     }
 
@@ -621,8 +732,7 @@ mod tests {
         let mut app = App::new(&hermes);
         app.open();
         hermes.news();
-        app.is_in_view = false;
-        app.reads.left(&key(), Some(app.facts), true, true, app.now());
+        app.leave_before_the_list();
         assert!(app.sync(&mut hermes) || app.sync(&mut hermes));
         assert!(!app.has_dot());
         hermes.news();
@@ -634,8 +744,7 @@ mod tests {
             let mut app = App::new(&hermes);
             app.open();
             app.facts.is_busy = is_busy_before;
-            app.is_in_view = false;
-            app.reads.left(&key(), Some(app.facts), true, true, app.now());
+            app.leave_before_the_list();
             app.facts.is_busy = !is_busy_before;
             hermes.news();
             app.list(&hermes);
@@ -644,16 +753,96 @@ mod tests {
     }
 
     #[test]
-    fn a_window_that_is_not_in_use_tells_nothing() {
+    fn what_hermes_refused_as_news_does_not_count_as_seen_after_the_user_left() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        hermes.news();
+        app.list(&hermes);
+        app.open();
+        assert!(app.is_due());
+        // It has news that this app hasn't heard of, and the user leaves before the answer.
+        let before = app.facts;
+        hermes.news();
+        app.leave_before_the_list();
+        assert_eq!(app.reads.answered(&key(), hermes.mark_read(before), app.now()), Next::Nothing);
+        app.list(&hermes);
+        assert!(app.has_dot() && !app.is_due());
+    }
+
+    #[test]
+    fn waits_for_the_list_that_has_what_the_user_saw_last() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        hermes.news();
+        app.list(&hermes);
+        app.open();
+        hermes.news();
+        app.leave_before_the_list();
+        // What it would say now is outdated, and Hermes would refuse it.
+        assert!(!app.is_due());
+        app.list(&hermes);
+        assert!(!app.has_dot() && app.sync(&mut hermes));
+        assert_eq!(hermes.reading(), Reading::ReadAt(hermes.time));
+    }
+
+    #[test]
+    fn what_comes_while_the_chat_is_hidden_is_not_read() {
+        // Behind the settings or a dialog, or in a window that isn't in use.
         let mut hermes = Hermes::new(Some(900.));
         let mut app = App::new(&hermes);
         app.open();
-        app.is_active = false;
+        app.hide();
         hermes.news();
         app.list(&hermes);
-        assert!(!app.is_due());
-        app.is_active = true;
-        assert!(app.is_due());
+        assert!(app.has_dot() && !app.is_due());
+        app.show();
+        assert!(!app.has_dot() && app.is_due());
+
+        // The user goes to another chat instead.
+        let mut app = App::new(&hermes);
+        app.open();
+        app.hide();
+        hermes.news();
+        app.list(&hermes);
+        app.leave();
+        app.list(&hermes);
+        assert!(app.has_dot() && !app.is_due());
+    }
+
+    #[test]
+    fn a_marked_chat_in_a_window_that_is_not_in_use_can_be_read_elsewhere() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        app.open();
+        hermes.mark(true);
+        app.list(&hermes);
+        app.hide();
+        app.list(&hermes);
+        assert!(app.has_dot());
+        hermes.mark(false);
+        app.list(&hermes);
+        assert!(!app.has_dot() && !app.is_due());
+    }
+
+    #[test]
+    fn a_mark_stays_when_a_hidden_chat_comes_back() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        app.open();
+        app.hide();
+        hermes.mark(true);
+        app.list(&hermes);
+        app.show();
+        assert!(app.has_dot() && !app.is_due());
+        app.hide();
+        app.show();
+        assert!(app.has_dot() && !app.is_due());
+        // The user clicks its row while the settings are in front of it.
+        app.hide();
+        app.click();
+        assert!(app.has_dot());
+        app.show();
+        assert!(!app.has_dot() && app.is_due());
     }
 
     #[test]
@@ -754,7 +943,7 @@ mod tests {
             }
             for _ in 0..3 {
                 app.list(&hermes);
-                assert!(app.has_dot() && app.reads.is_held(&key()) && !app.is_due());
+                assert!(app.has_dot() && !app.is_due());
                 hermes.news();
             }
             app.open();
@@ -779,44 +968,20 @@ mod tests {
     }
 
     #[test]
-    fn reads_and_marks_without_a_connection() {
-        // Read here, and marked there meanwhile: the mark stays, whichever was first.
+    fn tells_after_a_lost_connection_what_was_read_before() {
         let mut hermes = Hermes::new(Some(900.));
         let mut app = App::new(&hermes);
         hermes.news();
         app.list(&hermes);
-        app.is_connected = false;
         app.open();
+        app.disconnect();
         assert!(!app.is_due() && !app.has_dot());
         app.leave();
-        hermes.mark(true);
-        app.is_connected = true;
-        app.list(&hermes);
-        assert!(app.has_dot() && !app.is_due());
-
-        // Nothing happened there, so Hermes learns of it later.
-        let mut hermes = Hermes::new(Some(900.));
-        let mut app = App::new(&hermes);
-        hermes.news();
-        app.list(&hermes);
-        app.is_connected = false;
-        app.open();
-        app.leave();
+        app.connect();
         assert!(!app.is_due());
-        app.is_connected = true;
+        app.list(&hermes);
         assert!(app.sync(&mut hermes) && !app.has_dot());
-
-        // There was news that the user hasn't seen.
-        let mut app = App::new(&hermes);
-        hermes.news();
-        app.list(&hermes);
-        app.is_connected = false;
-        app.open();
-        app.leave();
-        hermes.news();
-        app.is_connected = true;
-        app.list(&hermes);
-        assert!(!app.is_due() && app.has_dot());
+        assert_eq!(hermes.reading(), Reading::ReadAt(hermes.time));
     }
 
     #[test]
@@ -919,5 +1084,93 @@ mod tests {
         assert!(!app.is_due());
         app.leave();
         assert!(!app.is_due() && !app.has_dot());
+    }
+
+    #[test]
+    fn after_a_lost_connection_the_list_comes_before_what_is_told() {
+        for is_marked in [false, true] {
+            let mut hermes = Hermes::new(Some(900.));
+            let mut app = App::new(&hermes);
+            hermes.news();
+            app.list(&hermes);
+            app.open();
+            app.disconnect();
+            app.leave();
+            if is_marked {
+                hermes.mark(true);
+            } else {
+                hermes.news();
+            }
+            // Hermes says at once what it does in its chats, but the list needs a while.
+            app.connect();
+            assert!(!app.is_due());
+            // Neither does one count that Hermes was asked for before.
+            app.reads.listed(&"m".into(), app.start);
+            assert!(!app.is_due());
+            app.list(&hermes);
+            assert!(app.has_dot() && !app.is_due());
+        }
+    }
+
+    #[test]
+    fn a_chat_that_was_not_shown_stays_unread() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        hermes.news();
+        app.list(&hermes);
+        // The user goes to another chat before this one is there.
+        app.click();
+        assert!(app.has_dot() && !app.is_due());
+        app.leave();
+        app.list(&hermes);
+        assert!(app.has_dot() && !app.is_due());
+    }
+
+    #[test]
+    fn news_after_the_user_left_stay_unread() {
+        // The list has the answer that the user saw, and also what came right after the user left.
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        app.open();
+        hermes.news();
+        app.leave_before_the_list();
+        hermes.news();
+        app.reads.heard(&"m".into(), "a");
+        app.list(&hermes);
+        assert!(app.has_dot() && !app.is_due());
+    }
+
+    #[test]
+    fn news_during_a_write_stay_unread() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        hermes.news();
+        app.list(&hermes);
+        app.open();
+        app.leave();
+        // Something comes after the last list, or somebody marks it.
+        hermes.news();
+        assert!(app.sync(&mut hermes));
+        assert!(app.has_dot() && !app.is_due());
+        app.open();
+        app.leave();
+        hermes.mark(true);
+        assert!(app.sync(&mut hermes));
+        assert!(app.has_dot() && !app.is_due() && hermes.reading() == Reading::Unread);
+    }
+
+    #[test]
+    fn writing_in_a_marked_chat_reads_it() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        app.open();
+        hermes.mark(true);
+        app.list(&hermes);
+        assert!(app.has_dot());
+        app.reads.opened(&key());
+        app.reads.shown(&key(), app.facts);
+        assert!(!app.has_dot() && app.sync(&mut hermes));
+        app.leave();
+        assert!(!app.has_dot());
     }
 }

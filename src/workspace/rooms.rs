@@ -120,13 +120,14 @@ impl Workspace {
         rooms.filter(|room| room.read(cx).key.machine == *machine).collect()
     }
 
-    /// Tells the groups which of them are open and in view, since these ask for themselves.
+    /// Tells the groups which of them are open, since these ask for themselves, and which the user sees.
     pub(super) fn mark_rooms(&self, active: Option<ChatKey>, cx: &mut Context<Self>) {
         let tiles = self.tiles.read(cx);
         let rooms = tiles.rooms();
         let in_view: Vec<_> = tiles.in_view().iter().filter_map(Tab::room).cloned().collect();
         let ids = |rooms: &[Entity<RoomView>]| rooms.iter().map(|it| it.read(cx).key.id.clone()).collect();
-        let (open, seen) = (ids(&rooms), ids(&in_view));
+        let on_screen: Vec<_> = self.on_screen(cx).filter_map(Tab::room).cloned().collect();
+        let (open, seen) = (ids(&rooms), ids(&on_screen));
         self.groups.update(cx, |groups, cx| groups.set_open(active, open, seen, cx));
         for room in rooms {
             let is_in_view = in_view.contains(&room);

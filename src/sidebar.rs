@@ -15,7 +15,7 @@ use self::{
 };
 use crate::{
     ago::{ago, now},
-    api::{Chat, Hit, Session},
+    api::{Chat, ChatList, HAS_NEWS, Hit, Session},
     ask,
     chat::{ChatKey, ChatRef, Status},
     config::Machine,
@@ -262,11 +262,11 @@ pub struct Sidebar {
     selected: Option<ChatKey>,
     /// The chats that the user sees now.
     in_view: Vec<ChatKey>,
+    /// Those whose messages the user really sees now.
+    on_screen: Vec<ChatKey>,
     reads: Reads,
     /// The titles of the chats that the user marked while Hermes was being told something else.
     wanted: HashMap<ChatKey, SharedString>,
-    /// Whether the user is at this window.
-    is_active: bool,
     /// Waits until Hermes can be told more of what the user read.
     telling: Task<()>,
     width: Pixels,
@@ -328,9 +328,9 @@ impl Sidebar {
             scroll: UniformListScrollHandle::new(),
             selected: None,
             in_view: Vec::new(),
+            on_screen: Vec::new(),
             reads: Reads::new(store::seen().unwrap_or_default()),
             wanted: HashMap::new(),
-            is_active: window.is_window_active(),
             telling: Task::ready(()),
             width: store::sidebar_width().map_or(DEFAULT_WIDTH, px).clamp(MIN_WIDTH, MAX_WIDTH),
             is_resizing: false,
@@ -564,8 +564,9 @@ impl Sidebar {
                         let failed = list.failed_profiles.join(", ");
                         source.error =
                             (!failed.is_empty()).then(|| format!("Hermes couldn't read: {failed}").into());
-                        let newest = list.chats.iter().filter_map(Chat::updated_at).fold(0., f64::max);
-                        this.reads.add_machine(&id, newest);
+                        if let Some(newest) = newest(&list) {
+                            this.reads.add_machine(&id, newest);
+                        }
                         this.rows.retain(|row| row.key.machine != id);
                         let rows = list.chats.iter().map(|chat| Row::new(&id, chat)).collect();
                         this.merge(&id, rows, asked_at, cx);
@@ -848,8 +849,8 @@ impl Sidebar {
 
     /// Whether something happened in a chat that the user hasn't seen.
     fn is_missed(&self, row: &Row) -> bool {
-        let is_in_view = self.in_view.contains(&row.key);
-        self.reads.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading, is_in_view)
+        let is_on_screen = self.on_screen.contains(&row.key);
+        self.reads.is_missed(&row.key, row.updated_at.unwrap_or(0.), row.reading, is_on_screen)
     }
 
     /// How many chats have the dot for that in the list.
@@ -1451,6 +1452,7 @@ fn sort(rows: &mut [Row]) {
 /// Why the gateway refuses to change a chat.
 fn reason(refusal: &str) -> String {
     match refusal {
+        HAS_NEWS => "It has something new.".into(),
         "session_busy" => "Hermes works in it. Stop it first.".into(),
         "revision_conflict" | "stale_generation" => "It just changed. Look at it, and then try again.".into(),
         "invalid_project" => "Hermes doesn't have this project any more.".into(),
@@ -1469,9 +1471,25 @@ fn simplified(text: &str) -> String {
     text.nfd().filter(|it| !is_combining_mark(*it)).flat_map(char::to_lowercase).collect()
 }
 
+/// The last change in the first list of a machine, if it has the chats of all profiles.
+fn newest(list: &ChatList) -> Option<f64> {
+    let times = list.chats.iter().filter_map(Chat::updated_at);
+    list.failed_profiles.is_empty().then(|| times.fold(0., f64::max))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Sidebar, Status, reason, simplified};
+    use super::{ChatList, Sidebar, Status, newest, reason, simplified};
+
+    #[test]
+    fn a_first_list_with_gaps_does_not_say_what_is_old() {
+        let chat = serde_json::from_str(r#"{"id":"1","last_active":20.5}"#).unwrap();
+        let mut list = ChatList { chats: vec![chat], failed_profiles: Vec::new() };
+        assert_eq!(newest(&list), Some(20.5));
+        list.failed_profiles.push("work".into());
+        assert_eq!(newest(&list), None);
+        assert_eq!(newest(&ChatList::default()), Some(0.));
+    }
 
     #[test]
     fn a_command_in_the_background_does_not_hide_what_is_new() {

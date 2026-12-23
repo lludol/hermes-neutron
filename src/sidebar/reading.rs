@@ -6,10 +6,11 @@ use super::{
     reason,
 };
 use crate::{
-    api::{Chat, Client, Session},
+    api::{Chat, Client, HAS_NEWS, Session},
     chat::{ChatKey, ChatRef, Status},
     seen::Reading,
     store,
+    transcript::Event,
 };
 use gpui::{AppContext, Context, SharedString, Task};
 use serde_json::Value;
@@ -35,49 +36,85 @@ impl Sidebar {
         Some(Facts { updated_at: row.updated_at.unwrap_or(0.), reading: row.reading, is_busy })
     }
 
-    /// Takes over which chats the user sees now.
-    pub fn set_in_view(&mut self, keys: Vec<ChatKey>, cx: &mut Context<Self>) {
-        if self.in_view == keys {
+    /// Takes over which chats are in the tiles, and which of them the user really sees now.
+    pub fn set_in_view(&mut self, in_view: Vec<ChatKey>, on_screen: Vec<ChatKey>, cx: &mut Context<Self>) {
+        if self.in_view == in_view && self.on_screen == on_screen {
             return;
         }
-        let old = std::mem::replace(&mut self.in_view, keys);
-        for key in old.iter().filter(|key| !key.is_new() && !self.in_view.contains(key)) {
+        let was_in_view = std::mem::replace(&mut self.in_view, in_view);
+        let was_on_screen = std::mem::replace(&mut self.on_screen, on_screen);
+        for key in was_on_screen.iter().filter(|key| !key.is_new() && !self.on_screen.contains(key)) {
             let source = self.sources.iter().find(|source| source.id == key.machine);
             let is_next = source.is_some_and(|source| source.is_updating);
             let is_behind = is_next || source.is_some_and(|source| source.is_loading || source.asking > 0);
-            self.reads.left(key, self.facts(key), is_behind, is_next, Instant::now());
+            let is_open = self.in_view.contains(key);
+            self.reads.left(key, self.facts(key), is_open, is_behind, is_next, Instant::now());
         }
-        for key in self.in_view.iter().filter(|key| !key.is_new() && !old.contains(key)) {
-            self.reads.opened(key, self.facts(key));
+        for key in was_in_view.iter().filter(|key| !self.in_view.contains(key)) {
+            self.reads.closed(key);
+        }
+        // Without a list, nobody knows yet whether a chat of the last time is marked.
+        for key in self.in_view.iter().filter(|key| !was_in_view.contains(key)) {
+            if self.facts(key).is_some() {
+                self.reads.opened(key);
+            }
+        }
+        for key in self.on_screen.iter().filter(|key| !was_on_screen.contains(key)) {
+            if let Some(facts) = self.facts(key) {
+                self.reads.shown(key, facts);
+            }
         }
         self.save_seen();
         self.tell(cx);
         cx.notify();
     }
 
-    /// The user opened a chat that may be in view already, where only a mark as unread changes.
+    /// The user opened a chat or wrote in it. It may be on the screen already, where only a mark as unread changes.
     pub fn opened(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
-        if self.reads.is_held(key) {
-            self.reads.opened(key, self.facts(key));
+        let Some(facts) = self.facts(key) else { return };
+        self.reads.opened(key);
+        if self.on_screen.contains(key) {
+            self.reads.shown(key, facts);
             self.save_seen();
             self.tell(cx);
             cx.notify();
         }
     }
 
-    /// Takes over whether the user is at this window.
-    pub fn set_active(&mut self, is_active: bool, cx: &mut Context<Self>) {
-        self.is_active = is_active;
-        self.tell(cx);
+    pub fn is_in_view(&self, key: &ChatKey) -> bool {
+        self.in_view.contains(key)
     }
 
-    pub fn is_active(&self) -> bool {
-        self.is_active
+    pub fn is_on_screen(&self, key: &ChatKey) -> bool {
+        self.on_screen.contains(key)
+    }
+
+    /// Whether Hermes learns from here that the user read the chat.
+    pub fn is_telling(&self, key: &ChatKey) -> bool {
+        self.reads.is_telling(key)
+    }
+
+    /// Takes over whether there is a connection. What happened before it can be missing in the list.
+    pub(super) fn connection_changed(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        if self.source(id).is_some_and(|source| source.gateway.is_some()) {
+            self.reads.connected(id, Instant::now());
+            self.update_soon(id, cx);
+        } else {
+            self.reads.disconnected(id);
+        }
+    }
+
+    /// Something came for these chats. Who left them meanwhile hasn't seen it.
+    pub fn heard(&mut self, id: &SharedString, events: &[Event]) {
+        for event in events.iter().filter(|event| event.kind.starts_with("message.")) {
+            self.reads.heard(id, &event.session_id);
+        }
     }
 
     /// What happens in front of the user is no news later.
     pub(super) fn watch(&mut self, id: &SharedString, asked_at: Instant, cx: &mut Context<Self>) {
-        for key in self.in_view.iter().filter(|key| key.machine == *id && !key.is_new()) {
+        self.reads.listed(id, asked_at);
+        for key in self.on_screen.iter().filter(|key| key.machine == *id && !key.is_new()) {
             if let Some(facts) = self.facts(key) {
                 self.reads.watched(key, facts);
             }
@@ -108,17 +145,14 @@ impl Sidebar {
             return;
         }
         let places: HashMap<_, _> = {
-            let connected = self.sources.iter().filter(|it| it.gateway.is_some() && it.session.is_some());
-            let connected: HashSet<_> = connected.map(|source| &source.id).collect();
             let place = |key: &ChatKey| {
-                let is_connected = connected.contains(&key.machine);
-                let is_in_view = self.in_view.contains(key);
-                Some((key.clone(), Place { facts: self.facts(key)?, is_in_view, is_connected }))
+                let is_on_screen = self.on_screen.contains(key);
+                Some((key.clone(), Place { facts: self.facts(key)?, is_on_screen }))
             };
             self.reads.untold().filter_map(place).collect()
         };
         let now = Instant::now();
-        let (due, wait) = self.reads.due(now, self.is_active, |key| places.get(key).copied());
+        let (due, wait) = self.reads.due(now, |key| places.get(key).copied());
         for key in due {
             self.reads.tell_read(&key, places[&key].facts.updated_at, now);
             self.send(key, false, None, cx);
@@ -167,11 +201,15 @@ impl Sidebar {
     /// Tells Hermes that a chat is read or not. There is a title if the user wants it, and learns of a failure.
     fn send(&mut self, key: ChatKey, is_unread: bool, title: Option<SharedString>, cx: &mut Context<Self>) {
         let session = self.source(&key.machine).and_then(|source| source.session.clone());
+        let seen = self.facts(&key).map(|facts| (facts.updated_at, facts.reading == Reading::Unread));
         cx.spawn(async move |this, cx| {
             let result = match session {
                 Some(session) => {
                     let key = key.clone();
-                    let mark = move |client: &Client| client.mark(&key.profile, &key.id, is_unread);
+                    let mark = move |client: &Client| match seen.filter(|_| !is_unread) {
+                        Some((time, was_unread)) => client.mark_read(&key.profile, &key.id, time, was_unread),
+                        None => client.mark_unread(&key.profile, &key.id),
+                    };
                     cx.background_spawn(async move { session.run(mark) }).await
                 }
                 None => Err(anyhow::anyhow!("There is no connection.")),
@@ -191,6 +229,11 @@ impl Sidebar {
     ) {
         let (answer, problem) = match result {
             Ok(Ok(())) => (Answer::Done, String::new()),
+            Ok(Err(refusal)) if refusal == HAS_NEWS => {
+                // The list will say what it is.
+                self.update_soon(&key.machine, cx);
+                (Answer::Outdated, reason(&refusal))
+            }
             Ok(Err(refusal)) if is_temporary(&refusal) => (Answer::Failed, reason(&refusal)),
             Ok(Err(refusal)) => (Answer::Refused, reason(&refusal)),
             Err(error) => (Answer::Failed, error.to_string()),
@@ -286,7 +329,11 @@ impl Sidebar {
             let Some(updated_at) = updated_at else { continue };
             let reading = self.reads.correct(&key, reading, asked_at);
             for row in self.rows.iter_mut().filter(|row| row.key == key) {
-                (row.updated_at, row.reading) = (Some(updated_at), reading);
+                row.updated_at = Some(updated_at);
+                // The new part of a compressed chat doesn't know what the list does, and nothing resets it.
+                if reading != Reading::Untracked {
+                    row.reading = reading;
+                }
             }
         }
         self.watch(id, asked_at, cx);
