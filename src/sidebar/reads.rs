@@ -9,7 +9,7 @@
 
 use crate::{
     chat::ChatKey,
-    seen::{Reading, Seen},
+    seen::{NEVER, Reading, Seen},
 };
 use gpui::SharedString;
 use std::{
@@ -112,8 +112,8 @@ pub struct Reads {
     held: HashSet<ChatKey>,
     untold: HashMap<ChatKey, Untold>,
     writes: HashMap<ChatKey, Write>,
-    /// The last change of a chat that Hermes was told about, and when.
-    told: HashMap<ChatKey, (f64, Instant)>,
+    /// The last change of a chat that Hermes was told about, and when, unless it has something newer.
+    told: HashMap<ChatKey, (f64, Option<Instant>)>,
     /// Chats that this login can't mark.
     refused: HashSet<ChatKey>,
     left: HashMap<ChatKey, Left>,
@@ -140,9 +140,10 @@ impl Reads {
         std::mem::take(&mut self.has_changed).then(|| self.seen.clone())
     }
 
-    /// Takes over a machine with its first list, where `newest` is the last change in it.
-    pub fn add_machine(&mut self, id: &str, newest: f64) {
-        self.has_changed |= self.seen.add_machine(id, newest);
+    /// Takes over a machine with its first list, where `newest` is the last change in it. Nothing means that the list
+    /// doesn't have all chats.
+    pub fn add_machine(&mut self, id: &str, newest: Option<f64>) {
+        self.has_changed |= self.seen.add_machine(id, newest.unwrap_or(NEVER));
     }
 
     pub fn remove_machine(&mut self, id: &SharedString) {
@@ -366,7 +367,7 @@ impl Reads {
             if !is_up_to_date || is_waiting || is_writing || is_behind {
                 return true;
             }
-            let pause = told.get(key).filter(|_| !untold.is_urgent).map(|(_, at)| *at + PAUSE);
+            let pause = told.get(key).filter(|_| !untold.is_urgent).and_then(|(_, at)| Some((*at)? + PAUSE));
             match pause.max(untold.again_at).filter(|at| *at > now) {
                 Some(at) => {
                     let rest = at - now;
@@ -382,7 +383,7 @@ impl Reads {
     /// Hermes is being told that the user read a chat.
     pub fn tell_read(&mut self, key: &ChatKey, updated_at: f64, now: Instant) {
         let failures = self.untold.remove(key).map_or(0, |untold| untold.failures);
-        self.told.insert(key.clone(), (updated_at, now));
+        self.told.insert(key.clone(), (updated_at, Some(now)));
         let write = Write { is_unread: false, before: None, next: None, failures, known_at: None };
         self.writes.insert(key.clone(), write);
     }
@@ -416,7 +417,7 @@ impl Reads {
             self.held.remove(key);
             self.see(key, facts, true);
             self.untold.remove(key);
-            self.told.insert(key.clone(), (facts.updated_at, now));
+            self.told.insert(key.clone(), (facts.updated_at, Some(now)));
             facts.reading
         };
         if let Some(write) = self.writes.get_mut(key).filter(|write| write.known_at.is_none()) {
@@ -433,6 +434,10 @@ impl Reads {
         if answer == Answer::Outdated {
             // Nobody knows whether the news came before the user left.
             self.left.remove(key);
+            // It took nothing, so there is no need for a pause.
+            if let Some((_, at)) = self.told.get_mut(key) {
+                *at = None;
+            }
         }
         let Some(mut write) = self.writes.remove(key) else { return Next::Nothing };
         if let Some((is_unread, before)) = write.next.take() {
@@ -531,7 +536,7 @@ mod tests {
         fn new(hermes: &Hermes) -> Self {
             let facts = Facts { updated_at: hermes.updated_at, reading: hermes.reading(), is_busy: false };
             let mut reads = Reads::new(Seen::default());
-            reads.add_machine("m", hermes.updated_at);
+            reads.add_machine("m", Some(hermes.updated_at));
             let start = Instant::now();
             reads.connected(&"m".into(), start);
             reads.listed(&"m".into(), start);
@@ -783,6 +788,62 @@ mod tests {
         app.list(&hermes);
         assert!(!app.has_dot() && app.sync(&mut hermes));
         assert_eq!(hermes.reading(), Reading::ReadAt(hermes.time));
+    }
+
+    #[test]
+    fn news_that_hermes_refused_are_told_with_the_next_list() {
+        let mut hermes = Hermes::new(Some(900.));
+        let mut app = App::new(&hermes);
+        app.open();
+        app.facts.is_busy = true;
+        hermes.news();
+        app.list(&hermes);
+        assert!(!app.is_due());
+        // The turn is over, but the list doesn't have its last message yet.
+        hermes.news();
+        app.facts.is_busy = false;
+        assert!(app.sync(&mut hermes));
+        assert!(app.sync(&mut hermes));
+        assert_eq!(hermes.reading(), Reading::ReadAt(hermes.time));
+        // Without news, it isn't tried again.
+        assert!(!app.sync(&mut hermes));
+        assert_eq!(app.writes, 2);
+    }
+
+    #[test]
+    fn a_machine_with_a_profile_that_fails_shows_what_hermes_says() {
+        let mut hermes = Hermes::new(None);
+        let mut app = App::new(&hermes);
+        app.reads.seen = Seen::default();
+        app.reads.add_machine("m", None);
+        // Nobody knows whether this is old.
+        assert!(!app.has_dot());
+        hermes.read_at = Some(100.);
+        app.list(&hermes);
+        assert!(app.has_dot());
+        app.open();
+        assert!(app.sync(&mut hermes));
+        app.leave();
+        assert!(!app.has_dot());
+
+        // The user marks it, and takes that back, which shows at once.
+        assert!(app.mark(true) && app.has_dot());
+        hermes.mark(true);
+        app.reads.answered(&key(), Answer::Done, app.now());
+        app.list(&hermes);
+        assert!(app.has_dot());
+        assert!(app.mark(false) && !app.has_dot());
+
+        // Once all profiles can be read, it is a machine like any other.
+        let mut app = App::new(&hermes);
+        app.reads.seen = Seen::default();
+        app.reads.add_machine("m", None);
+        app.reads.add_machine("m", Some(500.));
+        app.reads.add_machine("m", None);
+        for (updated_at, has_dot) in [(500., false), (501., true)] {
+            app.facts = Facts { updated_at, reading: Reading::Untracked, is_busy: false };
+            assert_eq!(app.has_dot(), has_dot);
+        }
     }
 
     #[test]

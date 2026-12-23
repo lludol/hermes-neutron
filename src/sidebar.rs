@@ -34,7 +34,7 @@ use crate::{
 };
 use futures::future::join_all;
 use gpui::{
-    AnyElement, App, Context, Div, Entity, EventEmitter, FontWeight, HighlightStyle, MouseButton,
+    AnyElement, App, AsyncApp, Context, Div, Entity, EventEmitter, FontWeight, HighlightStyle, MouseButton,
     MouseMoveEvent, Pixels, Rems, ScrollStrategy, SharedString, StyledText, Task, UniformListScrollHandle,
     WeakEntity, Window, div, prelude::*, px, rems, uniform_list,
 };
@@ -568,9 +568,7 @@ impl Sidebar {
                         let failed = list.failed_profiles.join(", ");
                         source.error =
                             (!failed.is_empty()).then(|| format!("Hermes couldn't read: {failed}").into());
-                        if let Some(newest) = newest(&list) {
-                            this.reads.add_machine(&id, newest);
-                        }
+                        this.reads.add_machine(&id, newest(&list));
                         this.rows.retain(|row| row.key.machine != id);
                         let rows = list.chats.iter().map(|chat| Row::new(&id, chat)).collect();
                         this.merge(&id, rows, asked_at, cx);
@@ -666,9 +664,17 @@ impl Sidebar {
                 Some(std::mem::take(&mut source.changed))
             });
             let Ok(Some(changed)) = changed else { return };
-            let asked_at = Instant::now();
-            let asking = session.clone();
-            let recent = cx.background_spawn(async move { asking.run(|client| client.recent_chats()) }).await;
+            let ask = |cx: &mut AsyncApp| {
+                let asking = session.clone();
+                cx.background_spawn(async move { asking.run(|client| client.recent_chats()) })
+            };
+            let (mut asked_at, mut recent) = (Instant::now(), ask(cx).await);
+            if recent.is_err() {
+                // Maybe nothing else asks for the list that is needed after a lost connection.
+                this.update(cx, |this, _| this.reads.list_failed(&id)).ok();
+                cx.background_executor().timer(UPDATE_DELAY).await;
+                (asked_at, recent) = (Instant::now(), ask(cx).await);
+            }
             this.update(cx, |this, cx| {
                 let Some(source) = this.source(&id) else { return };
                 source.asking = source.asking.saturating_sub(1);
@@ -946,6 +952,7 @@ impl Sidebar {
                     Action::Rename(name) => Notice::NotRenamed(chat, name.into(), text),
                     _ => Notice::Failed(text),
                 });
+                this.tell(cx);
                 cx.notify();
             })
             .ok();
