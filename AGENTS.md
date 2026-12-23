@@ -67,7 +67,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Above the line are the pinned chats and the projects, and below it all other chats, the most recent first. A chat of a project is in both places, so that nothing that happens hides in a closed project.
 - What opens and closes is a line like `pins_line`. It takes one line when it is closed, and buttons in it only show under the pointer.
 - What a profile has is hidden with it everywhere: ask `is_shown` before you list something new.
-- A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs.
+- A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs. A group has none, since the app does nothing with it that isn't in the group itself.
 - A button with a menu has what the menu is for in its id, never only its place. GPUI Kit keeps an open menu by the id, and it would stay for another chat or project.
 - Moving a chat to a project doesn't change the folder that Hermes works in.
 
@@ -76,6 +76,19 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has.
 - A count on an icon is the number of green dots in its list, and never something else.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
+
+### Groups
+
+- A group is named by its id alone, since two connections can lead to the same one, and it is shown once. All calls for it name the profile that stores it, which can be another one than those of its agents.
+- An agent is named by its `member_id`, never by its profile: two can both be `default`, on two machines. Its color comes from `rooms::members`, which keeps the colors of a group far apart.
+- Who says something is told by a name and by the letters of `avatar`, and never by a color alone. Messages of the same agent in a row have one name above them. Names come from other machines, so they go through `rooms::clean`.
+- Links in what an agent writes there open only web pages, and no text names a file on a machine.
+- The log shows what was said, and one line for what the user has to know. What only Hermes needs stays out of it: `kind` in `src/room/log.rs`.
+- Each answer costs money. A message has one id from the start, and is sent again only by a click, with the same id. Nothing in a group is ever tried again by itself.
+- What the user wrote is always in one place: in the message box, in `src/room/outbox.rs`, or in the log. The outbox belongs to no tab, and is on the disk before anything goes out. An answer of Hermes only counts for the message with its id.
+- Hermes is asked about a group when it says that it changed. Only one in view is asked about from time to time, as a backstop, and none that was ended.
+- A question of an agent shows its avatar, its handle and its machine, since the name alone doesn't say where a command would run.
+- `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`.
 
 ### Signs
 
@@ -90,7 +103,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
 - To refuse or cancel never stands between two ways to agree.
 - What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
-- What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled.
+- What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `store_file`.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
 - Labels are short and in plain words: a verb for a button, no exclamation marks.
 
@@ -117,5 +130,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Each `device.*` request gets exactly one answer, from the chat that `device::route` finds by session and profile, or from the workspace if there is none. A chat never answers for another one.
 - The description of this computer goes to Hermes only, and never into a log or an error.
 - The card shows the whole command, also letters that can't be seen. Neither commands nor their output get into a log.
+- The agents of a group have no access to this computer, and nothing in a group offers it. What they ask for finds no chat, and the workspace refuses it.
+- What lets a machine ask an agent of another one (`grant`) is a secret. It goes from one machine to the other in `src/groups/setup.rs`, and never into a file, a log or an error. Only a click gives one, for making the group or for “Connect again”, and a message only renews the one of an agent that has joined. The plan of a group is saved before each grant. If making a group fails, all of it is taken back, and what can't be is tried again when the machines are connected.
 - Only HTTPS, except for this computer.
 - This repository is public: no real addresses, names, chats or logins in code, tests, pictures or commits.

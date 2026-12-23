@@ -33,6 +33,23 @@ pub fn split_reply(text: &str, is_open: bool) -> Vec<Part> {
     parts.finish()
 }
 
+/// The text of somebody who isn't on this Hermes. Nothing in it names a file that the app could show, and an
+/// image is only a link.
+pub fn without_files(text: &str) -> String {
+    let mut fence = Fence::default();
+    let line = |line: &str| if fence.covers(line) { line.to_owned() } else { without_images(line) };
+    text.split_inclusive('\n').map(line).collect()
+}
+
+/// A line outside of a block of code. What is between backticks stays as it is.
+fn without_images(line: &str) -> String {
+    let part = |(index, part): (usize, &str)| match index % 2 {
+        0 => part.replace("![", "["),
+        _ => part.to_owned(),
+    };
+    line.split('`').enumerate().map(part).collect::<Vec<_>>().join("`")
+}
+
 /// How long a block is at least.
 const MIN_BLOCK: usize = 700;
 
@@ -366,6 +383,15 @@ impl Parts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shows_no_files_of_others() {
+        let text =
+            "![a](https://a.example/x.png) and `![b](c)`\nMEDIA:/etc/passwd\n```\n![c](d)\n```\n![e](f)";
+        let shown =
+            "[a](https://a.example/x.png) and `![b](c)`\nMEDIA:/etc/passwd\n```\n![c](d)\n```\n[e](f)";
+        assert_eq!(without_files(text), shown);
+    }
 
     #[test]
     fn keeps_the_files_of_a_message() {

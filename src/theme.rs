@@ -97,6 +97,14 @@ pub fn subagent_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/bot.svg"))
 }
 
+pub fn groups_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/users.svg"))
+}
+
+pub fn mention_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/at-sign.svg"))
+}
+
 /// How wide a text is in `text_xs`, and in a weight if it has its own.
 pub fn small_text_width(text: SharedString, weight: Option<FontWeight>, window: &Window) -> Pixels {
     let size = rems(0.75).to_pixels(window.rem_size());
@@ -710,13 +718,27 @@ mod tests {
             }
             let on_card = contrast(theme.error, theme.background.blend(theme.error.opacity(0.08)));
             assert!(on_card >= 4.5, "An error of {set} has only {on_card:.2}");
+            // Where an agent asks for something, or a message wasn't sent.
+            let card = theme.background.blend(theme.highlight.opacity(0.08));
+            for (name, color, least) in
+                [("text", theme.text, 8.), ("muted", theme.muted, 4.5), ("error", theme.error, 4.5)]
+            {
+                let contrast = contrast(color, card);
+                assert!(contrast >= least, "{name} on a card of {set} has only {contrast:.2}");
+            }
             assert!(contrast(theme.on_highlight(), theme.highlight) >= 4.5, "{set}");
             for hue in 0..360 {
                 let color = theme.tag(hue as f32 / 360.);
-                for behind in [theme.panel, rows[0], rows[1]] {
+                // The letters of an agent are drawn like a tag, also in the chat and on a card.
+                for behind in [theme.panel, rows[0], rows[1], theme.background, card] {
                     let contrast = contrast(color, behind.blend(color.opacity(0.15)));
                     assert!(contrast >= 4.5, "A tag of hue {hue} of {set} has only {contrast:.2}");
                 }
+                let contrast = contrast(color, theme.background);
+                assert!(
+                    contrast >= 4.5,
+                    "The name of an agent with hue {hue} of {set} has only {contrast:.2}"
+                );
             }
         }
     }

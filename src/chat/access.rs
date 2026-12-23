@@ -45,17 +45,17 @@ const BOX: (f32, usize) = (7.5, 5);
 
 /// The request that the user is asked about, and since when.
 #[derive(Default)]
-pub(super) struct Shown(Option<(String, Instant)>);
+pub struct Shown(Option<(String, Instant)>);
 
 impl Shown {
-    fn note(&mut self, request: Option<String>) {
+    pub fn note(&mut self, request: Option<String>) {
         if self.0.as_ref().map(|(shown, _)| shown) != request.as_ref() {
             self.0 = request.map(|request| (request, Instant::now()));
         }
     }
 
     /// Whether a click was meant for this request, and not for what was there before.
-    fn is_seen(&self, request: &str) -> bool {
+    pub fn is_seen(&self, request: &str) -> bool {
         self.0.as_ref().is_some_and(|(shown, since)| shown == request && since.elapsed() > LOOK)
     }
 }
@@ -285,14 +285,16 @@ impl ChatView {
     }
 }
 
+/// Whether nobody can see a letter, or it changes how the others are seen.
+pub fn is_hidden(letter: char) -> bool {
+    let is_space = matches!(letter, '\n' | '\t');
+    let is_mark = matches!(letter as u32,
+        0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xe0000..=0xe007f);
+    (letter.is_control() && !is_space) || is_mark
+}
+
 /// The text with everything that could hide a part of it, such as letters that change the direction.
-fn visible(text: &str) -> String {
-    let is_hidden = |letter: char| {
-        let is_space = matches!(letter, '\n' | '\t');
-        let is_mark = matches!(letter as u32,
-            0xad | 0x61c | 0x180e | 0x200b..=0x200f | 0x2028..=0x202e | 0x2060..=0x206f | 0xfeff | 0xe0000..=0xe007f);
-        (letter.is_control() && !is_space) || is_mark
-    };
+pub fn visible(text: &str) -> String {
     let mut shown = String::with_capacity(text.len());
     for letter in text.chars() {
         match is_hidden(letter) {

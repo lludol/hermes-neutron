@@ -3,7 +3,7 @@
 use super::Workspace;
 use crate::{
     sidebar::ROW_HEIGHT,
-    theme::{RAIL_WIDTH, Theme, chats_icon},
+    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon},
 };
 use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
@@ -13,6 +13,7 @@ use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Section {
     Chats,
+    Groups,
     Inbox,
 }
 
@@ -20,6 +21,7 @@ impl Section {
     fn label(self) -> &'static str {
         match self {
             Self::Chats => "Chats",
+            Self::Groups => "Groups",
             Self::Inbox => "Inbox",
         }
     }
@@ -27,6 +29,7 @@ impl Section {
     fn icon(self) -> Icon {
         match self {
             Self::Chats => chats_icon(),
+            Self::Groups => groups_icon(),
             Self::Inbox => Icon::new(IconName::Inbox),
         }
     }
@@ -36,6 +39,8 @@ impl Section {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Unread {
     chats: usize,
+    /// There is none if no Hermes knows groups.
+    groups: Option<usize>,
     /// There is none if no Hermes has an inbox.
     inbox: Option<usize>,
 }
@@ -43,16 +48,22 @@ pub(super) struct Unread {
 impl Workspace {
     /// The sections that there are now, with what is unread in them.
     fn sections(&self) -> Vec<(Section, usize)> {
+        let groups = self.unread.groups.map(|count| (Section::Groups, count));
         let inbox = self.unread.inbox.map(|count| (Section::Inbox, count));
-        [Some((Section::Chats, self.unread.chats)), inbox].into_iter().flatten().collect()
+        [Some((Section::Chats, self.unread.chats)), groups, inbox].into_iter().flatten().collect()
     }
 
     /// Takes over what is unread.
     pub(super) fn count(&mut self, cx: &mut Context<Self>) {
         let inbox = self.inbox.read(cx);
         let has_inbox = inbox.is_available(self.section == Section::Inbox);
-        let unread =
-            Unread { chats: self.sidebar.read(cx).missed(), inbox: has_inbox.then(|| inbox.unread()) };
+        let groups = self.groups.read(cx);
+        let has_groups = groups.is_available(self.section == Section::Groups);
+        let unread = Unread {
+            chats: self.sidebar.read(cx).missed(),
+            groups: has_groups.then(|| groups.unread()),
+            inbox: has_inbox.then(|| inbox.unread()),
+        };
         if self.unread != unread {
             self.unread = unread;
             cx.notify();
