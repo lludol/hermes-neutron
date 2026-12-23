@@ -101,6 +101,10 @@ pub fn groups_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/users.svg"))
 }
 
+pub fn routines_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/calendar-clock.svg"))
+}
+
 pub fn mention_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/at-sign.svg"))
 }

@@ -29,6 +29,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, and moving it to a project |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
+| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, pausing and deleting them |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 

@@ -1,6 +1,6 @@
 //! The inbox: the results of routines, which Hermes calls cron jobs.
 
-mod mail;
+pub mod mail;
 
 use self::mail::{Changed, Item, Pace, Reads};
 use crate::{
@@ -133,6 +133,11 @@ impl Inbox {
     /// How many items have the dot for that in the list.
     pub fn unread(&self) -> usize {
         self.rows.iter().filter(|item| Sidebar::has_dot(item.status(), item.is_unread)).count()
+    }
+
+    /// Whether the Hermes of a machine is known to have an inbox.
+    pub fn is_on(&self, id: &SharedString) -> bool {
+        self.machines.iter().any(|machine| machine.id == *id && machine.has_inbox == Some(true))
     }
 
     fn machine(&mut self, id: &SharedString) -> Option<&mut Machine> {

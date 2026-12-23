@@ -19,8 +19,8 @@ use std::{
     time::Duration,
 };
 use ureq::{
-    Agent, Body,
-    http::{Response, Uri},
+    Agent, AsSendBody, Body,
+    http::{self, Method, Response, Uri},
 };
 
 /// The most rows that the gateway returns at once.
@@ -169,8 +169,13 @@ struct Version {
 }
 
 fn chat_url(gateway: &str, chat: &str) -> String {
-    let mut url = format!("{gateway}/api/sessions/");
-    for byte in chat.bytes() {
+    format!("{gateway}/api/sessions/{}", escape(chat))
+}
+
+/// Makes a text one part of an address.
+pub fn escape(text: &str) -> String {
+    let mut url = String::new();
+    for byte in text.bytes() {
         match byte {
             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => url.push(byte.into()),
             _ => url.push_str(&format!("%{byte:02X}")),
@@ -207,6 +212,16 @@ pub fn fetch_public(url: &str, max_size: u64) -> Result<Vec<u8>> {
     let mut answer = agent.get(url).call().map_err(|error| anyhow!("Can't get the image: {error}"))?;
     let body = answer.body_mut().with_config().limit(max_size).read_to_vec();
     body.map_err(|error| anyhow!("Can't get the image: {error}"))
+}
+
+/// A request to a part of the API that this file doesn't know.
+pub struct Request {
+    pub method: Method,
+    /// With the query, and without the address of the machine.
+    pub path: String,
+    pub body: Option<Value>,
+    /// How long the answer may take, if that is longer than usual.
+    pub patience: Option<Duration>,
 }
 
 /// A signed-in client, which holds the session's cookies in memory only. Clones share them.
@@ -429,6 +444,39 @@ impl Client {
         }
         let answer = request.config().http_status_as_error(false).build().call()?;
         Ok(outcome(answer)?.map(drop))
+    }
+
+    /// Sends a request once, and returns the status with the answer, which is empty if it can't be read. An ended
+    /// login stays an error.
+    pub fn send(&self, request: &Request) -> Result<(u16, Value), ureq::Error> {
+        let url = format!("{}{}", self.url, request.path);
+        let builder = http::Request::builder().method(request.method.clone()).uri(url);
+        let mut answer = match &request.body {
+            Some(body) => {
+                let builder = builder.header("content-type", "application/json");
+                self.run(builder.body(body.to_string())?, request.patience)?
+            }
+            None => self.run(builder.body(())?, request.patience)?,
+        };
+        match answer.status().as_u16() {
+            401 => Err(ureq::Error::StatusCode(401)),
+            status => {
+                let body = answer.body_mut().read_to_string()?;
+                Ok((status, serde_json::from_str(&body).unwrap_or_default()))
+            }
+        }
+    }
+
+    fn run(
+        &self,
+        request: http::Request<impl AsSendBody>,
+        patience: Option<Duration>,
+    ) -> Result<Response<Body>, ureq::Error> {
+        let mut config = self.agent.configure_request(request).http_status_as_error(false);
+        if let Some(patience) = patience {
+            config = config.timeout_global(Some(patience)).timeout_connect(Some(Duration::from_secs(30)));
+        }
+        self.agent.run(config.build())
     }
 
     /// The version of a chat that a change is for.

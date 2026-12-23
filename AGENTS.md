@@ -74,8 +74,18 @@ Before you draw something new, find the thing in the app that is most like it, a
 ### The rail and the inbox
 
 - The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
-- A count on an icon is the number of green dots in its list, and never something else.
+- A count on an icon is the number of green dots in its list, and never something else. The routines have none, since what they bring is counted in the inbox.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
+
+### Routines
+
+- What the API of Hermes calls `cron` is a routine everywhere in the app. The calls and what their answers mean are in `src/routines/calls.rs`.
+- A run costs money. “Run now” is sent once for each click and never again by itself, also if no answer comes. Then the app says that it may have started. The same holds for making a routine.
+- Hermes is asked for the routines only of profiles that are in view or open, when it says that something changed. It says so only for the profile it was started with, and for runs that have a chat. So the app also asks a while after a run was due, and more often only while one runs.
+- Only what the user changed goes out when a routine is saved, and the form names what it doesn't show. So a routine keeps its scripts, models, skills and conditions.
+- A new routine that follows the clock gets the time zone of the user, and one that is there keeps its own. If that isn't the zone of the user, the app says so. Times of runs are always for the clock of the user.
+- A schedule that `src/routines/schedule.rs` can't read is shown as Hermes wrote it, without a guess.
+- What was written in a form stays when its tab is closed, until it is saved or cancelled or the app ends.
 
 ### Groups
 

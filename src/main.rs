@@ -20,6 +20,8 @@ mod preferences;
 mod projects;
 mod refs;
 mod room;
+mod routine;
+mod routines;
 mod screen;
 mod secret;
 mod seen;
