@@ -295,7 +295,9 @@ impl RoomView {
     /// What an agent waits for. An answer is never easier to give than in a chat.
     fn question(&mut self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let first = self.state.decisions.first().filter(|_| self.is_live()).cloned();
-        self.shown_question.note(first.as_ref().map(Decision::id));
+        // The list of the agents can cover it. A second click there must not agree to what comes into view.
+        let seen = first.as_ref().filter(|_| !self.is_picking());
+        self.shown_question.note(seen.map(Decision::id));
         let decision = first?;
         let (id, name) = (decision.id(), self.name(&decision.member));
         let is_busy = self.answering.is_some() || self.is_stopping;

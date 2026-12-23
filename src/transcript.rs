@@ -1485,6 +1485,10 @@ fn items_of(row: &Value) -> Vec<Item> {
         // What the user added while Hermes worked.
         "steer" if !text.is_empty() => return vec![Item::User(text)],
         "skill_invocation" if !text.is_empty() => return vec![Item::Said(text)],
+        // A person wrote it somewhere else, such as in the chat of another agent. Only Hermes 1.1.0 says so.
+        "internal_notification" if !text.is_empty() && row["display_metadata"]["presentation"] == "user" => {
+            return vec![Item::Said(text)];
+        }
         "content_refused" if !text.is_empty() => {
             let reason = string(&row["display_metadata"]["content_refused"], "notice");
             let reason = if reason.is_empty() { "The model refused this message" } else { reason };
@@ -2579,6 +2583,21 @@ mod tests {
         let first = chat.entries()[0].key;
         assert_eq!(chat.prepend(&[json!({"role": "user", "text": "older"})]), 1);
         assert_eq!(chat.entries()[1].key, first);
+    }
+
+    #[test]
+    fn shows_what_a_person_wrote_elsewhere() {
+        let row = |known: Value| json!({"role": "user", "text": "one\ntwo", "display_kind": "internal_notification", "display_metadata": known});
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            row(json!({"presentation": "user"})),
+            row(json!({"presentation": "notice"})),
+            // Hermes 1.0.8 doesn't say who wrote it.
+            row(Value::Null),
+        ]);
+        let shown = items(&chat);
+        assert_eq!(shown[0], Item::Said("one\ntwo".into()));
+        assert!(!shown[1..].iter().any(|item| matches!(item, Item::Said(_) | Item::User(_))), "{shown:?}");
     }
 
     #[test]
