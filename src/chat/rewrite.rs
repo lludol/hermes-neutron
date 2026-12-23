@@ -17,7 +17,7 @@ use crate::{
     transcript::{self, Phase},
 };
 use anyhow::{Result, anyhow, bail};
-use gpui::{AsyncApp, Context, Div, SharedString, WeakEntity, Window, div, prelude::*};
+use gpui::{AsyncApp, ClipboardItem, Context, Div, SharedString, WeakEntity, Window, div, prelude::*};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -197,7 +197,10 @@ impl ChatView {
         if self.is_preparing {
             return;
         }
-        let Some(Editing { draft, attachments, .. }) = self.editing.take() else { return };
+        let Some(Editing { row, draft, attachments, .. }) = self.editing.take() else { return };
+        let copy = Resends::of(&self.key, cx).filter(|it| it.is_edited && it.row == row);
+        let (id, revision) = (copy.map(|it| it.id().to_owned()), self.model.revision);
+        Resends::settle(&self.key, id, cx, |copy| copy.cancel(revision));
         self.kept.clear();
         self.attachments = attachments;
         self.rewrite_error = None;
@@ -249,6 +252,9 @@ impl ChatView {
         let chat = self.key.clone();
         let is_edited = edited.is_some();
         cx.emit(ChatEvent::Sent);
+        // Hermes may still do what it was asked before, if there was no answer.
+        let earlier = Resends::of(&chat, cx).filter(|it| !it.is_over(self.model.revision));
+        let earlier = earlier.and_then(|it| it.revision);
         self.start_rewriting(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = rewind(&this, &gateway, &session, &expected, edited, cx).await;
@@ -256,13 +262,16 @@ impl ChatView {
             let ready = match result {
                 Rewound::Forgotten(ready) => ready,
                 Rewound::Refused(error, ready) => {
-                    if let Some(mut ready) = ready.filter(|_| is_left) {
+                    cx.update(|_, cx| match ready.filter(|_| is_left) {
                         // Nobody shows what the user changed any more.
-                        ready.copy.stage = Stage::Unclear;
-                        let bytes = ready.bytes();
-                        cx.update(|_, cx| drop(Resends::start(ready.copy, bytes, cx))).ok();
-                    }
-                    cx.update(|_, cx| Resends::doubt(&chat, cx)).ok();
+                        Some(mut ready) => {
+                            ready.copy.refused(earlier, false);
+                            let bytes = ready.bytes();
+                            drop(Resends::start(ready.copy, bytes, cx));
+                        }
+                        None => Resends::refused(&chat, earlier, cx),
+                    })
+                    .ok();
                     this.update(cx, |this, cx| {
                         this.is_preparing = false;
                         let what = if is_edited { "The message is still the old one." } else { NOT_AGAIN };
@@ -407,6 +416,14 @@ impl ChatView {
         self.redraw(cx);
     }
 
+    /// Hermes doesn't have the chat any more, so the message can't go there.
+    pub(super) fn chat_is_gone(&mut self, cx: &mut Context<Self>) {
+        let copy = Resends::of(&self.key, cx).filter(|it| !matches!(it.stage, Stage::Going | Stage::Gone));
+        let Some(id) = copy.map(|it| it.id().to_owned()) else { return };
+        self.taken_back = None;
+        drop(Resends::change(&self.key, &id, cx, |copy| copy.stage = Stage::Gone));
+    }
+
     /// Another part of the app has changed the copy, or a late answer did.
     pub(super) fn copy_changed(&mut self, cx: &mut Context<Self>) {
         let is_unclear = Resends::of(&self.key, cx).is_some_and(|it| it.stage == Stage::Unclear);
@@ -418,9 +435,10 @@ impl ChatView {
 
     /// Hermes has forgotten a message, which can be the one that it was asked to forget long ago.
     pub(super) fn was_forgotten(&mut self, row: i64, cx: &mut Context<Self>) {
-        let copy = Resends::of(&self.key, cx).filter(|it| it.row == row && it.stage == Stage::Old);
-        if let Some(id) = copy.map(|it| it.id().to_owned()) {
-            drop(Resends::change(&self.key, &id, cx, |copy| copy.stage = Stage::Unclear));
+        let copy = Resends::of(&self.key, cx).cloned();
+        if let Some(copy) = copy.filter(|it| it.clone().forgotten(row)) {
+            self.looking = None;
+            drop(Resends::change(&self.key, copy.id(), cx, |copy| _ = copy.forgotten(row)));
         }
     }
 
@@ -430,8 +448,9 @@ impl ChatView {
         let (id, words) = (copy.id().to_owned(), copy.parts().1);
         if copy.stage != Stage::Old {
             // Hermes has forgotten the old message after all, so there is nothing to change any more.
-            let is_gone =
-                |it: &mut Editing| it.row == copy.row && matches!(copy.stage, Stage::Missing { .. });
+            let is_gone = |it: &mut Editing| {
+                it.row == copy.row && matches!(copy.stage, Stage::Missing { .. } | Stage::Gone)
+            };
             let Some(Editing { draft, attachments, .. }) = self.editing.take_if(is_gone) else { return };
             self.kept.clear();
             self.attachments = attachments;
@@ -501,12 +520,19 @@ impl ChatView {
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.
     pub(super) fn unsent(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let copy = Resends::of(&self.key, cx)?;
-        let Stage::Missing { is_settled } = copy.stage else { return None };
+        let (is_settled, is_gone) = match copy.stage {
+            Stage::Missing { is_settled } => (is_settled, false),
+            Stage::Gone => (true, true),
+            _ => return None,
+        };
         let title = match is_settled {
             true => "This message wasn't sent",
             false => "This message may not have arrived",
         };
         let about = match is_settled {
+            _ if is_gone => {
+                "It can't go to this chat any more. If you dismiss this, your words go back to the box below."
+            }
             true => "Hermes doesn't have it any more. If you dismiss this, it goes back to the box below.",
             false => {
                 "To try again can't send it twice. You can dismiss this once it is sure that it didn't arrive, \
@@ -514,7 +540,7 @@ impl ChatView {
             }
         };
         let is_taken = self.taken_back.as_deref() == Some(copy.id());
-        let again = copy.is_whole.then(|| {
+        let again = (copy.is_whole && !is_gone).then(|| {
             Button::new("send-again")
                 .small()
                 .primary()
@@ -531,7 +557,15 @@ impl ChatView {
         let (kept, words) = copy.parts();
         let names = kept.iter().map(|it| refs::name(&it.path)).chain(copy.files.iter().map(|it| &*it.name));
         let names = names.collect::<Vec<_>>().join(", ");
-        let buttons = again.into_iter().chain([dismiss]).collect();
+        let copy_words = is_gone.then(|| {
+            let text = words.clone();
+            Button::new("copy-unsent")
+                .small()
+                .primary()
+                .label("Copy")
+                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+        });
+        let buttons = copy_words.into_iter().chain(again).chain([dismiss]).collect();
         Some(unsent_card(title, copy.why.clone(), names, words, about, buttons, theme))
     }
 
@@ -584,9 +618,15 @@ async fn rewind(
         // Hermes only changes the chat if nothing has happened there since, so this comes before the rows are
         // read. All that could be lost is among them then.
         let known = this.read_with(cx, |this, _| {
-            (this.params(json!({})), this.model.revision, this.model.generation, this.key.clone())
+            (
+                this.params(json!({})),
+                this.model.revision,
+                this.model.generation,
+                this.key.clone(),
+                this.title.clone(),
+            )
         });
-        let Ok((params, revision, generation, chat)) = known else {
+        let Ok((params, revision, generation, chat, title)) = known else {
             return Rewound::Refused(
                 anyhow!("The chat was closed."),
                 ready.filter(|_| is_edited).map(Box::new),
@@ -599,7 +639,7 @@ async fn rewind(
             let row = stored.map(|it| it.row).or(expected.row())?;
             let parts =
                 parts.or_else(|| stored.map(|it| (it.words.clone(), it.files.clone(), Vec::new())))?;
-            Some(Ready::new(chat.clone(), row, is_edited, &params, parts))
+            Some(Ready::new((chat.clone(), title.clone()), row, is_edited, &params, parts))
         };
         let refused = |error, ready: Option<Ready>| {
             let ready = ready.or_else(|| draft(None)).filter(|_| is_edited);
@@ -644,7 +684,7 @@ async fn rewind(
                 this.update(cx, |this, _| this.model.fence(&fences)).ok();
                 ready = Some(next);
             }
-            Err(error) if error.is::<Refusal>() => return refused(error, Some(next)),
+            Err(error) if is_refused(&error) => return refused(error, Some(next)),
             Err(_) => return Rewound::Unclear,
         }
     }
@@ -677,7 +717,7 @@ async fn deliver(gateway: &Gateway, chat: &ChatKey, id: &str, cx: &mut AsyncApp)
         Ok(_) => Resends::end(chat, id, cx),
         Err(error) => drop(Resends::change(chat, id, cx, |copy| {
             // An earlier try may have arrived, whatever is said about this one.
-            if error.is::<Refusal>() && !was_sent {
+            if is_refused(error) && !was_sent {
                 copy.sent_at = None;
             }
             copy.why = Some(copy.why_refused(error).into());
@@ -699,7 +739,7 @@ impl Expected {
 impl Ready {
     /// `parts` are the words, the files that Hermes has and those that are new.
     fn new(
-        chat: ChatKey,
+        (chat, title): (ChatKey, SharedString),
         row: i64,
         is_edited: bool,
         params: &Value,
@@ -712,6 +752,7 @@ impl Ready {
         let mut ready = Self {
             copy: Resend {
                 chat,
+                title,
                 row,
                 revision: None,
                 message,
@@ -803,6 +844,10 @@ impl Resend {
     }
 }
 
+fn is_refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some_and(Refusal::is_sure)
+}
+
 fn reason(error: &anyhow::Error) -> String {
     let refusal = error.downcast_ref::<Refusal>();
     let detail = refusal.and_then(|it| it.data["detail"].as_str()).unwrap_or_default();
@@ -859,7 +904,8 @@ mod tests {
         ];
         let file = Attachment::new("c.txt".into(), b"hi".to_vec(), None).unwrap();
         let params = json!({"session_id": "c", "profile": "p"});
-        let ready = Ready::new(chat, 4, true, &params, ("Read it".into(), kept.clone(), vec![file]));
+        let ready =
+            Ready::new((chat, "Roof".into()), 4, true, &params, ("Read it".into(), kept.clone(), vec![file]));
         assert_eq!(ready.copy.parts(), (kept, "Read it".into()));
         assert!(!ready.copy.id().is_empty() && !ready.copy.is_whole);
         let bytes = ready.bytes();

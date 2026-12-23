@@ -43,6 +43,16 @@ impl Refusal {
     pub fn is_unknown_method(&self) -> bool {
         self.code == UNKNOWN_METHOD
     }
+
+    /// Whether Hermes surely did nothing of it. If its disk or something in it fails, it may have been done.
+    pub fn is_sure(&self) -> bool {
+        matches!(self.code, 0 | 4000..5000 | -32602 | UNKNOWN_METHOD) && self.message != "storage_unavailable"
+    }
+
+    /// Whether Hermes doesn't have what the call names.
+    pub fn is_not_found(&self) -> bool {
+        self.message == "not_found"
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -265,6 +275,20 @@ mod tests {
     use super::*;
     use async_tungstenite::tungstenite::accept;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn not_every_refusal_means_that_nothing_was_done() {
+        let refusal = |code, message: &str| Refusal { code, message: message.into(), data: Value::Null };
+        for reason in ["session_busy", "invalid_params", "not_found", "revision_conflict"] {
+            assert!(refusal(4001, reason).is_sure(), "{reason}");
+        }
+        assert!(refusal(UNKNOWN_METHOD, "Method not found").is_sure());
+        // Hermes can fail after it has saved the change.
+        assert!(
+            !refusal(5001, "storage_unavailable").is_sure() && !refusal(-32603, "internal error").is_sure()
+        );
+        assert!(!refusal(4001, "storage_unavailable").is_sure());
+    }
 
     #[test]
     fn only_the_latest_offer_counts() {

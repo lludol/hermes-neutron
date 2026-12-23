@@ -33,8 +33,9 @@ pub enum Reason {
     Broken,
     Slow,
     CutOff,
-    /// The reply is there, up to the most that the model writes at once.
-    TooLong,
+    /// The reply ended early. It can have reached the most that the model writes at once, but Hermes says the
+    /// same if a tool call arrived incomplete, or if the model repeated itself.
+    Unfinished,
     Unknown,
 }
 
@@ -115,7 +116,7 @@ impl Failure {
             "server_error" | "free_tier_outage" => Kind::Other(Reason::Broken),
             "timeout" => Kind::Other(Reason::Slow),
             "stream_drop" => Kind::Other(Reason::CutOff),
-            "truncated" => Kind::Other(Reason::TooLong),
+            "truncated" => Kind::Other(Reason::Unfinished),
             _ => Kind::Other(Reason::Unknown),
         };
         let either = |key| string(surface, key).or(string(billing, key)).map(str::to_owned);
@@ -144,14 +145,15 @@ impl Failure {
         matches!(self.kind, Kind::Usage | Kind::Rate)
     }
 
-    /// Whether the message of the user can be sent again instead of this turn. That would throw away a reply
-    /// that is only too long.
+    /// Whether the message of the user can be sent again instead of this turn. That would throw away what
+    /// Hermes can go on from.
     pub fn can_retry(&self) -> bool {
-        self.turn.is_question && !self.turn.is_unsure && !self.is_too_long()
+        self.turn.is_question && !self.turn.is_unsure && !self.can_go_on()
     }
 
-    pub fn is_too_long(&self) -> bool {
-        self.kind == Kind::Other(Reason::TooLong)
+    /// Whether the reply only ended early, and something of it is there.
+    pub fn can_go_on(&self) -> bool {
+        self.kind == Kind::Other(Reason::Unfinished) && (self.turn.has_written || self.turn.has_worked)
     }
 
     pub fn title(&self) -> &'static str {
@@ -160,7 +162,7 @@ impl Failure {
             Kind::Rate => "Rate limited",
             Kind::Credits { is_sure: true } => "No credits left",
             Kind::Credits { is_sure: false } => "Payment problem",
-            Kind::Other(Reason::TooLong) => "The reply was cut off",
+            Kind::Other(Reason::Unfinished) => "The reply isn't complete",
             Kind::Other(_) => "Hermes couldn't answer",
         }
     }
@@ -189,7 +191,7 @@ impl Failure {
             Kind::Other(Reason::CutOff) => {
                 format!("The connection from Hermes to {} broke off.", name.unwrap_or("the provider"))
             }
-            Kind::Other(Reason::TooLong) => "It has reached the most that the model writes at once.".into(),
+            Kind::Other(Reason::Unfinished) => "The reply stopped before it was finished.".into(),
             Kind::Other(Reason::Unknown) => return self.said.clone(),
         })
     }
@@ -284,6 +286,13 @@ mod tests {
         assert_eq!((plan.kind, plan.resets_at), (Kind::Usage, Some(AT + 60.)));
         assert_eq!(plan.line(Some("Nous")).unwrap(), "You have used your weekly Nous allowance for now.");
         assert_eq!(plan.line(None).unwrap(), "You have used your weekly allowance for now.");
+    }
+
+    /// Hermes says the same if a connection broke off, if the model repeats itself, and if the chat is too long.
+    #[test]
+    fn does_not_say_why_a_reply_ends_early() {
+        let line = surface("truncated", json!({})).line(Some("Anthropic")).unwrap();
+        assert_eq!(line, "The reply stopped before it was finished.");
     }
 
     #[test]

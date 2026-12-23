@@ -35,7 +35,7 @@ pub(super) struct Card {
     suggestion: Option<(Choice, SharedString)>,
     offers_models: bool,
     billing_url: Option<SharedString>,
-    /// The reply is there up to the limit of the model, and Hermes can write the rest, now or not.
+    /// The reply ended early, and Hermes can go on from there, now or not.
     can_continue: Option<bool>,
 }
 
@@ -106,7 +106,7 @@ impl Card {
             offers_models: is_question && is_about_model && suggestion.is_none(),
             suggestion,
             billing_url: failure.billing_url.clone().map(Into::into),
-            can_continue: (failure.is_too_long() && !is_instruction).then_some(is_ready),
+            can_continue: (failure.can_go_on() && !is_instruction).then_some(is_ready),
         }
     }
 
@@ -396,6 +396,17 @@ mod tests {
         failure.turn.has_written = true;
         let card = draw(&failure, &choice("a"), NOW);
         assert!(card.retry.is_none() && card.notes.is_empty() && card.can_continue == Some(true));
+        // The same after some work, which would only be done again.
+        (failure.turn.has_written, failure.turn.has_worked) = (false, true);
+        let card = draw(&failure, &choice("a"), NOW);
+        assert!(card.retry.is_none() && card.can_continue == Some(true));
+        // There is nothing to go on from.
+        failure.turn.has_worked = false;
+        let card = draw(&failure, &choice("a"), NOW);
+        assert!(card.retry == Some(true) && card.can_continue.is_none());
+        failure.turn.is_question = false;
+        let card = draw(&failure, &choice("a"), NOW);
+        assert!(card.retry.is_none() && card.can_continue.is_none());
         assert!(!draw(&self::failure("rate_limit", json!(null)), &choice("a"), NOW).can_continue.is_some());
     }
 

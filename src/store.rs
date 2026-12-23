@@ -112,9 +112,30 @@ pub fn save_unfinished_groups(unfinished: groups::Unfinished) {
     save(state_file("groups.json"), unfinished);
 }
 
+/// The messages of `resends.json` that couldn't be read.
+const UNREAD: &str = "resends-unread.json";
+
 /// The messages that Hermes may not have, though it was asked to forget those before them.
 pub fn resends() -> Vec<Resend> {
-    state_file("resends.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+    state_file("resends.json").map(|file| read_resends(&file)).unwrap_or_default()
+}
+
+/// Those that this version can't read are kept in a file of their own, with their pictures.
+fn read_resends(file: &Path) -> Vec<Resend> {
+    let Ok(text) = fs::read(file) else { return Vec::new() };
+    let all = serde_json::from_slice::<Vec<serde_json::Value>>(&text).ok();
+    let count = all.as_ref().map(Vec::len);
+    let known =
+        all.into_iter().flatten().filter_map(|it| serde_json::from_value(it).ok()).collect::<Vec<_>>();
+    if count != Some(known.len()) {
+        let unread = file.with_file_name(UNREAD);
+        let before = fs::read(&unread).unwrap_or_default();
+        // Without a copy of them, they stay where they are until something else is saved.
+        if write_bytes(&unread, &[before, text].concat()).is_ok() {
+            write(file, &known).ok();
+        }
+    }
+    known
 }
 
 /// Saves them with new files, and removes the files that none of them has any more.
@@ -146,8 +167,10 @@ fn write_resends(file: &Path, folder: &Path, resends: &[Resend], new: Bytes) -> 
     }
     write(file, &resends)?;
     let needed = resends.iter().flat_map(|it| &it.files).map(|it| it.file.as_str()).collect::<Vec<_>>();
+    let unread = fs::read(file.with_file_name(UNREAD)).unwrap_or_default();
+    let unread = String::from_utf8_lossy(&unread);
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
-        if entry.file_name().to_str().is_none_or(|name| !needed.contains(&name)) {
+        if entry.file_name().to_str().is_none_or(|name| !needed.contains(&name) && !unread.contains(name)) {
             fs::remove_file(entry.path())?;
         }
     }
@@ -298,6 +321,35 @@ mod tests {
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         fs::write(&file, "not json").unwrap();
         assert!(read::<Vec<u8>>(&file).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn one_message_that_cannot_be_read_takes_no_other_with_it() {
+        let folder = env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let (file, pictures) = (folder.join("resends.json"), folder.join("resends"));
+        let good = serde_json::json!({
+            "chat": {"machine": "m", "profile": "p", "id": "c"}, "row": 4, "revision": 1, "message": {},
+            "files": [{"name": "a.png", "file": "good"}], "is_whole": true, "is_edited": false, "sent_at": null,
+        });
+        let other = serde_json::json!({"text": "from another version", "files": [{"file": "other"}]});
+        write(&file, &[good, other]).unwrap();
+        fs::create_dir_all(&pictures).unwrap();
+        ["good", "other", "old"].iter().for_each(|name| fs::write(pictures.join(name), "x").unwrap());
+        let read = read_resends(&file);
+        assert_eq!(read.iter().map(|it| it.row).collect::<Vec<_>>(), [4]);
+        // The next one that is saved takes neither the other words away nor its picture.
+        write_resends(&file, &pictures, &read, Vec::new()).unwrap();
+        let is_there = |name: &str| pictures.join(name).exists();
+        assert!(is_there("good") && is_there("other") && !is_there("old"));
+        let aside = || fs::read_to_string(folder.join("resends-unread.json")).unwrap_or_default();
+        assert!(aside().contains("from another version"));
+        // It isn't put there twice, and what is no list at all is kept too.
+        assert_eq!(read_resends(&file).len(), 1);
+        assert_eq!(aside().matches("from another version").count(), 1);
+        fs::write(&file, "[{\"text\": \"half").unwrap();
+        assert!(read_resends(&file).is_empty());
+        assert!(aside().contains("half") && aside().contains("from another version"));
         fs::remove_dir_all(folder).unwrap();
     }
 
