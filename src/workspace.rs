@@ -776,7 +776,7 @@ impl Workspace {
         let chats = self.chats_of(id, cx).into_iter();
         let followed = chats.filter_map(|chat| {
             let chat = chat.read(cx);
-            Some((chat.key.clone(), chat.live_status()?))
+            Some((chat.key.clone(), (chat.live_status()?, chat.stopped())))
         });
         let followed = followed.collect();
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_followed(id, followed, cx));
@@ -970,6 +970,7 @@ impl Workspace {
                     "Hermes answered, and its subagents go on."
                 }
                 ChatEvent::Finished => "Hermes is done.",
+                ChatEvent::Failed if chat.read(cx).stopped() == Some("Limit") => "Hermes reached a limit.",
                 ChatEvent::Failed => "Hermes ran into an error.",
                 ChatEvent::Asks => "Hermes needs your answer.",
             };

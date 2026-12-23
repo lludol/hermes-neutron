@@ -75,7 +75,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ### The rail and the inbox
 
 - The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
-- A count on an icon is the number of green dots in its list, and never something else.
+- A count on an icon is the number of round dots in its list, and never something else.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
 
 ### Groups
@@ -98,6 +98,16 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Only a tag is a badge, and a row has one at most. A profile is its name in its color, or a square dot where there is no space for the name. If there are several machines, their names are before it in `faint`. Each of the two has its own column.
 - `loader()` means that Hermes, its subagents or the app are working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
 - `terminal_icon()` and “Running” mean that only commands still run in the background, and Hermes does nothing. Such a command can be a server that runs forever, so the sign never moves, and a dot for something new comes before it.
+
+- If the last turn of a chat failed, its row says “Limit” or “Failed” in `warning` in place of the time, and its dot has that color too. Only the chats that the app follows can say so, since the lists of Hermes don't.
+
+### Failed turns
+
+- Why a turn failed comes from the fields of Hermes (`src/failure.rs`), and never from words in the text of the error. What Hermes doesn't say stays as it is, in `Item::Error`.
+- The card belongs to the last turn only. Once something came after it, it is one line. The whole error is always behind “Details” or in the tooltip.
+- “Retry” makes Hermes forget the message and sends it again with its files: one click sends once, and nothing does it by itself, also not after the reset or a lost connection. If it isn't clear whether Hermes forgot the message, the stored rows say it, and the message goes back to the message box.
+- While Hermes tries again by itself, the line of what it does says so, and there is no button.
+- A page to pay on is opened only if Hermes gives one, and only with `https`.
 
 ### Buttons and questions
 
