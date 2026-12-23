@@ -10,6 +10,7 @@ use crate::{
     chat::{ChatKey, ChatRef, Status, card, column, elapsed, failure},
     routines::{
         Presence, RoutineRef, Routines,
+        due::Change,
         job::{Outcome, Routine, Run, State, target_name},
         schedule::when,
     },
@@ -180,12 +181,12 @@ impl RoutineView {
     fn switch(&self, is_paused: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (routines, key) = (self.routines.clone(), self.key.clone());
         let routine = routines.read(cx).routine(&key);
-        let overdue = routine.filter(|routine| !is_paused && routine.is_overdue(Timestamp::now()));
-        let Some(routine) = overdue else {
+        let starts = |it: &&Routine| !is_paused && it.starts_at_once(Change::Resume, Timestamp::now());
+        let Some(routine) = routine.filter(starts) else {
             return routines.update(cx, |routines, cx| routines.switch(&key, is_paused, false, cx));
         };
         let text = format!(
-            "“{}” was due while it was paused. When it goes on, Hermes may run it at once to make up for that.",
+            "“{}” was due while it was paused, or its last run failed. When it goes on, Hermes may run it at once.",
             routine.title
         );
         ask::confirm("Resume and maybe run now?", text, "Resume", window, cx, move |cx| {

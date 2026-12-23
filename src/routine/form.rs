@@ -3,9 +3,11 @@
 
 use super::{RoutineEvent, RoutineView};
 use crate::{
+    ask,
     chat::column,
     routines::{
         Created, Routines,
+        due::Change,
         job::{Fields, INBOX, NOWHERE, Routine, State, Target, is_once, target_name},
         schedule::{Clock, Schedule, Simple, WEEKDAYS, parse_clock, until, when},
     },
@@ -146,8 +148,8 @@ fn input(
     cx: &mut Context<RoutineView>,
 ) -> Entity<InputState> {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(text));
-    cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
-        InputEvent::PressEnter { .. } => this.save(cx),
+    cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+        InputEvent::PressEnter { .. } => this.save(window, cx),
         // Below it stands what it means.
         InputEvent::Change => cx.notify(),
         _ => {}
@@ -372,7 +374,11 @@ impl Form {
         let known = routine.filter(|routine| is_same || routine.state == State::Paused);
         let known = known.map(|routine| format!("Next run: {}", routine.next_in_words(now, user)));
         let Some(schedule) = Schedule::parse(&schedule.text(user)) else {
-            let next = known.filter(|_| is_same).unwrap_or("Hermes checks it when you save".into());
+            let next = match self.lacks_zone(None, user) {
+                _ if is_same && known.is_some() => known.unwrap_or_default(),
+                true => "Hermes checks it when you save, and follows the clock of its machine".into(),
+                false => "Hermes checks it when you save".into(),
+            };
             return format!("This app can't read that. {next}.");
         };
         let words = schedule.words(user).unwrap_or_else(|| "As you wrote it".into());
@@ -382,9 +388,15 @@ impl Form {
             Some(name) if schedule.is_clock() => format!(", {name}"),
             _ => String::new(),
         };
-        let next = match schedule.next(now, self.zone(user)) {
+        let zone = self.zone(user);
+        let next = match routine {
+            Some(routine) => routine.next_after(Change::Schedule(&schedule, zone), now),
+            None => schedule.next(now, zone),
+        };
+        let next = match next {
             _ if known.is_some() => known.unwrap_or_default(),
             _ if lacks_zone => "The next run isn't known here".into(),
+            Some(next) if next <= now => "Its last run failed, so it may run as soon as you save this".into(),
             Some(next) => format!("Next run: {} ({})", when(next, now, user), until(next, now)),
             None if is_once(&schedule) => "This is in the past".into(),
             None => "It would never run".into(),
@@ -453,8 +465,28 @@ impl RoutineView {
         cx.notify();
     }
 
-    /// Sends what the user filled in.
-    pub(super) fn save(&mut self, cx: &mut Context<Self>) {
+    /// Sends what the user filled in. If that may start a run, which costs money, the user is asked before.
+    pub(super) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let user = self.routines.read(cx).zone.clone();
+        let schedule = self.form.as_ref().and_then(|form| {
+            let text = form.fields(&user, cx).ok()?.schedule;
+            Schedule::parse(&text).filter(|_| form.old.as_ref().is_some_and(|old| old.schedule != text))
+        });
+        let routine = self.routines.read(cx).routine(&self.key);
+        let title = routine.zip(schedule).and_then(|(routine, schedule)| {
+            let change = Change::Schedule(&schedule, &user);
+            routine.starts_at_once(change, Timestamp::now()).then(|| routine.title.clone())
+        });
+        let Some(title) = title else { return self.send(false, cx) };
+        let text =
+            format!("The last run of “{title}” failed. With this schedule, Hermes may run it again at once.");
+        let view = cx.entity();
+        ask::confirm("Save and maybe run now?", text, "Save", window, cx, move |cx| {
+            view.update(cx, |this, cx| this.send(true, cx));
+        });
+    }
+
+    fn send(&mut self, can_run: bool, cx: &mut Context<Self>) {
         let user = self.routines.read(cx).zone.clone();
         let Some(form) = &mut self.form else { return };
         let Ok(fields) = form.fields(&user, cx) else { return };
@@ -467,7 +499,7 @@ impl RoutineView {
         form.error = None;
         cx.notify();
         let key = self.key.clone();
-        let saving = self.routines.update(cx, |routines, cx| routines.save(&key, changes, cx));
+        let saving = self.routines.update(cx, |routines, cx| routines.save(&key, changes, can_run, cx));
         cx.spawn(async move |this, cx| {
             let result = saving.await;
             this.update(cx, |this, cx| match (result, &mut this.form) {
@@ -621,8 +653,8 @@ impl RoutineView {
         });
         let missing = form.fields(&user, cx).err();
         let has_home = form.home.is_some();
-        let schedule = form.schedule(cx).ok().and_then(|schedule| Schedule::parse(&schedule.text(&user)));
-        let lacks_zone = schedule.is_some_and(|schedule| form.lacks_zone(Some(&schedule), &user));
+        let schedule = form.schedule(cx).ok().map(|schedule| Schedule::parse(&schedule.text(&user)));
+        let lacks_zone = schedule.is_some_and(|schedule| form.lacks_zone(schedule.as_ref(), &user));
         let label = match (form.is_saving, is_new, form.is_uncertain || lacks_zone) {
             (true, true, _) => "Creating…",
             (true, false, _) => "Saving…",
@@ -666,7 +698,7 @@ impl RoutineView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(save.on_click(cx.listener(|this, _, _, cx| this.save(cx))))
+                    .child(save.on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
                     .child(cancel.on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
                     .children(form.is_saving.then(|| loader(12., theme.accent)))
                     .children(missing.map(|missing| hint(missing.into()).min_w_0())),

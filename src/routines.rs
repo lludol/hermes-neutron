@@ -2,14 +2,16 @@
 //! tiles with a single one show too.
 
 mod calls;
+pub mod due;
 pub mod job;
 pub mod schedule;
 
 pub use self::calls::Created;
 use self::{
     calls::{Answer, Changed, Listed, Started},
-    job::{Fields, Group, Routine, Run, Target},
-    schedule::user_zone,
+    due::Change,
+    job::{Fields, Group, Routine, Run, State, Target},
+    schedule::{Schedule, user_zone},
 };
 use crate::{
     api::{Request, Session},
@@ -679,7 +681,7 @@ impl Routines {
             shelf.watched += 1;
             pause
         } else {
-            let next = shelf.routines.iter().filter_map(Routine::planned);
+            let next = shelf.routines.iter().filter_map(|routine| routine.next);
             // One that is late is asked about only when Hermes says something.
             let due = next.map(|next| next.as_second() + START_TIME).filter(|due| *due > now).min();
             let Some(due) = due else { return };
@@ -773,7 +775,7 @@ impl Routines {
         if routine.is_running || self.is_starting(key) || self.is_changing(key) {
             return;
         }
-        let before = routine.latest.clone();
+        let (before, is_paused) = (routine.latest.clone(), routine.state == State::Paused);
         let Some(session) = self.machine(&key.machine).and_then(|machine| machine.session.clone()) else {
             return;
         };
@@ -781,9 +783,17 @@ impl Routines {
         let at = Instant::now();
         self.starts.insert(key.clone(), Start { at, before });
         let (answer, answered) = oneshot::channel();
-        let (request, of) = (calls::start(key), key.clone());
+        let (request, of, zone) = (calls::start(key), key.clone(), self.zone.clone());
+        // To run it would also resume it, and more runs would follow.
+        let refuse = move |job: &Value| {
+            let routine = Routine::parse(&of.machine, &of.profile, job, &zone, Timestamp::now())?;
+            (!is_paused && routine.state == State::Paused).then(|| {
+                "It was paused meanwhile, and to run it would also resume it. Run it again if that is fine.".into()
+            })
+        };
+        let of = key.clone();
         // The answer comes when the run is over, and would keep a place that others need for hours.
-        thread::spawn(move || answer.send(calls::started(calls::change(&session, &of, &request, |_| None))));
+        thread::spawn(move || answer.send(calls::started(calls::change(&session, &of, &request, refuse))));
         let (machine, profile) = (key.machine.clone(), key.profile.clone());
         let key = key.clone();
         cx.spawn(async move |this, cx| {
@@ -832,14 +842,15 @@ impl Routines {
         self.ask(&key.machine, &key.profile, Duration::ZERO, cx);
     }
 
-    /// Pauses a routine or lets it go on. The list shows it at once. Hermes may run one at once that was due while
-    /// it was paused, and that `can_run` only if the user knows it.
+    /// Pauses a routine or lets it go on. The list shows it at once. Hermes may start a run then, and that `can_run`
+    /// only if the user knows it.
     pub fn switch(&mut self, key: &ChatKey, is_paused: bool, can_run: bool, cx: &mut Context<Self>) {
         if self.is_changing(key) || self.is_starting(key) {
             return;
         }
         let Some(routine) = self.routine_mut(key).filter(|routine| routine.can_switch()) else { return };
         let old = routine.clone();
+        let is_due = !is_paused && old.starts_at_once(Change::Resume, Timestamp::now());
         routine.switch(is_paused);
         self.problems.remove(key);
         self.switches.insert(key.clone(), Switch { is_paused, known_at: None });
@@ -848,8 +859,8 @@ impl Routines {
         let refuse = move |job: &Value| {
             let now = Timestamp::now();
             let routine = Routine::parse(&of.machine, &of.profile, job, &zone, now)?;
-            (!is_paused && !can_run && routine.is_overdue(now))
-                .then(|| "It was due meanwhile, and may run at once. Resume it again if that is fine.".into())
+            (!is_paused && !can_run && routine.starts_at_once(Change::Resume, now))
+                .then(|| "It may run at once now. Resume it again if that is fine.".into())
         };
         let answer = self.change(key, calls::switch(key, is_paused), refuse, cx);
         let key = key.clone();
@@ -867,7 +878,7 @@ impl Routines {
                         if let Some(switch) = this.switches.get_mut(&key) {
                             switch.known_at = Some(Instant::now());
                         }
-                        if !is_paused && old.next.is_some_and(|next| next <= Timestamp::now()) {
+                        if is_due {
                             this.ask_after_start(&key, cx);
                         }
                     }
@@ -972,9 +983,19 @@ impl Routines {
         &mut self,
         key: &ChatKey,
         changes: Value,
+        can_run: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), SharedString>> {
-        let answer = self.change(key, calls::update(key, changes), |_| None, cx);
+        let (of, zone) = (key.clone(), self.zone.clone());
+        let schedule = changes["schedule"].as_str().and_then(Schedule::parse);
+        let refuse = move |job: &Value| {
+            let now = Timestamp::now();
+            let routine = Routine::parse(&of.machine, &of.profile, job, &zone, now)?;
+            (!can_run && routine.starts_at_once(Change::Schedule(schedule.as_ref()?, &zone), now)).then(
+                || "Its last run failed, and it may run at once now. Save it again if that is fine.".into(),
+            )
+        };
+        let answer = self.change(key, calls::update(key, changes), refuse, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
             let answer = calls::changed(answer.await);
@@ -1021,9 +1042,10 @@ impl Routines {
     ) -> Task<Result<Vec<Run>, SharedString>> {
         let answer = self.send(&key.machine, calls::runs(key, limit), cx);
         let (key, title) = (key.clone(), self.title(key));
+        let live = self.routine(&key).and_then(|routine| routine.live.clone());
         cx.background_spawn(async move {
             match calls::changed(answer.await) {
-                Changed::Done(answer) => job::runs(&key, &title, &answer)
+                Changed::Done(answer) => job::runs(&key, &title, live.as_deref(), &answer)
                     .ok_or("Hermes gave an answer that this app can't read.".into()),
                 Changed::Gone => Err("Hermes doesn't have this routine any more.".into()),
                 Changed::Refused(why) | Changed::Unknown(why) => Err(why.into()),

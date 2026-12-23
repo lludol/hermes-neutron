@@ -1,6 +1,9 @@
 //! What Hermes says about a routine and its runs. It calls them cron jobs, and any field can be missing.
 
-use super::schedule::{Clock, Moment, Schedule, parse_time, until, when};
+use super::{
+    due::{Change, Due, time},
+    schedule::{Clock, Moment, Schedule, until, when},
+};
 use crate::{
     ago::ago,
     chat::{ChatKey, ChatRef},
@@ -15,11 +18,8 @@ use std::cmp::Ordering;
 /// A run that is later than this won't come on its own. Hermes itself allows it as much.
 const GRACE: i64 = 15 * 60;
 
-/// Hermes runs what is due once at least this late, in seconds.
-const ONCE_GRACE: i64 = 120;
-
-/// So late, in seconds, Hermes may still run what repeats, if the routine says that missed runs aren't made up for.
-const LONGEST_GRACE: i64 = 2 * 60 * 60;
+/// What Hermes says about an attempt that began nothing, since a run was going on already.
+const NOT_BEGUN: &str = "Fire claim was not acquired";
 
 /// What a routine is called without a name, at most.
 const MAX_TITLE: usize = 60;
@@ -144,13 +144,13 @@ pub struct Routine {
     pub is_once: bool,
     pub clock: Clock,
     pub state: State,
-    /// Hermes keeps it while the routine is paused.
     pub next: Option<Timestamp>,
-    /// Hermes may still make up for a run that is less late than this, in seconds.
-    grace: i64,
+    due: Due,
     pub last: Option<Timestamp>,
     pub outcome: Option<Outcome>,
     pub is_running: bool,
+    /// The attempt that runs now.
+    pub live: Option<String>,
     /// It has ended with an error, and won't run again on its own.
     is_spent: bool,
     problem: Option<(Issue, String)>,
@@ -170,11 +170,6 @@ fn text(value: &Value) -> Option<String> {
 fn texts(value: &Value) -> Option<String> {
     let all: Vec<_> = value.as_array().into_iter().flatten().filter_map(text).collect();
     if all.is_empty() { text(value) } else { Some(all.join(", ")) }
-}
-
-fn time(value: &Value) -> Option<Timestamp> {
-    let (time, offset) = parse_time(value.as_str()?)?;
-    offset?.to_timestamp(time).ok()
 }
 
 fn shorten(text: &str) -> String {
@@ -229,7 +224,7 @@ impl Routine {
             state if job["enabled"] == false && state != Some("error") => State::Paused,
             _ => State::Scheduled,
         };
-        let execution = &job["latest_execution"];
+        let execution = last_execution(job);
         let live = &job["live_execution"];
         let latest = Outcome::of_execution(execution);
         let is_running =
@@ -248,6 +243,9 @@ impl Routine {
             Some("cancelled") => Some(Outcome::Stopped),
             _ => None,
         });
+        let live = if latest == Some(Outcome::Running) { execution } else { live };
+        let due = Due::parse(job, parsed, clock.zone.clone());
+        let next = if state == State::Scheduled { due.next(Change::Nothing, now) } else { None };
         let mut routine = Self {
             key: ChatKey { machine: machine.clone(), profile: profile.clone(), id: id.into() },
             title: title.into(),
@@ -259,18 +257,22 @@ impl Routine {
             is_once,
             clock,
             state,
-            next: time(&job["next_run_at"]).filter(|_| state != State::Finished && !is_spent),
-            grace: grace(job),
+            next: next.filter(|_| !is_spent),
+            due,
             last: last.or(time(&job["last_run_at"])),
             outcome,
             is_running,
+            live: text(&live["id"]),
             is_spent,
             problem: None,
             deliver: text(&job["deliver"])
                 .or_else(|| texts(&job["deliver"]))
                 .unwrap_or_else(|| "local".into()),
             extras: extras(job, script),
-            latest: format!("{} {} {}", execution["id"], execution["status"], job["last_run_at"]),
+            latest: format!(
+                "{} {} {}",
+                job["latest_execution"]["id"], job["latest_execution"]["status"], job["last_run_at"]
+            ),
             hue: profile_hue(profile),
         };
         routine.problem = routine.find_problem(job);
@@ -279,7 +281,7 @@ impl Routine {
 
     /// Why the last run needs the user. A run that goes on now makes that old.
     fn find_problem(&self, job: &Value) -> Option<(Issue, String)> {
-        let execution = &job["latest_execution"];
+        let execution = last_execution(job);
         let reason = |reasons: &[&Value]| reasons.iter().find_map(|reason| text(reason)).unwrap_or_default();
         // Hermes says with the last run how it ended. An older one says it only for the routine, and so does one
         // that let a run pass since then.
@@ -317,20 +319,21 @@ impl Routine {
         if let Some((issue, reason)) = &self.problem {
             return Some((*issue, reason));
         }
-        let is_late = self.planned().is_some_and(|next| now.as_second() - next.as_second() > GRACE);
+        let is_late = self.next.is_some_and(|next| now.as_second() - next.as_second() > GRACE);
         (is_late && !self.is_running)
             .then_some((Issue::Late, "Maybe it was paused, Hermes was off, or its scheduler doesn't run."))
     }
 
-    /// When it runs next, if it isn't paused.
-    pub fn planned(&self) -> Option<Timestamp> {
-        self.next.filter(|_| self.state == State::Scheduled)
+    /// When it runs next after a change that is made now. While it is paused, only to resume it starts anything.
+    pub fn next_after(&self, change: Change, now: Timestamp) -> Option<Timestamp> {
+        let is_resumed = matches!(change, Change::Resume);
+        let can_run = self.state == if is_resumed { State::Paused } else { State::Scheduled };
+        self.due.next(change, now).filter(|_| can_run)
     }
 
-    /// Whether Hermes may run it at once when it is resumed, since it was due while it was paused.
-    pub fn is_overdue(&self, now: Timestamp) -> bool {
-        let late = self.next.map(|next| now.as_second() - next.as_second());
-        self.state == State::Paused && late.is_some_and(|late| (0..self.grace).contains(&late))
+    /// Whether Hermes may start it as soon as this change is made, which costs money.
+    pub fn starts_at_once(&self, change: Change, now: Timestamp) -> bool {
+        self.next_after(change, now).is_some_and(|next| next <= now)
     }
 
     pub fn group(&self, now: Timestamp) -> Group {
@@ -350,6 +353,7 @@ impl Routine {
     /// Takes over what is known about the runs, which Hermes leaves out when it saves a change.
     pub fn keep_runs(&mut self, old: &Self) {
         (self.is_running, self.outcome, self.last) = (old.is_running, old.outcome, old.last);
+        self.live = old.live.clone();
         self.latest = old.latest.clone();
         if self.state == old.state {
             self.problem = old.problem.clone();
@@ -360,7 +364,7 @@ impl Routine {
     pub fn switch(&mut self, is_paused: bool) {
         self.state = if is_paused { State::Paused } else { State::Scheduled };
         // Hermes finds the next run again when it goes on.
-        self.next = self.next.filter(|_| is_paused);
+        self.next = None;
     }
 
     /// The schedule in words, and by whose clock if it isn't the one of the user.
@@ -397,9 +401,8 @@ impl Routine {
 
     pub fn next_in_words(&self, now: Timestamp, user: &TimeZone) -> String {
         match (self.state, self.next) {
-            (State::Paused, _) if self.is_overdue(now) => {
-                "None while it is paused. It was due since then, and may run at once when it is resumed"
-                    .into()
+            (State::Paused, _) if self.starts_at_once(Change::Resume, now) => {
+                "None while it is paused. It may run at once when it is resumed".into()
             }
             (State::Paused, _) => "None while it is paused".into(),
             (State::Finished, _) => "None, it is finished".into(),
@@ -417,19 +420,10 @@ impl Routine {
     }
 }
 
-/// How late Hermes may still start a run, in seconds. Whether it makes up for missed runs in general is in its own
-/// settings, which this app can't see.
-fn grace(job: &Value) -> i64 {
-    if job["skip_missed_on_resume"] == true {
-        return 0;
-    }
-    let own = job["grace_minutes"].as_i64().map(|minutes| (minutes * 60).max(ONCE_GRACE));
-    match (job["schedule"]["kind"] == "once", job["catch_up"].as_bool()) {
-        (true, _) => ONCE_GRACE,
-        (false, Some(true)) => i64::MAX,
-        (false, Some(false)) => own.unwrap_or(LONGEST_GRACE),
-        (false, None) => own.unwrap_or(i64::MAX),
-    }
+/// The last attempt to run it. One that began nothing says nothing about the routine.
+fn last_execution(job: &Value) -> &Value {
+    let last = &job["latest_execution"];
+    if last["error"] == NOT_BEGUN { &Value::Null } else { last }
 }
 
 /// What a routine has that this app shows but doesn't change. It stays when the routine is edited, since Hermes
@@ -515,8 +509,9 @@ pub struct Run {
     pub took: Option<f64>,
 }
 
-/// The runs in the answer of Hermes, the newest first. What can't be read is left out.
-pub fn runs(routine: &ChatKey, title: &SharedString, answer: &Value) -> Option<Vec<Run>> {
+/// The runs in the answer of Hermes, the newest first. What can't be read is left out, and so is what began nothing.
+/// `live` is the attempt that runs now.
+pub fn runs(routine: &ChatKey, title: &SharedString, live: Option<&str>, answer: &Value) -> Option<Vec<Run>> {
     let run = |run: &Value| {
         let id: SharedString = text(&run["id"])?.into();
         let is_chat = run["source"] == "cron";
@@ -533,7 +528,12 @@ pub fn runs(routine: &ChatKey, title: &SharedString, answer: &Value) -> Option<V
             };
             Some((outcome, reason))
         });
-        let is_running = is_chat && run["ended_at"].is_null() && run["scheduler_owned"] == true;
+        if said.is_some_and(|(_, reason)| reason == NOT_BEGUN) {
+            return None;
+        }
+        // Hermes owns only its last attempt, which can be one that it refused while this run goes on.
+        let is_live = live.is_some_and(|live| run["cron_execution_id"] == live);
+        let is_running = is_chat && run["ended_at"].is_null() && (run["scheduler_owned"] == true || is_live);
         let outcome = match is_running {
             true => Some(Outcome::Running),
             // Hermes names its attempt, but not how that ended.
@@ -807,33 +807,68 @@ mod tests {
     }
 
     #[test]
-    fn knows_whether_a_routine_runs_when_it_is_resumed() {
-        let is_overdue = |due: &str, job: Value| {
-            let mut whole = json!({"state": "paused", "enabled": false, "next_run_at": due});
-            whole.as_object_mut().unwrap().extend(job.as_object().unwrap().clone());
-            parse(whole).is_overdue(now())
-        };
-        let (days_ago, just_now) = ("2026-01-30T09:00:00+00:00", "2026-02-03T08:59:00+00:00");
-        assert!(is_overdue(days_ago, json!({})));
-        assert!(!is_overdue("2026-02-04T09:00:00+00:00", json!({})));
-        assert!(!parse(json!({"next_run_at": days_ago})).is_overdue(now()));
-        // It doesn't make up for what it missed long ago, but starts what is only a bit late.
-        for job in [json!({"catch_up": false}), json!({"grace_minutes": 30}), json!({"grace_minutes": 0})] {
-            assert!(!is_overdue(days_ago, job.clone()), "{job}");
-            assert!(is_overdue(just_now, job.clone()), "{job}");
-        }
-        assert!(is_overdue(days_ago, json!({"grace_minutes": 30, "catch_up": true})));
-        assert!(!is_overdue(just_now, json!({"skip_missed_on_resume": true})));
-        let once = json!({"schedule": {"kind": "once", "run_at": days_ago}});
-        assert!(!is_overdue(days_ago, once.clone()) && is_overdue(just_now, once));
-
+    fn knows_whether_a_click_starts_a_run() {
+        let due = "2026-01-30T09:00:00+00:00";
+        let failed = json!({"last_status": "error", "last_run_at": "2026-02-03T03:00:00+00:00"});
+        let resumes = |routine: &Routine| routine.starts_at_once(Change::Resume, now());
+        let hourly = Schedule::parse("every 1h").unwrap();
+        let saves =
+            |routine: &Routine| routine.starts_at_once(Change::Schedule(&hourly, &TimeZone::UTC), now());
         // One that is paused here keeps the time, too.
-        let mut routine = parse(json!({"next_run_at": just_now}));
+        let mut routine = parse(json!({"next_run_at": due}));
+        assert!(!resumes(&routine));
         routine.switch(true);
-        assert!(routine.is_overdue(now()));
+        assert!(resumes(&routine));
         assert_eq!((routine.issue(now()), routine.group(now())), (None, Group::Paused));
         routine.switch(false);
-        assert!(!routine.is_overdue(now()));
+        assert!(!resumes(&routine));
+        // While it is paused, a new schedule starts nothing.
+        let mut routine = parse(failed);
+        assert!(saves(&routine) && !resumes(&routine));
+        routine.switch(true);
+        assert!(!saves(&routine));
+        assert!(!saves(&parse(json!({}))));
+    }
+
+    #[test]
+    fn shows_when_a_failed_run_is_pulled_forward() {
+        let every = json!({"kind": "interval", "minutes": 60});
+        let mut job = json!({"schedule": every, "next_run_at": "2026-02-03T09:50:00+00:00",
+            "last_status": "error", "last_run_at": "2026-02-03T07:40:00+00:00"});
+        assert_eq!(parse(job.clone()).soon(now()), "in 10m");
+        job["last_run_at"] = "2026-02-03T03:00:00+00:00".into();
+        assert_eq!(parse(job).soon(now()), "now");
+    }
+
+    #[test]
+    fn a_run_that_goes_on_was_not_interrupted() {
+        // Hermes refused another run meanwhile, and that attempt is newer.
+        let refused = json!({"id": "e2", "status": "failed", "error": "Fire claim was not acquired",
+            "finished_at": "2026-02-03T08:58:00+00:00"});
+        let live = json!({"id": "e1", "status": "running"});
+        let routine = parse(json!({"latest_execution": refused, "live_execution": live}));
+        assert!(routine.is_running);
+        let answer = json!({"runs": [
+            {"id": "local-1", "source": "cron", "started_at": 8.0, "ended_at": null, "scheduler_owned": false,
+                "cron_execution_id": "e1"},
+            {"id": "local-0", "source": "cron", "started_at": 2.0, "ended_at": null, "scheduler_owned": false,
+                "cron_execution_id": "e0"},
+            {"id": "cron_output:a1:exec:0", "source": "cron_output", "title": "FAILED · Fire claim was not acquired",
+                "preview": "Fire claim was not acquired"},
+        ]});
+        let runs = super::runs(&routine.key, &"News".into(), routine.live.as_deref(), &answer).unwrap();
+        let outcomes: Vec<_> = runs.iter().map(|run| run.outcome).collect();
+        assert_eq!(outcomes, [Some(Outcome::Running), Some(Outcome::Interrupted)]);
+
+        // Then it ended well, and the refused one says nothing about it.
+        let ended = json!({"latest_execution": refused, "live_execution": null, "last_status": "ok",
+            "last_run_at": "2026-02-03T08:59:00+00:00"});
+        let routine = parse(ended);
+        assert_eq!((routine.issue(now()), routine.group(now())), (None, Group::Scheduled));
+        assert_eq!(routine.last_in_words(now(), &TimeZone::UTC), "Today at 08:59 · Done");
+        // Any other reason counts.
+        let failed = json!({"id": "e3", "status": "failed", "error": "No key"});
+        assert_eq!(parse(json!({"latest_execution": failed})).group(now()), Group::Attention);
     }
 
     #[test]
@@ -919,7 +954,7 @@ mod tests {
             {"title": "No id"},
         ]});
         let key = parse(json!({})).key;
-        let runs = super::runs(&key, &"News".into(), &answer).unwrap();
+        let runs = super::runs(&key, &"News".into(), None, &answer).unwrap();
         let outcomes: Vec<_> =
             runs.iter().map(|run| (run.chat.is_some(), run.outcome, &*run.preview)).collect();
         assert_eq!(
@@ -937,7 +972,7 @@ mod tests {
         assert_eq!((runs[1].took, runs[4].took), (Some(5.5), None));
         let chat = runs[1].chat.as_ref().unwrap();
         assert_eq!((&*chat.key.id, &*chat.key.profile, &*chat.title), ("cron_a1_2", "work", "News"));
-        assert_eq!(super::runs(&key, &"News".into(), &json!([])), None);
+        assert_eq!(super::runs(&key, &"News".into(), None, &json!([])), None);
     }
 
     #[test]

@@ -82,7 +82,9 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - What the API of Hermes calls `cron` is a routine everywhere in the app. The calls and what their answers mean are in `src/routines/calls.rs`.
 - A run costs money. “Run now” is sent once for each click and never again by itself, also if no answer comes. Then the app says that it may have started. The same holds for making a routine.
-- No other click starts a run without saying so. Hermes keeps the time of a paused routine, and may run it at once when it is resumed after that. Then the app asks before (`Routine::is_overdue`), and looks once more right before it is sent.
+- No other click starts a run without saying so. Hermes may run a routine at once when it is resumed or gets another schedule: if it was due while it was paused, or if its last run failed long ago for its period. `Due::next` in `src/routines/due.rs` is the only place that knows these rules. The preview, the times and the questions all come from it, and the app looks once more right before it sends the change.
+- “Run now” also resumes a paused routine, so its button says so. If the routine was paused elsewhere meanwhile, nothing is sent.
+- An attempt that Hermes refused because a run goes on isn't a run, and says nothing about the routine.
 - For Hermes, the profile in a call is only a hint: it takes a routine with the same id from any other. So each change goes through `calls::change`, which looks first whether the profile still has it.
 - Hermes is asked for the routines only of profiles that are in view or open, when it says that something changed. It says so only for the profile it was started with, and for runs that have a chat. So the app also asks a while after a run was due, and more often only while one runs.
 - Only what the user changed goes out when a routine is saved, and the form names what it doesn't show. So a routine keeps its scripts, models, skills and conditions.
