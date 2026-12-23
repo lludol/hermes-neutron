@@ -36,18 +36,20 @@ use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
     Anchor, AnyElement, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths,
-    Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement, Task,
-    WeakEntity, Window, div, img, prelude::*, px, rems,
+    Focusable, FontWeight, Hsla, PathPromptOptions, ScrollHandle, SharedString, Stateful, StyleRefinement,
+    Task, WeakEntity, Window, div, img, prelude::*, px, rems,
 };
 use gpui_kit::{
     base::{SelectableText, TextView, TextViewState},
     component::{
         ActiveTheme, Disableable, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         clipboard::Clipboard,
         input::{Escape, InputEvent, Textarea, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
         popover::Popover,
+        scroll::{Scrollbar, ScrollbarMode},
     },
 };
 use rewrite::Editing;
@@ -211,6 +213,9 @@ pub struct ChatView {
     composer: Entity<TextareaState>,
     /// Choices picked for a question that takes more than one.
     picks: BTreeSet<usize>,
+    /// The scheduled jobs that the user doesn't want, each with the id of its prompt. So they stay when the
+    /// prompt comes again, and count for no other one.
+    unticked: BTreeSet<(String, u64)>,
     /// The prompt whose answer is on its way.
     answering: Option<String>,
     /// Where the user types what the first prompt asks for, if that is secret.
@@ -395,6 +400,7 @@ impl ChatView {
             reading: Task::ready(()),
             composer,
             picks: BTreeSet::new(),
+            unticked: BTreeSet::new(),
             answering: None,
             fields: None,
             is_stopping: false,
@@ -1798,7 +1804,7 @@ impl ChatView {
             .child(cancel)
     }
 
-    fn prompt(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn prompt(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let prompt = self.transcript.prompts.first()?;
         let is_busy = self.answering.is_some() || !self.is_ready();
         let mut buttons = div().flex().flex_wrap().gap_2();
@@ -1845,6 +1851,7 @@ impl ChatView {
                     .child(buttons)
                     .into_any_element()
             }
+            PromptKind::Schedule { .. } => return self.schedule_card(prompt, theme, window, cx),
             PromptKind::Question { text, is_multiple } => {
                 let is_multiple = *is_multiple;
                 for (index, choice) in prompt.choices.iter().enumerate() {
@@ -1875,6 +1882,84 @@ impl ChatView {
                     .into_any_element()
             }
         })
+    }
+
+    /// Asks whether Hermes may save scheduled jobs, and which of them, or change one.
+    fn schedule_card(
+        &self,
+        prompt: &Prompt,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let PromptKind::Schedule { text, is_edit, jobs } = &prompt.kind else { return None };
+        let (is_edit, jobs) = (*is_edit, jobs.as_deref());
+        let is_busy = self.answering.is_some() || !self.is_ready();
+        // The next prompt has other ids, so that it gets no click that was meant for this one.
+        let id = |name: &str| SharedString::from(format!("{name}-{}", prompt.id));
+        let title = match (is_edit, jobs) {
+            (true, _) => "Hermes wants to change a job",
+            (false, Some([])) => "Hermes wants to schedule a job",
+            (false, _) => "Hermes wants to schedule jobs",
+        };
+        let rows = jobs.unwrap_or_default().iter().map(|job| {
+            let key = (prompt.id.clone(), job.index);
+            let label = SharedString::from(format!("{}. {}", job.index, visible(&job.label)));
+            let checkbox = Checkbox::new(id(&format!("job-{}", job.index)))
+                .small()
+                .checked(!self.unticked.contains(&key))
+                .disabled(is_busy)
+                .accessibility_label(label.clone())
+                .child(div().truncate().child(label.clone()))
+                .on_click(cx.listener(move |this, is_ticked: &bool, _, cx| {
+                    match is_ticked {
+                        true => this.unticked.remove(&key),
+                        false => this.unticked.insert(key.clone()),
+                    };
+                    cx.notify();
+                }));
+            div().id(id(&format!("row-{}", job.index))).tooltip(title_tooltip(label)).child(checkbox)
+        });
+        let rows = rows.collect::<Vec<_>>();
+        // To refuse comes last, and not between two ways to agree.
+        let mut choices = prompt.choices.iter().collect::<Vec<_>>();
+        choices.sort_by_key(|choice| *choice == "deny");
+        let buttons = choices.into_iter().map(|choice| {
+            let (label, tooltip) = job_choice(choice, is_edit);
+            let can_choose = !is_busy && prompt.approval(choice, &self.unticked).is_some();
+            let button = Button::new(id(choice)).small().label(label.to_owned()).disabled(!can_choose);
+            let button = if choice == "once" { button.primary() } else { button.outline() };
+            let (prompt, choice) = (prompt.clone(), choice.clone());
+            button.when_some(tooltip, |button, tooltip| button.tooltip(tooltip)).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    // A second click must not agree to the card that comes next.
+                    let is_meant = choice == "deny" || this.shown_question.is_seen(&prompt.id);
+                    if is_meant && let Some(answer) = prompt.approval(&choice, &this.unticked) {
+                        this.answer(&prompt, "approval.respond", answer, cx);
+                    }
+                },
+            ))
+        });
+        let buttons = div().flex().flex_wrap().gap_2().children(buttons.collect::<Vec<_>>());
+        let can_agree = prompt.approval("once", &BTreeSet::new()).is_some();
+        let note = "This app can't show all of what Hermes wants, so you can only refuse it here.";
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(selectable(id("text"), visible(text)))
+            .when(!rows.is_empty(), |it| it.child(div().flex().flex_col().gap_2().children(rows)));
+        let has_text = !text.trim().is_empty();
+        let content = has_text.then(|| scroll_area(id("schedule"), content, window, cx));
+        let card = card(theme.highlight)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+            .children(content)
+            .when(!can_agree, |card| card.child(div().text_xs().text_color(theme.muted).child(note)))
+            .child(buttons);
+        Some(card.into_any_element())
     }
 
     /// Says that Hermes lost a turn, and why new messages wait.
@@ -2179,7 +2264,7 @@ impl Render for ChatView {
                         .flex_col()
                         .gap_2()
                         .children(self.failure(theme, cx))
-                        .children(self.prompt(theme, cx))
+                        .children(self.prompt(theme, window, cx))
                         .children(self.lost_card(theme, cx))
                         .children(self.model_question(theme, cx))
                         .children(self.activity(theme, cx))
@@ -2475,6 +2560,38 @@ pub fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpu
         .child(selectable(id, text))
 }
 
+/// What a button of the question about scheduled jobs says, and its tooltip. What Hermes stops to ask about are
+/// only new jobs that write to the user.
+fn job_choice(choice: &str, is_edit: bool) -> (&str, Option<&'static str>) {
+    match (choice, is_edit) {
+        ("once", true) => ("Change", None),
+        ("deny", true) => ("Don't change", None),
+        ("once", false) => ("Save", None),
+        ("deny", false) => ("Don't save", None),
+        ("session", false) => (
+            "Always save in this chat",
+            Some("Saves now, and later new jobs of this chat without asking, if they only message you"),
+        ),
+        ("always", false) => (
+            "Always save",
+            Some("Saves now, and later new jobs of all chats without asking, if they only message you"),
+        ),
+        (other, _) => (other, None),
+    }
+}
+
+/// Something that scrolls if it is high. The bar is always there then, so that nobody agrees to what is below
+/// without knowing of it.
+fn scroll_area(id: SharedString, content: impl IntoElement, window: &mut Window, cx: &mut gpui::App) -> Div {
+    let handle = window.use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new()).read(cx).clone();
+    let bar = Scrollbar::vertical(&handle).id((gpui::ElementId::from(id.clone()), "bar"));
+    let area = div().id(id).max_h(rems(20.)).overflow_y_scroll().track_scroll(&handle);
+    div()
+        .relative()
+        .child(area.child(div().pr_3().child(content)))
+        .child(div().absolute().inset_0().child(bar.mode(ScrollbarMode::Always)))
+}
+
 pub fn user_message(
     files: Vec<AnyElement>,
     text: Option<SelectableText>,
@@ -2502,10 +2619,20 @@ pub fn elapsed(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::elapsed;
+    use super::{elapsed, job_choice};
 
     #[test]
     fn elapsed_time_is_short() {
         assert_eq!([-1., 59.9, 61., 7260.].map(elapsed), ["0s", "59s", "1m 01s", "2h 01m"]);
+    }
+
+    #[test]
+    fn buttons_say_what_happens_to_the_jobs() {
+        let labels = |is_edit| ["once", "session", "always", "deny"].map(|it| job_choice(it, is_edit).0);
+        assert_eq!(labels(false), ["Save", "Always save in this chat", "Always save", "Don't save"]);
+        assert_eq!([labels(true)[0], labels(true)[3]], ["Change", "Don't change"]);
+        // Only what goes beyond this card needs more words.
+        let has_tooltip = |choice| job_choice(choice, false).1.is_some();
+        assert_eq!(["once", "session", "always", "deny"].map(has_tooltip), [false, true, true, false]);
     }
 }

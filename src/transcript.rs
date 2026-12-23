@@ -2,10 +2,10 @@
 //! It knows nothing of the UI or of the connection.
 
 use crate::device;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
 };
 
 /// The most text that a tool call shows when it is open, in bytes.
@@ -49,6 +49,12 @@ impl Event {
     /// Requests and their ends aren't counted among a chat's events.
     pub fn is_uncounted(&self) -> bool {
         matches!(self.kind.as_str(), REQUEST | "request.cancel")
+    }
+
+    /// It says which scheduled jobs were saved after the user was asked, and which couldn't be.
+    fn is_outcome(&self) -> bool {
+        let has_text = !string(&self.payload, "text").trim().is_empty();
+        self.kind == "status.update" && string(&self.payload, "kind") == "schedule_outcome" && has_text
     }
 }
 
@@ -105,6 +111,14 @@ pub enum PromptKind {
         command: String,
         description: String,
     },
+    /// Hermes wants to save new scheduled jobs, or to change one.
+    Schedule {
+        text: String,
+        is_edit: bool,
+        /// Those that the user can choose from, in the order of their numbers, which is none if there is only
+        /// one. Missing if a part of them can't be read, since nobody can agree to that.
+        jobs: Option<Vec<Job>>,
+    },
     Question {
         text: String,
         is_multiple: bool,
@@ -117,6 +131,32 @@ pub enum PromptKind {
         /// It is to see the screen, and to use the mouse and the keyboard.
         is_screen: bool,
     },
+}
+
+/// One of several jobs that Hermes wants to save.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    /// What Hermes calls it in the answer.
+    pub index: u64,
+    pub label: String,
+}
+
+impl Job {
+    fn parse(value: &Value) -> Option<Self> {
+        let labels = ["name", "summary"].map(|key| one_line(string(value, key)));
+        let label = labels.into_iter().find(|label| !label.is_empty())?;
+        Some(Self { index: value["index"].as_u64()?, label })
+    }
+
+    fn parse_all(value: &Value) -> Option<Vec<Self>> {
+        if value.is_null() {
+            return Some(Vec::new());
+        }
+        let mut jobs = value.as_array()?.iter().map(Self::parse).collect::<Option<Vec<_>>>()?;
+        jobs.sort_by_key(|job| job.index);
+        let is_clear = !jobs.is_empty() && jobs.is_sorted_by(|one, next| one.index < next.index);
+        is_clear.then_some(jobs)
+    }
 }
 
 /// What the user types for Hermes and not for its model.
@@ -164,8 +204,33 @@ impl Prompt {
         Some(Self { id, generation: 0, kind, choices: Vec::new() })
     }
 
+    /// What to send for a choice of an approval, or nothing if the user can't choose it now. `unticked` has the
+    /// jobs that the user doesn't want, each with the id of its prompt.
+    pub fn approval(&self, choice: &str, unticked: &BTreeSet<(String, u64)>) -> Option<Value> {
+        let answer = json!({"choice": choice});
+        let PromptKind::Schedule { text, jobs, .. } = &self.kind else { return Some(answer) };
+        if choice == "deny" {
+            return Some(answer);
+        }
+        // Nobody can agree to what isn't shown.
+        let jobs = jobs.as_ref().filter(|_| !text.trim().is_empty())?;
+        if jobs.is_empty() {
+            // Hermes refuses a list that it didn't ask for.
+            return Some(answer);
+        }
+        let ticked = jobs.iter().map(|job| job.index);
+        let ticked: Vec<_> = ticked.filter(|index| !unticked.contains(&(self.id.clone(), *index))).collect();
+        (!ticked.is_empty()).then(|| json!({"choice": choice, "include": ticked}))
+    }
+
     fn parse(value: &Value) -> Option<Self> {
+        let approval_kind = string(value, "approval_kind");
         let kind = match string(value, "kind") {
+            "approval" if matches!(approval_kind, "schedule" | "schedule_edit") => PromptKind::Schedule {
+                text: string(value, "description").to_owned(),
+                is_edit: approval_kind == "schedule_edit",
+                jobs: Job::parse_all(&value["jobs"]),
+            },
             "approval" => PromptKind::Approval {
                 command: string(value, "command").to_owned(),
                 description: string(value, "description").to_owned(),
@@ -308,13 +373,13 @@ pub struct Transcript {
     results: Vec<BackgroundResult>,
 }
 
-/// What a task in the background had to say, which was started with `/bg` in another app. Hermes sends it once
-/// and doesn't store it.
+/// What a task in the background had to say, which was started with `/bg` in another app, or what became of
+/// scheduled jobs. Hermes sends it once and doesn't store it.
 struct BackgroundResult {
     id: String,
     /// When it came, in seconds since the Unix epoch.
     at: f64,
-    items: [Item; 2],
+    items: Vec<Item>,
     /// The key of its last entry, if it is shown.
     shown: Option<u64>,
 }
@@ -377,8 +442,9 @@ impl Transcript {
         (before..self.entries.len()).map(|_| Change::Added).collect()
     }
 
-    /// Takes the results of tasks in the background among the events that Hermes repeats. They have no time, so
-    /// each gets that of the turn that came after it. `rows` are the last ones of the chat.
+    /// Takes the results of tasks in the background, and of scheduled jobs, among the events that Hermes
+    /// repeats. They have no time, so each gets that of the turn that came after it. `rows` are the last ones
+    /// of the chat.
     pub fn take_missed(&mut self, events: &[Event], rows: &[Value]) {
         let mut turns = rows.iter().rev().filter(|row| string(row, "role") == "user");
         let mut at = crate::ago::now();
@@ -388,28 +454,37 @@ impl Transcript {
                 "message.start" => {
                     at = turns.next().and_then(|row| row["timestamp"].as_f64()).unwrap_or(0.);
                 }
-                RESULT => missed.push((&event.payload, at)),
+                RESULT => missed.push((event, at)),
+                _ if event.is_outcome() => missed.push((event, at)),
                 _ => {}
             }
         }
-        for (payload, at) in missed.into_iter().rev() {
-            self.take_result(payload, at);
+        for (event, at) in missed.into_iter().rev() {
+            self.take_result(event, at);
         }
     }
 
-    /// A task in the background has ended. Its event can come twice.
-    fn take_result(&mut self, payload: &Value, at: f64) {
-        let id = string(payload, "task_id").to_owned();
-        if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
-            return;
+    /// A task in the background has ended, or scheduled jobs were saved or not.
+    fn take_result(&mut self, event: &Event, at: f64) {
+        let text = string(&event.payload, "text").trim();
+        if event.is_outcome() {
+            let id = format!("{:?} {} {text}", event.generation, event.seq);
+            return self.add_result(id, vec![notice(text)], at);
         }
-        let text = string(payload, "text").trim();
         let (title, item) = match text.strip_prefix("error:") {
             Some(error) => ("Background task failed", Item::Error(error.trim().to_owned())),
             None if text.is_empty() => ("Background task finished", Item::Notice("It has no answer".into())),
             None => ("Background task finished", Item::Assistant(text.to_owned())),
         };
-        let items = [Item::Notice(title.into()), item];
+        let id = string(&event.payload, "task_id").to_owned();
+        self.add_result(id, vec![Item::Notice(title.into()), item], at);
+    }
+
+    /// The event of a result can come twice.
+    fn add_result(&mut self, id: String, items: Vec<Item>, at: f64) {
+        if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
+            return;
+        }
         let index = self.results.partition_point(|it| it.at <= at);
         self.results.insert(index, BackgroundResult { id, at, items, shown: None });
     }
@@ -683,7 +758,7 @@ impl Transcript {
                 let changes = self.update_tool(&id, |tool| *tool = done.clone());
                 if changes.is_empty() { vec![self.push(Item::Tool(done))] } else { changes }
             }
-            "status.update" => {
+            "status.update" if !event.is_outcome() => {
                 let text = string(payload, "text").trim();
                 self.status = (!text.is_empty()).then(|| Note::Says(text.to_owned()));
                 Vec::new()
@@ -709,8 +784,8 @@ impl Transcript {
                 self.settle(string(payload, "prompt_id"));
                 Vec::new()
             }
-            RESULT => {
-                self.take_result(payload, crate::ago::now());
+            RESULT | "status.update" => {
+                self.take_result(event, crate::ago::now());
                 Vec::new()
             }
             "error" => {
@@ -1196,7 +1271,6 @@ pub fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn event(kind: &str, payload: Value) -> Event {
         Event { kind: kind.into(), generation: Some(7), payload, ..Default::default() }
@@ -1785,6 +1859,141 @@ mod tests {
         assert_eq!(chat.activity(true).unwrap(), "Waiting for your answer");
         chat.apply(&event("approval.settled", json!({"prompt_id": "p"})));
         assert_eq!(chat.activity(true).unwrap(), "Thinking");
+    }
+
+    fn approval(extra: Value) -> Prompt {
+        let mut value = json!({"kind": "approval", "prompt_id": "p", "execution_generation": 7,
+            "command": "rm x", "description": "Why: tea", "choices": ["once", "session", "always", "deny"]});
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Prompt::parse(&value).unwrap()
+    }
+
+    fn schedule(jobs: Value) -> Prompt {
+        approval(json!({"approval_kind": "schedule", "jobs": jobs}))
+    }
+
+    fn two_jobs() -> Value {
+        json!([{"index": 2, "name": " ", "summary": "Tea\nat five"}, {"index": 1, "name": "News", "summary": "Daily"}])
+    }
+
+    #[test]
+    fn reads_what_an_approval_is_for() {
+        let command = PromptKind::Approval { command: "rm x".into(), description: "Why: tea".into() };
+        for extra in
+            [json!({}), json!({"approval_kind": "network"}), json!({"approval_kind": "new", "jobs": []})]
+        {
+            assert_eq!(approval(extra).kind, command);
+        }
+        let kind = |is_edit, jobs| PromptKind::Schedule { text: "Why: tea".into(), is_edit, jobs };
+        assert_eq!(approval(json!({"approval_kind": "schedule"})).kind, kind(false, Some(vec![])));
+        assert_eq!(approval(json!({"approval_kind": "schedule_edit"})).kind, kind(true, Some(vec![])));
+        let job = |index, label: &str| Job { index, label: label.into() };
+        let jobs = vec![job(1, "News"), job(2, "Tea at five")];
+        assert_eq!(schedule(two_jobs()).kind, kind(false, Some(jobs)));
+        let good = json!({"index": 1, "name": "News"});
+        let broken = [
+            json!([]),
+            json!("News"),
+            json!([good, {"name": "Tea"}]),
+            json!([good, {"index": "2", "name": "Tea"}]),
+            json!([good, {"index": 2.5, "name": "Tea"}]),
+            json!([good, {"index": -2, "name": "Tea"}]),
+            json!([good, {"index": 2}]),
+            json!([good, good]),
+            json!([good, null]),
+        ];
+        for jobs in broken {
+            assert_eq!(schedule(jobs.clone()).kind, kind(false, None), "{jobs}");
+        }
+    }
+
+    #[test]
+    fn an_approval_names_jobs_only_if_hermes_listed_them() {
+        let unticked =
+            |jobs: &[(&str, u64)]| jobs.iter().map(|(id, index)| (id.to_string(), *index)).collect();
+        let (none, all) = (unticked(&[]), unticked(&[("p", 1), ("p", 2)]));
+        let edit = approval(json!({"approval_kind": "schedule_edit", "choices": ["once", "deny"]}));
+        for prompt in [approval(json!({})), edit, schedule(Value::Null)] {
+            for choice in ["once", "session", "always", "deny"] {
+                assert_eq!(prompt.approval(choice, &all), Some(json!({"choice": choice})));
+            }
+        }
+        let (several, broken) = (schedule(two_jobs()), schedule(json!([{"name": "Tea"}])));
+        for choice in ["once", "session", "always"] {
+            let include = |jobs: Value| Some(json!({"choice": choice, "include": jobs}));
+            assert_eq!(several.approval(choice, &none), include(json!([1, 2])));
+            assert_eq!(several.approval(choice, &unticked(&[("p", 1)])), include(json!([2])));
+            // What was unticked for another prompt, or isn't there, changes nothing.
+            assert_eq!(several.approval(choice, &unticked(&[("q", 1), ("p", 3)])), include(json!([1, 2])));
+            assert_eq!(several.approval(choice, &all), None);
+            assert_eq!(broken.approval(choice, &none), None);
+        }
+        for prompt in [several, broken] {
+            assert_eq!(prompt.approval("deny", &none), Some(json!({"choice": "deny"})));
+            assert_eq!(prompt.approval("deny", &all), Some(json!({"choice": "deny"})));
+        }
+        // Without a text, nobody knows what it is.
+        for extra in [json!({}), json!({"jobs": two_jobs()}), json!({"approval_kind": "schedule_edit"})] {
+            let mut value = json!({"approval_kind": "schedule", "description": " \n"});
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let prompt = approval(value);
+            assert_eq!(prompt.approval("once", &none), None);
+            assert_eq!(prompt.approval("deny", &none), Some(json!({"choice": "deny"})));
+        }
+    }
+
+    #[test]
+    fn unticked_jobs_stay_when_the_prompt_comes_again() {
+        let ask = |id: &str| {
+            json!({"kind": "approval", "approval_kind": "schedule", "prompt_id": id, "execution_generation": 7,
+                "description": "Schedule these 2 jobs", "choices": ["once", "deny"], "jobs": two_jobs()})
+        };
+        let unticked = BTreeSet::from([("p".to_owned(), 1)]);
+        let included =
+            |chat: &Transcript| chat.prompts[0].approval("once", &unticked).unwrap()["include"].clone();
+        let mut chat = working();
+        for _ in 0..2 {
+            chat.apply(&event("approval.request", ask("p")));
+            assert_eq!((chat.prompts.len(), included(&chat)), (1, json!([2])));
+        }
+        chat.join(&json!({"running": true, "prompts": [ask("p")]}), &[], None);
+        assert_eq!((chat.prompts.len(), included(&chat)), (1, json!([2])));
+        chat.apply(&event("approval.settled", json!({"prompt_id": "p"})));
+        chat.apply(&event("approval.request", ask("q")));
+        assert_eq!(included(&chat), json!([1, 2]));
+    }
+
+    #[test]
+    fn says_what_became_of_scheduled_jobs() {
+        let status = |kind: &str, text: &str, seq| Event {
+            seq,
+            ..event("status.update", json!({"kind": kind, "text": text}))
+        };
+        let outcome = status("schedule_outcome", "Saved: News\n· Could not be saved: Tea", 5);
+        let line = Item::Notice("Saved: News · Could not be saved: Tea".into());
+        let count = |chat: &Transcript| items(chat).iter().filter(|item| **item == line).count();
+        let mut chat = working();
+        chat.apply(&delta(0, 0, "Hello"));
+        // It waits for the end of the reply, and comes only once.
+        assert_eq!(chat.apply(&outcome), []);
+        assert_eq!(chat.apply(&outcome), []);
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        assert_eq!(items(&chat)[1..], [assistant("Hello"), line.clone()]);
+        // Hermes doesn't store it, but can send it again when the chat is read again.
+        let rows = [json!({"role": "user", "text": "hi", "timestamp": 1.})];
+        chat.take_missed(std::slice::from_ref(&outcome), &rows);
+        chat.replace(&rows);
+        assert_eq!(count(&chat), 1);
+        let mut joined = Transcript::default();
+        joined.take_missed(std::slice::from_ref(&outcome), &rows);
+        joined.replace(&rows);
+        joined.join(&json!({"running": true}), std::slice::from_ref(&outcome), None);
+        assert_eq!(count(&joined), 1);
+        // The same can happen in a later turn, and any other status is none of the messages.
+        chat.apply(&Event { seq: 9, ..outcome.clone() });
+        chat.apply(&status("schedule_outcome", " ", 10));
+        chat.apply(&status("lifecycle", "Trying again", 11));
+        assert_eq!((count(&chat), items(&chat).len()), (2, 3));
     }
 
     #[test]
