@@ -278,12 +278,17 @@ impl RoomView {
         let more = more.map(|more| div().text_xs().text_color(theme.muted).child(more));
         let buttons = div().flex().flex_wrap().items_center().gap_2();
         let title = |text: String| self.asker(&decision.member, text, theme, cx);
+        let is_known = self.room.as_ref().is_some_and(|room| room.member(&decision.member).is_some());
         let card = card(theme.highlight).flex().flex_col().gap_3();
         let stop =
             || button("stop-work", "Stop").outline().on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
         Some(match decision.kind {
             Asked::Approval { command, description, can_allow, .. } => {
-                let note = "This app can't show all of what it wants to do, so you can only refuse it here.";
+                let note = match is_known {
+                    true => "This app can't show all of what it wants to do, so you can only refuse it here.",
+                    false => "This app doesn't know who asks, so you can only refuse it here.",
+                };
+                let can_allow = can_allow && is_known;
                 let allow = can_allow.then(|| button("allow", "Allow once").primary().on_click(answer(true)));
                 let deny = button("deny", "Deny").outline().on_click(answer(false));
                 card.child(title(format!("{name} asks for permission")))
@@ -294,6 +299,15 @@ impl RoomView {
                     })
                     .when(!can_allow, |card| card.child(div().text_xs().text_color(theme.muted).child(note)))
                     .child(buttons.children(allow).child(deny).children(more))
+            }
+            // Hermes names no single agent if it couldn't start any.
+            Asked::Retry if !is_known => {
+                let text = "Hermes tried it several times, and no agent did anything. If you try again and it \
+                    works, the agents answer, and that costs money.";
+                let again = button("again", "Try again").primary().on_click(answer(true));
+                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes couldn't start the agents"))
+                    .child(text)
+                    .child(buttons.child(again).child(stop()).children(more))
             }
             Asked::Retry => {
                 let text = "It may have done a part of its work already. To try again can do that part twice, \
@@ -312,34 +326,49 @@ impl RoomView {
 
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.
     fn uncertain(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let is_open = |stage| matches!(stage, Stage::Unknown | Stage::Unsent);
-        let message = self.sending(cx).filter(|message| is_open(message.stage))?;
+        let message = self.sending(cx).filter(|message| message.is_undecided())?;
         let is_unsent = message.stage == Stage::Unsent;
         let (text, why, is_whole) = (message.text().to_owned(), message.why.clone(), message.is_whole());
         let title = match is_unsent {
             true => "This message wasn't sent",
             false => "This message may not have arrived",
         };
+        let can_give_up = self.can_give_up(cx);
         let about = match (is_unsent, is_whole) {
+            _ if self.gone.is_some() => {
+                "It can't go to this group any more. If you dismiss this, your words go back to the box below."
+            }
+            (false, _) if !can_give_up => {
+                "To try again can't send it twice. You can dismiss this once it is sure that it didn't arrive, \
+                 which takes about a minute."
+            }
             (true, false) => "Its files are gone. If you dismiss this, your words go back to the box below.",
             (true, true) => "If you dismiss this, your words go back to the box below.",
             (false, _) => {
                 "To try again can't send it twice. If you dismiss this, your words go back to the box below."
             }
         };
-        let again = is_whole.then(|| {
+        let copy = self.gone.is_some().then(|| {
+            let text = text.clone();
+            Button::new("copy-unsent")
+                .small()
+                .primary()
+                .label("Copy")
+                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
+        });
+        let again = (is_whole && copy.is_none()).then(|| {
             Button::new("send-again")
                 .small()
                 .primary()
                 .label("Try again")
                 .disabled(!self.is_live())
-                .on_click(cx.listener(|this, _, window, cx| this.send_again(window, cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.send_again(cx)))
         });
         let dismiss = Button::new("give-up")
             .small()
             .outline()
             .label("Dismiss")
-            .disabled(!self.can_give_up(cx))
+            .disabled(!can_give_up)
             .on_click(cx.listener(|this, _, window, cx| this.give_up(window, cx)));
         Some(
             card(theme.highlight)
@@ -353,7 +382,7 @@ impl RoomView {
                     card.child(div().id("unsent-box").max_h(rems(7.5)).overflow_y_scroll().child(text))
                 })
                 .child(about)
-                .child(div().flex().gap_2().children(again).child(dismiss)),
+                .child(div().flex().gap_2().children(copy).children(again).child(dismiss)),
         )
     }
 
@@ -361,17 +390,17 @@ impl RoomView {
     fn activity(&self, theme: Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let text = |text: String| div().min_w_0().truncate().child(text);
         let busy = |color| icon_slot().child(loader(12., color));
+        if let Some(gone) = &self.gone {
+            let icon = Icon::new(IconName::Minus).xsmall();
+            let line = line(theme).child(icon_slot().child(icon)).child(text(gone.to_string()));
+            return vec![line.into_any_element()];
+        }
         if self.gateway.is_none() {
             let problem = match &self.problem {
                 Some(problem) => format!("{problem} · Reconnecting…"),
                 None => "Connecting…".into(),
             };
             return vec![line(theme).child(busy(theme.warning)).child(text(problem)).into_any_element()];
-        }
-        if let Some(gone) = &self.gone {
-            let icon = Icon::new(IconName::Minus).xsmall();
-            let line = line(theme).child(icon_slot().child(icon)).child(text(gone.to_string()));
-            return vec![line.into_any_element()];
         }
         if !self.is_read {
             return Vec::new();

@@ -10,6 +10,11 @@ use crate::{
 };
 use gpui::{Context, Entity, SharedString, Window, prelude::*};
 
+/// Names the draft of a group, however the group was found.
+fn draft_key(room: &ChatKey) -> ChatKey {
+    ChatKey { machine: SharedString::default(), profile: SharedString::default(), id: room.id.clone() }
+}
+
 impl Workspace {
     pub(super) fn groups_event(
         &mut self,
@@ -65,7 +70,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<RoomView> {
-        let draft = self.drafts.remove(&room.room);
+        let draft = self.drafts.remove(&draft_key(&room.room));
         let groups = self.groups.clone();
         let room = cx.new(|cx| RoomView::new(room, groups, window, cx));
         cx.subscribe_in(&room, window, |this, room, event, window, cx| {
@@ -97,6 +102,7 @@ impl Workspace {
         let problem = host.and_then(|host| host.problem.clone());
         room.update(cx, |room, cx| match connection {
             Some((gateway, _)) => room.connected(gateway, cx),
+            None if host.is_none() => room.lose("Its machine isn't in this app any more.", cx),
             None => room.disconnected(problem, cx),
         });
     }
@@ -105,7 +111,7 @@ impl Workspace {
     pub(super) fn leave_room(&mut self, room: &Entity<RoomView>, cx: &mut Context<Self>) {
         let (key, draft) = (room.read(cx).key.clone(), room.read(cx).draft(cx));
         if !draft.is_empty() {
-            self.drafts.insert(key, draft);
+            self.drafts.insert(draft_key(&key), draft);
         }
     }
 

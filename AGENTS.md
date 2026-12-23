@@ -78,6 +78,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The log shows what was said, and one line for what the user has to know. What only Hermes needs stays out of it: `kind` in `src/room/log.rs`.
 - Each answer costs money. A message has one id from the start, and is sent again only by a click, with the same id. Nothing in a group is ever tried again by itself.
 - What the user wrote is always in one place: in the message box, in `src/room/outbox.rs`, or in the log. The outbox belongs to no tab, and is on the disk before anything goes out. An answer of Hermes only counts for the message with its id.
+- A message that wasn't sent, or may not have arrived, stays in the outbox until the user decides. Until then its group has the dot and says so in the list, also after a start and if Hermes has the group no more. It can be dismissed only if Hermes was asked for the log a minute after it went out: a question can overtake a message there, and words that are sent again as a new message cost money twice.
 - Hermes is asked about a group when it says that it changed. Only one in view is asked about from time to time, as a backstop, and none that was ended.
 - A question of an agent shows its avatar, its handle and its machine, since the name alone doesn't say where a command would run.
 - `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`.

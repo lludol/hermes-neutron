@@ -70,6 +70,17 @@ impl Room {
         RoomRef { room: self.key.clone(), title: self.name.clone() }
     }
 
+    /// A room that no list has, but the user wrote a message to it that wasn't sent.
+    pub fn lost(at: RoomRef) -> Self {
+        let authority = String::new();
+        Self { key: at.room, name: at.title, members: Vec::new(), authority, epoch: 0, updated_at: 0. }
+    }
+
+    /// Every other room has members.
+    pub fn is_lost(&self) -> bool {
+        self.members.is_empty() && self.authority.is_empty()
+    }
+
     pub fn has_peers(&self) -> bool {
         self.members.iter().any(|member| member.peer.is_some())
     }

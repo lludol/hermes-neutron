@@ -87,13 +87,13 @@ impl RoomView {
         let thread = self.log.thread().filter(|_| self.status() == Status::Idle).unwrap_or(&event).to_owned();
         let payload = json!({"text": text, "thread_id": thread});
         let (after, files) = (self.log.cursor(), std::mem::take(&mut self.attachments));
-        let start = |outbox: &mut Outbox| outbox.start(&self.key.id, &event, payload, after, files.clone());
+        let start = |outbox: &mut Outbox| outbox.start(self.to_ref(), &event, payload, after, files.clone());
         self.groups.update(cx, |groups, cx| groups.change_outbox(&self.key.id, start, cx));
-        self.send(event, files, window, cx);
+        self.send(event, files, cx);
     }
 
     /// Sends the same message once more. If Hermes has it already, nothing happens there.
-    pub(super) fn send_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn send_again(&mut self, cx: &mut Context<Self>) {
         let Some(event) = self.sending(cx).map(|it| it.unsent.event.clone()).filter(|_| self.is_live())
         else {
             return;
@@ -101,7 +101,7 @@ impl RoomView {
         let id = self.key.id.clone();
         let again = |outbox: &mut Outbox| outbox.again(&id);
         if let Some(files) = self.groups.update(cx, |groups, cx| groups.change_outbox(&id, again, cx)) {
-            self.send(event, files, window, cx);
+            self.send(event, files, cx);
         }
     }
 
@@ -109,9 +109,8 @@ impl RoomView {
     /// didn't.
     pub(super) fn can_give_up(&self, cx: &gpui::App) -> bool {
         self.sending(cx).is_some_and(|message| match message.stage {
-            Stage::Unsent => true,
-            Stage::Unknown => self.gone.is_some() || self.is_live() && message.is_covered(&self.log),
-            _ => false,
+            Stage::Unknown => self.gone.is_some() || self.is_live() && message.can_be_taken(&self.log),
+            _ => message.can_be_taken(&self.log),
         })
     }
 
@@ -139,21 +138,21 @@ impl RoomView {
     }
 
     /// Sends the message that is in the outbox, once Hermes has its files.
-    fn send(&mut self, event: String, files: Vec<Attachment>, window: &mut Window, cx: &mut Context<Self>) {
+    fn send(&mut self, event: String, files: Vec<Attachment>, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         self.act_error = None;
         self.update_items(cx);
         self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         let seats = self.renew_seats(cx);
         let (groups, room) = (self.groups.clone(), self.params(json!({})));
-        let (id, title) = (self.key.id.clone(), self.title.clone());
-        cx.spawn_in(window, async move |this, cx| {
+        let id = self.key.id.clone();
+        cx.spawn(async move |this, cx| {
             // It is sent even if the user closes the tab meanwhile. The words are on the disk before the wait.
             store::finish().await;
             seats.await;
             let answer = match upload(&gateway, &room, &files, cx).await {
                 Ok(uploaded) => {
-                    let go = |outbox: &mut Outbox| outbox.go(&id, &event, uploaded);
+                    let go = |outbox: &mut Outbox| outbox.go(&id, &event, uploaded, now());
                     let payload = groups.update(cx, |groups, cx| groups.change_outbox(&id, go, cx));
                     let Some(payload) = payload else { return };
                     // After a crash, the app knows that it may have arrived.
@@ -170,24 +169,11 @@ impl RoomView {
                 // Without its files, the message wasn't sent at all.
                 Err(error) => Answer::Refused(reason(&error).into()),
             };
-            let stage = groups.update(cx, |groups, cx| {
-                groups.change_outbox(&id, |outbox| outbox.answer(&id, &event, answer), cx);
-                let message = groups.outbox().get(&id).filter(|message| message.unsent.event == event);
-                message.map(|message| message.stage)
+            // If it didn't arrive, it waits there until the user decides, whatever is in view now.
+            groups.update(cx, |groups, cx| {
+                groups.change_outbox(&id, |outbox| outbox.answer(&id, &event, answer), cx)
             });
-            let shown = this.update_in(cx, |this, window, cx| {
-                // The user still looks at it, so the words go back at once.
-                if stage == Some(Stage::Unsent) {
-                    let why = this.sending(cx).and_then(|message| message.why.clone()).unwrap_or_default();
-                    this.give_up(window, cx);
-                    this.act_error = Some(format!("The message wasn't sent. {why}").into());
-                }
-                this.ask.try_send(()).ok();
-                cx.notify();
-            });
-            if shown.is_err() && stage == Some(Stage::Unsent) {
-                groups.update(cx, |groups, cx| groups.say_unsent(&id, &title, cx));
-            }
+            this.update(cx, |this, _| this.ask.try_send(()).ok()).ok();
         })
         .detach();
         cx.notify();

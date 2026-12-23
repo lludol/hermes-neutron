@@ -13,10 +13,11 @@ mod view;
 use self::{
     files::RoomFiles,
     log::{Item, Kind, Log, PAGE},
-    outbox::{Message, Stage},
+    outbox::{Mark, Message, Stage},
     state::{Asked, Decision, State},
 };
 use crate::{
+    ago::now,
     attachment::Attachment,
     chat::{ChatKey, Reply, Shown, Status},
     gateway::{self, Gateway},
@@ -129,8 +130,8 @@ impl std::error::Error for Gone {}
 
 /// What was read of a room.
 struct Read {
-    /// The message that Hermes had taken before.
-    arrived: Option<String>,
+    /// The message that was in the outbox before.
+    mark: Option<Mark>,
     answer: Value,
     /// The log starts anew after this event.
     start: Option<u64>,
@@ -168,6 +169,8 @@ impl RoomView {
         cx.subscribe(&groups, |this, _, event, cx| {
             if matches!(event, GroupsEvent::Sending(room) if *room == this.key.id) {
                 this.update_items(cx);
+                // The tab shows whether the user has to decide something.
+                cx.emit(RoomEvent::Changed);
                 cx.notify();
             }
         })
@@ -220,6 +223,14 @@ impl RoomView {
         self.state.status.filter(|_| self.is_live()).unwrap_or(Status::Idle)
     }
 
+    /// What the tab shows. A message that waits for the user is as much as a question of an agent.
+    pub fn sign(&self, cx: &gpui::App) -> Status {
+        match self.sending(cx).is_some_and(Message::is_undecided) {
+            true => Status::Waiting,
+            false => self.status(),
+        }
+    }
+
     /// The message that is on its way, or that may not have arrived. It is there without this view too.
     fn sending<'a>(&self, cx: &'a gpui::App) -> Option<&'a Message> {
         self.groups.read(cx).outbox().get(&self.key.id)
@@ -256,6 +267,12 @@ impl RoomView {
         if std::mem::replace(&mut self.is_in_view, is_in_view) != is_in_view && is_in_view && self.is_read {
             self.ask.try_send(()).ok();
         }
+    }
+
+    /// Nothing leads to the room any more.
+    pub fn lose(&mut self, why: &'static str, cx: &mut Context<Self>) {
+        self.disconnected(None, cx);
+        self.gone = Some(why.into());
     }
 
     fn redraw(&self, cx: &mut Context<Self>) {
@@ -385,9 +402,9 @@ impl RoomView {
         for page in &read.pages {
             self.log.append(page).ok();
         }
-        if let Some(event) = &read.arrived {
+        if let Some(mark) = &read.mark {
             let (id, latest) = (self.key.id.clone(), self.state.latest_seq);
-            let check = |outbox: &mut outbox::Outbox| outbox.check(&id, event, latest);
+            let check = |outbox: &mut outbox::Outbox| outbox.check(&id, mark, latest);
             self.groups.update(cx, |groups, cx| groups.change_outbox(&id, check, cx));
         }
         self.update_items(cx);
@@ -588,7 +605,8 @@ impl RoomView {
         let mut params = json!({"member_id": member, "task_id": task, "execution_generation": generation});
         let method = match kind {
             Asked::Approval { request, can_allow, .. } => {
-                if is_allowed && !can_allow {
+                let is_known = self.room.as_ref().is_some_and(|room| room.member(&member).is_some());
+                if is_allowed && !(can_allow && is_known) {
                     return;
                 }
                 params["request_id"] = request.into();
@@ -645,11 +663,10 @@ fn difference(old: &[Item], new: &[Item]) -> (Range<usize>, Range<usize>) {
 
 /// Reads what goes on in a room, and the events that are new since the last time.
 async fn read(this: &WeakEntity<RoomView>, gateway: &Gateway, cx: &mut AsyncApp) -> Result<Read> {
-    let (key, epoch, cursor, is_new, arrived) = this.read_with(cx, |this, cx| {
+    let (key, epoch, cursor, is_new, mark) = this.read_with(cx, |this, cx| {
         let is_new = this.log.is_empty() && this.log.cursor() == 0;
-        let arrived = this.sending(cx).filter(|message| matches!(message.stage, Stage::Arrived(_)));
-        let arrived = arrived.map(|message| message.unsent.event.clone());
-        (this.key.clone(), this.log.epoch, this.log.cursor(), is_new, arrived)
+        let mark = this.groups.read(cx).outbox().mark(&this.key.id, now());
+        (this.key.clone(), this.log.epoch, this.log.cursor(), is_new, mark)
     })?;
     let params = json!({"profile": key.profile, "room_id": key.id});
     let answer = match gateway.call("groups.state", params.clone()).await {
@@ -665,7 +682,7 @@ async fn read(this: &WeakEntity<RoomView>, gateway: &Gateway, cx: &mut AsyncApp)
     let is_other = is_new || state.epoch != epoch || latest < cursor || latest - cursor > MAX_MISSED;
     let start = is_other.then(|| latest.saturating_sub(PAGE));
     let pages = read_pages(gateway, &key, state.epoch, start.unwrap_or(cursor), latest).await?;
-    Ok(Read { arrived, answer, start, pages })
+    Ok(Read { mark, answer, start, pages })
 }
 
 /// Finds out whether a room was ended. Hermes doesn't say that until it is asked for ended ones too.
