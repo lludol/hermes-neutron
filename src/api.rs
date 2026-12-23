@@ -2,11 +2,13 @@
 
 use crate::{
     config::{Config, is_local},
+    projects::Location,
     refs,
     seen::Reading,
     tags::Tag,
 };
 use anyhow::{Result, anyhow};
+use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -56,6 +58,9 @@ pub struct Chat {
     /// The ids that the chat had before Hermes shortened its history.
     #[serde(rename = "_lineage_ids")]
     lineage: Option<Vec<String>>,
+    project_id: Option<SharedString>,
+    cwd: Option<String>,
+    git_repo_root: Option<String>,
 }
 
 /// A chat in whose messages a search found something.
@@ -96,6 +101,14 @@ impl Chat {
 
     pub fn reading(&self) -> Reading {
         Reading { is_unread: self.unread == Some(true), read_at: self.last_read_at.unwrap_or(0.) }
+    }
+
+    pub fn location(&self) -> Location {
+        Location {
+            project: self.project_id.clone(),
+            folder: self.cwd.clone(),
+            repository: self.git_repo_root.clone(),
+        }
     }
 
     /// The other ids that Hermes may use for this chat.
@@ -346,19 +359,31 @@ impl Client {
             true => json!({"archived": true, "pinned": false}),
             false => json!({"archived": false}),
         };
-        self.change(profile, chat, change)
+        Ok(self.change(profile, chat, change)?.map(drop))
     }
 
     /// Keeps a chat above the others, or not any more. The official app shows the same pins.
     pub fn pin(&self, profile: &str, chat: &str, is_pinned: bool) -> Result<Change, ureq::Error> {
-        self.change(profile, chat, json!({"pinned": is_pinned}))
+        Ok(self.change(profile, chat, json!({"pinned": is_pinned}))?.map(drop))
     }
 
     pub fn rename(&self, profile: &str, chat: &str, title: &str) -> Result<Change, ureq::Error> {
-        self.change(profile, chat, json!({"title": title}))
+        Ok(self.change(profile, chat, json!({"title": title}))?.map(drop))
     }
 
-    fn change(&self, profile: &str, chat: &str, change: Value) -> Result<Change, ureq::Error> {
+    /// Puts a chat into a project, or takes it out of its project. It keeps its folder.
+    pub fn assign(&self, profile: &str, chat: &str, project: Option<&str>) -> Result<Change, ureq::Error> {
+        let membership = match project {
+            Some(id) => json!({"state": "assigned", "project_id": id}),
+            None => json!({"state": "detached"}),
+        };
+        let answer = self.change(profile, chat, json!({"project_membership": membership}))?;
+        // An older Hermes may ignore what it doesn't know.
+        let is_known = |answer: Value| answer.get("project_id").map(drop).ok_or_else(|| "not_found".into());
+        Ok(answer.and_then(is_known))
+    }
+
+    fn change(&self, profile: &str, chat: &str, change: Value) -> Result<Result<Value, String>, ureq::Error> {
         let mut tries = 0;
         loop {
             let version = match self.version(profile, chat)? {
@@ -378,7 +403,7 @@ impl Client {
             match outcome(answer)? {
                 // The chat changed meanwhile, which doesn't matter here.
                 Err(refusal) if is_outdated(&refusal) && tries < 3 => {}
-                outcome => return Ok(outcome.map(drop)),
+                outcome => return Ok(outcome),
             }
         }
     }

@@ -223,8 +223,7 @@ impl Workspace {
                 else {
                     return;
                 };
-                let key = ChatKey { machine, profile, id: SharedString::default() };
-                self.open(&ChatRef { key, title: "New chat".into() }, window, cx);
+                self.open_new(machine, profile, window, cx);
             }
             (Shortcut::Find, Some(chat)) => chat.update(cx, |chat, cx| chat.open_finder(window, cx)),
             // The settings were in front of the chat.
@@ -320,6 +319,12 @@ impl Workspace {
                 self.read_recent_ahead(cx);
             }
             SidebarEvent::Open(chat) => self.open(chat, window, cx),
+            SidebarEvent::New(machine, profile, home) => {
+                let chat = self.open_new(machine.clone(), profile.clone(), window, cx);
+                if let Some(chat) = chat {
+                    chat.update(cx, |chat, cx| chat.set_home(home.clone(), cx));
+                }
+            }
             SidebarEvent::Hovered(key) => {
                 if let Some(reading) = self.read_ahead(key.clone(), cx) {
                     reading.detach();
@@ -352,6 +357,19 @@ impl Workspace {
         }
         let chat = self.new_chat(chat.clone(), window, cx);
         self.tiles.update(cx, |tiles, cx| tiles.open(chat, window, cx));
+    }
+
+    /// Shows an empty chat, which may be there already.
+    fn open_new(
+        &mut self,
+        machine: SharedString,
+        profile: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChatView>> {
+        let key = ChatKey { machine, profile, id: SharedString::default() };
+        self.open(&ChatRef { key: key.clone(), title: "New chat".into() }, window, cx);
+        self.find(&key, cx)
     }
 
     fn tiles_event(
@@ -767,6 +785,7 @@ impl Workspace {
         for chat in self.open_chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
         self.ask_statuses(id, gateway, cx);
         self.read_recent_ahead(cx);
         self.update_settings(cx);
@@ -778,7 +797,10 @@ impl Workspace {
             host.problem = problem.clone();
             host.asking = Task::ready(());
         }
-        self.sidebar.update(cx, |sidebar, cx| sidebar.clear_statuses(id, cx));
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.clear_statuses(id, cx);
+            sidebar.set_gateway(id, None, cx);
+        });
         for chat in self.chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.disconnected(problem.clone(), cx));
         }
@@ -793,6 +815,9 @@ impl Workspace {
             if let Some(host) = self.host(id) {
                 host.ask.try_send(()).ok();
             }
+        }
+        if events.iter().any(|event| event.kind == "projects.changed") {
+            self.sidebar.update(cx, |sidebar, cx| sidebar.read_projects(id, cx));
         }
         for chat in self.chats_of(id, cx) {
             chat.update(cx, |chat, cx| chat.receive(&events, cx));

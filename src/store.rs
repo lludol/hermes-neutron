@@ -3,6 +3,7 @@
 use crate::{chat::ChatRef, config::Machine, layout::Layout, preferences::Preferences, seen::Seen};
 use anyhow::{Context, Result};
 use futures::channel::oneshot;
+use gpui::SharedString;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -89,6 +90,24 @@ pub fn are_pins_closed() -> bool {
 
 pub fn save_pins_closed(are_closed: bool) {
     save(state_file("pins-are-closed"), are_closed);
+}
+
+/// The machines and profiles whose chats aren't listed.
+pub fn hidden_profiles() -> Vec<(SharedString, SharedString)> {
+    state_file("hidden-profiles.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+}
+
+pub fn save_hidden_profiles(hidden: Vec<(SharedString, SharedString)>) {
+    save(state_file("hidden-profiles.json"), hidden);
+}
+
+/// The machines and keys of the projects whose chats are shown.
+pub fn open_projects() -> Vec<(SharedString, SharedString)> {
+    state_file("open-projects.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+}
+
+pub fn save_open_projects(open: Vec<(SharedString, SharedString)>) {
+    save(state_file("open-projects.json"), open);
 }
 
 /// The keys of the user's favorite models. Until the user changes them here, they are those of the official

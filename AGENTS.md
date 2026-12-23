@@ -55,6 +55,13 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The bars at the top are all `BAR_HEIGHT` high, and form one line.
 - The chat keeps to `column()`.
 
+### The list
+
+- Above the line are the pinned chats and the projects, and below it all other chats, the most recent first. A chat of a project is in both places, so that nothing that happens hides in a closed project.
+- What opens and closes is a line like `pins_line`. It takes one line when it is closed, and buttons in it only show under the pointer.
+- What a profile has is hidden with it everywhere: ask `is_shown` before you list something new.
+- Moving a chat to a project doesn't change the folder that Hermes works in.
+
 ### Signs
 
 - A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.

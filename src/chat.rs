@@ -14,6 +14,7 @@ use crate::{
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
     preferences::Preferences,
+    projects::Home,
     refs::{self, Kept, Part},
     secret::{self, Fields, SecretEvent},
     theme::{Theme, icon_slot, loader, paperclip_icon, stop_icon},
@@ -22,7 +23,7 @@ use crate::{
     },
 };
 use access::Access;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
@@ -131,6 +132,8 @@ pub struct ChatView {
     subscription: Option<Subscription>,
     /// Names the request that makes a new chat, so that a second try doesn't make another one.
     creation: String,
+    /// The project that a new chat starts in.
+    home: Option<Home>,
     /// A message is on its way whose chat has to be made or whose files have to be uploaded first.
     is_preparing: bool,
     transcript: Transcript,
@@ -323,6 +326,7 @@ impl ChatView {
             problem: None,
             subscription: None,
             creation: uuid::Uuid::new_v4().to_string(),
+            home: None,
             is_preparing: false,
             transcript: Transcript::default(),
             replies: HashMap::new(),
@@ -392,6 +396,14 @@ impl ChatView {
             && self.transcript.entries().is_empty()
             && self.attachments.is_empty()
             && self.composer.read(cx).value().is_empty()
+    }
+
+    /// Chooses the project of a chat that isn't made yet.
+    pub fn set_home(&mut self, home: Option<Home>, cx: &mut Context<Self>) {
+        if self.key.is_new() && !self.is_preparing {
+            self.home = home;
+            cx.notify();
+        }
     }
 
     pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
@@ -937,6 +949,7 @@ impl ChatView {
             }
             creation
         });
+        let home = self.home.clone();
         self.is_preparing = creation.is_some() || !attachments.is_empty();
         self.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
         let references = kept.iter().map(Kept::shown).chain(attachments.iter().map(Attachment::reference));
@@ -950,7 +963,7 @@ impl ChatView {
             let sending = async {
                 let mut unseen = None;
                 if let Some(creation) = creation {
-                    let snapshot = gateway.call("session.create", creation).await?;
+                    let snapshot = create(&gateway, creation, home).await?;
                     params["session_id"] = snapshot["session_id"].clone();
                     // It stays here, until the message is sent, if the chat is closed already.
                     unseen = Subscription::new(&gateway, &snapshot, &params["profile"]);
@@ -1978,7 +1991,14 @@ impl Render for ChatView {
             }
             _ if !has_entries => {
                 let hint = if self.key.is_new() { "Write the first message" } else { "No messages yet" };
-                center().text_color(theme.muted).child(hint).into_any_element()
+                let home = self.home.as_ref().filter(|_| self.key.is_new()).map(|home| {
+                    let line = || div().max_w_full().truncate();
+                    let folder = home.folder.clone().map(|folder| line().text_xs().child(folder));
+                    let name = line().text_color(theme.text).child(format!("New chat in {}", home.name));
+                    let home = div().max_w_full().px_5().flex().flex_col().items_center().gap_1();
+                    home.child(name).children(folder)
+                });
+                center().text_color(theme.muted).children(home).child(hint).into_any_element()
             }
             _ => {
                 let messages = self.messages.clone().cached(StyleRefinement::default().size_full());
@@ -2148,6 +2168,38 @@ async fn read_chat(gateway: &Arc<Gateway>, resume: Value, page: Value, mut since
 
 /// Changes the chat itself. There is no answer if it has changed in a way that this app didn't know of. It
 /// does now, and can try again.
+/// Makes a chat, in a project if it has one.
+async fn create(gateway: &Gateway, mut params: Value, home: Option<Home>) -> Result<Value> {
+    if let Some(home) = &home {
+        params["project_id"] = home.id.as_str().into();
+        if let Some(folder) = &home.folder {
+            params["cwd"] = folder.as_str().into();
+            params["cwd_explicit"] = true.into();
+        }
+    }
+    loop {
+        let error = match gateway.call("session.create", params.clone()).await {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => error,
+        };
+        let (Some(home), Some(refusal)) = (&home, error.downcast_ref::<Refusal>()) else {
+            return Err(error);
+        };
+        if refusal.data["reason"] == "invalid_project" {
+            bail!("Hermes doesn't have the project {} any more.", home.name);
+        }
+        let field = refusal.data["field"].as_str().unwrap_or_default();
+        match (field.strip_prefix("params.").unwrap_or(field), &home.folder) {
+            ("cwd", Some(folder)) => bail!("The machine doesn't have the folder {folder} of this project."),
+            // An older Hermes doesn't know these, and finds the project by the folder.
+            (field @ ("project_id" | "cwd_explicit"), Some(_)) if params.get(field).is_some() => {
+                params.as_object_mut().map(|params| params.remove(field));
+            }
+            _ => return Err(error),
+        }
+    }
+}
+
 async fn try_mutate(
     this: &WeakEntity<ChatView>,
     gateway: &Gateway,

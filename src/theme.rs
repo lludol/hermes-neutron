@@ -44,6 +44,10 @@ pub fn archive_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/archive.svg"))
 }
 
+pub fn filter_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/list-filter.svg"))
+}
+
 pub fn monitor_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/monitor.svg"))
 }

@@ -31,6 +31,17 @@ const CHATS = [
   ["Plan the database upgrade", "server", 20 * DAY, "later"],
 ].map(([title, profile, age, tag, status], index) =>
   ({ id: `demo-${index}`, title, profile, last_active: now() - age, pinned: PINNED.includes(title), tag, status: status ?? "idle" }));
+
+// Name, profile, folder, and the chats in it.
+const PROJECTS = [
+  ["Shop", "work", "/srv/shop", ["Speed up the search page", "Review the pricing page", "Fix the flaky login test"]],
+  ["Home server", "server", "/srv/home", ["Clean up old Docker images", "Why is the nightly backup slow?", "Renew the TLS certificates",
+    "Watch disk space on the NAS"]],
+  ["Blog", "work", "/srv/blog", ["Move the blog to static files"]],
+];
+for (const [, , cwd, titles] of PROJECTS) {
+  CHATS.filter(chat => titles.includes(chat.title)).forEach(chat => { chat.cwd = cwd; });
+}
 const PROFILES = [...new Set(CHATS.map(chat => chat.profile))];
 
 const user = text => ({ role: "user", text, row_kind: "message" });
@@ -73,6 +84,8 @@ const methods = {
     ({ session_id, rows: session_id === CHATS[0].id ? ROWS : [], next_cursor: null }),
   "session.active_list": ({ profile }) => ({ sessions: CHATS.filter(chat => chat.profile === profile)
     .map(({ id, status }) => ({ id, session_key: id, status })) }),
+  "projects.list": ({ profile }) => ({ active_id: null, projects: PROJECTS.filter(project => project[1] === profile)
+    .map(([name, , path]) => ({ id: name, slug: name, name, primary_path: path, archived: false, folders: [{ path }] })) }),
   "model.options": () => ({ ...MODEL, providers: [
     { slug: "anthropic", name: "Anthropic", authenticated: true, models: ["claude-opus-5-6", "claude-sonnet-5-6"] }] }),
 };

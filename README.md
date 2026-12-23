@@ -26,7 +26,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `GET /api/profiles` | The profiles that a new chat can have |
 | `GET /api/profiles/sessions` | The chats of all profiles, with the pinned and the archived ones |
 | `GET /api/sessions/search` | Finding chats by their messages |
-| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat |
+| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, and moving it to a project |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
@@ -37,6 +37,7 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `session.create`, `prompt.submit` | Starting a chat and sending messages |
 | `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live |
 | `session.active_list` | Showing where Hermes works or waits for you |
+| `projects.list` | The projects, and where a new chat in one starts |
 | `session.interrupt` | Stopping Hermes |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |
 | `model.options`, `session.mutate` | Changing the model of a chat |
@@ -80,7 +81,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes and its other apps don't get to know it.
 - **Fonts, text size** and whether steps are shown are in `~/.config/hermes-neutron/preferences.json`.
-- **Open chats** (their ids and titles), the width of the sidebar and whether the pinned chats are open are in `~/.local/state/hermes-neutron`.
+- **Open chats** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
 
 `cargo test` runs the tests, which need no gateway. Only Linux is tested.
 

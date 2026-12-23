@@ -14,6 +14,7 @@ mod lazy;
 mod models;
 mod picture;
 mod preferences;
+mod projects;
 mod refs;
 mod secret;
 mod seen;
