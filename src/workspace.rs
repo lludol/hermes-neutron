@@ -182,6 +182,7 @@ impl Workspace {
         cx.observe(&groups, |this, _, cx| this.count(cx)).detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
+            this.sidebar.update(cx, |sidebar, cx| sidebar.set_active(window.is_window_active(), cx));
             if window.is_window_active() {
                 // The user is here, so nothing has to be announced any more.
                 for tag in this.notified.drain() {
@@ -407,6 +408,9 @@ impl Workspace {
                 self.ahead.retain(|ahead| ahead.key != *key);
                 self.drafts.remove(key);
                 self.chats_changed(&key.machine, cx);
+            }
+            SidebarEvent::Marked { key, is_unread } => {
+                self.inbox.update(cx, |inbox, cx| inbox.marked(key, *is_unread, cx));
             }
             SidebarEvent::Remove { chat, is_deleted } => self.remove_chat(chat, *is_deleted, window, cx),
             SidebarEvent::Refresh => self.wake_all(),
@@ -635,10 +639,11 @@ impl Workspace {
             None => (None, None),
         };
         let in_view = tiles.in_view();
-        let in_view = in_view.iter().filter_map(Tab::chat).map(|chat| chat.read(cx).key.clone()).collect();
+        let in_view = in_view.iter().filter_map(Tab::chat).map(|chat| chat.read(cx).key.clone());
+        let in_view: Vec<_> = in_view.collect();
         self.mark_rooms(room, cx);
         let key = chat;
-        self.inbox.update(cx, |inbox, cx| inbox.select(key.clone(), cx));
+        self.inbox.update(cx, |inbox, cx| inbox.select(key.clone(), &in_view, cx));
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.select(key, cx);
             sidebar.set_in_view(in_view, cx);
@@ -1079,6 +1084,7 @@ impl Workspace {
             }
         }
         for event in events.iter().filter(|event| event.kind == "sessions.changed") {
+            self.sidebar.update(cx, |sidebar, _| sidebar.changed(id, &event.payload));
             self.inbox.update(cx, |inbox, cx| inbox.update_soon(id, &event.payload, cx));
         }
         self.rooms_changed(id, &events, cx);

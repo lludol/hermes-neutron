@@ -104,7 +104,7 @@ impl Chat {
     }
 
     pub fn reading(&self) -> Reading {
-        Reading { is_unread: self.unread == Some(true), read_at: self.last_read_at.unwrap_or(0.) }
+        Reading::new(self.unread, self.last_read_at)
     }
 
     pub fn location(&self) -> Location {
@@ -291,6 +291,20 @@ impl Client {
         Ok(chats.into_iter().filter(|chat| !chat.archived).collect())
     }
 
+    /// When a chat last changed, and whether it was read. The time is missing if Hermes is too old for that.
+    pub fn reading(&self, profile: &str, chat: &str) -> Result<(Option<f64>, Reading), ureq::Error> {
+        // The rest of the answer isn't quite like a chat of the list.
+        #[derive(Deserialize)]
+        struct Details {
+            last_active: Option<f64>,
+            unread: Option<bool>,
+            last_read_at: Option<f64>,
+        }
+        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", profile);
+        let details: Details = request.call()?.body_mut().read_json()?;
+        Ok((details.last_active, Reading::new(details.unread, details.last_read_at)))
+    }
+
     /// Searches in the messages of a profile, also in those of its archived chats.
     pub fn search(&self, profile: &str, text: &str) -> Result<Vec<Hit>, ureq::Error> {
         #[derive(Deserialize)]
@@ -369,6 +383,14 @@ impl Client {
     /// Keeps a chat above the others, or not any more. The official app shows the same pins.
     pub fn pin(&self, profile: &str, chat: &str, is_pinned: bool) -> Result<Change, ureq::Error> {
         Ok(self.change(profile, chat, json!({"pinned": is_pinned}))?.map(drop))
+    }
+
+    /// Marks a chat as unread, or as read up to now.
+    pub fn mark(&self, profile: &str, chat: &str, is_unread: bool) -> Result<Change, ureq::Error> {
+        let answer = self.change(profile, chat, json!({"unread": is_unread}))?;
+        // An older Hermes may ignore what it doesn't know.
+        let is_known = |answer: Value| answer.get("unread").map(drop).ok_or_else(|| "not_found".into());
+        Ok(answer.and_then(is_known))
     }
 
     pub fn rename(&self, profile: &str, chat: &str, title: &str) -> Result<Change, ureq::Error> {

@@ -96,6 +96,8 @@ pub struct Inbox {
     rows: Vec<Item>,
     reads: Reads,
     selected: Option<ChatKey>,
+    /// The chats that the user sees now.
+    in_view: Vec<ChatKey>,
     /// What didn't work, which is said below the list.
     notice: Option<SharedString>,
     scroll: UniformListScrollHandle,
@@ -118,6 +120,7 @@ impl Inbox {
             rows: Vec::new(),
             reads: Reads::default(),
             selected: None,
+            in_view: Vec::new(),
             notice: None,
             scroll: UniformListScrollHandle::new(),
         }
@@ -201,8 +204,9 @@ impl Inbox {
         self.arrange(cx);
     }
 
-    /// Marks the active chat.
-    pub fn select(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {
+    /// Marks the active chat, and takes over which ones the user sees.
+    pub fn select(&mut self, key: Option<ChatKey>, in_view: &[ChatKey], cx: &mut Context<Self>) {
+        self.in_view = in_view.to_vec();
         if self.selected != key {
             self.selected = key;
             cx.notify();
@@ -325,12 +329,14 @@ impl Inbox {
         let mailbox = machine.boxes.iter_mut().find(|it| it.profile == *profile)?;
         mailbox.is_loading = false;
         mailbox.error = None;
+        let mut watched = Vec::new();
         match answer {
             Ok(answer) => {
                 machine.has_inbox = Some(true);
                 let mut items = mail::parse(id, profile, &answer);
                 self.reads.correct(id, profile, &mut items, asked_at);
                 mailbox.pace.answered(mailbox.items != items);
+                watched = mail::just_finished(&mailbox.items, &items);
                 mailbox.items = items;
             }
             Err(error) => {
@@ -353,6 +359,9 @@ impl Inbox {
         }
         let pause = mailbox.pace.pause;
         self.arrange(cx);
+        // The user watched how these ended.
+        watched.retain(|key| self.in_view.contains(key) && self.sidebar.read(cx).is_active());
+        watched.iter().for_each(|key| self.tell_read(key, true, cx));
         Some(pause)
     }
 
@@ -370,8 +379,28 @@ impl Inbox {
         }
     }
 
-    /// Marks an item as read, if it is an unread one.
+    /// The list of chats told Hermes that one of them is read, or unread. It can be a run that the user went on with.
+    pub fn marked(&mut self, key: &ChatKey, is_unread: bool, cx: &mut Context<Self>) {
+        if self.rows.iter().any(|item| item.key == *key) {
+            match is_unread {
+                true => self.reads.unread(key),
+                false => self.reads.known(key, Instant::now()),
+            }
+            self.set_unread(key, is_unread, cx);
+        }
+    }
+
+    /// Marks an item as read that the user opens, if it is an unread one.
     pub fn read_item(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+        // Hermes learns it from the list of chats if the item is unread there, since the user opens it.
+        match self.sidebar.read(cx).can_mark(key) {
+            Some(true) => self.set_unread(key, false, cx),
+            _ => self.tell_read(key, false, cx),
+        }
+    }
+
+    /// Tells Hermes that an item is read. If `is_quiet`, a failure only brings the dot back.
+    fn tell_read(&mut self, key: &ChatKey, is_quiet: bool, cx: &mut Context<Self>) {
         let Some(item) = self.rows.iter().find(|item| item.key == *key && item.is_unread) else { return };
         let name = item.name.clone();
         let Some(gateway) = self.machine(&key.machine).and_then(|machine| machine.gateway.clone()) else {
@@ -380,7 +409,9 @@ impl Inbox {
         if !self.reads.start(key) {
             return;
         }
-        self.notice = None;
+        if !is_quiet {
+            self.notice = None;
+        }
         self.set_unread(key, false, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
@@ -388,9 +419,11 @@ impl Inbox {
             let answer = gateway.call("inbox.read", params).await;
             this.update(cx, |this, cx| {
                 let Err(error) = answer else { return this.reads.known(&key, Instant::now()) };
-                this.reads.refused(&key);
+                this.reads.unread(&key);
                 this.set_unread(&key, true, cx);
-                this.notice = Some(format!("Couldn't mark “{name}” as read. {}", reason(&error)).into());
+                if !is_quiet {
+                    this.notice = Some(format!("Couldn't mark “{name}” as read. {}", reason(&error)).into());
+                }
                 // It may have changed meanwhile, or be gone.
                 this.ask(&key.machine, &key.profile, UPDATE_DELAY, cx);
             })
