@@ -22,7 +22,7 @@ use crate::{
     tags::{self, Tag},
     theme::{
         BAR_HEIGHT, RAIL_WIDTH, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, status_dot,
-        title_tooltip,
+        terminal_icon, title_tooltip,
     },
     tiles::{DragLabel, Dragged},
 };
@@ -128,6 +128,8 @@ struct Source {
     is_updating: bool,
     /// What Hermes last said about its chats, by their profile.
     statuses: HashMap<SharedString, Statuses>,
+    /// What goes on in them besides the turns.
+    work: HashMap<SharedString, Statuses>,
     /// The same for the chats that this app follows, which is always up to date.
     followed: HashMap<ChatKey, Status>,
     /// The tags of its chats, by their ids.
@@ -151,9 +153,12 @@ impl Source {
         if let Some(status) = self.followed.get(&row.key) {
             return *status;
         }
-        let Some(statuses) = self.statuses.get(&row.key.profile) else { return Status::Idle };
+        let known = [&self.statuses, &self.work].into_iter().filter_map(|it| it.get(&row.key.profile));
         let ids = std::iter::once(row.key.id.as_str()).chain(row.other_ids.iter().map(String::as_str));
-        ids.filter_map(|id| statuses.get(id)).copied().find(|it| *it != Status::Idle).unwrap_or(Status::Idle)
+        ids.flat_map(|id| known.clone().filter_map(move |it| it.get(id)))
+            .copied()
+            .max()
+            .unwrap_or(Status::Idle)
     }
 }
 
@@ -330,6 +335,7 @@ impl Sidebar {
                 is_loading: false,
                 is_updating: false,
                 statuses: HashMap::new(),
+                work: HashMap::new(),
                 followed: HashMap::new(),
                 tags: HashMap::new(),
                 tagger: None,
@@ -768,6 +774,19 @@ impl Sidebar {
         }
     }
 
+    /// Takes what goes on besides the turns in all chats of a machine.
+    pub fn set_work(
+        &mut self,
+        machine: &SharedString,
+        work: HashMap<SharedString, Statuses>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(source) = self.source(machine).filter(|source| source.work != work) {
+            source.work = work;
+            cx.notify();
+        }
+    }
+
     pub fn set_followed(
         &mut self,
         machine: &SharedString,
@@ -784,16 +803,19 @@ impl Sidebar {
     pub fn clear_statuses(&mut self, machine: &SharedString, cx: &mut Context<Self>) {
         if let Some(source) = self.source(machine) {
             source.statuses.clear();
+            source.work.clear();
             source.followed.clear();
             cx.notify();
         }
     }
 
-    /// Whether Hermes works in any chat of a machine.
+    /// Whether Hermes works in any chat of a machine. A command in the background can run forever, so it
+    /// doesn't count.
     pub fn is_busy(&self, machine: &SharedString) -> bool {
         self.sources.iter().filter(|source| source.id == *machine).any(|source| {
-            let mut all = source.statuses.values().flat_map(HashMap::values).chain(source.followed.values());
-            all.any(|status| *status != Status::Idle)
+            let listed = source.statuses.values().chain(source.work.values()).flat_map(HashMap::values);
+            let mut all = listed.chain(source.followed.values());
+            all.any(|status| *status > Status::Running)
         })
     }
 
@@ -825,14 +847,13 @@ impl Sidebar {
             && !self.in_view.contains(&row.key)
     }
 
-    /// How many chats have the dot for that in the list. Where Hermes works or waits, another sign is there.
+    /// How many chats have the dot for that in the list.
     pub fn missed(&self) -> usize {
-        let is_idle = |row: &Row| {
+        let has_dot = |row: &Row| {
             let source = self.sources.iter().find(|source| source.id == row.key.machine);
-            source.is_some_and(|source| source.status(row) == Status::Idle)
+            Self::has_dot(source.map_or(Status::Idle, |source| source.status(row)), self.is_missed(row))
         };
-        let missed = self.rows.iter().filter(|row| self.is_missed(row) && self.is_shown(&row.key));
-        missed.filter(|row| is_idle(row)).count()
+        self.rows.iter().filter(|row| self.is_shown(&row.key) && has_dot(row)).count()
     }
 
     pub fn has_machines(&self) -> bool {
@@ -1163,13 +1184,23 @@ impl Sidebar {
         OriginWidths::new(machines, self.origins.iter().map(|(_, profile)| profile), self.width, window)
     }
 
+    /// Whether a row shows the dot for something new. Where Hermes works or waits, another sign is there. A
+    /// command in the background can run forever, and must not hide it.
+    pub fn has_dot(status: Status, is_missed: bool) -> bool {
+        is_missed && status <= Status::Running
+    }
+
     /// What the row shows before the title.
     pub fn mark(status: Status, is_missed: bool, theme: Theme) -> Div {
         let mark = icon_slot();
+        if Self::has_dot(status, is_missed) {
+            return mark.child(status_dot(theme.success));
+        }
         match status {
             Status::Working => mark.child(loader(12., theme.accent)),
             Status::Waiting => mark.child(Icon::new(IconName::Bell).xsmall().text_color(theme.warning)),
-            Status::Idle => mark.when(is_missed, |mark| mark.child(status_dot(theme.success))),
+            Status::Running => mark.child(terminal_icon().xsmall().text_color(theme.accent)),
+            Status::Idle => mark,
         }
     }
 
@@ -1301,6 +1332,7 @@ impl Sidebar {
                                 match status {
                                     Status::Working => end.text_color(theme.accent).child("Working"),
                                     Status::Waiting => end.text_color(theme.warning).child("Waiting"),
+                                    Status::Running => end.text_color(theme.accent).child("Running"),
                                     Status::Idle => end
                                         .text_color(theme.muted)
                                         .children(row.updated_at.map(|then| ago(then, now))),
@@ -1346,7 +1378,7 @@ impl Sidebar {
             // Hermes doesn't delete a chat that it works in.
             menu.item(rename.disabled(is_leaving))
                 .item(archive.disabled(is_leaving))
-                .item(delete.disabled(is_leaving || status != Status::Idle))
+                .item(delete.disabled(is_leaving || status > Status::Running))
         })
     }
 }
@@ -1469,7 +1501,14 @@ fn simplified(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{reason, simplified};
+    use super::{Sidebar, Status, reason, simplified};
+
+    #[test]
+    fn a_command_in_the_background_does_not_hide_what_is_new() {
+        let all = [Status::Idle, Status::Running, Status::Working, Status::Waiting];
+        assert_eq!(all.map(|status| Sidebar::has_dot(status, true)), [true, true, false, false]);
+        assert!(!all.iter().any(|status| Sidebar::has_dot(*status, false)));
+    }
 
     #[test]
     fn says_why_a_name_is_refused() {

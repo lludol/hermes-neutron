@@ -30,6 +30,7 @@ mod tags;
 mod theme;
 mod tiles;
 mod transcript;
+mod work;
 mod workspace;
 
 use gpui::{

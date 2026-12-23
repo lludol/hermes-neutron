@@ -5,7 +5,7 @@ mod mail;
 use self::mail::{Changed, Item, Pace, Reads};
 use crate::{
     ago::{ago, now},
-    chat::{ChatKey, ChatRef, Status},
+    chat::{ChatKey, ChatRef},
     gateway::{Gateway, Refusal},
     origin::{self, OriginWidths},
     sidebar::Sidebar,
@@ -130,9 +130,9 @@ impl Inbox {
         self.machines.iter().any(|it| has_inbox(it) && (is_open || it.gateway.is_some()))
     }
 
-    /// How many items have the dot for that in the list. A run that isn't over has another sign.
+    /// How many items have the dot for that in the list.
     pub fn unread(&self) -> usize {
-        self.rows.iter().filter(|item| item.is_unread && !item.is_running).count()
+        self.rows.iter().filter(|item| Sidebar::has_dot(item.status(), item.is_unread)).count()
     }
 
     fn machine(&mut self, id: &SharedString) -> Option<&mut Machine> {
@@ -467,7 +467,6 @@ impl Inbox {
             (true, false) => "Finished without an answer".into(),
         };
         let tooltip = format!("{title}\n{preview}").into();
-        let status = if item.is_running { Status::Working } else { Status::Idle };
         let chat = item.chat();
         let label = item.name.clone();
         let time = div().flex().flex_none().justify_end().min_w(rems(1.875)).text_xs();
@@ -490,7 +489,7 @@ impl Inbox {
             .flex()
             .items_center()
             .gap_2()
-            .child(Sidebar::mark(status, item.is_unread, theme))
+            .child(Sidebar::mark(item.status(), item.is_unread, theme))
             .child(widths.draw(machine, &item.key.profile, item.hue, is_narrow, theme))
             .child(texts)
             .child(time);

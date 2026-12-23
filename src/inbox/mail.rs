@@ -1,6 +1,10 @@
 //! What is in the inbox: the results of routines, and which of them the user has read.
 
-use crate::{chat::ChatKey, chat::ChatRef, theme::profile_hue};
+use crate::{
+    chat::{ChatKey, ChatRef, Status},
+    theme::profile_hue,
+    transcript::one_line,
+};
 use gpui::SharedString;
 use serde_json::Value;
 use std::{
@@ -27,6 +31,10 @@ impl Item {
     pub fn chat(&self) -> ChatRef {
         ChatRef { key: self.key.clone(), title: self.name.clone() }
     }
+
+    pub fn status(&self) -> Status {
+        if self.is_running { Status::Working } else { Status::Idle }
+    }
 }
 
 /// The items of a profile, from the answer of `inbox.list`. What can't be read is left out.
@@ -47,10 +55,6 @@ pub fn parse(machine: &SharedString, profile: &SharedString, answer: &Value) -> 
         })
     };
     answer["items"].as_array().into_iter().flatten().filter_map(item).collect()
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The items of all profiles, the newest first.

@@ -72,7 +72,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.
 - Only a tag is a badge, and a row has one at most. A profile is its name in its color, or a square dot where there is no space for the name. If there are several machines, their names are before it in `faint`. Each of the two has its own column.
-- `loader()` means that Hermes or the app is working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
+- `loader()` means that Hermes, its subagents or the app are working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
+- `terminal_icon()` and “Running” mean that only commands still run in the background, and Hermes does nothing. Such a command can be a server that runs forever, so the sign never moves, and a dot for something new comes before it.
 
 ### Buttons and questions
 

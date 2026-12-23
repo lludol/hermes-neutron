@@ -34,7 +34,7 @@ impl Section {
 
 /// How much is unread in each section.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) struct Counts {
+pub(super) struct Unread {
     chats: usize,
     /// There is none if no Hermes has an inbox.
     inbox: Option<usize>,
@@ -43,18 +43,18 @@ pub(super) struct Counts {
 impl Workspace {
     /// The sections that there are now, with what is unread in them.
     fn sections(&self) -> Vec<(Section, usize)> {
-        let inbox = self.counts.inbox.map(|count| (Section::Inbox, count));
-        [Some((Section::Chats, self.counts.chats)), inbox].into_iter().flatten().collect()
+        let inbox = self.unread.inbox.map(|count| (Section::Inbox, count));
+        [Some((Section::Chats, self.unread.chats)), inbox].into_iter().flatten().collect()
     }
 
     /// Takes over what is unread.
     pub(super) fn count(&mut self, cx: &mut Context<Self>) {
         let inbox = self.inbox.read(cx);
         let has_inbox = inbox.is_available(self.section == Section::Inbox);
-        let counts =
-            Counts { chats: self.sidebar.read(cx).missed(), inbox: has_inbox.then(|| inbox.unread()) };
-        if self.counts != counts {
-            self.counts = counts;
+        let unread =
+            Unread { chats: self.sidebar.read(cx).missed(), inbox: has_inbox.then(|| inbox.unread()) };
+        if self.unread != unread {
+            self.unread = unread;
             cx.notify();
         }
         if !self.sections().iter().any(|(section, _)| *section == self.section) {

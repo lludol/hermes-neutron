@@ -9,7 +9,7 @@ use crate::{
     device::{self, Access, Candidate, Decision},
     gateway::Offer,
     preferences::Preferences,
-    theme::{Theme, monitor_icon},
+    theme::{Theme, icon_slot, monitor_icon},
     transcript::{Event, Prompt, PromptKind},
 };
 use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, rems};
@@ -261,7 +261,7 @@ impl ChatView {
                 .px_2()
                 .text_xs()
                 .text_color(theme.warning)
-                .child(monitor_icon().xsmall().flex_none())
+                .child(icon_slot().child(monitor_icon().xsmall()))
                 .child(div().flex_1().min_w_0().truncate().child("Can control your computer"))
                 .child(end),
         )
