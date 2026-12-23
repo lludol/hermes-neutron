@@ -20,8 +20,9 @@ use gpui::{
 use gpui_kit::{
     base::ElementExt,
     component::{
-        Disableable, Icon, IconName, Sizable,
+        Disableable, GlobalState, Icon, IconName, Sizable, WindowExt,
         button::{Button, ButtonVariants},
+        input::AnyInputState,
         menu::{ContextMenuExt, DropdownMenu, PopupMenu},
     },
 };
@@ -102,7 +103,13 @@ impl Tab {
             Self::Chat(chat) => chat.clone().into_any_element(),
             Self::Room(room) => room.clone().into_any_element(),
         };
-        div().size_full().child(view).contain_text_selection(("text", self.id())).into_any_element()
+        let view = div().size_full().child(view).on_mouse_down(MouseButton::Left, |_, window, cx| {
+            // Buttons, links and inputs keep a press for themselves. Any other begins a selection of text.
+            if !GlobalState::is_text_selection_suppressed(cx) {
+                unselect_input(window, cx);
+            }
+        });
+        view.contain_text_selection(("text", self.id())).into_any_element()
     }
 
     fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -110,6 +117,16 @@ impl Tab {
             Self::Chat(chat) => chat.update(cx, |chat, cx| chat.focus(window, cx)),
             Self::Room(room) => room.update(cx, |room, cx| room.focus(window, cx)),
         }
+    }
+}
+
+/// Marks nothing in the input with the cursor any more, or it would be what gets copied, and not the text that
+/// is selected in a chat. The cursor stays, so that the user can go on typing.
+fn unselect_input(window: &mut Window, cx: &mut App) {
+    match window.focused_input(cx) {
+        Some(AnyInputState::Input(input)) => input.update(cx, |input, cx| input.unselect(window, cx)),
+        Some(AnyInputState::Textarea(input)) => input.update(cx, |input, cx| input.unselect(window, cx)),
+        _ => {}
     }
 }
 
