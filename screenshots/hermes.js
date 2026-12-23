@@ -44,6 +44,15 @@ for (const [, , cwd, titles] of PROJECTS) {
 }
 const PROFILES = [...new Set(CHATS.map(chat => chat.profile))];
 
+// The results of routines: name, profile, age, how it starts, and whether it is unread.
+const RESULTS = [
+  ["Morning news", "personal", 3 * MINUTE, "Three things today: the rail strike ends at noon, and rain comes from four o'clock.", true],
+  ["Nightly backup check", "server", 40 * MINUTE, "All 14 volumes were saved.", true],
+  ["Watch battery papers", "research", 2 * HOUR, "Two new papers on solid electrolytes."],
+  ["Weekly report", "work", DAY, "Shipped: the faster search page."],
+].map(([job_name, profile, age, preview, unread], index) => ({ profile, session_id: `run-${index}`, job_id: `job-${index}`, job_name,
+  delivered_at: now() - age, preview, unread: Boolean(unread), running: false }));
+
 const user = text => ({ role: "user", text, row_kind: "message" });
 const thought = reasoning => ({ role: "assistant", text: "", reasoning, row_kind: "message" });
 const tool = (name, context, output) =>
@@ -86,6 +95,10 @@ const methods = {
     .map(({ id, status }) => ({ id, session_key: id, status })) }),
   "projects.list": ({ profile }) => ({ active_id: null, projects: PROJECTS.filter(project => project[1] === profile)
     .map(([name, , path]) => ({ id: name, slug: name, name, primary_path: path, archived: false, folders: [{ path }] })) }),
+  "inbox.list": ({ profile }) => {
+    const items = RESULTS.filter(result => result.profile === profile).map(({ profile, ...item }) => item);
+    return { items, unread_count: items.filter(item => item.unread).length };
+  },
   "model.options": () => ({ ...MODEL, providers: [
     { slug: "anthropic", name: "Anthropic", authenticated: true, models: ["claude-opus-5-6", "claude-sonnet-5-6"] }] }),
 };
