@@ -262,7 +262,7 @@ mod tests {
     #[test]
     fn says_why_it_does_not_work() {
         let refusal = |message: &str, detail: &str| {
-            reason(&Refusal { message: message.into(), data: json!({"detail": detail}) }.into())
+            reason(&Refusal { code: 0, message: message.into(), data: json!({"detail": detail}) }.into())
         };
         assert_eq!(refusal("invalid_params", "compacted: gone"), "Hermes has summarized it already.");
         assert_eq!(refusal("session_busy", ""), "Hermes works in this chat.");

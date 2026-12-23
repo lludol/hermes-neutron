@@ -21,7 +21,7 @@ use crate::{
     tags::{self, Tag},
     theme::{
         BAR_HEIGHT, Theme, archive_icon, icon_slot, loader, profile_dot, profile_hue, scaled,
-        small_text_width, status_dot, title_tooltip,
+        small_text_width, status_dot, terminal_icon, title_tooltip,
     },
     tiles::{DragLabel, Dragged},
 };
@@ -142,6 +142,8 @@ struct Source {
     is_updating: bool,
     /// What Hermes last said about its chats, by their profile.
     statuses: HashMap<SharedString, Statuses>,
+    /// What goes on in them besides the turns.
+    work: HashMap<SharedString, Statuses>,
     /// The same for the chats that this app follows, which is always up to date.
     followed: HashMap<ChatKey, Status>,
     /// The tags of its chats, by their ids.
@@ -165,9 +167,12 @@ impl Source {
         if let Some(status) = self.followed.get(&row.key) {
             return *status;
         }
-        let Some(statuses) = self.statuses.get(&row.key.profile) else { return Status::Idle };
+        let known = [&self.statuses, &self.work].into_iter().filter_map(|it| it.get(&row.key.profile));
         let ids = std::iter::once(row.key.id.as_str()).chain(row.other_ids.iter().map(String::as_str));
-        ids.filter_map(|id| statuses.get(id)).copied().find(|it| *it != Status::Idle).unwrap_or(Status::Idle)
+        ids.flat_map(|id| known.clone().filter_map(move |it| it.get(id)))
+            .copied()
+            .max()
+            .unwrap_or(Status::Idle)
     }
 }
 
@@ -352,6 +357,7 @@ impl Sidebar {
                 is_loading: false,
                 is_updating: false,
                 statuses: HashMap::new(),
+                work: HashMap::new(),
                 followed: HashMap::new(),
                 tags: HashMap::new(),
                 tagger: None,
@@ -790,6 +796,19 @@ impl Sidebar {
         }
     }
 
+    /// Takes what goes on besides the turns in all chats of a machine.
+    pub fn set_work(
+        &mut self,
+        machine: &SharedString,
+        work: HashMap<SharedString, Statuses>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(source) = self.source(machine).filter(|source| source.work != work) {
+            source.work = work;
+            cx.notify();
+        }
+    }
+
     pub fn set_followed(
         &mut self,
         machine: &SharedString,
@@ -806,16 +825,19 @@ impl Sidebar {
     pub fn clear_statuses(&mut self, machine: &SharedString, cx: &mut Context<Self>) {
         if let Some(source) = self.source(machine) {
             source.statuses.clear();
+            source.work.clear();
             source.followed.clear();
             cx.notify();
         }
     }
 
-    /// Whether Hermes works in any chat of a machine.
+    /// Whether Hermes works in any chat of a machine. A command in the background can run forever, so it
+    /// doesn't count.
     pub fn is_busy(&self, machine: &SharedString) -> bool {
         self.sources.iter().filter(|source| source.id == *machine).any(|source| {
-            let mut all = source.statuses.values().flat_map(HashMap::values).chain(source.followed.values());
-            all.any(|status| *status != Status::Idle)
+            let listed = source.statuses.values().chain(source.work.values()).flat_map(HashMap::values);
+            let mut all = listed.chain(source.followed.values());
+            all.any(|status| *status > Status::Running)
         })
     }
 
@@ -1182,7 +1204,11 @@ impl Sidebar {
         match status {
             Status::Working => mark.child(loader(12., theme.accent)),
             Status::Waiting => mark.child(Icon::new(IconName::Bell).xsmall().text_color(theme.warning)),
-            Status::Idle => mark.when(is_missed, |mark| mark.child(status_dot(theme.success))),
+            // It can be there forever, and must not hide that there is something new.
+            Status::Running if !is_missed => mark.child(terminal_icon().xsmall().text_color(theme.accent)),
+            Status::Running | Status::Idle => {
+                mark.when(is_missed, |mark| mark.child(status_dot(theme.success)))
+            }
         }
     }
 
@@ -1334,6 +1360,7 @@ impl Sidebar {
                                 match status {
                                     Status::Working => end.text_color(theme.accent).child("Working"),
                                     Status::Waiting => end.text_color(theme.warning).child("Waiting"),
+                                    Status::Running => end.text_color(theme.accent).child("Running"),
                                     Status::Idle => end
                                         .text_color(theme.muted)
                                         .children(row.updated_at.map(|then| ago(then, now))),
@@ -1379,7 +1406,7 @@ impl Sidebar {
             // Hermes doesn't delete a chat that it works in.
             menu.item(rename.disabled(is_leaving))
                 .item(archive.disabled(is_leaving))
-                .item(delete.disabled(is_leaving || status != Status::Idle))
+                .item(delete.disabled(is_leaving || status > Status::Running))
         })
     }
 }

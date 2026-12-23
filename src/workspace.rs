@@ -14,6 +14,7 @@ use crate::{
     theme::Theme,
     tiles::{Tiles, TilesEvent},
     transcript::{Event, REQUEST},
+    work::{self, Counts, Overviews},
 };
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
@@ -65,6 +66,11 @@ const SAVE_DELAY: Duration = Duration::from_millis(300);
 /// How often Hermes is asked what it does while it works, and otherwise. Changes of the list ask at once.
 const BUSY_PAUSE: Duration = Duration::from_secs(4);
 const IDLE_PAUSE: Duration = Duration::from_secs(20);
+
+/// The same for what goes on besides the turns. The list can change every two seconds during a turn, so there is
+/// a pause that nothing makes shorter.
+const LEAST_WORK_PAUSE: Duration = Duration::from_secs(5);
+const BUSY_WORK_PAUSE: Duration = Duration::from_secs(10);
 
 /// Many changes of the list at nearly the same time ask once.
 const ASK_DELAY: Duration = Duration::from_millis(300);
@@ -126,6 +132,10 @@ struct Host {
     ask: Sender<()>,
     /// Asks from time to time what Hermes does, as long as there is a connection.
     asking: Task<()>,
+    /// The same for what goes on besides the turns.
+    ask_work: Sender<()>,
+    asking_work: Task<()>,
+    overviews: Overviews,
 }
 
 impl Workspace {
@@ -299,6 +309,9 @@ impl Workspace {
             _connection: task,
             ask: async_channel::bounded(1).0,
             asking: Task::ready(()),
+            ask_work: async_channel::bounded(1).0,
+            asking_work: Task::ready(()),
+            overviews: Overviews::default(),
         };
         match self.hosts.iter_mut().find(|it| it.machine.id == host.machine.id) {
             Some(old) => *old = host,
@@ -596,6 +609,82 @@ impl Workspace {
         });
     }
 
+    /// Asks Hermes what goes on in all chats besides the turns.
+    fn ask_work(&mut self, id: &SharedString, gateway: Arc<Gateway>, cx: &mut Context<Self>) {
+        let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) else { return };
+        let (ask, asked) = async_channel::bounded(1);
+        host.ask_work = ask;
+        let id = id.clone();
+        host.asking_work = cx.spawn(async move |this, cx| {
+            loop {
+                let Ok(profiles) = this.read_with(cx, |this, cx| this.sidebar.read(cx).profiles(&id)) else {
+                    return;
+                };
+                if profiles.is_empty() {
+                    // The list is still being read.
+                    cx.background_executor().timer(ASK_DELAY).await;
+                    continue;
+                }
+                let answers = join_all(profiles.iter().map(|profile| read_overview(&gateway, profile))).await;
+                // An older Hermes doesn't know it, and then nothing is known of the chats that aren't open.
+                let Some(answers) = answers.into_iter().collect::<Option<Vec<_>>>() else { return };
+                let is_busy = this.update(cx, |this, cx| this.take_overviews(&id, profiles, answers, cx));
+                let Ok(is_busy) = is_busy else { return };
+                cx.background_executor().timer(LEAST_WORK_PAUSE).await;
+                let pause = if is_busy { BUSY_WORK_PAUSE } else { IDLE_PAUSE } - LEAST_WORK_PAUSE;
+                let mut timer = cx.background_executor().timer(pause).fuse();
+                select_biased! {
+                    _ = timer => {}
+                    result = asked.recv().fuse() => {
+                        if result.is_err() {
+                            return;
+                        }
+                        cx.background_executor().timer(ASK_DELAY).await;
+                        while asked.try_recv().is_ok() {}
+                    }
+                }
+            }
+        });
+    }
+
+    /// Takes what goes on in the chats of each profile, if that could be read. Returns whether anything does.
+    fn take_overviews(
+        &mut self,
+        id: &SharedString,
+        profiles: Vec<SharedString>,
+        answers: Vec<Option<HashMap<String, Counts>>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) else { return false };
+        let mut statuses = HashMap::new();
+        for (profile, answer) in profiles.into_iter().zip(answers) {
+            host.overviews.take(&profile, answer);
+            let chats = host.overviews.of(&profile).into_iter().flatten().map(|(chat, counts)| {
+                let status = if counts.subagents > 0 { Status::Working } else { Status::Running };
+                (chat.clone(), status)
+            });
+            let chats: Statuses = chats.collect();
+            statuses.insert(profile, chats);
+        }
+        let is_busy = statuses.values().any(|chats| !chats.is_empty());
+        self.compare_work(id, false, cx);
+        self.sidebar.update(cx, |sidebar, cx| sidebar.set_work(id, statuses, cx));
+        self.update_followed(id, cx);
+        is_busy
+    }
+
+    /// The chats that this app follows know more, unless they missed something. `is_new` is only for those that
+    /// were just opened.
+    fn compare_work(&self, id: &SharedString, is_new: bool, cx: &mut Context<Self>) {
+        let Some(host) = self.host(id) else { return };
+        for chat in self.chats_of(id, cx) {
+            let overview = host.overviews.of(&chat.read(cx).key.profile);
+            if let Some(overview) = overview.filter(|_| !is_new || chat.read(cx).needs_overview()) {
+                chat.update(cx, |chat, cx| chat.compare_work(overview, cx));
+            }
+        }
+    }
+
     /// Tells the list what the chats say that this app follows.
     fn update_followed(&self, id: &SharedString, cx: &mut Context<Self>) {
         let chats = self.chats_of(id, cx).into_iter();
@@ -610,6 +699,7 @@ impl Workspace {
     /// A chat was opened, read or left, which may decide what happens with Hermes' requests.
     fn chats_changed(&mut self, id: &SharedString, cx: &mut Context<Self>) {
         self.route_requests(id, cx);
+        self.compare_work(id, true, cx);
         self.update_followed(id, cx);
     }
 
@@ -790,6 +880,9 @@ impl Workspace {
                     let machine = chat.read(cx).key.machine.clone();
                     return this.chats_changed(&machine, cx);
                 }
+                ChatEvent::Finished if chat.read(cx).status() == Status::Working => {
+                    "Hermes answered, and its subagents go on."
+                }
                 ChatEvent::Finished => "Hermes is done.",
                 ChatEvent::Failed => "Hermes ran into an error.",
                 ChatEvent::Asks => "Hermes needs your answer.",
@@ -853,7 +946,8 @@ impl Workspace {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
-        self.ask_statuses(id, gateway, cx);
+        self.ask_statuses(id, gateway.clone(), cx);
+        self.ask_work(id, gateway, cx);
         self.read_recent_ahead(cx);
         self.update_settings(cx);
     }
@@ -863,6 +957,8 @@ impl Workspace {
             host.connection = None;
             host.problem = problem.clone();
             host.asking = Task::ready(());
+            host.asking_work = Task::ready(());
+            host.overviews = Overviews::default();
             // Hermes doesn't wait for them any more.
             host.requests.clear();
         }
@@ -883,6 +979,7 @@ impl Workspace {
             self.sidebar.update(cx, |sidebar, cx| sidebar.update_soon(id, cx));
             if let Some(host) = self.host(id) {
                 host.ask.try_send(()).ok();
+                host.ask_work.try_send(()).ok();
             }
         }
         if events.iter().any(|event| event.kind == "projects.changed") {
@@ -926,6 +1023,15 @@ fn statuses(answer: &Value) -> Statuses {
         _ => None,
     };
     chats.filter_map(|chat| Some((chat["session_key"].as_str()?.to_owned(), status(chat)?))).collect()
+}
+
+/// Reads what goes on in the chats of a profile besides their turns. There is none if Hermes is too old for it,
+/// and none inside if that failed.
+async fn read_overview(gateway: &Gateway, profile: &SharedString) -> Option<Option<HashMap<String, Counts>>> {
+    match gateway.call("subagent.roster", json!({"profile": profile})).await {
+        Ok(answer) => Some(Some(work::overview(&answer))),
+        Err(error) => (!gateway::is_unknown(&error)).then_some(None),
+    }
 }
 
 /// Tells Hermes about this computer, or that the user doesn't want that. The chats can do without it, and so

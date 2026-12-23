@@ -65,6 +65,15 @@ pub fn stop_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/stop.svg"))
 }
 
+/// For a command in the background. It stands still, since a server can run forever.
+pub fn terminal_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/terminal.svg"))
+}
+
+pub fn subagent_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/bot.svg"))
+}
+
 /// How wide a text is in `text_xs`, and in a weight if it has its own.
 pub fn small_text_width(text: SharedString, weight: Option<FontWeight>, window: &Window) -> Pixels {
     let size = rems(0.75).to_pixels(window.rem_size());

@@ -37,6 +37,8 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `session.create`, `prompt.submit` | Starting a chat and sending messages |
 | `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live |
 | `session.active_list` | Showing where Hermes works or waits for you |
+| `subagent.roster`, `subagent.list`, `process.list` | Showing where subagents and background commands go on |
+| `subagent.interrupt`, `process.kill` | Stopping one of them |
 | `projects.list` | The projects, and where a new chat in one starts |
 | `session.interrupt` | Stopping Hermes |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |

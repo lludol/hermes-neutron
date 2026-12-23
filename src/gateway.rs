@@ -27,9 +27,13 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// Calls that carry a file take longer.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The code of the gateway for a method that it doesn't know.
+const UNKNOWN_METHOD: i64 = -32601;
+
 /// The gateway's answer to a call that it doesn't do.
 #[derive(Debug)]
 pub struct Refusal {
+    pub code: i64,
     pub message: String,
     pub data: Value,
 }
@@ -131,6 +135,11 @@ pub async fn connect(
     Ok((gateway, receiver, driver))
 }
 
+/// Whether Hermes is too old for a call.
+pub fn is_unknown(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some_and(|refusal| refusal.code == UNKNOWN_METHOD)
+}
+
 fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<Event>) {
     if frame["method"] == "event" {
         events.try_send(Event::parse(&frame["params"])).ok();
@@ -152,6 +161,7 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
         let result = match &frame["error"] {
             Value::Null => Ok(frame["result"].clone()),
             error => Err(Refusal {
+                code: error["code"].as_i64().unwrap_or(0),
                 message: error["message"].as_str().unwrap_or("Hermes refused the request.").to_owned(),
                 data: error["data"].clone(),
             }

@@ -11,6 +11,9 @@ const MAX_DETAIL: usize = 16 * 1024;
 /// The kind of the event that a request of the gateway becomes.
 pub const REQUEST: &str = "server.request";
 
+/// The kind of the event with the result of a task in the background.
+const RESULT: &str = "background.complete";
+
 /// One live event of the gateway.
 #[derive(Clone, Debug, Default)]
 pub struct Event {
@@ -287,6 +290,18 @@ pub struct Transcript {
     segment: Option<Segment>,
     thinking: Option<usize>,
     status: Option<Note>,
+    results: Vec<BackgroundResult>,
+}
+
+/// What a task in the background had to say, which was started with `/bg` in another app. Hermes sends it once
+/// and doesn't store it.
+struct BackgroundResult {
+    id: String,
+    /// When it came, in seconds since the Unix epoch.
+    at: f64,
+    items: [Item; 2],
+    /// The key of its last entry, if it is shown.
+    shown: Option<u64>,
 }
 
 /// What the gateway says about the work.
@@ -313,9 +328,75 @@ impl Transcript {
         self.segment = None;
         self.thinking = None;
         self.is_stale = false;
-        for item in rows.iter().flat_map(items_of) {
+        let mut results = std::mem::take(&mut self.results);
+        let mut waiting = results.iter_mut().peekable();
+        for row in rows {
+            let time = row["timestamp"].as_f64().unwrap_or(0.);
+            while let Some(result) = waiting.next_if(|it| it.at <= time) {
+                self.push_result(result);
+            }
+            for item in items_of(row) {
+                self.push(item);
+            }
+        }
+        waiting.for_each(|result| self.push_result(result));
+        self.results = results;
+    }
+
+    fn push_result(&mut self, result: &mut BackgroundResult) {
+        for item in result.items.clone() {
             self.push(item);
         }
+        result.shown = Some(self.next_key);
+    }
+
+    /// Shows the results that aren't yet, but not in the middle of a reply.
+    fn show_results(&mut self) -> Vec<Change> {
+        if self.results.iter().all(|it| it.shown.is_some()) || self.open_reply().is_some() {
+            return Vec::new();
+        }
+        let before = self.entries.len();
+        let mut results = std::mem::take(&mut self.results);
+        results.iter_mut().filter(|it| it.shown.is_none()).for_each(|it| self.push_result(it));
+        self.results = results;
+        (before..self.entries.len()).map(|_| Change::Added).collect()
+    }
+
+    /// Takes the results of tasks in the background among the events that Hermes repeats. They have no time, so
+    /// each gets that of the turn that came after it. `rows` are the last ones of the chat.
+    pub fn take_missed(&mut self, events: &[Event], rows: &[Value]) {
+        let mut turns = rows.iter().rev().filter(|row| string(row, "role") == "user");
+        let mut at = crate::ago::now();
+        let mut missed = Vec::new();
+        for event in events.iter().rev() {
+            match event.kind.as_str() {
+                "message.start" => {
+                    at = turns.next().and_then(|row| row["timestamp"].as_f64()).unwrap_or(0.);
+                }
+                RESULT => missed.push((&event.payload, at)),
+                _ => {}
+            }
+        }
+        for (payload, at) in missed.into_iter().rev() {
+            self.take_result(payload, at);
+        }
+    }
+
+    /// A task in the background has ended. Its event can come twice.
+    fn take_result(&mut self, payload: &Value, at: f64) {
+        let id = string(payload, "task_id").to_owned();
+        if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
+            return;
+        }
+        let text = string(payload, "text").trim();
+        let (title, item) = match text.strip_prefix("error:") {
+            Some(error) => ("Background task failed", Item::Error(error.trim().to_owned())),
+            None if text.is_empty() => ("Background task finished", Item::Notice("It has no answer".into())),
+            None => ("Background task finished", Item::Assistant(text.to_owned())),
+        };
+        let items = [Item::Notice(title.into()), item];
+        let index = self.results.partition_point(|it| it.at <= at);
+        self.results.insert(index, BackgroundResult { id, at, items, shown: None });
     }
 
     /// Adds older rows at the start, and returns the number of new entries.
@@ -348,6 +429,7 @@ impl Transcript {
         }
         self.follow_queue(snapshot);
         self.status = None;
+        self.show_results();
         if !snapshot["running"].as_bool().unwrap_or(false) {
             self.phase = Phase::Idle;
             self.started_at = None;
@@ -505,6 +587,12 @@ impl Transcript {
 
     /// Follows a live event, and returns what it changed in the entries.
     pub fn apply(&mut self, event: &Event) -> Vec<Change> {
+        let mut changes = self.follow(event);
+        changes.extend(self.show_results());
+        changes
+    }
+
+    fn follow(&mut self, event: &Event) -> Vec<Change> {
         let payload = &event.payload;
         if let Some(generation) = event.generation {
             self.generation = Some(generation);
@@ -570,6 +658,10 @@ impl Transcript {
             }
             "approval.settled" | "clarify.settled" => {
                 self.settle(string(payload, "prompt_id"));
+                Vec::new()
+            }
+            RESULT => {
+                self.take_result(payload, crate::ago::now());
                 Vec::new()
             }
             "error" => {
@@ -818,9 +910,11 @@ impl Transcript {
         Vec::new()
     }
 
+    /// The last text of Hermes in the chat. The results of tasks in the background are none.
     fn last_reply(&self) -> Option<&String> {
+        let is_result = |entry: &Entry| self.results.iter().any(|it| it.shown == Some(entry.key));
         self.entries.iter().rev().find_map(|entry| match &entry.item {
-            Item::Assistant(text) => Some(text),
+            Item::Assistant(text) if !is_result(entry) => Some(text),
             _ => None,
         })
     }
@@ -1451,6 +1545,71 @@ mod tests {
         assert!(tools[1].1.contains("error: no file") && tools[1].1.contains("exit_code: 2"));
         assert_eq!(tools[2], (ToolState::Failed, "success: false"));
         assert_eq!(tools[3], (ToolState::Done, "error: plain text"));
+    }
+
+    #[test]
+    fn shows_the_result_of_a_background_task() {
+        let result = |id: &str, text: &str| event(RESULT, json!({"task_id": id, "text": text}));
+        let title = |text: &str| Item::Notice(format!("Background task {text}"));
+        let mut chat = working();
+        chat.apply(&delta(0, 0, "Hel"));
+        // It doesn't break the reply that is being written.
+        assert_eq!(chat.apply(&result("bg-1", "42")), []);
+        chat.apply(&delta(0, 3, "lo"));
+        let changes = chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        assert_eq!(changes, [Change::Updated(1), Change::Added, Change::Added]);
+        assert_eq!(items(&chat)[1..], [assistant("Hello"), title("finished"), assistant("42")]);
+        assert_eq!(chat.apply(&result("bg-1", "42")), []);
+        chat.apply(&result("bg-2", "error: no model"));
+        assert_eq!(items(&chat)[4..], [title("failed"), Item::Error("no model".into())]);
+        // Hermes doesn't store them, so they stay when the rows are read again.
+        let later = crate::ago::now() + 60.;
+        chat.replace(&[
+            json!({"role": "user", "text": "one", "timestamp": 1.}),
+            json!({"role": "user", "text": "two", "timestamp": later}),
+        ]);
+        assert_eq!(items(&chat).len(), 6);
+        assert_eq!((&items(&chat)[2], &items(&chat)[5]), (&assistant("42"), &Item::User("two".into())));
+    }
+
+    #[test]
+    fn a_result_does_not_repeat_the_reply_before_it() {
+        let mut chat = working();
+        chat.apply(&event("message.interim", json!({"text": "Hello"})));
+        chat.apply(&event(RESULT, json!({"task_id": "bg-1", "text": "42"})));
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        assert_eq!(items(&chat).iter().filter(|item| **item == assistant("Hello")).count(), 1);
+    }
+
+    #[test]
+    fn shows_results_that_came_without_a_connection() {
+        let result = |id: &str| event(RESULT, json!({"task_id": id, "text": id}));
+        let snapshot = json!({"running": false, "prompts": [], "pending": []});
+        let rows = [
+            json!({"role": "user", "text": "one", "timestamp": 1.}),
+            json!({"role": "assistant", "text": "first", "timestamp": 2.}),
+            json!({"role": "user", "text": "two", "timestamp": 3.}),
+            json!({"role": "assistant", "text": "second", "timestamp": 4.}),
+        ];
+        let mut chat = Transcript::default();
+        chat.replace(&rows[..2]);
+        // One came before the next turn, and one after it.
+        let events = [result("a"), result("b"), event("message.start", json!({})), result("c")];
+        chat.take_missed(&events, &rows);
+        chat.replace(&rows);
+        chat.join(&snapshot, &[], Some(3.));
+        let texts = |chat: &Transcript| {
+            let texts = items(chat).into_iter().filter_map(|item| match item {
+                Item::User(text) | Item::Assistant(text) => Some(text),
+                _ => None,
+            });
+            texts.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(texts(&chat), "one first a b two second c");
+        // The rows can be the same as before, and an event can come again.
+        chat.take_missed(&[result("c"), result("d")], &rows);
+        chat.join(&snapshot, &[], Some(3.));
+        assert_eq!(texts(&chat), "one first a b two second c d");
     }
 
     /// The chat is opened while Hermes writes, and the finished tool call is already stored.
