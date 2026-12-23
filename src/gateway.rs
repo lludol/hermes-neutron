@@ -44,11 +44,23 @@ impl std::error::Error for Refusal {}
 
 type Answer = oneshot::Sender<Result<Value>>;
 
+/// Whether the chats of a connection can use this computer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Offer {
+    /// Hermes can't do it.
+    TooOld,
+    /// Hermes doesn't know the computer.
+    Missing,
+    Made,
+}
+
 /// Calls the gateway. The connection ends when its driver does.
 pub struct Gateway {
     outgoing: Sender<String>,
     waiting: Arc<Mutex<HashMap<u64, Answer>>>,
     next_id: AtomicU64,
+    /// With the number of the last change, since an older one may end later.
+    offer: Mutex<(u64, Offer)>,
 }
 
 /// Connects to a `wss` address. The returned future drives the connection until it ends, which also ends
@@ -67,7 +79,12 @@ pub async fn connect(
     let (outgoing, to_send) = async_channel::unbounded::<String>();
     let (events, receiver) = async_channel::unbounded();
     let waiting = Arc::new(Mutex::new(HashMap::new()));
-    let gateway = Arc::new(Gateway { outgoing, waiting: waiting.clone(), next_id: AtomicU64::new(1) });
+    let gateway = Arc::new(Gateway {
+        outgoing,
+        waiting: waiting.clone(),
+        next_id: AtomicU64::new(1),
+        offer: Mutex::new((0, Offer::TooOld)),
+    });
 
     let driver = async move {
         let mut last_heard = Instant::now();
@@ -174,6 +191,29 @@ impl Gateway {
         self.outgoing.try_send(answer.to_string()).ok();
     }
 
+    pub fn offer(&self) -> Offer {
+        self.offer.lock().unwrap_or_else(PoisonError::into_inner).1
+    }
+
+    /// Starts a change of what Hermes knows, and returns its number. Until it ends, Hermes knows nothing.
+    pub fn change_offer(&self) -> u64 {
+        let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        *offer = (offer.0 + 1, Offer::Missing);
+        offer.0
+    }
+
+    pub fn is_latest(&self, change: u64) -> bool {
+        self.offer.lock().unwrap_or_else(PoisonError::into_inner).0 == change
+    }
+
+    /// Hermes knows the computer, unless something else was said since.
+    pub fn offer_made(&self, change: u64) {
+        let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
+        if offer.0 == change {
+            offer.1 = Offer::Made;
+        }
+    }
+
     /// Like `call`, for parameters that hold a file.
     pub async fn transfer(&self, method: &str, params: Value) -> Result<Value> {
         self.call_within(TRANSFER_TIMEOUT, method, params).await
@@ -208,6 +248,20 @@ mod tests {
     use super::*;
     use async_tungstenite::tungstenite::accept;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn only_the_latest_offer_counts() {
+        let (outgoing, _sent) = async_channel::unbounded();
+        let offer = Mutex::new((0, Offer::TooOld));
+        let gateway = Gateway { outgoing, waiting: Arc::default(), next_id: AtomicU64::new(1), offer };
+        assert_eq!(gateway.offer(), Offer::TooOld);
+        // On, off and on again, before Hermes answered the first one.
+        let [first, _, last] = [(); 3].map(|()| gateway.change_offer());
+        gateway.offer_made(first);
+        assert!(!gateway.is_latest(first) && gateway.offer() == Offer::Missing);
+        gateway.offer_made(last);
+        assert!(gateway.is_latest(last) && gateway.offer() == Offer::Made);
+    }
 
     #[test]
     fn calls_and_receives_events() {

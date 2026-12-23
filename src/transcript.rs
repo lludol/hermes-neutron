@@ -695,7 +695,8 @@ impl Transcript {
     fn finish(&mut self, state: ToolState) -> Vec<Change> {
         self.phase = Phase::Idle;
         self.started_at = None;
-        self.prompts.clear();
+        // What Hermes does in the background can still wait for this computer. It says so when it gives up.
+        self.prompts.retain(Prompt::is_command);
         self.segment = None;
         self.thinking = None;
         self.status = None;
@@ -1174,6 +1175,30 @@ mod tests {
             json!([{"id": "srq-4", "method": "secret", "params": {"env_var": "KEY", "prompt": "The key"}}]);
         chat.join(&json!({"running": true, "open_requests": open}), &[], None);
         assert_eq!(chat.prompts[0].id, "srq-4");
+    }
+
+    #[test]
+    fn a_command_can_wait_longer_than_the_turn() {
+        let request = |id: &str, method: &str| Event {
+            kind: REQUEST.into(),
+            payload: json!({"id": id, "method": method, "params": {"tool": "terminal", "detail": "ls"}}),
+            ..Event::default()
+        };
+        let ends = [
+            event("message.complete", json!({"text": "Done.", "status": "complete"})),
+            event("error", json!({"message": "No."})),
+            event("session.info", json!({"running": false})),
+        ];
+        for end in ends {
+            let mut chat = working();
+            chat.apply(&request("srq-1", "sudo"));
+            chat.apply(&request("srq-2", "device.authorize"));
+            chat.apply(&end);
+            let waiting: Vec<_> = chat.prompts.iter().map(|it| it.id.as_str()).collect();
+            assert_eq!((waiting, chat.phase), (vec!["srq-2"], Phase::Idle));
+            chat.apply(&event("request.cancel", json!({"id": "srq-2", "reason": "interrupted"})));
+            assert!(chat.prompts.is_empty());
+        }
     }
 
     #[test]

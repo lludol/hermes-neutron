@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 pub struct Preferences {
     /// Chats show what Hermes thinks and which tools it uses.
     pub shows_steps: bool,
+    /// Hermes gets to know this computer, so that chats can ask to use it.
+    pub offers_computer: bool,
     /// Without one, it is that of the system.
     pub main_font: Option<SharedString>,
     pub code_font: Option<SharedString>,
@@ -21,7 +23,13 @@ pub struct Preferences {
 
 impl Default for Preferences {
     fn default() -> Self {
-        Self { shows_steps: true, main_font: None, code_font: None, font_size: TEXT_SIZE }
+        Self {
+            shows_steps: true,
+            offers_computer: true,
+            main_font: None,
+            code_font: None,
+            font_size: TEXT_SIZE,
+        }
     }
 }
 
@@ -56,6 +64,7 @@ mod tests {
         assert_eq!(serde_json::from_str::<Preferences>("{}").unwrap(), Preferences::default());
         let some: Preferences =
             serde_json::from_str(r#"{"shows_steps": false, "code_font": "Mono"}"#).unwrap();
+        assert!(some.offers_computer, "files of earlier versions don't have it");
         assert!(!some.shows_steps && some.code_font.is_some() && some.main_font.is_none());
     }
 }

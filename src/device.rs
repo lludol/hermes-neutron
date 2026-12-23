@@ -1,16 +1,16 @@
-//! Commands that Hermes runs on this computer, for one chat that the user allows it to.
+//! Commands that Hermes runs on this computer, for the chats that the user allows it to.
 //!
-//! A chat with this access has a connection of its own, which tells Hermes about the computer. So the other
-//! chats don't know of it. This file decides what runs: only what comes with a grant, and only an answer of
-//! the user makes one.
+//! Hermes knows this computer in all chats of a connection, so that it can ask. To know it is no permission:
+//! this file decides which chat a request is for, and what runs. Only what comes with a grant runs, only an
+//! answer of the user makes one, and it counts only in the chat that has the access it was made with.
 
-use crate::shell;
+use crate::{shell, store};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     env,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -22,7 +22,17 @@ const MAX_TIMEOUT: u64 = 24 * 60 * 60;
 
 /// Hermes' tools that may ask. The others work with files, and Hermes can do that with commands too, which
 /// the user can read.
-const TOOLS: [&str; 2] = ["terminal", "process_manage"];
+const TOOLS: [&str; 2] = [TERMINAL, "process_manage"];
+
+/// The only one that asks for the access. The other looks after commands that run already, and without the
+/// access none do. Hermes would ask for it again and again after the user ended the access.
+const TERMINAL: &str = "terminal";
+
+/// Hermes tells its model why something was denied, as "The user declined to let you … (reason)".
+const ONLY_COMMANDS: &str = "this app only allows commands, so use the terminal tool with device=\"user\"";
+pub const NOT_LET: &str = "the user does not let this chat use the computer";
+pub const NOT_OPEN: &str = "this chat isn't open in the app";
+pub const TURNED_OFF: &str = "the user turned this off in the settings of the app";
 
 /// Why a request isn't done, with the code that Hermes knows it by.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -67,11 +77,34 @@ pub struct Command {
     script: shell::Script,
 }
 
-/// This computer, as one chat may use it. It ends with `close`.
+/// Which chat has to do something with a request.
+#[derive(Debug, PartialEq)]
+pub enum Route {
+    /// The one with this index.
+    Chat(usize),
+    /// It may be for a chat that is still being read, which has to be asked again then.
+    Wait,
+    /// None of them, so this is the answer.
+    Answer(Result<Value, Refusal>),
+}
+
+/// A chat of the app that a request may be for.
+#[derive(Clone, Copy)]
+pub struct Candidate<'a> {
+    pub session: &'a str,
+    pub profile: &'a str,
+    /// The user can see it or has a tab of it, and Hermes takes its answers.
+    pub is_open: bool,
+    /// Hermes may call it something else once it is read.
+    pub is_loading: bool,
+}
+
+/// What one chat may do on this computer, from when the user turns it on until `close`. A chat without the
+/// access has none of these.
 #[derive(Clone)]
-pub struct Computer {
-    /// A new one each time, so that to close one says nothing about the access of another chat.
-    id: String,
+pub struct Access {
+    /// Names what the chat starts, and nothing of another chat.
+    owner: String,
     state: Arc<Mutex<State>>,
 }
 
@@ -94,92 +127,172 @@ pub fn end_all() {
     shell::end_all();
 }
 
-impl Computer {
+/// What Hermes calls this computer. It stays the same, or Hermes would prepare every chat again, and is no
+/// secret and no permission.
+pub fn id() -> &'static str {
+    static ID: LazyLock<String> = LazyLock::new(|| {
+        store::device_id().filter(|id| is_id(id)).unwrap_or_else(|| {
+            let id = new_id();
+            store::save_device_id(id.clone());
+            id
+        })
+    });
+    &ID
+}
+
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Whether Hermes takes it as the id of a computer.
+fn is_id(id: &str) -> bool {
+    (8..=64).contains(&id.len()) && id.bytes().all(|it| it.is_ascii_alphanumeric() || b"_-".contains(&it))
+}
+
+/// What Hermes gets to know, so that its commands fit. It reads files.
+pub fn description(id: &str) -> Result<Value> {
+    let shell = shell::path().context("There is no bash on this computer.")?;
+    let home = env::home_dir().context("There is no home folder.")?;
+    let home = home.to_string_lossy();
+    let os = if cfg!(target_os = "macos") { "macos" } else { "linux" };
+    Ok(json!({
+        "device_id": id,
+        "mode": "ask",
+        "os": os,
+        "os_version": shell::os_version().unwrap_or_else(|| os.to_owned()),
+        "arch": env::consts::ARCH,
+        "hostname": shell::host_name(),
+        "username": env::var("USER").unwrap_or_default(),
+        "home": home,
+        "cwd": home,
+        "shell": shell,
+        "shell_available": true,
+        "temp_dir": env::temp_dir().to_string_lossy(),
+        "computer_use": false,
+        "app_version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
+/// Tells Hermes that no chat can use the computer any more.
+pub fn farewell(id: &str) -> Value {
+    json!({"device_id": id, "mode": "off"})
+}
+
+/// Whether Hermes wants something from this computer, and not from the user.
+pub fn is_request(request: &Value) -> bool {
+    request["method"].as_str().is_some_and(|method| method.starts_with("device."))
+}
+
+/// Finds the chat that decides about a request, so that each gets one answer. `id` is that of this computer.
+pub fn route(request: &Value, id: &str, chats: &[Candidate]) -> Route {
+    let params = &request["params"];
+    if text(params, "device_id") != id {
+        return Route::Answer(Err(Refusal::OtherComputer));
+    }
+    // Two profiles can have a chat with the same id. An older Hermes doesn't say which one it means.
+    let (session, profile) = (text(params, "session_id"), text(params, "profile"));
+    let is_in_profile = |chat: &Candidate| profile.is_empty() || chat.profile == profile;
+    let mut meant = chats
+        .iter()
+        .enumerate()
+        .filter(|(_, chat)| !session.is_empty() && chat.session == session && is_in_profile(chat));
+    let Some((index, chat)) = meant.next() else {
+        return match chats.iter().any(|chat| chat.is_loading && is_in_profile(chat)) {
+            true => Route::Wait,
+            false => Route::Answer(decline(request, NOT_OPEN)),
+        };
+    };
+    if !chat.is_open || meant.any(|(_, other)| other.profile != chat.profile) {
+        return Route::Answer(decline(request, NOT_OPEN));
+    }
+    // What the chat is asked comes after what happened before, which it doesn't know yet.
+    match chat.is_loading && request["method"] == "device.authorize" {
+        true => Route::Wait,
+        false => Route::Chat(index),
+    }
+}
+
+/// The answer to a request that the user isn't asked about.
+pub fn decline(request: &Value, reason: &str) -> Result<Value, Refusal> {
+    let is_command = TOOLS.contains(&text(&request["params"], "tool"));
+    match decide(None, request) {
+        Decision::Answer(answer) if request["method"] != "device.authorize" || !is_command => answer,
+        _ => Ok(denied(reason)),
+    }
+}
+
+pub fn denied(reason: &str) -> Value {
+    json!({"denied": true, "reason": reason})
+}
+
+/// Decides about a request for a chat, which may have the access or not.
+pub fn decide(access: Option<&Access>, request: &Value) -> Decision {
+    let params = &request["params"];
+    match request["method"].as_str().unwrap_or_default() {
+        "device.authorize" => match text(params, "tool") {
+            tool if !TOOLS.contains(&tool) => Decision::Answer(Ok(denied(ONLY_COMMANDS))),
+            tool if access.is_none() && tool != TERMINAL => Decision::Answer(Ok(denied(NOT_LET))),
+            _ => Decision::Ask,
+        },
+        "device.exec" => match access.and_then(|access| access.start(params)) {
+            Some(command) => Decision::Run(command),
+            None => Decision::Answer(Err(Refusal::NotAllowed)),
+        },
+        "device.cancel" => {
+            let is_cancelled = access.is_some_and(|access| access.cancel(text(params, "exec_id")));
+            Decision::Answer(Ok(json!({"cancelled": is_cancelled})))
+        }
+        "device.release" => {
+            if let Some(access) = access {
+                access.state().grants.remove(text(params, "grant"));
+            }
+            Decision::Answer(Ok(json!({"released": true})))
+        }
+        _ => Decision::Answer(Err(Refusal::NotAllowed)),
+    }
+}
+
+fn text<'a>(params: &'a Value, key: &str) -> &'a str {
+    params[key].as_str().unwrap_or_default()
+}
+
+impl Access {
+    /// Only for a click of the user on what warns about it. It allows no command yet.
     pub fn new() -> Self {
-        Self { id: uuid::Uuid::new_v4().to_string(), state: Arc::default() }
+        Self { owner: uuid::Uuid::new_v4().to_string(), state: Arc::default() }
     }
 
-    /// What Hermes gets to know, so that its commands fit.
-    pub fn description(&self) -> Result<Value> {
-        let shell = shell::path().context("There is no bash on this computer.")?;
-        let home = env::home_dir().context("There is no home folder.")?;
-        let home = home.to_string_lossy();
-        let os = if cfg!(target_os = "macos") { "macos" } else { "linux" };
-        Ok(json!({
-            "device_id": self.id,
-            "mode": "ask",
-            "os": os,
-            "os_version": shell::os_version().unwrap_or_else(|| os.to_owned()),
-            "arch": env::consts::ARCH,
-            "hostname": shell::host_name(),
-            "username": env::var("USER").unwrap_or_default(),
-            "home": home,
-            "cwd": home,
-            "shell": shell,
-            "shell_available": true,
-            "temp_dir": env::temp_dir().to_string_lossy(),
-            "computer_use": false,
-            "app_version": env!("CARGO_PKG_VERSION"),
-        }))
-    }
-
-    /// Tells Hermes that the access is over.
-    pub fn farewell(&self) -> Value {
-        json!({"device_id": self.id, "mode": "off"})
-    }
-
-    /// Decides about a request that came for `session`, the only chat that may use this.
-    pub fn decide(&self, request: &Value, session: &str) -> Decision {
-        let params = &request["params"];
-        let text = |key: &str| params[key].as_str().unwrap_or_default();
-        let refuse = |refusal| Decision::Answer(Err(refusal));
-        if text("device_id") != self.id {
-            return refuse(Refusal::OtherComputer);
+    /// Takes a command that has a grant.
+    fn start(&self, params: &Value) -> Option<Command> {
+        let mut state = self.state();
+        state.grants.retain(|_, end| *end > Instant::now());
+        let id = text(params, "exec_id");
+        let is_allowed = !state.is_closed && state.grants.contains_key(text(params, "grant"));
+        if !is_allowed || id.is_empty() || state.running.contains_key(id) {
+            return None;
         }
-        if session.is_empty() || text("session_id") != session || self.state().is_closed {
-            return refuse(Refusal::NotAllowed);
-        }
-        match request["method"].as_str().unwrap_or_default() {
-            "device.authorize" if TOOLS.contains(&text("tool")) => Decision::Ask,
-            "device.authorize" => Decision::Answer(Ok(json!({
-                "denied": true,
-                "reason": "this app only allows commands, so use the terminal tool with device=\"user\"",
-            }))),
-            "device.exec" => {
-                let mut state = self.state();
-                state.grants.retain(|_, end| *end > Instant::now());
-                let id = text("exec_id");
-                let is_allowed = state.grants.contains_key(text("grant"));
-                if !is_allowed || id.is_empty() || state.running.contains_key(id) {
-                    return refuse(Refusal::NotAllowed);
-                }
-                let timeout = params["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
-                state.running.insert(id.to_owned(), Arc::default());
-                Decision::Run(Command {
-                    id: id.to_owned(),
-                    script: shell::Script {
-                        text: text("command").to_owned(),
-                        folder: params["cwd"].as_str().map(str::to_owned),
-                        input: text("stdin").to_owned(),
-                        is_login: params["login"].as_bool().unwrap_or(false),
-                        timeout: Duration::from_secs(timeout),
-                    },
-                })
-            }
-            "device.cancel" => {
-                let running = self.state().running.get(text("exec_id")).cloned();
-                running.iter().for_each(|it| it.cancel());
-                Decision::Answer(Ok(json!({"cancelled": running.is_some()})))
-            }
-            "device.release" => {
-                self.state().grants.remove(text("grant"));
-                Decision::Answer(Ok(json!({"released": true})))
-            }
-            _ => refuse(Refusal::NotAllowed),
-        }
+        let timeout = params["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
+        state.running.insert(id.to_owned(), Arc::default());
+        Some(Command {
+            id: id.to_owned(),
+            script: shell::Script {
+                text: text(params, "command").to_owned(),
+                folder: params["cwd"].as_str().map(str::to_owned),
+                input: text(params, "stdin").to_owned(),
+                is_login: params["login"].as_bool().unwrap_or(false),
+                timeout: Duration::from_secs(timeout),
+            },
+        })
     }
 
-    /// The answer to what the user was asked.
+    /// Ends a command, and says whether there was one.
+    fn cancel(&self, id: &str) -> bool {
+        let running = self.state().running.get(id).cloned();
+        running.iter().for_each(|it| it.cancel());
+        running.is_some()
+    }
+
+    /// The answer to a command that the user was asked about.
     pub fn answer(&self, is_allowed: bool) -> Value {
         let mut state = self.state();
         if !is_allowed || state.is_closed {
@@ -195,13 +308,13 @@ impl Computer {
         let Some(running) = self.state().running.get(&command.id).cloned() else {
             return Err(Refusal::NotAllowed);
         };
-        let result = shell::run(&command.script, &running, &self.id);
+        let result = shell::run(&command.script, &running, &self.owner);
         self.state().running.remove(&command.id);
         let end = result.map_err(|_| Refusal::Failed)?;
         Ok(json!({"output": end.output, "exit_code": end.code, "truncated": end.is_cut}))
     }
 
-    /// Takes everything back, and ends what still runs.
+    /// Takes everything back, and ends what still runs, also in the background.
     pub fn close(&self) {
         let mut state = self.state();
         state.is_closed = true;
@@ -209,7 +322,7 @@ impl Computer {
         let running: Vec<_> = state.running.drain().map(|(_, running)| running).collect();
         drop(state);
         running.iter().for_each(|it| it.cancel());
-        shell::end_of(&self.id);
+        shell::end_of(&self.owner);
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -221,93 +334,181 @@ impl Computer {
 mod tests {
     use super::*;
 
+    const ID: &str = "this-computer";
     const CHAT: &str = "chat-1";
 
-    fn request(computer: &Computer, method: &str, more: Value) -> Value {
-        let mut params = json!({"device_id": computer.id, "session_id": CHAT});
+    fn request(method: &str, more: Value) -> Value {
+        let mut params = json!({"device_id": ID, "session_id": CHAT});
         params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         json!({"id": "srq-1", "method": method, "params": params})
     }
 
-    fn grant(computer: &Computer) -> String {
-        computer.answer(true)["grant"].as_str().unwrap().to_owned()
+    fn ask(access: Option<&Access>, tool: &str) -> Decision {
+        decide(access, &request("device.authorize", json!({"tool": tool})))
     }
 
-    fn exec(computer: &Computer, grant: &str, id: &str, command: &str) -> Decision {
-        let params = json!({"grant": grant, "exec_id": id, "command": command});
-        computer.decide(&request(computer, "device.exec", params), CHAT)
+    fn grant(access: &Access) -> String {
+        access.answer(true)["grant"].as_str().unwrap().to_owned()
+    }
+
+    fn exec(access: Option<&Access>, grant: &str, id: &str, command: &str) -> Decision {
+        decide(access, &request("device.exec", json!({"grant": grant, "exec_id": id, "command": command})))
+    }
+
+    /// Runs a command that goes on for long, and waits until it does.
+    fn run_long(access: &Access, id: &str) -> std::thread::JoinHandle<Result<Value, Refusal>> {
+        let Decision::Run(command) = exec(Some(access), &grant(access), id, "echo one; sleep 30; echo two")
+        else {
+            panic!()
+        };
+        let access = access.clone();
+        let runner = std::thread::spawn(move || access.run(&command));
+        std::thread::sleep(Duration::from_millis(300));
+        runner
     }
 
     const REFUSED: Decision = Decision::Answer(Err(Refusal::NotAllowed));
 
     #[test]
     fn only_the_user_allows_commands() {
-        let computer = Computer::new();
-        let ask = |tool: &str| {
-            computer.decide(&request(&computer, "device.authorize", json!({"tool": tool})), CHAT)
-        };
-        assert_eq!(ask("terminal"), Decision::Ask);
-        for tool in ["write_file", "read_file", "patch", "computer_use", ""] {
-            let Decision::Answer(Ok(answer)) = ask(tool) else { panic!("{tool}") };
-            assert_eq!((&answer["denied"], &answer["grant"]), (&json!(true), &Value::Null), "{tool}");
+        let access = Access::new();
+        // Without the access, the user is asked for that first.
+        for access in [None, Some(&access)] {
+            assert_eq!(ask(access, "terminal"), Decision::Ask);
+            for tool in ["write_file", "read_file", "patch", "computer_use", ""] {
+                assert_eq!(ask(access, tool), Decision::Answer(Ok(denied(ONLY_COMMANDS))), "{tool}");
+            }
+            assert_eq!(exec(access, "made-up", "a", "true"), REFUSED);
+            assert_eq!(exec(access, "", "a", "true"), REFUSED);
+            assert_eq!(decide(access, &request("device.other", json!({}))), REFUSED);
         }
-        assert_eq!(exec(&computer, "made-up", "a", "true"), REFUSED);
-        assert_eq!(exec(&computer, "", "a", "true"), REFUSED);
-        assert_eq!(computer.answer(false), json!({"denied": true}));
-        assert_eq!(computer.decide(&request(&computer, "device.other", json!({})), CHAT), REFUSED);
+        assert_eq!(access.answer(false), json!({"denied": true}));
+    }
+
+    #[test]
+    fn a_background_command_does_not_ask_for_the_access() {
+        assert_eq!(ask(Some(&Access::new()), "process_manage"), Decision::Ask);
+        assert_eq!(ask(None, "process_manage"), Decision::Answer(Ok(denied(NOT_LET))));
+        let request = request("device.authorize", json!({"tool": "process_manage"}));
+        assert_eq!(decline(&request, TURNED_OFF), Ok(denied(TURNED_OFF)));
+    }
+
+    #[test]
+    fn a_chat_without_access_runs_nothing() {
+        let access = Access::new();
+        assert!(access.state().grants.is_empty(), "to turn it on allows no command");
+        let allowed = grant(&access);
+        assert_eq!(exec(None, &allowed, "a", "true"), REFUSED);
+        let answer = |method, params| decide(None, &request(method, params));
+        let cancelled = answer("device.cancel", json!({"exec_id": "a"}));
+        assert_eq!(cancelled, Decision::Answer(Ok(json!({"cancelled": false}))));
+        let released = answer("device.release", json!({"grant": allowed}));
+        assert_eq!(released, Decision::Answer(Ok(json!({"released": true}))));
+        assert!(matches!(exec(Some(&access), &allowed, "a", "true"), Decision::Run(_)));
     }
 
     #[test]
     fn a_grant_is_for_one_chat_and_ends() {
-        let (computer, other) = (Computer::new(), Computer::new());
-        let allowed = grant(&computer);
-        let params = json!({"grant": allowed, "exec_id": "a", "command": "true"});
-        let request = request(&computer, "device.exec", params);
-        assert_eq!(computer.decide(&request, "chat-2"), REFUSED);
-        assert_eq!(computer.decide(&request, ""), REFUSED);
-        assert_eq!(other.decide(&request, CHAT), Decision::Answer(Err(Refusal::OtherComputer)));
-        assert_eq!(exec(&other, &allowed, "a", "true"), REFUSED);
+        // Both are on the same computer, and so have the same id for it.
+        let (access, other) = (Access::new(), Access::new());
+        let allowed = grant(&access);
+        assert_eq!(exec(Some(&other), &allowed, "a", "true"), REFUSED);
+        assert!(matches!(exec(Some(&access), &allowed, "a", "true"), Decision::Run(_)));
+        assert_eq!(exec(Some(&access), &allowed, "a", "true"), REFUSED, "its name is in use");
+        let release = request("device.release", json!({"grant": allowed}));
+        decide(Some(&other), &release);
+        assert!(matches!(exec(Some(&access), &allowed, "b", "true"), Decision::Run(_)));
+        decide(Some(&access), &release);
+        assert_eq!(exec(Some(&access), &allowed, "c", "true"), REFUSED);
 
-        assert!(matches!(exec(&computer, &allowed, "a", "true"), Decision::Run(_)));
-        assert_eq!(exec(&computer, &allowed, "a", "true"), REFUSED, "its name is in use");
-        computer.decide(&self::request(&computer, "device.release", json!({"grant": allowed})), CHAT);
-        assert_eq!(exec(&computer, &allowed, "b", "true"), REFUSED);
+        let late = grant(&access);
+        *access.state().grants.get_mut(&late).unwrap() = Instant::now();
+        assert_eq!(exec(Some(&access), &late, "d", "true"), REFUSED);
 
-        let late = grant(&computer);
-        *computer.state().grants.get_mut(&late).unwrap() = Instant::now();
-        assert_eq!(exec(&computer, &late, "c", "true"), REFUSED);
-
-        let last = grant(&computer);
-        computer.close();
-        assert_eq!(exec(&computer, &last, "d", "true"), REFUSED);
-        assert_eq!(computer.answer(true), json!({"denied": true}));
+        let last = grant(&access);
+        access.close();
+        assert_eq!(exec(Some(&access), &last, "e", "true"), REFUSED);
+        assert_eq!(access.answer(true), json!({"denied": true}));
     }
 
     #[test]
-    fn close_ends_commands() {
-        let computer = Computer::new();
-        let allowed = grant(&computer);
-        let Decision::Run(command) = exec(&computer, &allowed, "a", "echo one; sleep 30; echo two") else {
-            panic!()
-        };
-        let Decision::Run(late) = exec(&computer, &allowed, "b", "echo late") else { panic!() };
-        let runner = std::thread::spawn({
-            let (computer, command) = (computer.clone(), command.clone());
-            move || computer.run(&command)
-        });
-        std::thread::sleep(Duration::from_millis(300));
-        computer.close();
+    fn close_ends_the_commands_of_one_chat() {
+        let (access, other) = (Access::new(), Access::new());
+        // Hermes may use the same name in two chats.
+        let (runner, others) = (run_long(&access, "a"), run_long(&other, "a"));
+        let Decision::Run(late) = exec(Some(&access), &grant(&access), "b", "echo late") else { panic!() };
+        access.close();
         let end = runner.join().unwrap().unwrap();
         assert_eq!(end["exit_code"], 130);
         assert!(end["output"].as_str().unwrap().starts_with("one\n"), "{end}");
-        assert_eq!(computer.run(&late), Err(Refusal::NotAllowed));
+        assert_eq!(access.run(&late), Err(Refusal::NotAllowed));
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!others.is_finished());
+        let cancel = request("device.cancel", json!({"exec_id": "a"}));
+        assert_eq!(decide(Some(&other), &cancel), Decision::Answer(Ok(json!({"cancelled": true}))));
+        assert_eq!(others.join().unwrap().unwrap()["exit_code"], 130);
+    }
+
+    #[test]
+    fn finds_the_chat_of_a_request() {
+        let chat = |session, profile| Candidate { session, profile, is_open: true, is_loading: false };
+        let closed = Candidate { is_open: false, ..chat("chat-2", "home") };
+        let chats =
+            [chat("chat-3", "home"), chat(CHAT, "home"), chat(CHAT, "work"), chat("", "home"), closed];
+        let authorize = |params: Value| {
+            let mut params = params;
+            params["tool"] = "terminal".into();
+            request("device.authorize", params)
+        };
+        let find = |params: Value| route(&authorize(params), ID, &chats);
+        let not_open = Route::Answer(Ok(denied(NOT_OPEN)));
+        assert_eq!(find(json!({"profile": "home"})), Route::Chat(1));
+        assert_eq!(find(json!({"profile": "work"})), Route::Chat(2));
+        assert_eq!(find(json!({"profile": "other"})), not_open);
+        // An older Hermes doesn't name the profile, which is only a problem if there are two such chats.
+        assert_eq!(find(json!({"session_id": "chat-3"})), Route::Chat(0));
+        assert_eq!(find(json!({})), not_open);
+        assert_eq!(find(json!({"session_id": "chat-2"})), not_open);
+        assert_eq!(find(json!({"session_id": "chat-9"})), not_open);
+        assert_eq!(find(json!({"session_id": ""})), not_open);
+        let elsewhere = json!({"profile": "home", "device_id": "another-computer"});
+        assert_eq!(find(elsewhere), Route::Answer(Err(Refusal::OtherComputer)));
+
+        let exec =
+            request("device.exec", json!({"session_id": "chat-9", "grant": "made-up", "exec_id": "a"}));
+        assert_eq!(route(&exec, ID, &chats), Route::Answer(Err(Refusal::NotAllowed)));
+        let read = request("device.authorize", json!({"session_id": "chat-9", "tool": "read_file"}));
+        assert_eq!(route(&read, ID, &chats), Route::Answer(Ok(denied(ONLY_COMMANDS))));
+        assert_eq!(route(&read, ID, &[]), Route::Answer(Ok(denied(ONLY_COMMANDS))));
+    }
+
+    #[test]
+    fn waits_for_a_chat_that_is_being_read() {
+        let chat = |session, is_loading| Candidate { session, profile: "home", is_open: true, is_loading };
+        let authorize =
+            |profile: &str| request("device.authorize", json!({"tool": "terminal", "profile": profile}));
+        // Hermes may call this one something else, which is known once it is read.
+        let chats = [chat("in-the-list", true), chat("chat-3", false)];
+        assert_eq!(route(&authorize("home"), ID, &chats), Route::Wait);
+        assert_eq!(route(&authorize("work"), ID, &chats), Route::Answer(Ok(denied(NOT_OPEN))));
+        assert_eq!(route(&authorize("home"), ID, &[chat(CHAT, true)]), Route::Wait);
+        assert_eq!(route(&authorize("home"), ID, &[chat(CHAT, false)]), Route::Chat(0));
+        // What was allowed already doesn't have to wait.
+        let cancel = request("device.cancel", json!({"exec_id": "a"}));
+        assert_eq!(route(&cancel, ID, &[chat(CHAT, true)]), Route::Chat(0));
     }
 
     #[test]
     fn describes_this_computer() {
-        let description = Computer::new().description().unwrap();
+        let id = new_id();
+        assert!(is_id(&id) && is_id("abc_DEF-123"));
+        assert!(!["", "short", "with space", "ünicode-id", &"a".repeat(65)].into_iter().any(is_id));
+        let description = description(&id).unwrap();
         let text = |key: &str| description[key].as_str().unwrap();
         assert!(["linux", "macos"].contains(&text("os")) && text("home").starts_with('/'));
         assert_eq!((text("mode"), &description["computer_use"]), ("ask", &json!(false)));
+        assert_eq!(text("device_id"), id);
+        assert_eq!(farewell(&id), json!({"device_id": id, "mode": "off"}));
     }
 }

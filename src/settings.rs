@@ -4,6 +4,7 @@ use crate::{
     api::{Client, Session, SignInError},
     ask,
     config::{self, Machine},
+    device,
     fonts::{self, Font, Kind},
     preferences::Preferences,
     theme::{TEXT_SIZE, TEXT_SIZES, Theme, loader, status_dot},
@@ -38,6 +39,8 @@ pub enum SettingsEvent {
     },
     /// The machine with this id.
     Removed(SharedString),
+    /// The user chose whether Hermes gets to know this computer.
+    ComputerSwitched,
     Closed,
 }
 
@@ -469,8 +472,23 @@ fn chats(theme: Theme, cx: &mut Context<SettingsView>) -> Div {
         },
     ));
     let about = "What Hermes does between its messages. Without it, a chat only says that Hermes works.";
-    let row = choice("Show thoughts and tool calls", about, switch, theme);
-    div().flex().flex_col().gap_4().child(section("Chats", None, theme)).child(card(theme).child(row))
+    let steps = choice("Show thoughts and tool calls", about, switch, theme);
+    let computer = device::is_supported().then(|| {
+        let switch = Switch::new("computer").checked(preferences.offers_computer).on_change(cx.listener(
+            move |_, offers_computer: &bool, _, cx| {
+                Preferences::change(cx, |it| it.offers_computer = *offers_computer);
+                cx.emit(SettingsEvent::ComputerSwitched);
+                cx.notify();
+            },
+        ));
+        let about = "Hermes then knows this computer's name and system, and your user name and home folder, in \
+            all chats. A chat can use it only after you allow it there. If you turn this off, chats that \
+            knew it may keep that.";
+        choice("Let Hermes ask for this computer", about, switch, theme)
+    });
+    let line = computer.is_some().then(|| div().border_b_1().border_color(theme.border));
+    let card = card(theme).flex().flex_col().gap_3().child(steps).children(line).children(computer);
+    div().flex().flex_col().gap_4().child(section("Chats", None, theme)).child(card)
 }
 
 /// Something that the user can choose, with what it means below its name.
