@@ -17,7 +17,7 @@ use crate::{
     ago::{ago, now},
     api::{Chat, ChatList, HAS_NEWS, Hit, Session},
     ask,
-    chat::{ChatKey, ChatRef, Status},
+    chat::{ChatKey, ChatRef, Status, resend::Resends},
     config::Machine,
     gateway::Gateway,
     origin::{self, OriginWidths},
@@ -125,6 +125,9 @@ enum Notice {
     NotRenamed(ChatRef, SharedString, SharedString),
 }
 
+/// What the chats do that this app follows, and what to say about those that stopped at an error.
+pub type Followed = HashMap<ChatKey, (Status, Option<&'static str>)>;
+
 /// The part of the list that comes from one machine.
 struct Source {
     id: SharedString,
@@ -145,7 +148,7 @@ struct Source {
     /// What goes on in them besides the turns.
     work: HashMap<SharedString, Statuses>,
     /// The same for the chats that this app follows, which is always up to date.
-    followed: HashMap<ChatKey, Status>,
+    followed: Followed,
     /// The tags of its chats, by their ids.
     tags: HashMap<String, Tag>,
     /// The profile that is asked for them, once one is found that has the plugin.
@@ -164,7 +167,7 @@ impl Source {
     }
 
     fn status(&self, row: &Row) -> Status {
-        if let Some(status) = self.followed.get(&row.key) {
+        if let Some((status, _)) = self.followed.get(&row.key) {
             return *status;
         }
         let known = [&self.statuses, &self.work].into_iter().filter_map(|it| it.get(&row.key.profile));
@@ -284,6 +287,7 @@ pub struct Sidebar {
 impl Sidebar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search chats"));
+        cx.observe_global::<Resends>(|_, cx| cx.notify()).detach();
         cx.subscribe(&search, |this, _, event, cx| {
             if let InputEvent::Change = event {
                 this.scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -792,12 +796,7 @@ impl Sidebar {
         }
     }
 
-    pub fn set_followed(
-        &mut self,
-        machine: &SharedString,
-        followed: HashMap<ChatKey, Status>,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_followed(&mut self, machine: &SharedString, followed: Followed, cx: &mut Context<Self>) {
         if let Some(source) = self.source(machine).filter(|source| source.followed != followed) {
             source.followed = followed;
             self.tell(cx);
@@ -820,7 +819,7 @@ impl Sidebar {
     pub fn is_busy(&self, machine: &SharedString) -> bool {
         self.sources.iter().filter(|source| source.id == *machine).any(|source| {
             let listed = source.statuses.values().chain(source.work.values()).flat_map(HashMap::values);
-            let mut all = listed.chain(source.followed.values());
+            let mut all = listed.chain(source.followed.values().map(|(status, _)| status));
             all.any(|status| *status > Status::Running)
         })
     }
@@ -983,6 +982,9 @@ impl Sidebar {
         }
         self.gone.insert(chat.key.clone(), Instant::now());
         self.load_archived(cx);
+        if action == Action::Delete {
+            Resends::retain(cx, |copy| copy.chat != chat.key);
+        }
         cx.emit(SidebarEvent::Removed(chat.key));
     }
 
@@ -1239,7 +1241,13 @@ impl Sidebar {
         let source = self.sources.iter().find(|source| source.id == row.key.machine);
         let status = source.map_or(Status::Idle, |source| source.status(row));
         let is_missed = !is_archive && self.is_missed(row);
-        let mark = Self::mark(status, is_missed, theme);
+        // Hermes' lists don't say it, so it is only known for the chats that this app follows.
+        let stopped = source.and_then(|source| source.followed.get(&row.key)?.1);
+        let stopped = Resends::of(&row.key, cx).and_then(|copy| copy.mark()).or(stopped);
+        let mark = match stopped {
+            Some(_) if Self::has_dot(status, is_missed) => icon_slot().child(status_dot(theme.warning)),
+            _ => Self::mark(status, is_missed, theme),
+        };
         let is_selected = self.selected.as_ref() == Some(&row.key);
         let is_narrow = origin::is_narrow(self.width, cx);
         let tag = self.tag(row).map(|tag| {
@@ -1338,6 +1346,9 @@ impl Sidebar {
                                     Status::Working => end.text_color(theme.accent).child("Working"),
                                     Status::Waiting => end.text_color(theme.warning).child("Waiting"),
                                     Status::Running => end.text_color(theme.accent).child("Running"),
+                                    Status::Idle if let Some(stopped) = stopped => {
+                                        end.text_color(theme.warning).child(stopped)
+                                    }
                                     Status::Idle => end
                                         .text_color(theme.muted)
                                         .children(row.updated_at.map(|then| ago(then, now))),

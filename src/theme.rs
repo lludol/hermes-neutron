@@ -93,6 +93,10 @@ pub fn terminal_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/terminal.svg"))
 }
 
+pub fn clock_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/clock.svg"))
+}
+
 pub fn subagent_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/bot.svg"))
 }

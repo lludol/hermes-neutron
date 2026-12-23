@@ -3,6 +3,8 @@
 mod access;
 mod background;
 mod find;
+pub mod resend;
+mod retry;
 mod rewrite;
 
 use crate::{
@@ -50,6 +52,7 @@ use gpui_kit::{
         popover::Popover,
     },
 };
+use resend::Resends;
 use rewrite::Editing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -143,7 +146,8 @@ pub struct ChatView {
     problem: Option<SharedString>,
     /// The gateway's name for the chat, which can differ from the one in the list.
     session_id: String,
-    subscription: Option<Subscription>,
+    /// A message that is being sent has it too, and is sent even if the user leaves the chat meanwhile.
+    subscription: Option<Arc<Subscription>>,
     /// Names the request that makes a new chat, so that a second try doesn't make another one.
     creation: String,
     /// The project that a new chat starts in.
@@ -180,6 +184,18 @@ pub struct ChatView {
     access_error: Option<SharedString>,
     /// Why the last message couldn't be changed.
     rewrite_error: Option<SharedString>,
+    /// Hermes didn't say whether it has forgotten a message, which was to be sent again. The next rows do.
+    has_no_answer: bool,
+    /// The copy of a message that went back to where the user writes, by its id.
+    taken_back: Option<String>,
+    /// Finds out what became of the message that the app has a copy of.
+    looking: Option<Task<()>>,
+    /// The failure that the chat stopped at, as it is drawn.
+    card: Option<retry::Card>,
+    /// Keeps the time until a limit ends right.
+    card_timer: Option<Task<()>>,
+    /// Hermes was asked for the names of the providers.
+    has_asked_names: bool,
     queue_error: Option<SharedString>,
     /// Hermes is being told that the user has seen the lost turn.
     is_dismissing: bool,
@@ -346,6 +362,8 @@ impl ChatView {
         .detach();
         // The text keeps the colors of the hits.
         cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
+        cx.observe_self(|this, cx| this.update_card(cx)).detach();
+        cx.observe_global::<Resends>(|this, cx| this.copy_changed(cx)).detach();
         Self {
             session_id: key.id.to_string(),
             key,
@@ -374,6 +392,12 @@ impl ChatView {
             shown_question: access::Shown::default(),
             access_error: None,
             rewrite_error: None,
+            has_no_answer: false,
+            taken_back: None,
+            looking: None,
+            card: None,
+            card_timer: None,
+            has_asked_names: false,
             queue_error: None,
             is_dismissing: false,
             open_queued: HashSet::new(),
@@ -491,6 +515,7 @@ impl ChatView {
         self.session = Some(session.clone());
         self.files.update(cx, |files, cx| files.connected(session, cx));
         self.problem = None;
+        self.has_asked_names = false;
         self.open(cx);
     }
 
@@ -557,6 +582,7 @@ impl ChatView {
             Some(editing) => editing.into_draft(),
             None => self.composer.read(cx).value(),
         };
+        (self.looking, self.taken_back) = (None, None);
         (self.key.clone(), draft)
     }
 
@@ -613,7 +639,8 @@ impl ChatView {
             self.files.update(cx, |files, _| files.set_chat(id));
         }
         self.model.open(&snapshot);
-        self.subscription = subscription;
+        self.subscription = subscription.map(Arc::new);
+        self.look_after(&snapshot, cx);
         self.answering = None;
         self.is_stopping = false;
         self.queue_error = None;
@@ -879,6 +906,21 @@ impl ChatView {
                 // There can be many of them, and they change nothing else.
                 continue;
             }
+            // What this app does itself comes here too, but it takes the message away on its own.
+            if event.kind == "session.updated"
+                && event.payload["operation"] == "rewind"
+                && !self.is_preparing
+                && let Some(row) = event.payload["target_message"]["id"].as_i64()
+            {
+                // They name places that may be gone after this.
+                self.changed(std::mem::take(&mut changes), cx);
+                self.was_forgotten(row, cx);
+                if self.transcript.forget(row) {
+                    self.shown = None;
+                    let count = self.transcript.entries().len();
+                    self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
+                }
+            }
             is_ours = true;
             has_failed |= event.kind == "error" || event.payload["status"] == "error";
             changes.extend(self.transcript.apply(event));
@@ -1046,6 +1088,7 @@ impl ChatView {
         let changes = self.transcript.send(&submission, shown, now());
         self.changed(changes, cx);
         self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        let subscription = self.subscription.clone();
         cx.spawn_in(window, async move |this, cx| {
             // The message is sent even if the user goes to another chat meanwhile.
             let sending = async {
@@ -1060,7 +1103,7 @@ impl ChatView {
                 let upload = Upload { gateway: &gateway, session: &session, message: &mut params };
                 upload.run(&kept, &attachments, &text, cx).await?;
                 let result = gateway.call("prompt.submit", params).await;
-                drop(unseen);
+                drop((unseen, subscription));
                 result
             };
             let result = sending.await;
@@ -1078,16 +1121,21 @@ impl ChatView {
                 let changes = this.transcript.send_failed(&submission, error);
                 this.changed(changes, cx);
                 this.attachments.splice(0..0, attachments);
-                this.kept.splice(0..0, kept);
-                this.composer.update(cx, |composer, cx| {
-                    // The user may have written more meanwhile.
-                    let both = [text, composer.value().to_string()].join("\n\n");
-                    composer.set_value(both.trim().to_owned(), window, cx);
-                });
+                this.give_back(text, kept, window, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Puts a message that wasn't sent back to where the user writes.
+    fn give_back(&mut self, text: String, kept: Vec<Kept>, window: &mut Window, cx: &mut Context<Self>) {
+        self.kept.splice(0..0, kept);
+        self.composer.update(cx, |composer, cx| {
+            // The user may have written more meanwhile.
+            let both = [text, composer.value().to_string()].join("\n\n");
+            composer.set_value(both.trim().to_owned(), window, cx);
+        });
     }
 
     /// Hermes has the chat now, and its events come from here on.
@@ -1095,7 +1143,7 @@ impl ChatView {
         self.session_id = snapshot["session_id"].as_str().unwrap_or_default().to_owned();
         self.files.update(cx, |files, _| files.set_chat(&self.session_id));
         self.model.open(snapshot);
-        self.subscription = subscription;
+        self.subscription = subscription.map(Arc::new);
         let seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
         self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), seq));
         self.key.id = self.session_id.clone().into();
@@ -1532,6 +1580,7 @@ impl ChatView {
                 let line = line.tooltip(title_tooltip(text.clone().into())).child(text.clone());
                 div().flex().justify_center().child(line).into_any_element()
             }
+            Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
             Item::Error(text) => card(theme.error)
                 .text_color(theme.error)
                 .child(selectable(("error", key), text.clone()))
@@ -2132,6 +2181,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         self.update_fields(window, cx);
+        self.restore_edit(window, cx);
         self.note_question();
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
@@ -2192,6 +2242,7 @@ impl Render for ChatView {
                         .children(self.failure(theme, cx))
                         .children(self.prompt(theme, cx))
                         .children(self.lost_card(theme, cx))
+                        .children(self.unsent(theme, cx))
                         .children(self.model_question(theme, cx))
                         .children(self.activity(theme, cx))
                         .children(self.queue(theme, cx))
@@ -2220,10 +2271,7 @@ impl Upload<'_> {
         let mut references = Vec::new();
         let mut images = Vec::new();
         for file in kept {
-            match file.is_seen {
-                true => images.push(json!({"path": file.path, "mime": file.image_type()})),
-                false => references.push(file.reference()),
-            }
+            references.push(file.reference());
         }
         for file in attachments.iter().cloned() {
             if file.image_type.is_some() {
@@ -2405,14 +2453,24 @@ async fn try_mutate(
             "payload": payload,
         }))
     })?;
+    match mutate(gateway, params).await? {
+        Ok(answer) => Ok(Some(answer)),
+        Err(fences) => {
+            this.update(cx, |this, _| this.model.fence(&fences))?;
+            Ok(None)
+        }
+    }
+}
+
+/// The same, but what the chat has to be is in `params`. If it is something else, Hermes says what it is.
+async fn mutate(gateway: &Gateway, params: Value) -> Result<Result<Value, Value>> {
     let error = match gateway.call("session.mutate", params).await {
-        Ok(answer) => return Ok(Some(answer)),
+        Ok(answer) => return Ok(Ok(answer)),
         Err(error) => error,
     };
     match error.downcast_ref::<Refusal>() {
         Some(it) if matches!(it.message.as_str(), "revision_conflict" | "stale_generation") => {
-            this.update(cx, |this, _| this.model.fence(&it.data))?;
-            Ok(None)
+            Ok(Err(it.data.clone()))
         }
         _ => Err(error),
     }
@@ -2470,6 +2528,31 @@ pub fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
 
 pub fn card(color: Hsla) -> Div {
     div().p_3().rounded_md().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
+}
+
+/// Says what became of a message that Hermes may not have. `files` are the names of its files.
+pub fn unsent_card(
+    title: &'static str,
+    why: Option<SharedString>,
+    files: String,
+    text: String,
+    about: &'static str,
+    buttons: Vec<Button>,
+    theme: Theme,
+) -> Div {
+    card(theme.highlight)
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+        .children(why.map(|why| div().text_color(theme.error).child(why)))
+        .when(!files.is_empty(), |card| card.child(div().text_xs().text_color(theme.muted).child(files)))
+        .when(!text.is_empty(), |card| {
+            let text = selectable("unsent", text);
+            card.child(div().id("unsent-box").max_h(rems(7.5)).overflow_y_scroll().child(text))
+        })
+        .child(about)
+        .child(div().flex().gap_2().children(buttons))
 }
 
 /// Text as it is, in a box that scrolls.

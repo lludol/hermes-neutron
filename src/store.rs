@@ -1,7 +1,10 @@
 //! The files that the app keeps between launches.
 
 use crate::{
-    chat::ChatRef,
+    chat::{
+        ChatRef,
+        resend::{Bytes, Resend},
+    },
     config::Machine,
     groups,
     layout::Layout,
@@ -107,6 +110,48 @@ pub fn unfinished_groups() -> Option<groups::Unfinished> {
 
 pub fn save_unfinished_groups(unfinished: groups::Unfinished) {
     save(state_file("groups.json"), unfinished);
+}
+
+/// The messages that Hermes may not have, though it was asked to forget those before them.
+pub fn resends() -> Vec<Resend> {
+    state_file("resends.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+}
+
+/// Saves them with new files, and removes the files that none of them has any more.
+pub fn save_resends(resends: Vec<Resend>, new: Bytes) -> impl Future<Output = Result<()>> + use<> {
+    let saving = in_order(move || {
+        let file = state_file("resends.json").context("There is no home folder.")?;
+        write_resends(&file, &resends_folder()?, &resends, new)
+    });
+    async {
+        saving.await.context("Can't save the message.")?.context("Can't save the message on this computer")
+    }
+}
+
+pub fn resend_file(name: String) -> impl Future<Output = Result<Vec<u8>>> + use<> {
+    let reading = in_order(move || Ok(fs::read(resends_folder()?.join(name))?));
+    async { reading.await? }
+}
+
+fn resends_folder() -> Result<PathBuf> {
+    state_file("resends").context("There is no home folder.")
+}
+
+fn write_resends(file: &Path, folder: &Path, resends: &[Resend], new: Bytes) -> Result<()> {
+    if !new.is_empty() {
+        create_private_folder(folder)?;
+    }
+    for (name, bytes) in new {
+        write_bytes(&folder.join(name), &bytes)?;
+    }
+    write(file, &resends)?;
+    let needed = resends.iter().flat_map(|it| &it.files).map(|it| it.file.as_str()).collect::<Vec<_>>();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        if entry.file_name().to_str().is_none_or(|name| !needed.contains(&name)) {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 pub fn sidebar_width() -> Option<f32> {
@@ -218,6 +263,10 @@ fn save(file: Option<PathBuf>, value: impl Serialize + Send + 'static) {
 
 /// Writes a file that only the user can read. A crash leaves either the old or the new content.
 fn write(file: &Path, value: &impl Serialize) -> Result<()> {
+    write_bytes(file, &serde_json::to_vec_pretty(value)?)
+}
+
+fn write_bytes(file: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(folder) = file.parent() {
         fs::create_dir_all(folder)?;
     }
@@ -227,7 +276,7 @@ fn write(file: &Path, value: &impl Serialize) -> Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut output = options.open(&new)?;
-    output.write_all(&serde_json::to_vec_pretty(value)?)?;
+    output.write_all(bytes)?;
     output.sync_all()?;
     fs::rename(new, file)?;
     Ok(())
@@ -249,6 +298,26 @@ mod tests {
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         fs::write(&file, "not json").unwrap();
         assert!(read::<Vec<u8>>(&file).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn keeps_a_picture_as_long_as_its_message() {
+        let folder = env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let (file, pictures) = (folder.join("resends.json"), folder.join("resends"));
+        let resend: Resend = serde_json::from_value(serde_json::json!({
+            "chat": {"machine": "m", "profile": "p", "id": "c"}, "row": 4, "revision": 1, "message": {},
+            "files": [{"name": "a.png", "file": "a"}], "is_whole": true, "is_edited": false, "sent_at": null,
+        }))
+        .unwrap();
+        write_resends(&file, &pictures, std::slice::from_ref(&resend), vec![("a".into(), vec![1].into())])
+            .unwrap();
+        write_resends(&file, &pictures, std::slice::from_ref(&resend), Vec::new()).unwrap();
+        assert_eq!(read::<Vec<Resend>>(&file).unwrap(), Some(vec![resend]));
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&pictures), mode(&pictures.join("a")), mode(&file)), (0o700, 0o600, 0o600));
+        write_resends(&file, &pictures, &[], Vec::new()).unwrap();
+        assert_eq!(fs::read_dir(&pictures).unwrap().count(), 0);
         fs::remove_dir_all(folder).unwrap();
     }
 }

@@ -1,0 +1,365 @@
+//! The messages that are sent again in the place of an earlier one. Hermes can't do that in one step: it first
+//! forgets the earlier message, and then gets the new one like any other.
+//!
+//! What the user wrote is always in one place: in the chat, in the message box, or here. So it is on the disk
+//! before Hermes is asked to forget anything, and until Hermes has it. The app can end at each moment, and an
+//! answer can be lost or late. Then only the rows of the chat say what is true:
+//!
+//! - The earlier message is there. Nothing was sent, but Hermes may still forget it, until the chat has another
+//!   revision than the one it was asked for.
+//! - The new message is there, or waits for its turn. Hermes has it, so the copy isn't needed any more.
+//! - Neither is there. The user decides what becomes of it. To send it again can't send it twice, since Hermes
+//!   takes a message with the same id only once.
+
+use super::{ChatKey, IMAGE_QUESTION};
+use crate::{
+    refs::{self, Kept},
+    store, transcript,
+};
+use anyhow::Result;
+use gpui::{App, Global, SharedString};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{pin::Pin, sync::Arc};
+
+/// Hermes has a message this many seconds after it went out, or never will.
+pub const SETTLED: f64 = 60.;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Resend {
+    pub chat: ChatKey,
+    /// The earlier message, by its row.
+    pub row: i64,
+    /// The revision of the chat that Hermes was asked to change. It never changes another one. Without it, Hermes
+    /// wasn't asked.
+    pub revision: Option<u64>,
+    /// What Hermes gets, with the id of the message.
+    pub message: Value,
+    /// Its new files. Hermes keeps pictures for a day only, so they are here too.
+    pub files: Vec<File>,
+    /// The message names all of its files, so that it can go out.
+    pub is_whole: bool,
+    /// The user changed it, so the earlier message has other words.
+    pub is_edited: bool,
+    /// When it went out, in seconds since the Unix epoch. Without it, Hermes surely doesn't have it.
+    pub sent_at: Option<f64>,
+    #[serde(skip)]
+    pub stage: Stage,
+    /// Why it didn't work.
+    #[serde(skip)]
+    pub why: Option<SharedString>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct File {
+    pub name: String,
+    /// Its name among the files of the app.
+    pub file: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Stage {
+    /// The app is at it.
+    Going,
+    /// The rows of the chat have to say what became of it.
+    #[default]
+    Unclear,
+    /// Hermes still has the earlier message.
+    Old,
+    /// Hermes has neither of them. Before it is settled, the new one can still arrive.
+    Missing { is_settled: bool },
+}
+
+/// Which of the two messages the chat has.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Found {
+    Old,
+    New,
+    Neither,
+}
+
+impl Resend {
+    pub fn id(&self) -> &str {
+        self.message["submission_id"].as_str().unwrap_or_default()
+    }
+
+    /// Its files that Hermes keeps, and its words.
+    pub fn parts(&self) -> (Vec<Kept>, String) {
+        own_words(self.message["text"].as_str().unwrap_or_default())
+    }
+
+    /// Looks for the messages in a part of the chat. The newest one comes first, and there is no answer if an
+    /// older part has to be looked at.
+    pub fn look(&self, rows: &[Value]) -> Option<Found> {
+        let (kept, words) = self.parts();
+        let count = kept.len() + self.files.len();
+        for row in rows.iter().rev() {
+            if transcript::is_submission(row, self.id()) {
+                return Some(Found::New);
+            }
+            // The calls of tools have no number.
+            match row["row_id"].as_i64() {
+                Some(id) if id == self.row => return Some(Found::Old),
+                Some(id) if id < self.row => return Some(Found::Neither),
+                _ => {}
+            }
+            // An older Hermes doesn't say what the app called a message, and another app may have sent the same.
+            let question = transcript::last_question(std::slice::from_ref(row));
+            let parts = question.map(|(_, text)| own_words(&text));
+            if parts.is_some_and(|(files, text)| text == words && files.len() == count) {
+                return Some(Found::New);
+            }
+        }
+        None
+    }
+
+    /// Takes over what the chat has, which was asked at `asked_at` when it had this revision. Returns whether
+    /// the copy isn't needed any more.
+    pub fn found(&mut self, found: Found, revision: Option<u64>, asked_at: f64) -> bool {
+        self.stage = match found {
+            Found::New => return true,
+            Found::Old => Stage::Old,
+            Found::Neither => {
+                let is_settled = self.sent_at.is_none_or(|sent_at| (asked_at - sent_at).abs() >= SETTLED);
+                Stage::Missing { is_settled }
+            }
+        };
+        self.stage == Stage::Old && !self.is_edited && self.is_over(revision)
+    }
+
+    /// Whether Hermes can't forget the earlier message any more, if it is still there.
+    pub fn is_over(&self, revision: Option<u64>) -> bool {
+        revision > self.revision
+    }
+
+    /// What the list says about its chat, if the user has to look at it.
+    pub fn mark(&self) -> Option<&'static str> {
+        match self.stage {
+            Stage::Missing { is_settled: true } => Some("Not sent"),
+            Stage::Missing { is_settled: false } | Stage::Unclear => Some("Not sent?"),
+            Stage::Going | Stage::Old => None,
+        }
+    }
+}
+
+/// The files that Hermes keeps of a message, and what the user wrote.
+fn own_words(text: &str) -> (Vec<Kept>, String) {
+    let (files, words) = refs::split_kept(text);
+    // Hermes gets a question with pictures that came without words.
+    (files, if words == IMAGE_QUESTION { String::new() } else { words })
+}
+
+/// The copies of all chats, one for each at most.
+pub struct Resends(Vec<Resend>);
+
+impl Global for Resends {}
+
+/// New files for the disk, with their names there.
+pub type Bytes = Vec<(String, Arc<Vec<u8>>)>;
+
+impl Resends {
+    /// Has to come before anything asks for them.
+    pub fn init(cx: &mut App) {
+        cx.set_global(Self(store::resends()));
+    }
+
+    pub fn of<'a>(chat: &ChatKey, cx: &'a App) -> Option<&'a Resend> {
+        cx.global::<Self>().0.iter().find(|it| it.chat == *chat)
+    }
+
+    /// Takes a new copy instead of the one that the chat has. Nothing may be forgotten before it is saved.
+    pub fn start(new: Resend, files: Bytes, cx: &mut App) -> impl Future<Output = Result<()>> + use<> {
+        let all = &mut cx.global_mut::<Self>().0;
+        all.retain(|it| it.chat != new.chat);
+        all.push(new);
+        store::save_resends(all.clone(), files)
+    }
+
+    /// Changes a copy, unless the chat has another one now.
+    pub fn change(chat: &ChatKey, id: &str, cx: &mut App, change: impl FnOnce(&mut Resend)) -> Saving {
+        let all = &mut cx.global_mut::<Self>().0;
+        if let Some(it) = all.iter_mut().find(|it| it.chat == *chat && it.id() == id) {
+            change(it);
+        }
+        Box::pin(store::save_resends(all.clone(), Bytes::new()))
+    }
+
+    /// The app is done with a copy, and only the rows of the chat can say what became of the message.
+    pub fn doubt(chat: &ChatKey, cx: &mut App) {
+        let copy = Self::of(chat, cx).filter(|it| it.stage == Stage::Going).map(|it| it.id().to_owned());
+        if let Some(id) = copy {
+            drop(Self::change(chat, &id, cx, |copy| copy.stage = Stage::Unclear));
+        }
+    }
+
+    /// Takes a copy away that isn't needed any more, with its files.
+    pub fn end(chat: &ChatKey, id: &str, cx: &mut App) {
+        Self::retain(cx, |it| it.chat != *chat || it.id() != id);
+    }
+
+    /// The same for all those of chats that are gone.
+    pub fn retain(cx: &mut App, is_kept: impl Fn(&Resend) -> bool) {
+        if cx.global::<Self>().0.iter().all(&is_kept) {
+            return;
+        }
+        let all = &mut cx.global_mut::<Self>().0;
+        all.retain(is_kept);
+        drop(store::save_resends(all.clone(), Bytes::new()));
+    }
+}
+
+/// It is saved also if nobody waits for it.
+pub type Saving = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const ROW: i64 = 40;
+
+    fn resend(text: &str) -> Resend {
+        let chat = ChatKey { machine: "m".into(), profile: "p".into(), id: "c".into() };
+        let message = json!({"session_id": "c", "profile": "p", "submission_id": "new", "text": text});
+        Resend {
+            chat,
+            row: ROW,
+            revision: Some(7),
+            message,
+            files: Vec::new(),
+            is_whole: true,
+            is_edited: false,
+            sent_at: None,
+            stage: Stage::Going,
+            why: None,
+        }
+    }
+
+    fn user(row: i64, text: &str) -> Value {
+        json!({"role": "user", "row_id": row, "text": text})
+    }
+
+    fn sent(row: i64, text: &str, id: &str) -> Value {
+        json!({"role": "user", "row_id": row, "text": text, "display_metadata": {"submission_id": id}})
+    }
+
+    fn reply(row: i64) -> Value {
+        json!({"role": "assistant", "row_id": row, "text": "Hello."})
+    }
+
+    #[test]
+    fn looks_until_it_is_sure() {
+        let it = resend("Read it");
+        let steps = json!({"role": "tool", "name": "terminal", "tool_call_id": "a", "content": "{}"});
+        assert_eq!(it.look(&[user(ROW, "Read it"), steps.clone()]), Some(Found::Old));
+        // The turn has more rows than one page.
+        assert_eq!(it.look(&[steps.clone(), reply(90)]), None);
+        assert_eq!(it.look(&[]), None);
+        // Another app wrote something after it.
+        assert_eq!(it.look(&[user(80, "From my phone"), reply(81)]), None);
+        assert_eq!(it.look(&[user(ROW, "Read it"), user(80, "From my phone")]), Some(Found::Old));
+        // Rows before it are there, and it isn't.
+        assert_eq!(it.look(&[user(20, "Hi"), reply(21), user(80, "From my phone")]), Some(Found::Neither));
+        assert_eq!(it.look(&[reply(21)]), Some(Found::Neither));
+    }
+
+    #[test]
+    fn finds_what_arrived() {
+        let it = resend("@file:/a.txt\n\nRead it");
+        let rows = [user(20, "Hi"), reply(21), sent(80, "@file:/a.txt\n\nRead it", "new"), user(90, "And?")];
+        assert_eq!(it.look(&rows), Some(Found::New));
+        // An older Hermes doesn't say what the app called it, and another app may have sent it again.
+        let same = "@file:/a.txt\n\nRead it";
+        assert_eq!(it.look(&[user(20, "Hi"), user(80, same)]), Some(Found::New));
+        assert_eq!(it.look(&[user(20, "Hi"), sent(80, same, "other")]), Some(Found::New));
+        assert_eq!(it.look(&[user(20, "Hi"), user(80, "Read it")]), Some(Found::Neither), "without the file");
+        assert_eq!(it.look(&[user(20, "Read it")]), Some(Found::Neither), "that is an earlier one");
+    }
+
+    /// The words are lost if the copy is gone while Hermes can still forget the message.
+    #[test]
+    fn stays_while_hermes_can_still_forget_the_message() {
+        let mut it = resend("Read it");
+        assert!(!it.found(Found::Old, Some(7), 1000.));
+        assert_eq!(it.stage, Stage::Old);
+        // It did so at last.
+        assert!(!it.found(Found::Neither, Some(8), 1100.));
+        assert_eq!(it.stage, Stage::Missing { is_settled: true });
+        // Or the chat went on, so that it never will.
+        let mut it = resend("Read it");
+        assert!(it.found(Found::Old, Some(8), 1000.));
+        // What the user changed isn't in Hermes, so it has to go back to the message box first.
+        let mut it = Resend { is_edited: true, ..resend("Read them") };
+        assert!(!it.found(Found::Old, Some(8), 1000.) && it.is_over(Some(8)) && !it.is_over(Some(7)));
+    }
+
+    #[test]
+    fn a_message_that_went_out_can_be_late() {
+        let mut it = Resend { sent_at: Some(1000.), ..resend("Read it") };
+        assert!(!it.found(Found::Neither, Some(8), 1010.));
+        assert_eq!(it.stage, Stage::Missing { is_settled: false });
+        assert!(!it.found(Found::Neither, Some(8), 1060.));
+        assert_eq!(it.stage, Stage::Missing { is_settled: true });
+        assert!(it.found(Found::New, Some(9), 1061.));
+        // The clock was set back meanwhile.
+        assert!(!it.found(Found::Neither, Some(8), 10.));
+        assert_eq!(it.stage, Stage::Missing { is_settled: true });
+    }
+
+    /// Goes through all orders in which the app can end, answers can be lost and Hermes can be late.
+    #[test]
+    fn the_words_are_always_somewhere() {
+        // What Hermes does with each of the two steps, and when.
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Step {
+            AtOnce,
+            Late,
+            Never,
+        }
+        for (forgets, takes) in [Step::AtOnce, Step::Late, Step::Never]
+            .into_iter()
+            .flat_map(|it| [Step::AtOnce, Step::Late, Step::Never].map(|other| (it, other)))
+        {
+            let mut disk = Some(serde_json::to_string(&resend("Read it")).unwrap());
+            let mut hermes = vec![user(20, "Hi"), user(ROW, "Read it")];
+            let mut revision = 7;
+            let mut is_sent = false;
+            for time in 0..4 {
+                // Hermes works on what it got, at once or before the chat is read for the second time.
+                let is_now = |step| step == Step::AtOnce || step == Step::Late && time == 1;
+                if is_now(forgets) && hermes.iter().any(|row| row["row_id"] == ROW) {
+                    hermes.pop();
+                    revision += 1;
+                }
+                if is_sent && is_now(takes) && !hermes.iter().any(|row| row["row_id"] == 80) {
+                    hermes.push(sent(80, "Read it", "new"));
+                }
+                // The app starts, and reads the chat.
+                let Some(copy) = &disk else { break };
+                let mut copy: Resend = serde_json::from_str(copy).unwrap();
+                assert_eq!(copy.stage, Stage::Unclear);
+                let found = copy.look(&hermes).unwrap_or(Found::Neither);
+                let is_done = copy.found(found, Some(revision), 1000. + 100. * time as f64);
+                let has = |row: i64| hermes.iter().any(|it| it["row_id"] == row);
+                assert!(!is_done || has(ROW) || has(80), "{forgets:?} {takes:?}: the words are lost");
+                let is_offered = matches!(copy.stage, Stage::Missing { .. });
+                assert!(!is_offered || is_done || !has(ROW) && !has(80), "Hermes still has it");
+                if !is_done && is_offered {
+                    // The user sends it, but the app ends before the answer.
+                    (copy.sent_at, is_sent) = (Some(1000. + 100. * time as f64), true);
+                }
+                disk = (!is_done).then(|| serde_json::to_string(&copy).unwrap());
+            }
+            let count = hermes.iter().filter(|row| row["text"] == "Read it").count();
+            assert!(count + usize::from(disk.is_some()) >= 1 && count <= 1, "{forgets:?} {takes:?}");
+        }
+    }
+
+    #[test]
+    fn has_its_files_and_words() {
+        let mut it = resend("@file:/a.txt\n\nRead it");
+        assert_eq!(it.parts(), (vec![Kept { path: "/a.txt".into(), is_seen: false }], "Read it".into()));
+        it.message["text"] = IMAGE_QUESTION.into();
+        assert_eq!(it.parts(), (Vec::new(), String::new()));
+    }
+}
