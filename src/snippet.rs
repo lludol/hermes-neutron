@@ -1,5 +1,6 @@
 //! The words around what a search found in a message.
 
+use crate::joined;
 use std::ops::Range;
 
 /// How many characters are shown before the first hit, which has to be in view in a narrow list.
@@ -15,7 +16,7 @@ pub struct Snippet {
 impl Snippet {
     /// Reads a line in which the gateway has put `>>>` and `<<<` around each hit.
     pub fn parse(marked: &str) -> Self {
-        let line = marked.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = joined::snippet(marked).split_whitespace().collect::<Vec<_>>().join(" ");
         let mut parts = line.split(">>>");
         let mut text = shortened(parts.next().unwrap_or_default());
         let mut hits = Vec::new();

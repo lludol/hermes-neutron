@@ -593,6 +593,9 @@ async fn read_stored(gateway: &Gateway, params: Value, expected: &Expected) -> R
         params["cursor"] = cursor.into();
     };
     let start = rows.iter().position(|it| it["row_id"] == row).unwrap_or(0);
+    if rows.get(start).is_some_and(transcript::has_news) {
+        bail!("Hermes got it together with other news, which would be lost.");
+    }
     let (files, words) = refs::split_kept(&text);
     let stored = Stored { row, files, words, rows: rows.split_off(start) };
     if !expected.fits(&stored) {

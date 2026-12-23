@@ -1593,9 +1593,10 @@ impl ChatView {
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, cx),
             Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
-            Item::Notice(text) => {
-                let line = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
-                let line = line.tooltip(title_tooltip(text.clone().into())).child(text.clone());
+            Item::Notice(line) | Item::News { line, .. } => {
+                let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
+                let row = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
+                let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
                 div().flex().justify_center().child(line).into_any_element()
             }
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
@@ -1825,7 +1826,7 @@ impl ChatView {
         let is_open = is_long && self.open_queued.contains(&message.submission);
         let text = if is_open { refs::readable(message.text()) } else { text };
         // What Hermes says is one line, as it is between the messages.
-        let lines = if matches!(message.item, Item::Notice(_)) { 1 } else { 2 };
+        let lines = if matches!(message.item, Item::Notice(_) | Item::News { .. }) { 1 } else { 2 };
         let submission = message.submission.clone();
         let id = message.id.clone();
         // The gateway can't be asked about a message that it doesn't have yet.

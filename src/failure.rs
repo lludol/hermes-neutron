@@ -67,6 +67,8 @@ pub struct Turn {
     pub rows: Vec<i64>,
     /// It answers a message of the user, which can be sent again as it is.
     pub is_question: bool,
+    /// It answers a message with news of Hermes in it, which would be gone if the message was sent again.
+    pub has_news: bool,
     /// It used tools, whose work is still there.
     pub has_worked: bool,
     /// Its reply had begun.
@@ -169,9 +171,11 @@ impl Failure {
         self.turn.is_question && !self.turn.is_unsure && !self.can_go_on()
     }
 
-    /// Whether the reply only ended early, and something of it is there.
+    /// Whether Hermes can go on from here. The reply only ended early, and something of it is there, or the message
+    /// can't be sent again without a loss.
     pub fn can_go_on(&self) -> bool {
-        self.kind == Kind::Other(Reason::Unfinished) && (self.turn.has_written || self.turn.has_worked)
+        let is_begun = self.turn.has_written || self.turn.has_worked;
+        self.kind == Kind::Other(Reason::Unfinished) && is_begun || self.turn.has_news && !self.turn.is_unsure
     }
 
     pub fn title(&self) -> &'static str {

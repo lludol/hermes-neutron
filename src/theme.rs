@@ -149,11 +149,17 @@ fn is_installed(name: &SharedString, cx: &App) -> bool {
     text.resolve_font(&font(name.clone())) != text.resolve_font(&font("No font has this name"))
 }
 
-/// Shows a chat's whole title, for where there isn't enough room for it.
+/// Shows a chat's whole title, for where there isn't enough room for it. What is longer than the window is cut off
+/// at its end, or it would go over the edge.
 pub fn title_tooltip(title: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |window, cx| {
         let title = title.clone();
-        Tooltip::element(move |_, _| div().max_w(rems(26.25)).child(title.clone())).build(window, cx)
+        Tooltip::element(move |window, _| {
+            let lines = (window.viewport_size().height / (window.rem_size() * 1.5)) as usize;
+            let text = div().max_w(rems(26.25)).line_clamp(lines.saturating_sub(2).max(1)).text_ellipsis();
+            text.child(title.clone())
+        })
+        .build(window, cx)
     }
 }
 
