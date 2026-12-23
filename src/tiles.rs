@@ -17,10 +17,13 @@ use gpui::{
     EventEmitter, MouseButton, Pixels, ScrollHandle, SharedString, WeakEntity, Window, div, prelude::*, px,
     relative, rems,
 };
-use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
-    menu::{ContextMenuExt, DropdownMenu, PopupMenu},
+use gpui_kit::{
+    base::ElementExt,
+    component::{
+        Disableable, Icon, IconName, Sizable,
+        button::{Button, ButtonVariants},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu},
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -93,11 +96,13 @@ impl Tab {
         }
     }
 
+    /// A selection of text that begins in it stays in it, and doesn't go on in the next tile.
     fn view(&self) -> AnyElement {
-        match self {
+        let view = match self {
             Self::Chat(chat) => chat.clone().into_any_element(),
             Self::Room(room) => room.clone().into_any_element(),
-        }
+        };
+        div().size_full().child(view).contain_text_selection(("text", self.id())).into_any_element()
     }
 
     fn focus(&self, window: &mut Window, cx: &mut App) {

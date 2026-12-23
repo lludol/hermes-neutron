@@ -21,7 +21,7 @@ use crate::{
     secret::{self, Fields, SecretEvent},
     theme::{
         Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, paperclip_icon,
-        stop_icon, title_tooltip,
+        selectable, stop_icon, title_tooltip,
     },
     transcript::{
         self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
@@ -1473,7 +1473,7 @@ impl ChatView {
                 });
                 let marks = self.marks(key, theme);
                 let text = (!text.is_empty()).then(|| {
-                    let text = SelectableText::new(("message", key), text).highlights(marks.all);
+                    let text = selectable(("message", key), text).highlights(marks.all);
                     match marks.revealed {
                         Some(range) => text.reveal_range(range),
                         None => text,
@@ -1523,7 +1523,7 @@ impl ChatView {
             }
             Item::Error(text) => card(theme.error)
                 .text_color(theme.error)
-                .child(SelectableText::new(("error", key), text.clone()))
+                .child(selectable(("error", key), text.clone()))
                 .into_any_element(),
         };
         let older = if index == 0 { self.older_failure(theme, cx) } else { None };
@@ -1869,7 +1869,7 @@ impl ChatView {
                     (false, true) => "Type your answer below.",
                 };
                 card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes has a question"))
-                    .child(SelectableText::new("question", text.clone()))
+                    .child(selectable("question", text.clone()))
                     .when(!prompt.choices.is_empty(), |card| card.child(buttons))
                     .child(div().text_xs().text_color(theme.muted).child(hint))
                     .into_any_element()
@@ -2472,7 +2472,7 @@ pub fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpu
         .overflow_y_scroll()
         .font_family(cx.theme().mono_font_family.clone())
         .text_xs()
-        .child(SelectableText::new(id, text))
+        .child(selectable(id, text))
 }
 
 pub fn user_message(

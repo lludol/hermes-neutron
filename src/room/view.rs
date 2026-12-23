@@ -16,21 +16,18 @@ use crate::{
     groups::rooms::Member,
     lazy::LazyColumn,
     preferences::Preferences,
-    theme::{Theme, icon_slot, loader, mention_icon, paperclip_icon, stop_icon, title_tooltip},
+    theme::{Theme, icon_slot, loader, mention_icon, paperclip_icon, selectable, stop_icon, title_tooltip},
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, SharedString, StyleRefinement,
     WeakEntity, Window, div, img, prelude::*, px, rems,
 };
-use gpui_kit::{
-    base::SelectableText,
-    component::{
-        Disableable, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
-        input::Textarea,
-        menu::{DropdownMenu, PopupMenuItem},
-        message_scroller::MessageScroller,
-    },
+use gpui_kit::component::{
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    input::Textarea,
+    menu::{DropdownMenu, PopupMenuItem},
+    message_scroller::MessageScroller,
 };
 
 /// The entries of a room. Like those of a chat, they are drawn again only when they change.
@@ -218,7 +215,7 @@ impl RoomView {
                     });
                     files.collect()
                 });
-                let text = (!text.is_empty()).then(|| SelectableText::new(("message", key), text));
+                let text = (!text.is_empty()).then(|| selectable(("message", key), text));
                 // What a routine or another app wrote isn't from this user.
                 let from = from.map(|from| {
                     let from = div().max_w_full().truncate().pb_1().text_xs().child(from);
@@ -234,7 +231,7 @@ impl RoomView {
             }
             Kind::Error(text) => card(theme.error)
                 .text_color(theme.error)
-                .child(SelectableText::new(("error", key), text))
+                .child(selectable(("error", key), text))
                 .into_any_element(),
         };
         let older = self.older_error.as_ref().filter(|_| index == 0).map(|error| {
@@ -378,7 +375,7 @@ impl RoomView {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .children(why.map(|why| div().text_color(theme.error).child(why)))
                 .when(!text.is_empty(), |card| {
-                    let text = SelectableText::new("unsent", text);
+                    let text = selectable("unsent", text);
                     card.child(div().id("unsent-box").max_h(rems(7.5)).overflow_y_scroll().child(text))
                 })
                 .child(about)
