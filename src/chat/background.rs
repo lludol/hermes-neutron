@@ -1,7 +1,7 @@
 //! The line above the message that says what goes on besides the turn, and its list. Subagents and commands
 //! in the background go on after the turn is over, and can be stopped here.
 
-use super::{ChatEvent, ChatView, Loading, Phase, Status, elapsed};
+use super::{ChatEvent, ChatView, Loading, Phase, Status, cards::scroll_box, elapsed};
 use crate::{
     ago::now,
     ask, gateway,
@@ -9,7 +9,7 @@ use crate::{
     transcript::Event,
     work::{self, Counts, Job, Kind, Work},
 };
-use gpui::{Context, Div, SharedString, Stateful, Task, Window, div, prelude::*, rems};
+use gpui::{Context, Div, Pixels, Rems, SharedString, Stateful, Task, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     ActiveTheme, Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -26,6 +26,10 @@ const PAUSES: [u64; 3] = [5, 10, 20];
 
 /// The pause after these. Hermes' overview of all chats says earlier when a command ends, if Hermes has one.
 const LONG_PAUSE: u64 = 60;
+
+/// How high a row of the list is, and how high the list can get before it scrolls.
+const ROW: Rems = rems(1.75);
+const MOST_LIST: Rems = rems(13.75);
 
 /// What goes on in a chat besides its turn.
 #[derive(Default)]
@@ -56,6 +60,11 @@ impl Background {
     /// Whether running times are shown.
     pub(super) fn is_timed(&self) -> bool {
         self.is_open && !self.work.is_empty()
+    }
+
+    /// How high the whole list is, if it is open.
+    pub(super) fn list_height(&self) -> Rems {
+        if self.is_open { ROW * self.work.jobs().len() as f32 } else { rems(0.) }
     }
 
     /// The connection is gone, and nobody says when something ends.
@@ -199,7 +208,14 @@ impl ChatView {
     }
 
     /// Says what goes on besides the turn. A click shows the list.
-    pub(super) fn work_line(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    /// The list gets `most` high.
+    pub(super) fn work_line(
+        &self,
+        most: Pixels,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let summary = SharedString::from(self.background.work.summary()?);
         let is_open = self.background.is_open;
         // As long as the lists can't be read, only the numbers are known.
@@ -220,7 +236,12 @@ impl ChatView {
         let list = is_open.then(|| {
             let rows = self.background.work.jobs().iter().map(|job| self.job(job, theme, cx));
             let rows = rows.collect::<Vec<_>>();
-            div().id("jobs").flex().flex_col().max_h(rems(13.75)).overflow_y_scroll().children(rows)
+            let most = most.min(MOST_LIST.to_pixels(window.rem_size()));
+            // The bar is in the space at the edge of the message box, so that it covers no button.
+            let list = scroll_box("jobs".into(), div().flex().flex_col().children(rows), -0.5, window, cx);
+            div()
+                .on_children_prepainted(self.follow_height(cx, |drawn, height| drawn.work = height))
+                .child(list.max_h(most))
         });
         let error = self.background.error.clone().filter(|_| is_open);
         let error = error.map(|(_, error)| div().px_2().py_1().text_color(theme.error).child(error));
@@ -269,7 +290,7 @@ impl ChatView {
             .flex_none()
             .items_center()
             .gap_2()
-            .h(rems(1.75))
+            .h(ROW)
             .px_2()
             .rounded_sm()
             .hover(|style| style.bg(theme.hover))

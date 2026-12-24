@@ -206,7 +206,7 @@ impl ChatView {
         if self.has_computer() || !device::is_supported() || !Preferences::of(cx).offers_computer {
             return None;
         }
-        let button = Button::new("computer").small().ghost().icon(monitor_icon());
+        let button = Button::new("computer").small().ghost().flex_none().icon(monitor_icon());
         Some(
             button
                 .tooltip("Let this chat use your computer")

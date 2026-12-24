@@ -117,6 +117,11 @@ pub fn clock_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/clock.svg"))
 }
 
+/// For the model, where its name has no space.
+pub fn model_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/cpu.svg"))
+}
+
 pub fn subagent_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/bot.svg"))
 }

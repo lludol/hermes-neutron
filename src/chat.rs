@@ -13,6 +13,7 @@ mod retry;
 mod rewrite;
 mod run;
 mod schedule;
+mod space;
 mod todo;
 mod waiting;
 
@@ -34,7 +35,7 @@ use crate::{
     store,
     theme::{
         Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, message_box,
-        paperclip_icon, push_icon, selectable, stop_icon, title_tooltip,
+        model_icon, paperclip_icon, push_icon, selectable, stop_icon, title_tooltip,
     },
     transcript::{
         self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
@@ -48,15 +49,15 @@ use answer::{AnswerBox, Receipt};
 use anyhow::{Result, anyhow, bail};
 use background::Background;
 use cards::{
-    Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title, rows_height, rows_width,
-    scrolling_rows,
+    Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title, least_height, rows_height,
+    rows_width, scroll_box, scrolling_rows,
 };
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter,
     ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, Pixels, Rems, SharedString, Stateful,
-    StyleRefinement, Task, WeakEntity, Window, div, img, prelude::*, rems,
+    StyleRefinement, Task, WeakEntity, Window, div, img, prelude::*, px, rems,
 };
 use gpui_kit::{
     base::{SelectableText, TextView, TextViewState},
@@ -75,6 +76,7 @@ use resend::Resends;
 use rewrite::Editing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use space::{Share, Wants};
 use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet},
@@ -83,6 +85,18 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+
+/// A small button is this high, and as wide if it has only an icon.
+const BUTTON: Rems = rems(1.5);
+
+/// The space between the buttons below the text.
+const GAP: Rems = rems(0.25);
+
+/// How wide the button of the model is when only its sign is there.
+const MODEL_SIGN: Rems = rems(1.875);
+
+/// In less space than this, nothing could be read of the name of a model.
+const LEAST_MODEL: Rems = rems(4.5);
 
 /// How many stored rows are read at once.
 const PAGE: usize = 60;
@@ -315,6 +329,10 @@ pub struct ChatView {
     background: Background,
     /// The to-do list of Hermes.
     plan: todo::Plan,
+    /// How high its parts were, which decides how high they can get.
+    sizes: space::Drawn,
+    /// How many lines the message box has at most now.
+    rows: usize,
 }
 
 /// A reply as it is drawn.
@@ -387,7 +405,8 @@ fn newest_page(mut params: Value) -> Value {
 impl ChatView {
     pub fn new(chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ChatRef { key, title } = chat;
-        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
+        let composer =
+            cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, space::MOST_ROWS).submit_on_enter(true));
         cx.subscribe_in(&composer, window, |this, composer, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
             InputEvent::Focus => this.load_history(cx),
@@ -512,6 +531,8 @@ impl ChatView {
             is_stopping: false,
             background: Background::default(),
             plan: todo::Plan::default(),
+            sizes: space::Drawn::default(),
+            rows: space::MOST_ROWS,
         }
     }
 
@@ -2378,7 +2399,12 @@ impl ChatView {
         Some(Asking { id, color, title, content, most, answers }.draw(window, cx))
     }
 
-    fn model_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn model_button(
+        &self,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let is_changing = self.model.wanted.is_some() && !self.key.is_new() && !self.model.is_deferred;
         let mut name = String::new();
         let label = match self.model.wanted.as_ref().or(self.model.current.as_ref()) {
@@ -2398,6 +2424,18 @@ impl ChatView {
             }
             None => div().text_color(theme.muted).child("Model"),
         };
+        let is_later = self.model.is_deferred && self.model.wanted.is_some();
+        let least = LEAST_MODEL.to_pixels(window.rem_size());
+        // Then a sign stands for it, and the tooltip says the rest.
+        let is_short = self.sizes.model.is_some_and(|width| width < least);
+        let label = if is_short {
+            if is_later {
+                name.push_str(" from the next turn");
+            }
+            div().children((!is_changing).then(|| model_icon().small()))
+        } else {
+            label
+        };
         let can_change = self.is_ready() && !is_changing;
         let button = Button::new("model").ghost().small().min_w_0().flex_shrink(1.).disabled(!can_change);
         let button = button.when(!name.is_empty(), |button| button.tooltip(name)).child(
@@ -2408,11 +2446,13 @@ impl ChatView {
                 .gap_1()
                 .text_xs()
                 .child(label)
-                .when(self.model.is_deferred && self.model.wanted.is_some(), |it| {
+                .when(is_later && !is_short, |it| {
                     it.child(div().min_w_0().truncate().text_color(theme.warning).child("from the next turn"))
                 })
                 .when(is_changing, |it| it.child(loader(12., theme.accent)))
-                .child(Icon::new(IconName::ChevronDown).xsmall().flex_none().text_color(theme.muted)),
+                .when(!is_short, |it| {
+                    it.child(Icon::new(IconName::ChevronDown).xsmall().flex_none().text_color(theme.muted))
+                }),
         );
         let this = cx.weak_entity();
         let picker = self.picker.clone();
@@ -2435,9 +2475,20 @@ impl ChatView {
             .content(move |_, _, _| div().children(picker.clone()))
     }
 
-    /// The files that go with the next message.
-    fn attachments(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        if !self.has_files() && self.attaching == 0 {
+    /// Whether the message box has a place for files.
+    fn shows_files(&self) -> bool {
+        self.has_files() || self.attaching > 0
+    }
+
+    /// The files that go with the next message. They scroll if they need more than `most`.
+    fn attachments(
+        &self,
+        most: Pixels,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        if !self.shows_files() {
             return None;
         }
         let kept = self.kept.iter().enumerate().map(|(index, file)| {
@@ -2471,60 +2522,116 @@ impl ChatView {
             )
         });
         let spinner = (self.attaching > 0).then(|| loader(12., theme.muted));
-        Some(div().flex().flex_wrap().items_center().gap_2().children(kept).children(chips).children(spinner))
+        let files = div().flex().flex_wrap().items_center().gap_2();
+        let files = files.children(kept).children(chips).children(spinner);
+        let files = div()
+            .on_children_prepainted(self.follow_height(cx, |drawn, height| drawn.all_files = height))
+            .child(files);
+        let files = scroll_box("files".into(), div().child(files), -0.5, window, cx).max_h(most);
+        let files = div()
+            .on_children_prepainted(self.follow_height(cx, |drawn, height| drawn.files = height))
+            .child(files);
+        Some(files)
     }
 
-    fn composer(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// What else is in the message box, above the text.
+    fn extras(
+        &self,
+        share: Share,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let parts = [
+            self.work_line(share.work, theme, window, cx),
+            self.kept_line(theme, cx),
+            self.answer_line(theme),
+            self.editing_line(theme, cx),
+            self.attachments(share.files, theme, window, cx),
+        ];
+        parts.iter().any(Option::is_some).then(|| {
+            let extras = div().flex().flex_col().gap_2().children(parts.into_iter().flatten());
+            div()
+                .on_children_prepainted(self.follow_height(cx, |drawn, height| drawn.extras = height))
+                .child(extras)
+                .into_any_element()
+        })
+    }
+
+    /// In a tight tile it `is_tight`, and has no `extras`. They are above it then, with its other buttons.
+    fn composer(
+        &self,
+        extras: Option<AnyElement>,
+        is_tight: bool,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         // What is saved is what the user sees.
         let is_saving = self.is_preparing && self.is_changing_queued();
         let this = cx.weak_entity();
         let paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
             this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
         };
-        let composer =
-            div().flex().flex_col().gap_2().p_2().rounded_md().border_1().map(|composer| match () {
-                // It belongs to the card. That the chat can use the computer is said by its line in any case.
-                _ if self.answer_box.is_open() => {
-                    composer.border_color(theme.highlight.opacity(0.5)).bg(theme.highlight.opacity(0.08))
-                }
-                _ if self.has_computer() => composer.border_color(theme.warning.opacity(0.5)).bg(theme.panel),
-                _ => composer.border_color(theme.border).bg(theme.panel),
-            });
+        let composer = div().flex().flex_col().rounded_md().border_1().map(|composer| match () {
+            // It belongs to the card. That the chat can use the computer is said by its line in any case.
+            _ if self.answer_box.is_open() => {
+                composer.border_color(theme.highlight.opacity(0.5)).bg(theme.highlight.opacity(0.08))
+            }
+            _ if self.has_computer() => composer.border_color(theme.warning.opacity(0.5)).bg(theme.panel),
+            _ => composer.border_color(theme.border).bg(theme.panel),
+        });
+        let composer = if is_tight { composer.gap_1().p_1() } else { composer.gap_2().p_2() };
+        let text = message_box(&self.composer, self.placeholders(), paste, is_saving, theme);
+        let text = div()
+            .on_children_prepainted(self.follow_height(cx, |drawn, height| drawn.text = height))
+            .child(self.with_recall(text, cx));
         // The list comes first, so that Escape closes only it.
-        self.with_files(composer, theme, cx)
+        let composer = self
+            .with_files(composer, theme, cx)
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
             .children(self.access_line(theme, cx))
-            .children(self.work_line(theme, cx))
-            .children(self.kept_line(theme, cx))
-            .children(self.answer_line(theme))
-            .children(self.editing_line(theme, cx))
-            .children(self.attachments(theme, cx))
-            .child(
-                self.with_recall(
-                    message_box(&self.composer, self.placeholders(), paste, is_saving, theme),
-                    cx,
-                ),
-            )
-            .child(self.toolbar(theme, cx))
+            .children(extras);
+        let send = self.send_button(cx);
+        if is_tight {
+            let row = div().flex().items_end().gap_1();
+            // The button is at the height of the last line.
+            return composer.child(
+                row.child(text.flex_1().min_w_0().overflow_hidden())
+                    .child(div().flex_none().py(px(6.)).pr_1().child(send)),
+            );
+        }
+        let buttons = div().flex().items_center().gap_1();
+        composer.child(text).child(buttons.child(self.tools(theme, window, cx)).child(send))
     }
 
-    /// The buttons below the text that the user writes.
-    fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// The buttons below the text that the user writes, without the one that sends it.
+    fn tools(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let is_question = self.answer_box.is_open();
         let is_changing = self.is_changing_queued();
-        let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
-        let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
-        // What the user wrote can still be sent while Hermes works.
-        let can_stop =
-            is_empty && !is_changing && self.gateway.is_some() && self.transcript.phase == Phase::Working;
+        // Where it is too narrow, a button that doesn't fit goes on a second line, which isn't seen, and so do all after
+        // it. So none covers the button that sends. The space around the buttons is for their focus rings.
         div()
+            .flex_1()
+            .min_w_0()
+            .h(BUTTON.to_pixels(window.rem_size()) + px(6.))
+            .overflow_hidden()
+            .m(px(-3.))
+            // The gap after the empty part below.
+            .ml(px(-3.) - GAP.to_pixels(window.rem_size()))
+            .p(px(3.))
             .flex()
+            .flex_wrap()
+            .content_start()
             .items_center()
-            .gap_1()
+            .gap(GAP)
+            // With this before it, the first button can go there too.
+            .child(div().w_0().h(BUTTON))
             .child(
                 Button::new("attach")
                     .ghost()
                     .small()
+                    .flex_none()
                     .icon(paperclip_icon())
                     .tooltip(match () {
                         _ if is_question => answer::NO_FILES,
@@ -2535,27 +2642,47 @@ impl ChatView {
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
             .children(self.access_button(cx))
-            .child(div().flex_1().min_w_0().flex().child(self.model_button(theme, cx)))
-            .child(match can_stop {
-                true => Button::new("stop")
-                    .primary()
-                    .small()
-                    .icon(stop_icon())
-                    .tooltip("Stop")
-                    .disabled(self.is_stopping)
-                    .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
-                false => Button::new("send")
-                    .primary()
-                    .small()
-                    .icon(if is_changing { IconName::Check } else { IconName::ArrowUp })
-                    .tooltip(match () {
-                        _ if is_question => "Send your answer (Enter)",
-                        _ if is_changing => "Save the waiting message (Enter)",
-                        _ => "Send (Enter)",
-                    })
-                    .disabled(is_empty || !self.is_ready() || is_changing && !self.can_save_queued())
-                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-            })
+            .child(
+                div()
+                    .on_children_prepainted(self.follow_model(cx))
+                    .flex_1()
+                    // As wide as the sign for the model.
+                    .min_w(MODEL_SIGN)
+                    .child(div().flex().child(self.model_button(theme, window, cx))),
+            )
+    }
+
+    /// It stops Hermes while it works and there is nothing to send.
+    fn send_button(&self, cx: &mut Context<Self>) -> Button {
+        let is_question = self.answer_box.is_open();
+        let is_changing = self.is_changing_queued();
+        let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
+        let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
+        // What the user wrote can still be sent while Hermes works.
+        let can_stop =
+            is_empty && !is_changing && self.gateway.is_some() && self.transcript.phase == Phase::Working;
+        match can_stop {
+            true => Button::new("stop")
+                .primary()
+                .small()
+                .flex_none()
+                .icon(stop_icon())
+                .tooltip("Stop")
+                .disabled(self.is_stopping)
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+            false => Button::new("send")
+                .primary()
+                .small()
+                .flex_none()
+                .icon(if is_changing { IconName::Check } else { IconName::ArrowUp })
+                .tooltip(match () {
+                    _ if is_question => "Send your answer (Enter)",
+                    _ if is_changing => "Save the waiting message (Enter)",
+                    _ => "Send (Enter)",
+                })
+                .disabled(is_empty || !self.is_ready() || is_changing && !self.can_save_queued())
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+        }
     }
 }
 
@@ -2639,12 +2766,36 @@ impl Render for ChatView {
         let has_cards = cards.iter().any(Option::is_some);
         self.files_at.follow_cards(has_cards, Instant::now());
         let queue = self.queue(theme, window, cx);
+        let question = self.transcript.prompts.first().map(card_id);
+        let wants = Wants {
+            has_cards,
+            question: question.map_or(Pixels::ZERO, |id| least_height(&id, window, cx)),
+            has_access: self.has_computer(),
+            work: self.background.list_height().to_pixels(window.rem_size()),
+        };
+        let share = self.sizes.share(wants, window.rem_size());
+        if self.rows != share.rows {
+            self.rows = share.rows;
+            self.composer.update(cx, |composer, cx| composer.set_auto_grow(1, share.rows, cx));
+        }
         let below = [
             self.activity(theme, cx),
-            self.todo_line(has_cards, self.queue_height(window, cx), theme, window, cx),
+            self.todo_line(wants, self.queue_height(window, cx), theme, window, cx),
             queue,
         ];
-        let cards = card_area(cards.into_iter().chain(below).flatten().collect(), window, cx);
+        let extras = self.extras(share, theme, window, cx);
+        let has_extras = extras.is_some();
+        let (above, extras) = match share.is_tight {
+            true => {
+                // As wide as in the message box, so that it is as high there.
+                let place = |it: AnyElement| div().px(rems(0.5)).mx(px(1.)).child(it).into_any_element();
+                let tools = place(self.tools(theme, window, cx).into_any_element());
+                (vec![extras.map(place), Some(tools)], None)
+            }
+            false => (Vec::new(), extras),
+        };
+        let cards = cards.into_iter().chain(below).chain(above).flatten().collect();
+        let cards = card_area(cards, window, cx);
         div()
             .on_children_prepainted(self.follow_tile(cx))
             .size_full()
@@ -2663,18 +2814,25 @@ impl Render for ChatView {
             .child(body)
             .child(
                 // The cards and the queue give way in a low tile, so that the message box stays.
-                div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
-                    column().min_h_0().flex().flex_col().gap_2().children(cards).child(
-                        div()
-                            .on_children_prepainted(self.follow_below(cx))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .children(problems)
-                            .child(self.composer(theme, cx)),
+                div()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .px_5()
+                    .pb(rems(if share.is_tight { 0.25 } else { 1. }))
+                    .pt_1()
+                    .child(
+                        column().min_h_0().flex().flex_col().gap_2().children(cards).child(
+                            div()
+                                .on_children_prepainted(self.follow_below(has_extras, cx))
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(problems)
+                                .child(self.composer(extras, share.is_tight, theme, window, cx)),
+                        ),
                     ),
-                ),
             )
     }
 }
@@ -2978,10 +3136,11 @@ impl UnsentCard {
     pub fn draw(self, theme: Theme, window: &mut Window, cx: &mut App) -> AnyElement {
         let Self { id, title, why, about, files, text, buttons } = self;
         let content = div()
-            .children(why.map(|why| div().text_color(theme.error).child(why)))
             .child(about)
             .when(!files.is_empty(), |it| it.child(div().text_xs().text_color(theme.muted).child(files)))
-            .when(!text.is_empty(), |it| it.child(selectable("unsent", text)));
+            .when(!text.is_empty(), |it| it.child(selectable("unsent", text)))
+            // It can be a code that says nothing to the user, so it comes last.
+            .children(why.map(|why| div().text_color(theme.error).child(why)));
         let (content, answers) = (Some(content), Some(card_buttons().children(buttons)));
         let (title, color) = (card_title(title), theme.highlight);
         Asking { id, color, title, content, most: rems(15.), answers }.draw(window, cx)
