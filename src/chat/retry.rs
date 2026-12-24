@@ -1,7 +1,11 @@
 //! The card of the failure that a chat stopped at, and the way on from there. Nothing is ever tried again by
 //! itself, since each message costs money.
 
-use super::{ChatView, card, code};
+use super::{
+    ChatView, card,
+    cards::{card_button, card_buttons},
+    code,
+};
 use crate::{
     ago::{now, user_zone},
     failure::{self, Failure, Kind, Reason},
@@ -9,10 +13,7 @@ use crate::{
     theme::{Theme, clock_icon, icon_slot, selectable, title_tooltip},
 };
 use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, rems};
-use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable, button::ButtonVariants};
 use jiff::tz::TimeZone;
 use std::time::Duration;
 
@@ -246,18 +247,16 @@ impl ChatView {
             line.child(clock).child(div().min_w_0().child(reset))
         });
         let details_button = has_details.then(|| {
-            Button::new("failure-details")
-                .ghost()
-                .small()
-                .label(if is_open { "Hide details" } else { "Details" })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            card_button("failure-details", if is_open { "Hide details" } else { "Details" }).ghost().on_click(
+                cx.listener(move |this, _, _, cx| {
                     this.toggle(index, key, cx);
                     this.redraw(cx);
-                }))
+                }),
+            )
         });
         let is_about_money = shown.is_about_money();
         let billing = shown.billing_url.clone().map(|url| {
-            let button = Button::new("billing").small().label("Open billing page").tooltip(url.clone());
+            let button = card_button("billing", "Open billing page").tooltip(url.clone());
             let button = if is_about_money { button.primary() } else { button.outline() };
             button.on_click(move |_, _, cx| cx.open_url(&url))
         });
@@ -266,13 +265,13 @@ impl ChatView {
             match &shown.suggestion {
                 Some((choice, name)) => {
                     let choice = choice.clone();
-                    let button = Button::new("suggested-model").label(format!("Use {name}"));
+                    let button = card_button("suggested-model", format!("Use {name}"));
                     Some(button.on_click(
                         cx.listener(move |this, _, _, cx| this.set_model(choice.clone(), None, cx)),
                     ))
                 }
                 None if shown.offers_models => {
-                    let button = Button::new("other-model").label("Use another model");
+                    let button = card_button("other-model", "Use another model");
                     Some(button.on_click(cx.listener(|this, _, window, cx| {
                         if this.picker.is_none() {
                             this.open_picker(window, cx);
@@ -282,18 +281,18 @@ impl ChatView {
                 }
                 None => None,
             };
-        let model = model.map(|button| button.small().outline().disabled(!is_ready));
+        let model = model.map(|button| button.outline().disabled(!is_ready));
         let retry = shown.retry.map(|is_ready| {
-            let button = Button::new("retry-turn").small().label("Retry").disabled(!is_ready);
+            let button = card_button("retry-turn", "Retry").disabled(!is_ready);
             let button = if is_about_money { button.outline() } else { button.primary() };
             button.on_click(cx.listener(|this, _, window, cx| this.retry_failed(window, cx)))
         });
         let go_on = shown.can_continue.map(|is_ready| {
-            let button = Button::new("continue").small().label("Continue").disabled(!is_ready);
+            let button = card_button("continue", "Continue").disabled(!is_ready);
             let button = if is_about_money { button.outline() } else { button.primary() };
             button.on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx)))
         });
-        let buttons = div().flex().flex_wrap().flex_auto().justify_end().gap_2().children(details_button);
+        let buttons = card_buttons().flex_auto().max_w_full().justify_end().children(details_button);
         let buttons = buttons.children(model).children(billing).children(retry).children(go_on);
         card(color)
             .flex()

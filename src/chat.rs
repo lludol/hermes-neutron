@@ -3,6 +3,7 @@
 mod access;
 mod answer;
 mod background;
+pub mod cards;
 mod find;
 pub mod resend;
 mod retry;
@@ -38,6 +39,7 @@ pub use access::{Shown, is_hidden, visible};
 use answer::AnswerBox;
 use anyhow::{Result, anyhow, bail};
 use background::Background;
+use cards::{card_area, card_button, card_buttons, low_card, scroll_area};
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
@@ -571,6 +573,8 @@ impl ChatView {
         self.end_access(device::NOT_OPEN, cx);
         self.gateway = None;
         self.subscription = None;
+        // What is still being read isn't for this chat any more, and would follow it again.
+        self.reading = Task::ready(());
         self.background.clear();
         let draft = self.take_draft(cx);
         (self.looking, self.taken_back) = (None, None);
@@ -996,6 +1000,8 @@ impl ChatView {
         self.open_reply = open_reply;
         for index in &updated {
             let entry = &self.transcript.entries()[*index];
+            // Hermes can join another message with it.
+            self.questions.remove(&entry.key);
             if let Item::Assistant(text) = &entry.item
                 && let Some(reply) = self.replies.get_mut(&entry.key)
             {
@@ -1883,7 +1889,7 @@ impl ChatView {
     fn prompt(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let prompt = self.transcript.prompts.first()?;
         let is_busy = self.answering.is_some() || !self.is_ready();
-        let mut buttons = div().flex().flex_wrap().gap_2();
+        let mut buttons = card_buttons();
         let card = card(theme.highlight).flex().flex_col().gap_3();
         Some(match &prompt.kind {
             PromptKind::Secret(secret) => {
@@ -1898,7 +1904,7 @@ impl ChatView {
                     .child(fields)
                     .into_any_element()
             }
-            PromptKind::Command { .. } => return self.command_card(prompt, theme, cx),
+            PromptKind::Command { .. } => return self.command_card(prompt, theme, window, cx),
             PromptKind::Approval { command, description } => {
                 // To refuse comes last, and not between two ways to agree.
                 let mut choices = prompt.choices.iter().collect::<Vec<_>>();
@@ -1914,11 +1920,7 @@ impl ChatView {
                         other => other,
                     };
                     let (prompt, choice) = (prompt.clone(), choice.clone());
-                    let button = Button::new(id(&choice))
-                        .small()
-                        .max_w_full()
-                        .label(label.to_owned())
-                        .disabled(is_busy);
+                    let button = card_button(id(&choice), label.to_owned()).disabled(is_busy);
                     let button = if choice == "once" { button.primary() } else { button.outline() };
                     buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
                         // A second click must not agree to the card that comes next.
@@ -1943,13 +1945,8 @@ impl ChatView {
                 for (index, choice) in prompt.choices.iter().enumerate() {
                     let is_picked = self.picks.contains(&index);
                     let (prompt, answer) = (prompt.clone(), choice.clone());
-                    let button = Button::new(id(&format!("choice-{index}")))
-                        .small()
-                        .max_w_full()
-                        .label(choice.clone())
-                        // The label is cut off if it is wider than the card.
-                        .when(choice.chars().count() > 30, |button| button.tooltip(choice.clone()))
-                        .disabled(is_busy);
+                    let button =
+                        card_button(id(&format!("choice-{index}")), choice.clone()).disabled(is_busy);
                     let button = if is_picked { button.primary() } else { button.outline() };
                     buttons = buttons.child(button.on_click(cx.listener(move |this, _, window, cx| {
                         if !this.shown_question.is_seen(&prompt.id) {
@@ -1977,27 +1974,25 @@ impl ChatView {
                 };
                 let hint = div().max_w_full().text_xs().text_color(theme.muted).child(hint);
                 let instead = (!is_box_free).then(|| {
-                    Button::new(id("answer-instead"))
-                        .small()
+                    card_button(id("answer-instead"), "Type your answer")
                         .outline()
-                        .label("Type your answer")
                         .tooltip("Your draft comes back once you have answered")
                         .disabled(is_busy)
                         .on_click(cx.listener(|this, _, window, cx| this.answer_instead(window, cx)))
                 });
-                let hint = div().flex_none().flex().flex_wrap().items_center().gap_2().child(hint);
+                let hint = card_buttons().child(hint);
+                let is_long = cards::is_long(text);
                 let text = selectable(id("question"), text.clone());
-                // Most questions are one line.
-                let text = schedule::scroll_area(id("question-box"), text, window, cx).min_h(rems(1.5));
-                // The text gives way first. With many choices in a small tile, the whole card scrolls.
-                card.min_h_0()
-                    .id(id("question-card"))
-                    .overflow_y_scroll()
+                let text = match is_long {
+                    true => scroll_area(id("question-box"), text, window, cx),
+                    false => div().flex_none().child(text),
+                };
+                let content = div()
                     .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child("Hermes has a question"))
                     .child(text)
-                    .when(!prompt.choices.is_empty(), |card| card.child(buttons.flex_none()))
-                    .child(hint.children(instead))
-                    .into_any_element()
+                    .when(!prompt.choices.is_empty(), |content| content.child(buttons))
+                    .child(hint.children(instead));
+                low_card(id("question-card"), theme.highlight, content, window, cx).into_any_element()
             }
         })
     }
@@ -2016,10 +2011,8 @@ impl ChatView {
         // Hermes takes back what this turn asked.
         let is_asking = self.transcript.prompts.iter().any(|it| Some(it.generation) == lost.generation);
         let error = lost.error.clone();
-        let button = Button::new("dismiss-lost")
-            .small()
+        let button = card_button("dismiss-lost", "Dismiss")
             .primary()
-            .label("Dismiss")
             .disabled(self.is_dismissing || !self.is_ready())
             .on_click(cx.listener(move |this, _, _, cx| this.dismiss_lost(&lost, cx)));
         Some(
@@ -2027,7 +2020,7 @@ impl ChatView {
                 .child(text)
                 .when(is_asking, |card| card.child("Answer the question first, or it is dismissed too."))
                 .children(error.map(|error| div().text_xs().text_color(theme.error).child(error)))
-                .child(div().flex().child(button)),
+                .child(card_buttons().child(button)),
         )
     }
 
@@ -2044,22 +2037,18 @@ impl ChatView {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                 .child(question.text)
                 .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(Button::new("use-model").small().primary().label("Use it").on_click(
-                            cx.listener(move |this, _, _, cx| {
+                    card_buttons()
+                        .child(card_button("use-model", "Use it").primary().on_click(cx.listener(
+                            move |this, _, _, cx| {
                                 this.set_model(choice.clone(), Some(token.clone()), cx);
+                            },
+                        )))
+                        .child(card_button("keep-model", "Keep the old one").outline().on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.model.question = None;
+                                cx.notify();
                             }),
-                        ))
-                        .child(
-                            Button::new("keep-model").small().outline().label("Keep the old one").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.model.question = None;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
+                        )),
                 ),
         )
     }
@@ -2301,6 +2290,14 @@ impl Render for ChatView {
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
         let takes_files = !self.answer_box.is_open();
+        let cards = [
+            self.failure(theme, cx).map(IntoElement::into_any_element),
+            self.prompt(theme, window, cx),
+            self.lost_card(theme, cx).map(IntoElement::into_any_element),
+            self.unsent(theme, cx).map(IntoElement::into_any_element),
+            self.model_question(theme, cx).map(IntoElement::into_any_element),
+        ];
+        let cards = card_area("cards", cards.into_iter().flatten().collect(), window, cx);
         div()
             .size_full()
             .flex()
@@ -2324,11 +2321,7 @@ impl Render for ChatView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .children(self.failure(theme, cx))
-                        .children(self.prompt(theme, window, cx))
-                        .children(self.lost_card(theme, cx))
-                        .children(self.unsent(theme, cx))
-                        .children(self.model_question(theme, cx))
+                        .children(cards)
                         .children(self.activity(theme, cx))
                         .children(self.queue(theme, cx))
                         .children(problems)
@@ -2459,7 +2452,7 @@ async fn read_chat(
 ) -> Result<Opened> {
     let profile = resume["profile"].clone();
     // The chat may be left, or end what it had, before the answer comes.
-    let _held = Subscription::hold(gateway, &resume["session_id"], &profile);
+    let _asking = Subscription::ask(gateway, &resume["session_id"], &profile);
     // Both have to end even if one fails, since the first one subscribes.
     let (snapshot, page) = futures::join!(gateway.call("session.resume", resume), read_page(gateway, page));
     let snapshot = snapshot?;
@@ -2607,9 +2600,11 @@ pub fn column() -> Div {
 pub fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
     card(theme.error)
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_3()
-        .child(div().flex_1().min_w_0().text_color(theme.error).child(error))
+        // In a narrow tile, the button is below the text.
+        .child(div().flex_1().flex_basis(rems(10.)).min_w_0().text_color(theme.error).child(error))
         .child(retry)
 }
 
@@ -2639,7 +2634,7 @@ pub fn unsent_card(
             card.child(div().id("unsent-box").max_h(rems(7.5)).overflow_y_scroll().child(text))
         })
         .child(about)
-        .child(div().flex().gap_2().children(buttons))
+        .child(card_buttons().children(buttons))
 }
 
 /// Text as it is, in a box that scrolls.

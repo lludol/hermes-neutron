@@ -3,7 +3,11 @@
 //! the chat can then run commands and use the screen without another question, and a line above the message
 //! says so until it ends.
 
-use super::{ChatEvent, ChatView, Loading, Status, card, code};
+use super::{
+    ChatEvent, ChatView, Loading, Status,
+    cards::{card_button, card_buttons, low_card, scroll_area},
+    code,
+};
 use crate::{
     ask,
     device::{self, Access, Candidate, Decision},
@@ -192,16 +196,16 @@ impl ChatView {
         &self,
         prompt: &Prompt,
         theme: Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let PromptKind::Command { text, summary, is_screen } = &prompt.kind else { return None };
         let text = if text.trim().is_empty() { summary } else { text };
         let (height, fitting) = BOX;
         let lines = text.lines().count();
-        let button = |name: &str, is_allowed: bool, cx: &mut Context<Self>| {
+        let button = |name: &str, label: &'static str, is_allowed: bool, cx: &mut Context<Self>| {
             let id = prompt.id.clone();
-            Button::new(SharedString::from(format!("{name}-{id}")))
-                .small()
+            card_button(SharedString::from(format!("{name}-{id}")), label)
                 .on_click(cx.listener(move |this, _, _, cx| this.answer_access(&id, is_allowed, cx)))
         };
         let count = self.transcript.prompts.iter().filter(|it| it.is_command()).count();
@@ -210,30 +214,24 @@ impl ChatView {
             (count > 1).then(|| format!("{} more waiting", count - 1)),
         ];
         let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let buttons = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(button("let", true, cx).primary().label("Allow"))
-            .child(button("keep", false, cx).outline().label("Refuse"))
-            .child(div().text_xs().text_color(theme.muted).child(notes));
+        let buttons = card_buttons()
+            .child(button("let", "Allow", true, cx).primary())
+            .child(button("keep", "Refuse", false, cx).outline())
+            .child(div().max_w_full().text_xs().text_color(theme.muted).child(notes));
         let first = match is_screen {
             true => "Hermes wants to use your screen, and starts with this:",
             false => "Hermes wants to run this first:",
         };
         let command = code("device-command", visible(text), theme, cx).max_h(rems(height));
-        Some(
-            card(theme.warning)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(TITLE))
-                .child(WARNING)
-                .child(first)
-                .child(command)
-                .child(buttons)
-                .into_any_element(),
-        )
+        // The warning gives way first in a low tile, so that the command and the buttons stay in view.
+        let warning = scroll_area("access-warning".into(), WARNING, window, cx).max_h(rems(40.));
+        let content = div()
+            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(TITLE))
+            .child(warning)
+            .child(first)
+            .child(command.flex_none())
+            .child(buttons);
+        Some(low_card("access-card".into(), theme.warning, content, window, cx).into_any_element())
     }
 
     /// Asks for the access. While the chat has it, `access_line` is there instead.

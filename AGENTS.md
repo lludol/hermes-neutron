@@ -54,7 +54,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
 - Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip. If in doubt, all of it is shown as it is, and counts as joined.
-- Hermes says after the start of a turn what it answers, and events can overtake that. So a message of the user stays in the queue or in the chat until then, and is always there exactly once: `join_news` in `src/transcript.rs`.
+- Hermes says after the start of a turn what it answers, and events can overtake that. So a message of the user stays in the queue or in the chat until then, and is always there exactly once: `join_others` in `src/transcript.rs`. Messages without news that one turn answers are one bubble from its start, since Hermes stores them as one and doesn't say where the next one begins.
 
 ### Space
 
@@ -148,7 +148,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - To refuse or cancel never stands between two ways to agree.
 - One click answers one question of Hermes. A second click right after it must not reach the next card, so only a card that the user could see takes a yes: `shown_question`.
 - While a question waits, an empty message box takes the answer, and it says so and looks like the card: `src/chat/answer.rs`. What is in it before is a draft: it goes out as a message, or is put aside by a click and comes back after the answer. An answer that the question didn't wait for, or that didn't arrive, stays in the box, and a line there says what it is now. An answer has no files, so none can be added to it.
-- A card above the message box that is higher than its tile scrolls inside, and its buttons and the message box stay in view.
+- A card above the message box that is higher than its tile scrolls inside, and the message box stays in view. Long text gives way first, so that the buttons stay in view too if there is any space, and what scrolls always shows its bar: `low_card` and `card_area` in `src/chat/cards.rs`.
+- The buttons of a card are `card_button` in `card_buttons`, so that they fit into the narrowest tile: they go on another line, and a long label is cut off, with a tooltip.
 - What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
 - What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `store_file`.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
@@ -164,6 +165,10 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Don't use GPUI Kit's `Spinner` or `ShimmerText`, which draw their view again for every frame. Use `loader()`.
 - Lists draw only the rows that can be seen (`uniform_list`, `MessageScroller`).
 - The list and the messages are cached views. Call `cx.notify` on the view that changed, and only when something did change.
+
+## Connection
+
+- Hermes takes messages, files and answers only for a chat that this connection follows, and has one subscription for each. So nothing but `Subscription` in `src/gateway.rs` ends one, once no part of the app needs it and no question for one is on its way.
 
 ## Security
 

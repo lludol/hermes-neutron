@@ -4,7 +4,7 @@ use super::log::RoomFile;
 use crate::{
     attachment::readable_size,
     chat::ChatKey,
-    files::{Download, Fetched, Target, Transfer, busy_buttons, file_box, store_file},
+    files::{Download, Fetched, Target, Transfer, busy_buttons, file_box, file_buttons, store_file},
     gateway::Gateway,
     picture::Picture,
     refs,
@@ -148,7 +148,7 @@ impl RoomFiles {
         } else {
             let open =
                 refs::can_open(&file.name).then(|| button("open", "Open").on_click(act(Target::Program)));
-            div().flex().flex_none().gap_2().children(open).child(match known.saved.clone() {
+            file_buttons().children(open).child(match known.saved.clone() {
                 Some(saved) => button("reveal", "Show in folder")
                     .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&saved))),
                 None => button("save", "Save").on_click(act(Target::Downloads)),

@@ -10,8 +10,9 @@ use crate::{
     ago::now,
     attachment::readable_size,
     chat::{
-        ReplyPart, Status, card, chip, code, column, elapsed, failure, remove, reply_text, unsent_card,
-        user_message, visible,
+        ReplyPart, Status, card,
+        cards::{FEW_LINES, card_area, card_button, card_buttons, is_long, low_card},
+        chip, code, column, elapsed, failure, remove, reply_text, unsent_card, user_message, visible,
     },
     groups::rooms::Member,
     lazy::LazyColumn,
@@ -293,7 +294,7 @@ impl RoomView {
     }
 
     /// What an agent waits for. An answer is never easier to give than in a chat.
-    fn question(&mut self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn question(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let first = self.state.decisions.first().filter(|_| self.is_live()).cloned();
         // The list of the agents can cover it. A second click there must not agree to what comes into view.
         let seen = first.as_ref().filter(|_| !self.is_picking());
@@ -302,7 +303,7 @@ impl RoomView {
         let (id, name) = (decision.id(), self.name(&decision.member));
         let is_busy = self.answering.is_some() || self.is_stopping;
         let button = |key: &str, label: &'static str| {
-            Button::new(SharedString::from(format!("{key}-{id}"))).small().label(label).disabled(is_busy)
+            card_button(SharedString::from(format!("{key}-{id}")), label).disabled(is_busy)
         };
         let answer = |is_allowed: bool| {
             let id = id.clone();
@@ -310,14 +311,14 @@ impl RoomView {
         };
         let more = self.state.decisions.len() - 1;
         let more = (more > 0).then(|| format!("{more} more waiting"));
-        let more = more.map(|more| div().text_xs().text_color(theme.muted).child(more));
-        let buttons = div().flex().flex_wrap().items_center().gap_2();
+        let more = more.map(|more| div().max_w_full().text_xs().text_color(theme.muted).child(more));
+        let buttons = card_buttons();
         let title = |text: String| self.asker(&decision.member, text, theme, cx);
         let is_known = self.room.as_ref().is_some_and(|room| room.member(&decision.member).is_some());
-        let card = card(theme.highlight).min_h_0().flex().flex_col().gap_3();
+        let card = div();
         let stop =
             || button("stop-work", "Stop").outline().on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
-        Some(match decision.kind {
+        let card = match decision.kind {
             Asked::Approval { command, description, can_allow, .. } => {
                 let note = match is_known {
                     true => "This can't be allowed in a group, so you can only refuse it here.",
@@ -330,7 +331,13 @@ impl RoomView {
                     .when(!description.is_empty(), |card| card.child(visible(&description)))
                     .when(!command.is_empty(), |card| {
                         let id = SharedString::from(format!("command-{id}"));
-                        card.child(code(id, visible(&command), theme, cx).min_h(rems(3.)).max_h(rems(12.5)))
+                        let command = visible(&command);
+                        let is_long = is_long(&command);
+                        let command = code(id, command, theme, cx).max_h(rems(12.5));
+                        card.child(match is_long {
+                            true => command.min_h(FEW_LINES),
+                            false => command.flex_none(),
+                        })
                     })
                     .when(!can_allow, |card| card.child(div().text_xs().text_color(theme.muted).child(note)))
                     .child(buttons.children(allow).child(deny).children(more))
@@ -356,7 +363,8 @@ impl RoomView {
                 .child(title(format!("{name} needs a decision")))
                 .child("This app doesn't know this kind of question. Answer it in the official app.")
                 .child(buttons.child(stop()).children(more)),
-        })
+        };
+        Some(low_card(format!("card-{id}").into(), theme.highlight, card, window, cx))
     }
 
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.
@@ -385,24 +393,18 @@ impl RoomView {
         };
         let copy = self.gone.is_some().then(|| {
             let text = text.clone();
-            Button::new("copy-unsent")
-                .small()
+            card_button("copy-unsent", "Copy")
                 .primary()
-                .label("Copy")
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
         });
         let again = (is_whole && copy.is_none()).then(|| {
-            Button::new("send-again")
-                .small()
+            card_button("send-again", "Try again")
                 .primary()
-                .label("Try again")
                 .disabled(!self.is_live())
                 .on_click(cx.listener(|this, _, _, cx| this.send_again(cx)))
         });
-        let dismiss = Button::new("give-up")
-            .small()
+        let dismiss = card_button("give-up", "Dismiss")
             .outline()
-            .label("Dismiss")
             .disabled(!can_give_up)
             .on_click(cx.listener(|this, _, window, cx| this.give_up(window, cx)));
         let buttons = copy.into_iter().chain(again).chain([dismiss]).collect();
@@ -638,7 +640,7 @@ impl RoomView {
 }
 
 impl Render for RoomView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
         let error = self.error.clone();
@@ -674,6 +676,9 @@ impl Render for RoomView {
         let activity = self.activity(theme, cx);
         let activity = (!activity.is_empty()).then(|| div().flex().flex_col().children(activity));
         let takes_files = self.takes_files();
+        let cards = [failure, self.question(theme, window, cx), self.uncertain(theme, cx)];
+        let cards = cards.into_iter().flatten().map(IntoElement::into_any_element).collect();
+        let cards = card_area("cards", cards, window, cx);
         div()
             .size_full()
             .flex()
@@ -696,9 +701,7 @@ impl Render for RoomView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .children(failure)
-                        .children(self.question(theme, cx))
-                        .children(self.uncertain(theme, cx))
+                        .children(cards)
                         .children(self.missing(theme, cx))
                         .children(activity)
                         .children(self.paused(theme, cx))

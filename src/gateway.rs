@@ -92,31 +92,43 @@ struct Followed {
     count: usize,
     /// What Hermes calls it.
     id: Option<String>,
+    /// How many of them ask Hermes for it now.
+    asking: usize,
 }
 
 /// Lets a chat's events come, and messages go there, until the last one for the chat is dropped. Hermes has only
 /// one for each chat and connection, and gives the same again if the chat is read again. So an earlier one must
-/// not end it.
+/// not end it. Hermes can also answer with another name for the chat than the one it was asked for, so none ends
+/// while Hermes is asked for any.
 pub struct Subscription {
     gateway: Arc<Gateway>,
     chat: (String, String),
+    is_asking: bool,
 }
 
 impl Subscription {
     /// Keeps what the chat has already, while Hermes is asked for it again.
-    pub fn hold(gateway: &Arc<Gateway>, session: &Value, profile: &Value) -> Self {
+    pub fn ask(gateway: &Arc<Gateway>, session: &Value, profile: &Value) -> Self {
+        Self::add(gateway, session, profile, None)
+    }
+
+    fn add(gateway: &Arc<Gateway>, session: &Value, profile: &Value, id: Option<&str>) -> Self {
         let [session, profile] = [session, profile].map(|it| it.as_str().unwrap_or_default().to_owned());
-        let chat = (profile, session);
-        gateway.followed().entry(chat.clone()).or_default().count += 1;
-        Self { gateway: gateway.clone(), chat }
+        let (chat, is_asking) = ((profile, session), id.is_none());
+        let mut chats = gateway.followed();
+        let followed = chats.entry(chat.clone()).or_default();
+        followed.count += 1;
+        followed.asking += usize::from(is_asking);
+        if let Some(id) = id {
+            followed.id = Some(id.to_owned());
+        }
+        Self { gateway: gateway.clone(), chat, is_asking }
     }
 
     /// Takes the subscription that a chat's snapshot came with.
     pub fn new(gateway: &Arc<Gateway>, snapshot: &Value, profile: &Value) -> Option<Self> {
         let id = snapshot["subscription_id"].as_str()?;
-        let this = Self::hold(gateway, &snapshot["session_id"], profile);
-        gateway.followed().entry(this.chat.clone()).or_default().id = Some(id.to_owned());
-        Some(this)
+        Some(Self::add(gateway, &snapshot["session_id"], profile, Some(id)))
     }
 }
 
@@ -124,16 +136,18 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         // Hermes is told before anybody can ask for the chat again, or else it would end the new one.
         let mut followed = self.gateway.followed();
-        let Some(chat) = followed.get_mut(&self.chat) else { return };
-        chat.count -= 1;
-        if chat.count > 0 {
+        if let Some(chat) = followed.get_mut(&self.chat) {
+            chat.count -= 1;
+            chat.asking -= usize::from(self.is_asking);
+        }
+        if followed.values().any(|it| it.asking > 0) {
             return;
         }
-        let id = followed.remove(&self.chat).and_then(|it| it.id);
-        if let Some(id) = id {
-            let (profile, session) = &self.chat;
-            let params = json!({"session_id": session, "profile": profile, "subscription_id": id});
-            self.gateway.tell("session.detach", params);
+        for ((profile, session), chat) in followed.extract_if(|_, it| it.count == 0) {
+            if let Some(id) = chat.id {
+                let params = json!({"session_id": session, "profile": profile, "subscription_id": id});
+                self.gateway.tell("session.detach", params);
+            }
         }
     }
 }
@@ -382,7 +396,7 @@ mod tests {
         drop(first);
         assert_eq!(detached(), None);
         // The last one goes while Hermes is asked again.
-        let asking = Subscription::hold(&gateway, &json!("a"), &profile);
+        let asking = Subscription::ask(&gateway, &json!("a"), &profile);
         drop(second);
         assert_eq!(detached(), None);
         // Hermes had given up on the earlier one.
@@ -394,8 +408,21 @@ mod tests {
         drop(other);
         assert_eq!(detached().as_deref(), Some("2"));
         // Hermes has refused, so there is nothing to end.
-        drop(Subscription::hold(&gateway, &json!("a"), &profile));
+        drop(Subscription::ask(&gateway, &json!("a"), &profile));
         assert_eq!(detached(), None);
+        // Hermes knows an older name of the chat, and answers with the one of today.
+        let first = follow("new", "4");
+        let asking = Subscription::ask(&gateway, &json!("old"), &profile);
+        drop(first);
+        let second = follow("new", "4");
+        drop(asking);
+        assert_eq!(detached(), None);
+        // It refuses, so what nobody needs any more ends now.
+        let asking = Subscription::ask(&gateway, &json!("old"), &profile);
+        drop(second);
+        assert_eq!(detached(), None);
+        drop(asking);
+        assert_eq!(detached().as_deref(), Some("4"));
         assert!(gateway.followed().is_empty());
     }
 

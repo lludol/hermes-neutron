@@ -2,7 +2,9 @@
 //! after it, and then gets the message like any other. `resend` has what the user wrote meanwhile.
 
 use super::{
-    ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, Upload, mutate, newest_page, read_page,
+    ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, Upload,
+    cards::card_button,
+    mutate, newest_page, read_page,
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
     unsent_card, with_references,
 };
@@ -547,17 +549,13 @@ impl ChatView {
         };
         let is_taken = self.taken_back.as_deref() == Some(copy.id());
         let again = (copy.is_whole && !is_gone).then(|| {
-            Button::new("send-again")
-                .small()
+            card_button("send-again", "Try again")
                 .primary()
-                .label("Try again")
                 .disabled(!self.is_ready() || is_taken)
                 .on_click(cx.listener(|this, _, _, cx| this.send_copy(cx)))
         });
-        let dismiss = Button::new("take-back")
-            .small()
+        let dismiss = card_button("take-back", "Dismiss")
             .outline()
-            .label("Dismiss")
             .disabled(!is_settled || is_taken || self.editing.is_some())
             .on_click(cx.listener(|this, _, window, cx| this.take_back(window, cx)));
         let (kept, words) = copy.parts();
@@ -565,10 +563,8 @@ impl ChatView {
         let names = names.collect::<Vec<_>>().join(", ");
         let copy_words = is_gone.then(|| {
             let text = words.clone();
-            Button::new("copy-unsent")
-                .small()
+            card_button("copy-unsent", "Copy")
                 .primary()
-                .label("Copy")
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
         });
         let buttons = copy_words.into_iter().chain(again).chain([dismiss]).collect();

@@ -312,7 +312,7 @@ impl Files {
         let button = |name: &str, label: &str| {
             Button::new(SharedString::from(format!("{name}-{id}"))).xsmall().outline().label(label.to_owned())
         };
-        let mut buttons = div().flex().flex_none().gap_2();
+        let mut buttons = file_buttons();
         if is_busy {
             buttons = busy_buttons(&id, file.download.as_ref(), on_click(path, Self::cancel), theme);
         } else if is_remote {
@@ -357,8 +357,10 @@ pub fn file_box(
     div()
         .id(id)
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap_3()
+        .gap_x_3()
+        .gap_y_2()
         .w(rems(26.25))
         .max_w_full()
         .min_h(ROW_HEIGHT)
@@ -369,24 +371,43 @@ pub fn file_box(
         .border_color(theme.border)
         .bg(theme.panel)
         .child(
-            if is_image { image_icon() } else { Icon::new(IconName::File) }.small().text_color(theme.muted),
+            // The buttons are below the name in a narrow tile.
+            div()
+                .flex()
+                .flex_1()
+                .flex_basis(rems(9.))
+                .min_w_0()
+                .items_center()
+                .gap_3()
+                .child(
+                    if is_image { image_icon() } else { Icon::new(IconName::File) }
+                        .small()
+                        .text_color(theme.muted),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().line_height(rems(1.375)).child(name))
+                        .children(note.map(|(note, color)| {
+                            let line = div().text_xs().line_height(rems(1.125)).text_color(color);
+                            // Only progress changes all the time, and must not take another line.
+                            match is_busy {
+                                true => {
+                                    let line = line.id("progress").truncate().child(note.clone());
+                                    line.tooltip(title_tooltip(note)).into_any_element()
+                                }
+                                false => line.whitespace_normal().child(note).into_any_element(),
+                            }
+                        })),
+                ),
         )
-        .child(
-            div().flex_1().min_w_0().child(div().truncate().line_height(rems(1.375)).child(name)).children(
-                note.map(|(note, color)| {
-                    let line = div().text_xs().line_height(rems(1.125)).text_color(color);
-                    // Only progress changes all the time, and must not take another line.
-                    match is_busy {
-                        true => {
-                            let line = line.id("progress").truncate().child(note.clone());
-                            line.tooltip(title_tooltip(note)).into_any_element()
-                        }
-                        false => line.whitespace_normal().child(note).into_any_element(),
-                    }
-                }),
-            ),
-        )
-        .child(buttons)
+        .child(buttons.ml_auto())
+}
+
+/// The place for the buttons of a file. It is as wide while there are none, so that nothing moves.
+pub fn file_buttons() -> Div {
+    div().flex().flex_none().flex_wrap().max_w_full().min_w(rems(6.)).items_center().justify_end().gap_2()
 }
 
 /// What is in the place of a file's buttons while it is fetched.
@@ -404,7 +425,7 @@ pub fn busy_buttons(
             .tooltip("Cancel")
             .on_click(cancel)
     });
-    div().flex().flex_none().gap_2().items_center().child(loader(12., theme.accent)).children(cancel)
+    file_buttons().child(loader(12., theme.accent)).children(cancel)
 }
 
 /// The view is only a store that the chat draws from.

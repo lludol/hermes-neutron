@@ -1,20 +1,16 @@
 //! Hermes asks before it saves a routine that it made up itself, or changes one. The user picks which to save.
 
-use super::{ChatView, card, visible};
+use super::{
+    ChatView,
+    cards::{card_button, card_buttons, is_long, low_card, scroll_area},
+    visible,
+};
 use crate::{
     theme::{Theme, selectable, title_tooltip},
     transcript::{Prompt, PromptKind},
 };
-use gpui::{
-    AnyElement, App, Context, Div, ElementId, FontWeight, ScrollHandle, SharedString, Window, div,
-    prelude::*, rems,
-};
-use gpui_kit::component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
-    checkbox::Checkbox,
-    scroll::{Scrollbar, ScrollbarMode},
-};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*};
+use gpui_kit::component::{Disableable, Sizable, button::ButtonVariants, checkbox::Checkbox};
 use std::collections::BTreeSet;
 
 impl ChatView {
@@ -61,8 +57,7 @@ impl ChatView {
         let buttons = choices.into_iter().map(|choice| {
             let (label, tooltip) = choice_label(choice, is_edit);
             let can_choose = !is_busy && prompt.approval(choice, &self.unticked).is_some();
-            let button =
-                Button::new(id(choice)).small().max_w_full().label(label.to_owned()).disabled(!can_choose);
+            let button = card_button(id(choice), label.to_owned()).disabled(!can_choose);
             let button = if choice == "once" { button.primary() } else { button.outline() };
             let (prompt, choice) = (prompt.clone(), choice.clone());
             button.when_some(tooltip, |button, tooltip| button.tooltip(tooltip)).on_click(cx.listener(
@@ -75,7 +70,7 @@ impl ChatView {
                 },
             ))
         });
-        let buttons = div().flex_none().flex().flex_wrap().gap_2().children(buttons.collect::<Vec<_>>());
+        let buttons = card_buttons().children(buttons.collect::<Vec<_>>());
         let can_agree = prompt.approval("once", &BTreeSet::new()).is_some();
         let note = "This app can't show all of what Hermes wants, so you can only refuse it here.";
         let content = div()
@@ -85,18 +80,18 @@ impl ChatView {
             .child(selectable(id("text"), visible(text)))
             .when(!rows.is_empty(), |it| it.child(div().flex().flex_col().gap_2().children(rows)));
         let has_text = !text.trim().is_empty();
-        let content = has_text.then(|| scroll_area(id("schedule"), content, window, cx));
-        let card = card(theme.highlight)
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_3()
+        let content = has_text.then(|| match is_long(text) || !jobs.unwrap_or_default().is_empty() {
+            true => scroll_area(id("schedule"), content, window, cx),
+            false => content.flex_none(),
+        });
+        let card = div()
             .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(title))
             .children(content)
             .when(!can_agree, |card| {
                 card.child(div().flex_none().text_xs().text_color(theme.muted).child(note))
             })
             .child(buttons);
+        let card = low_card(id("schedule-card"), theme.highlight, card, window, cx);
         Some(card.into_any_element())
     }
 }
@@ -119,27 +114,6 @@ fn choice_label(choice: &str, is_edit: bool) -> (&str, Option<&'static str>) {
         ),
         (other, _) => (other, None),
     }
-}
-
-/// Something that scrolls if it is high, or if there is little space. The bar is always there then, so that nobody agrees to what is below
-/// without knowing of it.
-pub(super) fn scroll_area(
-    id: SharedString,
-    content: impl IntoElement,
-    window: &mut Window,
-    cx: &mut App,
-) -> Div {
-    let handle = window.use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new()).read(cx).clone();
-    let bar = Scrollbar::vertical(&handle).id((ElementId::from(id.clone()), "bar"));
-    let area = div().id(id).min_h_0().overflow_y_scroll().track_scroll(&handle);
-    div()
-        .relative()
-        .min_h(rems(3.))
-        .max_h(rems(20.))
-        .flex()
-        .flex_col()
-        .child(area.child(div().pr_3().child(content)))
-        .child(div().absolute().inset_0().child(bar.mode(ScrollbarMode::Always)))
 }
 
 #[cfg(test)]

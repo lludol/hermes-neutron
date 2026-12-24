@@ -1,11 +1,15 @@
 //! The fields for passwords and codes that Hermes asks for. What the user types goes to Hermes, and nowhere
 //! else: no log, no file, and no error.
 
-use crate::{theme::Theme, transcript::Secret};
+use crate::{
+    chat::cards::{card_button, card_buttons},
+    theme::Theme,
+    transcript::Secret,
+};
 use gpui::{Context, Entity, EventEmitter, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{
     Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    button::ButtonVariants,
     input::{Input, InputEvent, InputState},
 };
 use serde_json::json;
@@ -153,22 +157,16 @@ impl Render for Fields {
             .children(inputs)
             .child(div().text_xs().text_color(theme.muted).child(hint(&self.secret)))
             .child(
-                div()
-                    .flex()
-                    .gap_2()
+                card_buttons()
                     .child(
-                        Button::new("send-secret")
-                            .small()
+                        card_button("send-secret", label)
                             .primary()
-                            .label(label)
                             .disabled(!self.can_send(cx))
                             .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                     )
                     .child(
-                        Button::new("skip-secret")
-                            .small()
+                        card_button("skip-secret", "Skip")
                             .outline()
-                            .label("Skip")
                             .disabled(!self.is_live)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(SecretEvent(String::new())))),
                     ),
