@@ -169,8 +169,14 @@ impl Files {
 
     pub fn connected(&mut self, session: Session, cx: &mut Context<Self>) {
         self.session = Some(session);
-        // What failed may work now.
-        self.files.retain(|_, file| !matches!(file.state, State::Failed(_)));
+        // What failed may work now. A picture that is shown stays.
+        self.files.retain(|_, file| {
+            let has_failed = matches!(file.state, State::Failed(_));
+            if has_failed {
+                file.state = State::Done;
+            }
+            !has_failed || file.picture.is_some()
+        });
         cx.notify();
     }
 
@@ -292,17 +298,18 @@ impl Files {
             cx.listener(move |this, _, _, cx| act(this, &path, cx))
         };
         if let Some(picture) = &file.picture {
-            let image = img(picture.image.clone()).w(picture.size.width).h(picture.size.height).rounded_md();
             let open = on_click(path, if is_remote { |_, path, cx| cx.open_url(path) } else { Self::open });
-            return div()
-                .id(id)
-                .w(picture.size.width)
-                .max_w_full()
-                .overflow_hidden()
-                .cursor_pointer()
-                .on_click(open)
-                .child(image)
-                .into_any_element();
+            let cancel = on_click(path, Self::cancel);
+            let note = match &file.state {
+                State::Busy => {
+                    file.download.as_ref().and_then(|it| it.progress.clone()).map(|it| (it, theme.muted))
+                }
+                State::Failed(error) => Some((error.clone(), theme.error)),
+                _ => None,
+            };
+            let name = refs::name(path).to_owned().into();
+            let (download, is_busy) = (file.download.as_ref(), file.state == State::Busy);
+            return shown_picture(id, picture, name, note, download, is_busy, open, cancel, theme);
         }
         let is_busy = file.state == State::Busy;
         let name = match is_remote {
@@ -342,6 +349,49 @@ impl Files {
         };
         file_box(id, is_image, name.into(), note, is_busy, buttons, theme).into_any_element()
     }
+}
+
+/// A picture that a click opens. While it is fetched for that, and if that fails, a box like the one of any
+/// other file is below it.
+#[allow(clippy::too_many_arguments)]
+pub fn shown_picture(
+    id: SharedString,
+    picture: &Picture,
+    name: SharedString,
+    note: Option<(SharedString, Hsla)>,
+    download: Option<&Download>,
+    is_busy: bool,
+    open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    theme: Theme,
+) -> AnyElement {
+    let is_slow = download.is_some_and(Download::is_slow);
+    let has_box = if is_busy { is_slow } else { note.is_some() };
+    let below = has_box.then(|| {
+        let buttons = match is_busy {
+            true => busy_buttons(&id, download, cancel, theme),
+            false => file_buttons(),
+        };
+        let id = SharedString::from(format!("{id}-box"));
+        file_box(id, true, name, note, is_busy, buttons, theme)
+    });
+    // It is on the picture, so that nothing moves if it is there fast.
+    let wait = (is_busy && !is_slow).then(|| {
+        div().absolute().top_2().right_2().p_1().rounded_sm().bg(theme.panel).child(loader(12., theme.accent))
+    });
+    let image = img(picture.image.clone()).w(picture.size.width).h(picture.size.height).rounded_md();
+    let image = div()
+        .id(id)
+        .relative()
+        .w(picture.size.width)
+        .max_w_full()
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_click(open)
+        .child(image)
+        .children(wait);
+    let column = div().flex().flex_col().items_start().gap_2().min_w_0().max_w_full();
+    column.child(image).children(below).into_any_element()
 }
 
 /// A file that isn't shown itself, with what can be done with it.

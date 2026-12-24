@@ -2,7 +2,7 @@
 
 use super::{Workspace, tag};
 use crate::{
-    chat::ChatKey,
+    chat::{ChatKey, Unsent},
     groups::{Groups, GroupsEvent, rooms::RoomRef},
     room::{RoomEvent, RoomView},
     tiles::Tab,
@@ -90,7 +90,7 @@ impl Workspace {
         })
         .detach();
         if let Some(draft) = draft {
-            room.update(cx, |room, cx| room.set_draft(draft, window, cx));
+            room.update(cx, |room, cx| room.set_draft(draft.text, window, cx));
         }
         self.connect_room(&room, cx);
         room
@@ -111,7 +111,7 @@ impl Workspace {
     pub(super) fn leave_room(&mut self, room: &Entity<RoomView>, cx: &mut Context<Self>) {
         let (key, draft) = (room.read(cx).key.clone(), room.read(cx).draft(cx));
         if !draft.is_empty() {
-            self.drafts.insert(draft_key(&key), draft);
+            self.drafts.insert(draft_key(&key), Unsent { text: draft, ..Default::default() });
         }
     }
 

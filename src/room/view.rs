@@ -18,16 +18,18 @@ use crate::{
     groups::rooms::Member,
     lazy::LazyColumn,
     preferences::Preferences,
-    theme::{Theme, icon_slot, loader, mention_icon, paperclip_icon, selectable, stop_icon, title_tooltip},
+    theme::{
+        Theme, icon_slot, loader, mention_icon, message_box, paperclip_icon, selectable, stop_icon,
+        title_tooltip,
+    },
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, HighlightStyle, SharedString,
-    StyleRefinement, WeakEntity, Window, div, img, prelude::*, px, rems,
+    StyleRefinement, WeakEntity, Window, div, img, prelude::*, rems,
 };
 use gpui_kit::component::{
     Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
-    input::Textarea,
     message_scroller::MessageScroller,
 };
 use std::ops::Range;
@@ -550,7 +552,8 @@ impl RoomView {
         let paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
             this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
         };
-        let text = Textarea::new(&self.composer).appearance(false).bordered(false).ml(px(-4.));
+        let placeholders = ("Message the group".into(), "Message".into());
+        let text = message_box(&self.composer, placeholders, paste, theme);
         let composer = div()
             .flex()
             .flex_col()
@@ -562,7 +565,7 @@ impl RoomView {
             .bg(theme.panel);
         self.with_picker(composer, theme, cx)
             .children(self.attachments(theme, cx))
-            .child(text.on_paste(paste))
+            .child(text)
             .child(self.toolbar(theme, cx))
     }
 

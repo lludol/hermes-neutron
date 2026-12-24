@@ -103,7 +103,12 @@ fn can_allow(request: &str, approval: &Value) -> bool {
     let label = command.strip_prefix('<').and_then(|rest| rest.split_once("> ("));
     let is_label = label.is_some_and(|(name, _)| !name.is_empty() && !name.contains('>'));
     // Hermes wants to know which of several routines to save, and takes no such answer from a group.
-    let has_choice = approval["jobs"].as_array().is_some_and(|jobs| !jobs.is_empty());
+    // For an agent on another machine it leaves the list out, and only its own two lines tell then.
+    let title = approval["description"].as_str().unwrap_or_default().lines().next().unwrap_or_default();
+    let count = title.strip_prefix("Schedule these ").and_then(|rest| rest.strip_suffix(" jobs:"));
+    let has_choice = approval["jobs"].as_array().is_some_and(|jobs| !jobs.is_empty())
+        || command.starts_with("<cronjob_manage> (schedule ")
+            && count.is_some_and(|count| count.parse::<u32>().is_ok());
     !request.is_empty()
         && !has_choice
         && is_same(&approval["request_id"])
@@ -288,6 +293,9 @@ mod tests {
         };
         assert!(is_allowed(json!({})) && is_allowed(json!({"prompt_id": "r1"})));
         assert!(is_allowed(json!({"command": "<deploy> (shop)"})), "the description says what it does");
+        let routine = json!({"command": "<cronjob_manage> (schedule \"News\")",
+            "description": "Schedule \"News\" (every day): Read the news"});
+        assert!(is_allowed(routine), "one routine can be allowed");
         let wrong = [
             json!({"command": ""}),
             json!({"command": " \n"}),
@@ -298,6 +306,8 @@ mod tests {
             json!({"request_id": "r2"}),
             json!({"prompt_id": "r2"}),
             json!({"jobs": [{"index": 1, "name": "News"}, {"index": 2, "name": "Tea"}]}),
+            json!({"command": "<cronjob_manage> (schedule \"News\")",
+                "description": "Schedule these 2 jobs:\n1. \"News\"\n2. \"Tea\""}),
         ];
         for change in wrong {
             assert!(!is_allowed(change.clone()), "{change}");

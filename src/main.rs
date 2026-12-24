@@ -26,6 +26,7 @@ mod room;
 mod routine;
 mod routines;
 mod screen;
+mod second;
 mod secret;
 mod seen;
 mod settings;
@@ -43,6 +44,7 @@ mod workspace;
 use gpui::{
     App, AppContext, Bounds, QuitMode, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
+use second::Second;
 use workspace::Workspace;
 
 // Every frame makes many small allocations.
@@ -50,13 +52,25 @@ use workspace::Workspace;
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    let is_alone = store::is_alone();
     gpui_platform::application()
         .with_assets(gpui_kit::assets::Assets)
         .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             highlight::init(cx);
             preferences::Preferences::init(cx);
+            cx.set_app_identity("hermes-neutron", "Hermes");
+            if !is_alone {
+                // It reads and writes nothing of what the first one keeps.
+                let scale =
+                    f32::from(preferences::Preferences::of(cx).font_size) / f32::from(theme::TEXT_SIZE);
+                gpui_kit::open_window(options(460. * scale, 240. * scale, cx), cx, |window, cx| {
+                    cx.new(|cx| Second::new(window, cx))
+                })
+                .detach_and_log_err(cx);
+                return cx.activate(true);
+            }
             chat::resend::Resends::init(cx);
             workspace::bind_keys(cx);
             cx.on_app_quit(|_| {
@@ -65,16 +79,20 @@ fn main() {
                 store::finish()
             })
             .detach();
-            cx.set_app_identity("hermes-neutron", "Hermes");
-            let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions { title: Some("Hermes".into()), ..Default::default() }),
-                app_id: Some("hermes-neutron".into()),
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx)))
-                .detach_and_log_err(cx);
+            gpui_kit::open_window(options(1200., 800., cx), cx, |window, cx| {
+                cx.new(|cx| Workspace::new(window, cx))
+            })
+            .detach_and_log_err(cx);
             cx.activate(true);
         });
+}
+
+fn options(width: f32, height: f32, cx: &App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(width), px(height)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions { title: Some("Hermes".into()), ..Default::default() }),
+        app_id: Some("hermes-neutron".into()),
+        ..Default::default()
+    }
 }

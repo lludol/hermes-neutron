@@ -143,12 +143,7 @@ struct Read {
 impl RoomView {
     pub fn new(room: RoomRef, groups: Entity<Groups>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let RoomRef { room: key, title } = room;
-        let composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 10)
-                .submit_on_enter(true)
-                .placeholder("Message the group")
-        });
+        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
         cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
             // Below it stands who the message is for.
