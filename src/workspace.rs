@@ -12,7 +12,7 @@ use self::{
 };
 use crate::{
     api::Session,
-    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status, resend::Resends},
+    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status, Unsent, resend::Resends},
     config::{self, Machine},
     device::{self, Route},
     gateway::{self, Gateway, Offer},
@@ -122,7 +122,7 @@ pub struct Workspace {
     /// Chats that the user may open next, the latest last.
     ahead: Vec<Ahead>,
     /// Text that wasn't sent, for the chats that aren't open.
-    drafts: HashMap<ChatKey, SharedString>,
+    drafts: HashMap<ChatKey, Unsent>,
     /// Routines that aren't open, with changes that weren't saved.
     unsaved: Vec<Entity<RoutineView>>,
     /// The notifications that may still be there.
@@ -517,7 +517,7 @@ impl Workspace {
     fn leave(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
         let (key, draft) = chat.update(cx, |chat, cx| chat.leave(cx));
         self.chats_changed(&key.machine, cx);
-        if !draft.is_empty() {
+        if !draft.text.is_empty() || !draft.answers.is_empty() {
             self.drafts.insert(key, draft);
         }
     }
@@ -1004,7 +1004,7 @@ impl Workspace {
         chat.update(cx, |chat, cx| {
             chat.set_title(title, cx);
             if let Some(draft) = draft {
-                chat.set_draft(draft, window, cx);
+                chat.set_unsent(draft, window, cx);
             }
             match connection {
                 Some((gateway, session)) => chat.connected(gateway, session, cx),

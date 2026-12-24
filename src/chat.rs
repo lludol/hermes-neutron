@@ -27,8 +27,8 @@ use crate::{
     refs::{self, Kept, Part},
     secret::{self, Fields, SecretEvent},
     theme::{
-        Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, paperclip_icon,
-        selectable, stop_icon, title_tooltip,
+        Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, message_box,
+        paperclip_icon, selectable, stop_icon, title_tooltip,
     },
     transcript::{
         self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
@@ -37,7 +37,8 @@ use crate::{
     work,
 };
 pub use access::{is_hidden, visible};
-use answer::AnswerBox;
+pub use answer::Unsent;
+use answer::{AnswerBox, Receipt};
 use anyhow::{Result, anyhow, bail};
 use background::Background;
 use cards::{Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title};
@@ -46,7 +47,7 @@ use futures::channel::oneshot;
 use gpui::{
     Anchor, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter,
     ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement,
-    Task, WeakEntity, Window, div, img, prelude::*, px, rems,
+    Task, WeakEntity, Window, div, img, prelude::*, rems,
 };
 use gpui_kit::{
     base::{SelectableText, TextView, TextViewState},
@@ -54,7 +55,7 @@ use gpui_kit::{
         ActiveTheme, Disableable, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         clipboard::Clipboard,
-        input::{Escape, InputEvent, Textarea, TextareaState},
+        input::{Escape, InputEvent, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
         popover::Popover,
     },
@@ -327,9 +328,7 @@ fn newest_page(mut params: Value) -> Value {
 impl ChatView {
     pub fn new(chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ChatRef { key, title } = chat;
-        let composer = cx.new(|cx| {
-            TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true).placeholder("Message")
-        });
+        let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
         cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
             _ => {}
@@ -574,7 +573,7 @@ impl ChatView {
     }
 
     /// Stops the chat's events, and returns the text that wasn't sent.
-    pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, SharedString) {
+    pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, Unsent) {
         self.end_access(device::NOT_OPEN, cx);
         self.gateway = None;
         self.subscription = None;
@@ -1378,13 +1377,15 @@ impl ChatView {
             this.update(cx, |this, cx| match result {
                 Ok(answer) => {
                     // It can be answered elsewhere already, or be over.
-                    this.answer_box.settle(&id, answer["status"] != "already_resolved");
+                    let is_over = answer["status"] == "already_resolved";
+                    this.answer_box.settle(&id, if is_over { Receipt::Refused } else { Receipt::Taken });
                     this.transcript.settle(&id);
                     this.changed(Vec::new(), cx);
                 }
                 // It may be answered elsewhere or too late, so look at what is true now.
-                Err(_) => {
-                    this.answer_box.settle(&id, false);
+                Err(error) => {
+                    let is_refused = error.downcast_ref::<Refusal>().is_some_and(Refusal::is_sure);
+                    this.answer_box.settle(&id, if is_refused { Receipt::Refused } else { Receipt::Lost });
                     this.open(cx);
                 }
             })
@@ -2213,12 +2214,11 @@ impl ChatView {
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
             .children(self.access_line(theme, cx))
             .children(self.work_line(theme, cx))
+            .children(self.kept_line(theme, cx))
             .children(self.answer_line(theme))
             .children(self.editing_line(theme, cx))
             .children(self.attachments(theme, cx))
-            .child(
-                Textarea::new(&self.composer).appearance(false).bordered(false).ml(px(-4.)).on_paste(paste),
-            )
+            .child(message_box(&self.composer, self.placeholders(), paste, theme))
             .child(self.toolbar(theme, cx))
     }
 

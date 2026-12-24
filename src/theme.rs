@@ -9,15 +9,16 @@
 
 use crate::preferences::Preferences;
 use gpui::{
-    AnyElement, AnyView, App, Div, ElementId, FontWeight, Global, Hsla, Pixels, Rems, Rgba, SharedString,
-    StyleRefinement, Svg, TextStyle, TimedTransformation, Transformation, Window, WindowAppearance, div,
-    font, hsla, prelude::*, px, rems, rgb, svg,
+    AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, FontWeight, Global, Hsla, Pixels, Rems,
+    Rgba, SharedString, StyleRefinement, Svg, TextAlign, TextStyle, TimedTransformation, Transformation,
+    Window, WindowAppearance, canvas, div, font, hsla, point, prelude::*, px, rems, rgb, svg,
 };
 use gpui_kit::{
     base::{SelectableText, TextViewStyle},
     component::{
-        self as kit, ActiveTheme, Icon,
+        self as kit, ActiveTheme, Icon, Size,
         highlighter::{SyntaxColors, ThemeStyle},
+        input::{Textarea, TextareaState},
         tooltip::Tooltip,
     },
 };
@@ -119,6 +120,42 @@ pub fn small_text_width(text: SharedString, weight: Option<FontWeight>, window: 
     let style = window.text_style();
     let run = TextStyle { font_weight: weight.unwrap_or(style.font_weight), ..style }.to_run(text.len());
     window.text_system().shape_line(text, size, &[run], None).width
+}
+
+/// Where the user writes a message. While it is empty, it says the first of the two texts, or the second where the
+/// first would be cut off. Only while it is painted is it known how wide it is, so the text is chosen there, and never
+/// changes a frame later.
+pub fn message_box(
+    state: &Entity<TextareaState>,
+    (long, short): (SharedString, SharedString),
+    on_paste: impl Fn(&ClipboardItem, &mut Window, &mut App) -> bool + 'static,
+    theme: Theme,
+) -> Div {
+    let text = Textarea::new(state).appearance(false).bordered(false).aria_label(long.clone());
+    let state = state.clone();
+    let placeholder = canvas(
+        |_, _, _| {},
+        move |bounds, (), window, cx| {
+            if !state.read(cx).value().is_empty() {
+                return;
+            }
+            // As the widget places its text.
+            let space = point(Size::default().input_px(), Size::default().input_py());
+            let (size, line) =
+                (rems(0.875).to_pixels(window.rem_size()), rems(1.25).to_pixels(window.rem_size()));
+            let style = TextStyle { color: theme.muted, ..window.text_style() };
+            let shape = |text: SharedString| {
+                let run = style.to_run(text.len());
+                window.text_system().shape_line(text, size, &[run], None)
+            };
+            let whole = shape(long);
+            let is_cut = whole.width > bounds.size.width - space.x;
+            let text = if is_cut { shape(short) } else { whole };
+            text.paint(bounds.origin + space, line, TextAlign::Left, None, window, cx).ok();
+        },
+    );
+    let placeholder = placeholder.absolute().inset_0();
+    div().relative().ml(px(-4.)).child(text.on_paste(on_paste)).child(placeholder)
 }
 
 /// A size that grows with the text, for what can't be given in rems.

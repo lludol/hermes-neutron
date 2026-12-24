@@ -21,8 +21,9 @@ use std::{
     env, fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{LazyLock, mpsc},
+    sync::{LazyLock, OnceLock, mpsc},
     thread,
+    time::{Duration, Instant},
 };
 
 type Work = Box<dyn FnOnce() + Send>;
@@ -38,6 +39,36 @@ fn in_order<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> one
     let (sender, result) = oneshot::channel();
     QUEUE.send(Box::new(move || _ = sender.send(work()))).ok();
     result
+}
+
+/// Whether no other copy of the app uses this state folder. Each one keeps all in memory and writes whole files, so
+/// two would undo what the other saved. The system ends the lock with the app, also after a crash, so the file itself
+/// says nothing and stays. If the disk knows no locks, the app opens as if it was alone.
+pub fn is_alone() -> bool {
+    static LOCK: OnceLock<fs::File> = OnceLock::new();
+    let Some(file) = state_file("lock") else { return true };
+    // One that was closed a moment ago may still be saving.
+    match lock(&file, Duration::from_secs(1)) {
+        Ok(lock) => LOCK.set(lock).is_ok(),
+        Err(fs::TryLockError::WouldBlock) => false,
+        Err(fs::TryLockError::Error(_)) => true,
+    }
+}
+
+fn lock(file: &Path, patience: Duration) -> Result<fs::File, fs::TryLockError> {
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder).map_err(fs::TryLockError::Error)?;
+    }
+    let options = fs::OpenOptions::new().write(true).create(true).truncate(false).open(file);
+    let (lock, start) = (options.map_err(fs::TryLockError::Error)?, Instant::now());
+    loop {
+        match lock.try_lock() {
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < patience => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            result => return result.map(|()| lock),
+        }
+    }
 }
 
 /// Waits until everything is saved.
@@ -321,6 +352,19 @@ mod tests {
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         fs::write(&file, "not json").unwrap();
         assert!(read::<Vec<u8>>(&file).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn only_one_copy_uses_a_folder() {
+        let folder = env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let try_it = |name: &str| lock(&folder.join(name).join("lock"), Duration::ZERO);
+        let first = try_it("a").unwrap();
+        assert!(matches!(try_it("a"), Err(fs::TryLockError::WouldBlock)));
+        assert!(try_it("b").is_ok(), "another folder is free");
+        // The file stays, as after a crash, and stops nobody.
+        drop(first);
+        assert!(folder.join("a/lock").exists() && try_it("a").is_ok());
         fs::remove_dir_all(folder).unwrap();
     }
 
