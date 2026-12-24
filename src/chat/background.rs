@@ -64,6 +64,32 @@ impl Background {
     }
 }
 
+/// A line that says in a few words what a list has, and can also give a number. `is_open` says whether the list is
+/// shown, if there is one to show.
+pub(super) fn line_that_opens(
+    id: &'static str,
+    icon: impl IntoElement,
+    text: SharedString,
+    count: Option<String>,
+    is_open: Option<bool>,
+    theme: Theme,
+) -> Stateful<Div> {
+    let chevron = is_open.map(|is_open| if is_open { IconName::ChevronDown } else { IconName::ChevronRight });
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .h(rems(1.5))
+        .px_2()
+        .rounded_sm()
+        .when(is_open.is_some(), |line| line.cursor_pointer().hover(|style| style.bg(theme.hover)))
+        .child(icon_slot().child(icon))
+        .child(div().flex_1().min_w_0().truncate().child(text))
+        .children(count.map(|count| div().flex_none().child(count)))
+        .children(chevron.map(|chevron| beside_text().child(Icon::new(chevron).xsmall())))
+}
+
 impl ChatView {
     /// Follows an event, and returns whether there is something else to show.
     pub(super) fn follow_work(&mut self, event: &Event, cx: &mut Context<Self>) -> bool {
@@ -178,32 +204,19 @@ impl ChatView {
         let is_open = self.background.is_open;
         // As long as the lists can't be read, only the numbers are known.
         let has_list = !self.background.work.jobs().is_empty();
-        let chevron = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
         let icon = match self.background.status() {
             Status::Working => loader(12., theme.accent).into_any_element(),
             _ => terminal_icon().xsmall().text_color(theme.accent).into_any_element(),
         };
-        let line = div()
-            .id("work")
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(rems(1.5))
-            .px_2()
-            .rounded_sm()
-            .when(has_list, |line| {
-                line.cursor_pointer().hover(|style| style.bg(theme.hover)).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.background.is_open = !this.background.is_open;
-                        this.background.error = None;
-                        this.tick(cx);
-                        cx.notify();
-                    },
-                ))
-            })
-            .child(icon_slot().child(icon))
-            .child(div().flex_1().min_w_0().truncate().child(summary))
-            .children(has_list.then(|| beside_text().child(Icon::new(chevron).xsmall())));
+        let line = line_that_opens("work", icon, summary, None, has_list.then_some(is_open), theme);
+        let line = line.when(has_list, |line| {
+            line.on_click(cx.listener(|this, _, _, cx| {
+                this.background.is_open = !this.background.is_open;
+                this.background.error = None;
+                this.tick(cx);
+                cx.notify();
+            }))
+        });
         let list = is_open.then(|| {
             let rows = self.background.work.jobs().iter().map(|job| self.job(job, theme, cx));
             let rows = rows.collect::<Vec<_>>();
