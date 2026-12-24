@@ -16,7 +16,7 @@ use crate::{
     attachment::{Attachment, readable_size},
     device,
     files::Files,
-    gateway::{Gateway, Refusal},
+    gateway::{Gateway, Refusal, Subscription},
     highlight::{self, Colors},
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
@@ -268,27 +268,6 @@ pub enum ReplyPart {
 struct Question {
     files: Rc<[String]>,
     text: SharedString,
-}
-
-/// Lets a chat's events come until it is dropped.
-struct Subscription {
-    gateway: Arc<Gateway>,
-    params: Value,
-}
-
-impl Subscription {
-    /// Takes the subscription that a chat's snapshot came with.
-    fn new(gateway: &Arc<Gateway>, snapshot: &Value, profile: &Value) -> Option<Self> {
-        let id = snapshot["subscription_id"].as_str()?;
-        let params = json!({"session_id": snapshot["session_id"], "profile": profile, "subscription_id": id});
-        Some(Self { gateway: gateway.clone(), params })
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        self.gateway.tell("session.detach", self.params.take());
-    }
 }
 
 #[derive(PartialEq)]
@@ -2479,6 +2458,8 @@ async fn read_chat(
     heard: Heard,
 ) -> Result<Opened> {
     let profile = resume["profile"].clone();
+    // The chat may be left, or end what it had, before the answer comes.
+    let _held = Subscription::hold(gateway, &resume["session_id"], &profile);
     // Both have to end even if one fails, since the first one subscribes.
     let (snapshot, page) = futures::join!(gateway.call("session.resume", resume), read_page(gateway, page));
     let snapshot = snapshot?;
