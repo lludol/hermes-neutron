@@ -86,7 +86,8 @@ impl Chat {
     /// The title on one line, or else the start of the first message.
     pub fn title(&self) -> String {
         // The first message may start with the paths of its files.
-        let preview = self.preview.as_deref().map(|text| refs::summary(joined::preview(text)));
+        let preview = self.preview.as_deref().map(joined::preview).map(refs::authored_preview);
+        let preview = preview.map(refs::summary);
         let title = self.title.as_ref().map(|text| text.split_whitespace().collect::<Vec<_>>().join(" "));
         [title, preview]
             .into_iter()

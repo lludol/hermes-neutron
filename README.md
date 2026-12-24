@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
+| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, send and get files, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
 | **Inbox** | The results of routines from all machines | Notifications |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
@@ -46,7 +46,6 @@ A message sent while Hermes works waits until the turn is over, or until you pus
 Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app for the small things that the API doesn't show, such as shortcuts.
 
 - Commands: typing `/` suggests them (`commands.catalog`, `complete.slash`).
-- Files: suggest paths while typing (`complete.path`).
 - The next message, suggested in gray in the empty box, never sent by itself (event `prompt.suggestion`).
 - A quick question on the side, without disturbing the running work (`prompt.btw`, event `btw.complete`).
 - A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
@@ -135,6 +134,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `session.create`, `prompt.submit` | Starting a chat and sending messages |
 | `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live, with the to-do list of Hermes (`todo_state`, events `todo.updated` and `tool.complete`) |
 | `session.active_list` | Showing where Hermes works or waits for you |
+| `complete.path` | Suggesting the files and folders of the chat's folder after `@`, on the machine of Hermes. A new chat has none before its first message |
 | `subagent.roster`, `subagent.list`, `process.list` | Showing where subagents and background commands go on |
 | `subagent.interrupt`, `process.kill` | Stopping one of them |
 | `projects.list` | The projects, and where a new chat in one starts |

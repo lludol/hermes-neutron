@@ -25,6 +25,13 @@ struct Walk {
     shown: SharedString,
 }
 
+impl Recall {
+    /// Whether the box has a message that was brought back, unchanged.
+    pub fn shows(&self, text: &str) -> bool {
+        self.walk.as_ref().is_some_and(|it| it.shown == text)
+    }
+}
+
 #[derive(Debug, PartialEq)]
 enum Step {
     /// The key moves the cursor, as always.
