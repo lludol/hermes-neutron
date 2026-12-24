@@ -328,10 +328,7 @@ impl ChatView {
     pub fn new(chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ChatRef { key, title } = chat;
         let composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 10)
-                .submit_on_enter(true)
-                .placeholder(format!("Message {}", key.profile))
+            TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true).placeholder("Message")
         });
         cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),

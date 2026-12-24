@@ -4,7 +4,9 @@ use super::log::RoomFile;
 use crate::{
     attachment::readable_size,
     chat::ChatKey,
-    files::{Download, Fetched, Target, Transfer, busy_buttons, file_box, file_buttons, store_file},
+    files::{
+        Download, Fetched, Target, Transfer, busy_buttons, file_box, file_buttons, shown_picture, store_file,
+    },
     gateway::Gateway,
     picture::Picture,
     refs,
@@ -12,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use base64::{Engine, prelude::BASE64_STANDARD};
-use gpui::{AnyElement, Context, Render, SharedString, Window, div, img, prelude::*};
+use gpui::{AnyElement, Context, Render, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{Sizable, button::Button};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
@@ -23,6 +25,8 @@ const MAX_IMAGE: usize = 25 * 1024 * 1024;
 #[derive(Default)]
 struct Known {
     picture: Option<Picture>,
+    /// A copy on this computer that can be opened.
+    copy: Option<PathBuf>,
     saved: Option<PathBuf>,
     is_busy: bool,
     /// What the user waits for, and can cancel.
@@ -60,7 +64,8 @@ impl RoomFiles {
     pub fn set_gateway(&mut self, gateway: Option<Arc<Gateway>>) {
         self.gateway = gateway;
         // What failed may work now. What is still on its way hears itself that its connection is gone.
-        self.files.retain(|_, file| file.error.is_none());
+        // A picture that is shown stays.
+        self.files.retain(|_, file| file.error.take().is_none() || file.picture.is_some());
     }
 
     fn fetch(&mut self, file: &RoomFile, target: Target, cx: &mut Context<Self>) {
@@ -100,7 +105,10 @@ impl RoomFiles {
                 (known.is_busy, known.download) = (false, None);
                 match result {
                     Ok(Fetched::Picture(picture)) => known.picture = Some(picture),
-                    Ok(Fetched::Copy(path)) => cx.open_with_system(&path),
+                    Ok(Fetched::Copy(copy)) => {
+                        cx.open_with_system(&copy);
+                        known.copy = Some(copy);
+                    }
                     Ok(Fetched::Saved(path)) => known.saved = Some(path),
                     Err(error) => known.error = Some(format!("{error:#}").into()),
                 }
@@ -110,6 +118,14 @@ impl RoomFiles {
         })
         .detach();
         cx.notify();
+    }
+
+    fn open(&mut self, file: &RoomFile, cx: &mut Context<Self>) {
+        // The system may have cleared the copy away.
+        match self.files.get(&file.id).and_then(|known| known.copy.as_ref()).filter(|copy| copy.exists()) {
+            Some(copy) => cx.open_with_system(copy),
+            None => self.fetch(file, Target::Program, cx),
+        }
     }
 
     fn cancel(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -131,32 +147,39 @@ impl RoomFiles {
             let file = file.clone();
             cx.listener(move |this, _, _, cx| this.fetch(&file, target, cx))
         };
+        let open_file = || {
+            let file = file.clone();
+            cx.listener(move |this, _, _, cx| this.open(&file, cx))
+        };
+        let cancel_file = || {
+            let file = file.id.clone();
+            cx.listener(move |this, _, _, cx| this.cancel(&file, cx))
+        };
+        // Hermes sends it in one piece, so nobody knows how much of it is there.
+        let size = || format!("Loading {}", readable_size(file.size)).into();
+        let is_slow = known.download.as_ref().is_some_and(Download::is_slow);
         if let Some(picture) = &known.picture {
-            let size = picture.size;
-            let image = img(picture.image.clone()).w(size.width).h(size.height).rounded_md();
-            let image =
-                div().id(id).w(size.width).max_w_full().overflow_hidden().cursor_pointer().child(image);
-            return image.on_click(act(Target::Program)).into_any_element();
+            let note = match &known.error {
+                _ if known.is_busy => is_slow.then(|| (size(), theme.muted)),
+                error => error.clone().map(|error| (error, theme.error)),
+            };
+            let (name, download) = (file.name.clone(), known.download.as_ref());
+            let (open, cancel) = (open_file(), cancel_file());
+            return shown_picture(id, picture, name, note, download, known.is_busy, open, cancel, theme);
         }
         let button = |name: &str, label: &'static str| {
             Button::new(SharedString::from(format!("{name}-{id}"))).xsmall().outline().label(label)
         };
         let buttons = if known.is_busy {
-            let file = file.id.clone();
-            let cancel = cx.listener(move |this, _, _, cx| this.cancel(&file, cx));
-            busy_buttons(&id, known.download.as_ref(), cancel, theme)
+            busy_buttons(&id, known.download.as_ref(), cancel_file(), theme)
         } else {
-            let open =
-                refs::can_open(&file.name).then(|| button("open", "Open").on_click(act(Target::Program)));
+            let open = refs::can_open(&file.name).then(|| button("open", "Open").on_click(open_file()));
             file_buttons().children(open).child(match known.saved.clone() {
                 Some(saved) => button("reveal", "Show in folder")
                     .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&saved))),
                 None => button("save", "Save").on_click(act(Target::Downloads)),
             })
         };
-        // Hermes sends it in one piece, so nobody knows how much of it is there.
-        let size = || format!("Loading {}", readable_size(file.size)).into();
-        let is_slow = known.download.as_ref().is_some_and(Download::is_slow);
         let note = match (&known.error, &known.saved) {
             _ if known.is_busy => is_slow.then(|| (size(), theme.muted)),
             (Some(error), _) => Some((error.clone(), theme.error)),

@@ -98,8 +98,8 @@ impl ChatView {
     /// What the box says while it is empty.
     pub(super) fn placeholder(&self) -> String {
         match self.answer_box.is_open() {
-            true => "Type your answer…".into(),
-            false => format!("Message {}", self.key.profile),
+            true => "Answer…".into(),
+            false => "Message".into(),
         }
     }
 
