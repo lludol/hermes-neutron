@@ -71,6 +71,11 @@ impl Workspace {
             inbox: has_inbox.then(|| inbox.unread()),
             has_routines: self.routines.read(cx).is_available(self.section == Section::Routines),
         };
+        if let Some(settings) = &self.settings {
+            // The switch for notifications is only there with an inbox.
+            let has_inbox = self.inbox.read(cx).is_available(false);
+            settings.update(cx, |settings, cx| settings.set_has_inbox(has_inbox, cx));
+        }
         if self.unread != unread {
             self.unread = unread;
             cx.notify();
@@ -82,7 +87,7 @@ impl Workspace {
         }
     }
 
-    fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
+    pub(super) fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
         self.section = section;
         // The first machine has to be added before anything else.
         if !self.hosts.is_empty() {

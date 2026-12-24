@@ -15,6 +15,10 @@ pub struct Preferences {
     pub shows_steps: bool,
     /// Hermes gets to know this computer, so that chats can ask to use it.
     pub offers_computer: bool,
+    /// The desktop is told about new results of routines.
+    pub notifies: bool,
+    /// Such a notification has the start of the result.
+    pub notifies_text: bool,
     #[serde(deserialize_with = "known")]
     pub palette: Palette,
     #[serde(deserialize_with = "known")]
@@ -31,6 +35,8 @@ impl Default for Preferences {
         Self {
             shows_steps: true,
             offers_computer: true,
+            notifies: true,
+            notifies_text: true,
             palette: Palette::default(),
             mode: Mode::default(),
             main_font: None,
@@ -82,7 +88,10 @@ mod tests {
         assert_eq!(serde_json::from_str::<Preferences>("{}").unwrap(), Preferences::default());
         let some: Preferences =
             serde_json::from_str(r#"{"shows_steps": false, "code_font": "Mono"}"#).unwrap();
-        assert!(some.offers_computer, "files of earlier versions don't have it");
+        assert!(
+            some.offers_computer && some.notifies && some.notifies_text,
+            "files of earlier versions don't have them"
+        );
         assert!(!some.shows_steps && some.code_font.is_some() && some.main_font.is_none());
     }
 

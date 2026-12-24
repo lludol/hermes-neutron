@@ -53,6 +53,8 @@ pub struct SettingsView {
     problem: Option<SharedString>,
     /// Changes can't be saved.
     is_locked: bool,
+    /// A Hermes that is connected has an inbox.
+    has_inbox: bool,
     form: Option<Form>,
     /// The lists of fonts for text and for code, once they are read.
     fonts: Option<[Entity<Choices<Font>>; 2]>,
@@ -126,6 +128,7 @@ impl SettingsView {
             machines: Vec::new(),
             problem: None,
             is_locked: false,
+            has_inbox: false,
             form: None,
             fonts: None,
             size,
@@ -137,6 +140,11 @@ impl SettingsView {
             this.edit(None, window, cx);
         }
         this
+    }
+
+    pub fn set_has_inbox(&mut self, has_inbox: bool, cx: &mut Context<Self>) {
+        self.has_inbox = has_inbox;
+        cx.notify();
     }
 
     pub fn set_machines(
@@ -493,7 +501,8 @@ impl Render for SettingsView {
                 })
                 .when(!self.machines.is_empty(), |page| {
                     let page = page.child(self.defaults.clone());
-                    page.child(self.appearance(theme, cx).pt_4()).child(chats(theme, cx).pt_4())
+                    let page = page.child(self.appearance(theme, cx).pt_4()).child(chats(theme, cx).pt_4());
+                    page.children(self.has_inbox.then(|| notifications(theme, cx).pt_4()))
                 }),
         )
     }
@@ -533,6 +542,32 @@ fn chats(theme: Theme, cx: &mut Context<SettingsView>) -> Div {
     let line = computer.is_some().then(|| div().border_b_1().border_color(theme.border));
     let card = card(theme).flex().flex_col().gap_3().child(steps).children(line).children(computer);
     div().flex().flex_col().gap_4().child(section("Chats", None, theme)).child(card)
+}
+
+/// What the desktop is told.
+fn notifications(theme: Theme, cx: &mut Context<SettingsView>) -> Div {
+    let preferences = Preferences::of(cx);
+    let switch = Switch::new("notifications").checked(preferences.notifies).on_change(cx.listener(
+        move |_, notifies: &bool, _, cx| {
+            Preferences::change(cx, |it| it.notifies = *notifies);
+            cx.notify();
+        },
+    ));
+    let about = "Tell the desktop when a routine has a new result";
+    let results = choice("Results of routines", about, switch, theme);
+    let text = preferences.notifies.then(|| {
+        let switch = Switch::new("notification-text").checked(preferences.notifies_text).on_change(
+            cx.listener(move |_, notifies_text: &bool, _, cx| {
+                Preferences::change(cx, |it| it.notifies_text = *notifies_text);
+                cx.notify();
+            }),
+        );
+        let about = "It can be seen on the lock screen. Without it, a notification only says “New result”.";
+        choice("Show the start of the result", about, switch, theme)
+    });
+    let line = text.is_some().then(|| div().border_b_1().border_color(theme.border));
+    let card = card(theme).flex().flex_col().gap_3().child(results).children(line).children(text);
+    div().flex().flex_col().gap_4().child(section("Notifications", None, theme)).child(card)
 }
 
 /// Something that the user can choose, with what it means below its name.

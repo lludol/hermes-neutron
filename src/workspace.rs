@@ -1,12 +1,14 @@
 //! The window's content: the rail, the list of chats or another page, what is open or the settings, and a live
 //! connection to each machine.
 
+mod announce;
 mod closing;
 mod rail;
 mod rooms;
 mod routines;
 
 use self::{
+    announce::Announcer,
     closing::Question,
     rail::{Section, Unread},
 };
@@ -132,6 +134,8 @@ pub struct Workspace {
     unsaved: Vec<Entity<RoutineView>>,
     /// The notifications that may still be there.
     notified: HashSet<SharedString>,
+    /// What the desktop is told about results of routines.
+    announcer: Announcer,
     /// Asks whether to close the window.
     closing: Question,
     saving: Task<()>,
@@ -245,6 +249,7 @@ impl Workspace {
             drafts: HashMap::new(),
             unsaved: Vec::new(),
             notified: HashSet::new(),
+            announcer: Announcer::default(),
             closing: Question::default(),
             saving: Task::ready(()),
         };
@@ -457,6 +462,7 @@ impl Workspace {
         match event {
             InboxEvent::Open(chat) => self.open(chat, window, cx),
             InboxEvent::Refresh => self.wake_all(),
+            InboxEvent::Arrived(items) => self.announce(items.clone(), window, cx),
         }
     }
 
@@ -633,7 +639,11 @@ impl Workspace {
         };
         let machines = self.hosts.iter().map(|host| (host.machine.clone(), state(host))).collect();
         let problem = self.problem.clone();
-        settings.update(cx, |settings, cx| settings.set_machines(machines, problem, self.is_file_broken, cx));
+        let has_inbox = self.inbox.read(cx).is_available(false);
+        settings.update(cx, |settings, cx| {
+            settings.set_machines(machines, problem, self.is_file_broken, cx);
+            settings.set_has_inbox(has_inbox, cx);
+        });
         self.update_defaults(cx);
     }
 
@@ -1087,8 +1097,8 @@ impl Workspace {
         chat
     }
 
-    /// Tells the user about a chat or a group while the window isn't in use. The lock screen may show it, so it says
-    /// nothing of what Hermes wrote.
+    /// Shows a notification. The lock screen may show it, so one of a chat or a group says nothing of what Hermes
+    /// wrote.
     fn notify(&mut self, tag: SharedString, title: SharedString, text: &str, cx: &mut Context<Self>) {
         cx.show_system_notification(SystemNotification {
             tag: tag.clone(),
@@ -1099,8 +1109,11 @@ impl Workspace {
         self.notified.insert(tag);
     }
 
-    /// Shows the chat or the group whose notification the user clicked, if it is still open.
+    /// Shows the result, or else the chat or the group whose notification the user clicked, if it is still open.
     fn show_notified(&mut self, notified: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_announced(notified, window, cx) {
+            return;
+        }
         let is_notified = |chat: &&Entity<ChatView>| tag(&chat.read(cx).key) == *notified;
         let open = self.tiles.read(cx).layout().tabs().find(|tab| tag(tab.key(cx)) == *notified).cloned();
         if let Some(tab) = open {
