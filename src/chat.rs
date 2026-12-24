@@ -6,6 +6,7 @@ mod background;
 pub mod cards;
 mod find;
 pub mod guard;
+mod recall;
 pub mod resend;
 mod retry;
 mod rewrite;
@@ -22,6 +23,7 @@ use crate::{
     files::Files,
     gateway::{Gateway, Refusal, Subscription},
     highlight::{self, Colors},
+    history::History,
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
     preferences::Preferences,
@@ -294,6 +296,8 @@ pub struct ChatView {
     reading: Task<()>,
     composer: Entity<TextareaState>,
     answer_box: AnswerBox,
+    /// Where Up has brought the user among the earlier messages.
+    recall: recall::Recall,
     /// Choices picked for a question that takes more than one.
     picks: BTreeSet<usize>,
     /// The new routines that the user doesn't want, each with the id of its prompt. So they stay when the
@@ -383,6 +387,8 @@ impl ChatView {
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
         cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
+            InputEvent::Focus => this.load_history(cx),
+            InputEvent::Change | InputEvent::Blur => this.stop_waiting_for_history(),
             _ => {}
         })
         .detach();
@@ -409,6 +415,7 @@ impl ChatView {
         .detach();
         // The text keeps the colors of the hits.
         cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
+        cx.observe_global_in::<History>(window, |this, window, cx| this.recall_arrived(window, cx)).detach();
         cx.observe_self(|this, cx| this.update_card(cx)).detach();
         cx.observe_global::<Resends>(|this, cx| this.copy_changed(cx)).detach();
         // What the user made of a waiting message is only here until it is saved.
@@ -481,6 +488,7 @@ impl ChatView {
             reading: Task::ready(()),
             composer,
             answer_box: AnswerBox::default(),
+            recall: recall::Recall::default(),
             picks: BTreeSet::new(),
             unticked: BTreeSet::new(),
             answering: None,
@@ -579,6 +587,7 @@ impl ChatView {
         self.files.update(cx, |files, cx| files.connected(session, cx));
         self.problem = None;
         self.has_asked_names = false;
+        self.load_history(cx);
         self.open(cx);
     }
 
@@ -1170,6 +1179,7 @@ impl ChatView {
         if question.is_some() && (self.answering.is_some() || !self.has_read_question(window, cx)) {
             return;
         }
+        self.stop_waiting_for_history();
         if self.is_changing_queued() {
             return self.save_queued(text, window, cx);
         }
@@ -1186,6 +1196,11 @@ impl ChatView {
     }
 
     fn send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_message(text, true, window, cx);
+    }
+
+    /// The history gets the text once Hermes has it, if the user `is_typed` it.
+    fn send_message(&mut self, text: String, is_typed: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
         let attachments = std::mem::take(&mut self.attachments);
         let kept = std::mem::take(&mut self.kept);
@@ -1213,6 +1228,7 @@ impl ChatView {
         self.changed(changes, cx);
         self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
         let subscription = self.subscription.clone();
+        let profile = (self.key.machine.clone(), self.key.profile.clone());
         cx.spawn_in(window, async move |this, cx| {
             // The message is sent even if the user goes to another chat meanwhile.
             let sending = async {
@@ -1231,6 +1247,9 @@ impl ChatView {
                 result
             };
             let result = sending.await;
+            if result.is_ok() && is_typed {
+                cx.update(|_, cx| History::add(&gateway, profile, &text, cx)).ok();
+            }
             this.update_in(cx, |this, window, cx| {
                 this.is_preparing = false;
                 cx.notify();
@@ -2466,7 +2485,12 @@ impl ChatView {
             .children(self.answer_line(theme))
             .children(self.editing_line(theme, cx))
             .children(self.attachments(theme, cx))
-            .child(message_box(&self.composer, self.placeholders(), paste, is_saving, theme))
+            .child(
+                self.with_recall(
+                    message_box(&self.composer, self.placeholders(), paste, is_saving, theme),
+                    cx,
+                ),
+            )
             .child(self.toolbar(theme, cx))
     }
 

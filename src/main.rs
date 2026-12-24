@@ -12,6 +12,7 @@ mod fonts;
 mod gateway;
 mod groups;
 mod highlight;
+mod history;
 mod inbox;
 mod joined;
 mod layout;

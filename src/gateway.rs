@@ -7,7 +7,10 @@ use crate::{
 use anyhow::{Context, Result, anyhow, bail};
 use async_channel::{Receiver, Sender};
 use async_io::Timer;
-use async_tungstenite::{smol::connect_async, tungstenite::Message};
+use async_tungstenite::{
+    smol::connect_async_with_config,
+    tungstenite::{Message, protocol::WebSocketConfig},
+};
 use futures::{FutureExt, StreamExt, channel::oneshot, select_biased};
 use serde_json::{Value, json};
 use std::{
@@ -158,7 +161,10 @@ pub async fn connect(
     url: &str,
 ) -> Result<(Arc<Gateway>, Receiver<Event>, impl Future<Output = ()> + Send + use<>)> {
     // The address holds a login ticket, so errors must not repeat it.
-    let handshake = connect_async(url.to_owned()).fuse();
+    // Hermes sends each answer in one frame, and a long chat that is saved as a file is more than the 16 MB
+    // that a frame may be by default.
+    let limit = WebSocketConfig::default().max_frame_size(Some(64 << 20));
+    let handshake = connect_async_with_config(url.to_owned(), Some(limit)).fuse();
     let mut timeout = FutureExt::fuse(Timer::after(TIMEOUT));
     futures::pin_mut!(handshake);
     let (mut socket, _) = select_biased! {
