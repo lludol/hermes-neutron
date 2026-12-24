@@ -19,7 +19,7 @@ use gpui_kit::component::{
 const LEAST: Rems = rems(3.25);
 
 /// The bar of GPUI Kit doesn't show in less, whatever the size of the text is.
-const LEAST_BAR: Pixels = px(63.);
+pub const LEAST_BAR: Pixels = px(63.);
 
 /// Labels of buttons with more letters may not fit into a card of the narrowest tile.
 const SHORT_LABEL: usize = 14;
@@ -130,7 +130,7 @@ fn set(known: &gpui::Entity<Heights>, heights: Heights, window: &mut Window, cx:
 
 /// Lets `area` scroll if there is less space than it needs. The bar is always there then, so that nobody agrees to
 /// what is below without knowing of it. It stands `right` rems from the edge, in the space beside the area.
-fn scroll_box(id: SharedString, area: Div, right: f32, window: &mut Window, cx: &mut App) -> Div {
+pub fn scroll_box(id: SharedString, area: Div, right: f32, window: &mut Window, cx: &mut App) -> Div {
     let handle = window.use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new()).read(cx).clone();
     let bar = Scrollbar::vertical(&handle).id((ElementId::from(id.clone()), "bar"));
     // The bar is drawn over the area, so that is wider than what is in it.

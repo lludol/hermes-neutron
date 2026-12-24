@@ -11,6 +11,7 @@ mod retry;
 mod rewrite;
 mod run;
 mod schedule;
+mod todo;
 
 use crate::{
     ago::now,
@@ -291,6 +292,8 @@ pub struct ChatView {
     is_stopping: bool,
     /// What goes on besides the turn.
     background: Background,
+    /// The to-do list of Hermes.
+    plan: todo::Plan,
 }
 
 /// A reply as it is drawn.
@@ -385,6 +388,7 @@ impl ChatView {
         cx.observe_global::<Preferences>(|this, cx| {
             // The steps take space or not, and the text may have another size.
             this.replies.values().for_each(|reply| reply.heights.borrow_mut().forget_all());
+            this.plan.forget_heights();
             this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             cx.notify();
         })
@@ -462,6 +466,7 @@ impl ChatView {
             fields: None,
             is_stopping: false,
             background: Background::default(),
+            plan: todo::Plan::default(),
         }
     }
 
@@ -703,6 +708,7 @@ impl ChatView {
         }
         let shown = self.transcript.entries().len();
         self.transcript.join(&snapshot, &events, last_user_message);
+        self.read_todos(&snapshot, &events);
         for event in &events {
             self.follow_work(event, cx);
         }
@@ -712,10 +718,12 @@ impl ChatView {
             if event.session_id == self.session_id && (event.seq > last_seq || event.is_uncounted()) {
                 self.remember(&event);
                 self.follow_work(&event, cx);
+                self.follow_todos(&event);
                 self.transcript.apply(&event);
                 self.model.follow(&event);
             }
         }
+        self.end_todos();
         self.open_reply = self.transcript.open_reply();
         let count = self.transcript.entries().len();
         if !is_same || count != shown || self.transcript.phase != Phase::Idle {
@@ -953,8 +961,8 @@ impl ChatView {
                 return self.open(cx);
             }
             self.remember(event);
-            has_work_changed |= self.follow_work(event, cx);
-            if work::is_ours(event) {
+            has_work_changed |= self.follow_work(event, cx) | self.follow_todos(event);
+            if work::is_ours(event) || crate::todo::is_ours(event) {
                 // There can be many of them, and they change nothing else.
                 continue;
             }
@@ -978,6 +986,7 @@ impl ChatView {
             changes.extend(self.transcript.apply(event));
             self.model.follow(event);
         }
+        self.end_todos();
         if is_ours {
             self.changed(changes, cx);
             self.read_question(cx);
@@ -2475,7 +2484,9 @@ impl Render for ChatView {
             self.model_question(theme, window, cx),
         ];
         let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
+        let todos = self.todo_line(cards.is_some(), theme, window, cx);
         div()
+            .on_children_prepainted(self.follow_tile(cx))
             .size_full()
             .flex()
             .flex_col()
@@ -2500,9 +2511,18 @@ impl Render for ChatView {
                         .gap_2()
                         .children(cards)
                         .children(self.activity(theme, cx))
-                        .children(self.queue(theme, cx))
-                        .children(problems)
-                        .child(self.composer(theme, cx)),
+                        .children(todos)
+                        .child(
+                            div()
+                                .on_children_prepainted(self.follow_below(cx))
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .children(self.queue(theme, cx))
+                                .children(problems)
+                                .child(self.composer(theme, cx)),
+                        ),
                 ),
             )
     }
