@@ -81,7 +81,8 @@ impl Sidebar {
     /// Takes over the connection to a machine, or that there is none.
     pub fn set_gateway(&mut self, id: &SharedString, gateway: Option<Arc<Gateway>>, cx: &mut Context<Self>) {
         if let Some(source) = self.source(id) {
-            source.gateway = gateway;
+            source.gateway = gateway.clone();
+            self.ask_for_export(id, gateway, cx);
             self.connection_changed(id, cx);
             self.read_projects(id, cx);
         }

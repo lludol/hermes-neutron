@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice, export |
+| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
 | **Inbox** | The results of routines from all machines | Notifications |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
@@ -96,7 +96,6 @@ Chats:
 - Follow what a subagent does live, and send it a correction (`subagent.tail`, `subagent.steer`).
 - Goals and loops, with which Hermes goes on by itself (`session.control`, event `session.control.update`). They cost money, so show clearly that one runs, and how to stop it.
 - Voice: dictate a message, and have an answer read aloud (`voice.*`).
-- Export a chat (`session.export`).
 - Clean up empty and old chats at once (`/api/sessions/empty`, `/api/sessions/prune`), with a question that says how many.
 
 Groups:
@@ -145,6 +144,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `groups.send`, `groups.stop`, `groups.continue`, `groups.approve`, `groups.retry`, `groups.attachment.*` | Talking with a group |
 | `prompt.history.list`, `prompt.history.add` | Bringing back earlier messages with Up and Down in an empty message box. The history belongs to a profile, is shared with the other apps of Hermes, and only its owner gets it. The app keeps it in memory only |
 | `session.interrupt` | Stopping Hermes |
+| `session.export` | Saving a chat as a Markdown file, with the keys and passwords that Hermes recognizes hidden |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |
 | `prompt.steer_queued` | Pushing the first message of the queue into the running turn |
 | `prompt.replace_queued` | Changing the text of the last message of the queue |
@@ -212,7 +212,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Passwords** are in the keyring of the OS only: the Secret Service on Linux (GNOME Keyring, KWallet or KeePassXC), the Keychain on macOS, and the Credential Manager on Windows. Without a keyring, the app says so and saves no password.
 - **Machines**, without their passwords, are in `~/.config/hermes-neutron/machines.json`.
 - **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
-- **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads.
+- **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads, and a chat that you save as a file goes where you say.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes is told which chats you read, so that its other apps know it too.
 - **When you last saw which group** is in `seen-groups.json` in the same folder. A message to a group that wasn't sent or may not have arrived, and groups of several machines that aren't complete yet, are in `groups.json` there, until that is settled.
 - **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
