@@ -4,31 +4,33 @@ use super::{
     NEAR_START, RoomView,
     log::{Item, Kind, Message},
     outbox::Stage,
-    state::{Asked, Decision, Route, mentioned},
+    state::{Asked, Named, Route, mentioned, mentions},
 };
 use crate::{
     ago::now,
     attachment::readable_size,
     chat::{
-        ReplyPart, Status, card, chip, code, column, elapsed, failure, remove, reply_text, unsent_card,
-        user_message, visible,
+        ReplyPart, Status, UnsentCard, card,
+        cards::{Asking, card_area, card_button, card_buttons, card_parts, card_title},
+        chip, code, column, elapsed, failure, remove, reply_text, user_message, visible,
     },
+    effect,
     groups::rooms::Member,
     lazy::LazyColumn,
     preferences::Preferences,
     theme::{Theme, icon_slot, loader, mention_icon, paperclip_icon, selectable, stop_icon, title_tooltip},
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, SharedString, StyleRefinement,
-    WeakEntity, Window, div, img, prelude::*, px, rems,
+    AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, HighlightStyle, SharedString,
+    StyleRefinement, WeakEntity, Window, div, img, prelude::*, px, rems,
 };
 use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
+    Disableable, Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     input::Textarea,
-    menu::{DropdownMenu, PopupMenuItem},
     message_scroller::MessageScroller,
 };
+use std::ops::Range;
 
 /// The entries of a room. Like those of a chat, they are drawn again only when they change.
 pub struct Messages(pub WeakEntity<RoomView>);
@@ -63,6 +65,26 @@ fn avatar(member: Option<&Member>, theme: Theme) -> Div {
         .text_color(color)
         .font_weight(FontWeight::SEMIBOLD)
         .child(initials)
+}
+
+/// An agent in a list: its picture, its name, its handle and its machine.
+pub(super) fn member_line(member: &Member, machine: Option<SharedString>, theme: Theme) -> Div {
+    let handle = format!("@{}", member.handle);
+    let name = div().min_w_0().truncate().text_color(theme.text).child(member.name.clone());
+    let handle = div().min_w_0().max_w(rems(8.75)).truncate().text_xs().child(handle);
+    // Two agents can have the same name, so a long one doesn't push the machine away.
+    let machine = machine.map(|machine| {
+        div().flex_none().max_w(rems(5.)).truncate().text_xs().text_color(theme.faint).child(machine)
+    });
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .max_w_full()
+        .child(avatar(Some(member), theme))
+        .child(name)
+        .child(handle.text_color(theme.muted))
+        .children(machine)
 }
 
 /// Only web pages are opened, since what an agent writes here may come from another machine.
@@ -121,6 +143,21 @@ impl RoomView {
         let about = line("asker", about).text_xs().text_color(theme.muted);
         let texts = div().flex_1().min_w_0().child(title).child(about);
         div().flex().items_start().gap_2().child(avatar(member, theme)).child(texts)
+    }
+
+    /// The machine of an agent, if another one in the group has the same name.
+    pub(super) fn machine_of_namesake(&self, member: &Member, cx: &gpui::App) -> Option<SharedString> {
+        self.machine_of(member, cx).filter(|_| member.called != member.name)
+    }
+
+    /// The agents that a message of the user names by their handles, each in its color.
+    fn marks(&self, text: &str, theme: Theme) -> Vec<(Range<usize>, HighlightStyle)> {
+        let members = self.room.as_ref().map(|room| &room.members[..]).unwrap_or_default();
+        let mark = |(range, named)| match named {
+            Named::Handle(member) => Some((range, HighlightStyle::color(theme.tag(member.hue)))),
+            _ => None,
+        };
+        mentions(members, text).into_iter().filter_map(mark).collect()
     }
 
     /// Who says something, above the first of its messages.
@@ -215,7 +252,8 @@ impl RoomView {
                     });
                     files.collect()
                 });
-                let text = (!text.is_empty()).then(|| selectable(("message", key), text));
+                let marks = self.marks(&text, theme);
+                let text = (!text.is_empty()).then(|| selectable(("message", key), text).highlights(marks));
                 // What a routine or another app wrote isn't from this user.
                 let from = from.map(|from| {
                     let from = div().max_w_full().truncate().pb_1().text_xs().child(from);
@@ -257,14 +295,12 @@ impl RoomView {
     }
 
     /// What an agent waits for. An answer is never easier to give than in a chat.
-    fn question(&mut self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let first = self.state.decisions.first().filter(|_| self.is_live()).cloned();
-        self.shown_question.note(first.as_ref().map(Decision::id));
-        let decision = first?;
+    fn question(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let decision = self.state.decisions.first().filter(|_| self.is_live()).cloned()?;
         let (id, name) = (decision.id(), self.name(&decision.member));
         let is_busy = self.answering.is_some() || self.is_stopping;
         let button = |key: &str, label: &'static str| {
-            Button::new(SharedString::from(format!("{key}-{id}"))).small().label(label).disabled(is_busy)
+            card_button(SharedString::from(format!("{key}-{id}")), label).disabled(is_busy)
         };
         let answer = |is_allowed: bool| {
             let id = id.clone();
@@ -272,57 +308,61 @@ impl RoomView {
         };
         let more = self.state.decisions.len() - 1;
         let more = (more > 0).then(|| format!("{more} more waiting"));
-        let more = more.map(|more| div().text_xs().text_color(theme.muted).child(more));
-        let buttons = div().flex().flex_wrap().items_center().gap_2();
+        let more = more.map(|more| div().max_w_full().text_xs().text_color(theme.muted).child(more));
+        let buttons = card_buttons();
         let title = |text: String| self.asker(&decision.member, text, theme, cx);
         let is_known = self.room.as_ref().is_some_and(|room| room.member(&decision.member).is_some());
-        let card = card(theme.highlight).flex().flex_col().gap_3();
         let stop =
             || button("stop-work", "Stop").outline().on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
-        Some(match decision.kind {
-            Asked::Approval { command, description, can_allow, .. } => {
+        let (title, content, answers) = match decision.kind {
+            Asked::Approval { command, description, facts, can_allow, .. } => {
                 let note = match is_known {
-                    true => "This app can't show all of what it wants to do, so you can only refuse it here.",
+                    true => "This can't be allowed in a group, so you can only refuse it here.",
                     false => "This app doesn't know who asks, so you can only refuse it here.",
                 };
                 let can_allow = can_allow && is_known;
                 let allow = can_allow.then(|| button("allow", "Allow once").primary().on_click(answer(true)));
                 let deny = button("deny", "Deny").outline().on_click(answer(false));
-                card.child(title(format!("{name} asks for permission")))
-                    .when(!description.is_empty(), |card| card.child(visible(&description)))
-                    .when(!command.is_empty(), |card| {
+                let content = div()
+                    .when(!description.is_empty(), |it| it.child(visible(&description)))
+                    .children(effect::rows(&facts, theme))
+                    .when(!command.is_empty(), |it| {
                         let id = SharedString::from(format!("command-{id}"));
-                        card.child(code(id, visible(&command), theme, cx).max_h(rems(12.5)))
-                    })
-                    .when(!can_allow, |card| card.child(div().text_xs().text_color(theme.muted).child(note)))
-                    .child(buttons.children(allow).child(deny).children(more))
+                        it.child(code(id, visible(&command), theme, cx))
+                    });
+                let answers = card_parts()
+                    .when(!can_allow, |it| it.child(div().text_xs().text_color(theme.muted).child(note)))
+                    .child(buttons.children(allow).child(deny).children(more));
+                (title(format!("{name} asks for permission")), content, answers)
             }
             // Hermes names no single agent if it couldn't start any.
             Asked::Retry if !is_known => {
                 let text = "Hermes tried it several times, and no agent did anything. If you try again and it \
                     works, the agents answer, and that costs money.";
                 let again = button("again", "Try again").primary().on_click(answer(true));
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes couldn't start the agents"))
-                    .child(text)
-                    .child(buttons.child(again).child(stop()).children(more))
+                let answers = buttons.child(again).child(stop()).children(more);
+                (card_title("Hermes couldn't start the agents"), div().child(text), answers)
             }
             Asked::Retry => {
                 let text = "It may have done a part of its work already. To try again can do that part twice, \
                     and costs money again.";
                 let again = button("again", "Try again").primary().on_click(answer(true));
-                card.child(title(format!("{name} may not have finished")))
-                    .child(text)
-                    .child(buttons.child(again).child(stop()).children(more))
+                let answers = buttons.child(again).child(stop()).children(more);
+                (title(format!("{name} may not have finished")), div().child(text), answers)
             }
-            Asked::Other => card
-                .child(title(format!("{name} needs a decision")))
-                .child("This app doesn't know this kind of question. Answer it in the official app.")
-                .child(buttons.child(stop()).children(more)),
-        })
+            Asked::Other => {
+                let text = "This app doesn't know this kind of question. Answer it in the official app.";
+                let answers = buttons.child(stop()).children(more);
+                (title(format!("{name} needs a decision")), div().child(text), answers)
+            }
+        };
+        let (color, content, answers) = (theme.highlight, Some(content), Some(answers));
+        let id = SharedString::from(format!("asked-{id}"));
+        Some(Asking { id, color, title, content, most: rems(20.), answers }.draw(window, cx))
     }
 
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.
-    fn uncertain(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn uncertain(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let message = self.sending(cx).filter(|message| message.is_undecided())?;
         let is_unsent = message.stage == Stage::Unsent;
         let (text, why, is_whole) = (message.text().to_owned(), message.why.clone(), message.is_whole());
@@ -347,28 +387,24 @@ impl RoomView {
         };
         let copy = self.gone.is_some().then(|| {
             let text = text.clone();
-            Button::new("copy-unsent")
-                .small()
+            card_button("copy-unsent", "Copy")
                 .primary()
-                .label("Copy")
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
         });
         let again = (is_whole && copy.is_none()).then(|| {
-            Button::new("send-again")
-                .small()
+            card_button("send-again", "Try again")
                 .primary()
-                .label("Try again")
                 .disabled(!self.is_live())
                 .on_click(cx.listener(|this, _, _, cx| this.send_again(cx)))
         });
-        let dismiss = Button::new("give-up")
-            .small()
+        let dismiss = card_button("give-up", "Dismiss")
             .outline()
-            .label("Dismiss")
             .disabled(!can_give_up)
             .on_click(cx.listener(|this, _, window, cx| this.give_up(window, cx)));
         let buttons = copy.into_iter().chain(again).chain([dismiss]).collect();
-        Some(unsent_card(title, why, String::new(), text, about, buttons, theme))
+        let id = SharedString::from(format!("unsent-{}", message.unsent.event));
+        let card = UnsentCard { id, title, why, about, files: String::new(), text, buttons };
+        Some(card.draw(theme, window, cx))
     }
 
     /// What goes on now, a line for each agent that works.
@@ -515,7 +551,7 @@ impl RoomView {
             this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
         };
         let text = Textarea::new(&self.composer).appearance(false).bordered(false).ml(px(-4.));
-        div()
+        let composer = div()
             .flex()
             .flex_col()
             .gap_2()
@@ -523,7 +559,8 @@ impl RoomView {
             .rounded_md()
             .border_1()
             .border_color(theme.border)
-            .bg(theme.panel)
+            .bg(theme.panel);
+        self.with_picker(composer, theme, cx)
             .children(self.attachments(theme, cx))
             .child(text.on_paste(paste))
             .child(self.toolbar(theme, cx))
@@ -547,7 +584,7 @@ impl RoomView {
         let members = self.room.as_ref().map(|room| &room.members[..]).unwrap_or_default();
         // Each answer costs money, so it stands there before the message is sent.
         let audience = (self.is_live() && self.state.status.is_some())
-            .then(|| SharedString::from(self.state.audience(members, &text)));
+            .then(|| SharedString::from(self.state.audience(members, &text, self.thread().is_none())));
         let audience = audience.map(|audience| {
             let names = mentioned(members, &text);
             let names = if names.is_empty() { members.iter().collect() } else { names };
@@ -580,86 +617,26 @@ impl RoomView {
             })
     }
 
-    /// Lets the user choose who answers.
+    /// Lets the user choose who answers, in the list that an `@` opens too.
     fn mention_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let members = self.room.as_ref().map(|room| room.members.clone()).unwrap_or_default();
-        // An open menu stays with its id, and must go when another group is shown.
-        let id = SharedString::from(format!("mention-in-{}", self.key.id));
-        let button = Button::new(id).ghost().small().icon(mention_icon()).tooltip("Mention an agent");
-        let this = cx.weak_entity();
-        button.disabled(members.is_empty()).dropdown_menu(move |menu, _, _| {
-            let mut menu = menu.min_w(px(180.)).max_h(px(420.)).scrollable(true);
-            let everyone = (None, SharedString::from("Everyone"), SharedString::from("all"));
-            let rows = members.iter().map(|it| (Some(it.clone()), it.name.clone(), it.handle.clone()));
-            for (member, name, handle) in rows.chain([everyone]) {
-                let about = format!("@{handle}");
-                let item = PopupMenuItem::element(move |_, cx| {
-                    let theme = Theme::of(cx);
-                    let picture = match &member {
-                        Some(member) => avatar(Some(member), theme),
-                        None => div().flex_none().w(rems(1.5)),
-                    };
-                    let handle = div().min_w_0().max_w(rems(8.75)).truncate().text_xs();
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .py_0p5()
-                        .child(picture)
-                        .child(div().min_w_0().max_w(rems(11.)).truncate().child(name.clone()))
-                        .child(handle.text_color(theme.muted).child(about.clone()))
-                });
-                let this = this.clone();
-                menu = menu.item(item.on_click(move |_, window, cx| {
-                    this.update(cx, |this, cx| this.mention(&handle, window, cx)).ok();
-                }));
-            }
-            menu
-        })
-    }
-
-    fn mention(&mut self, handle: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |composer, cx| {
-            let text = composer.value();
-            let is_apart = text.is_empty() || text.ends_with(char::is_whitespace);
-            let space = if is_apart { "" } else { " " };
-            composer.insert(format!("{space}@{handle} "), window, cx);
-        });
-        // The menu gives the cursor back when it closes, which comes after this.
-        cx.defer_in(window, |this, window, cx| this.focus(window, cx));
+        let has_members = self.room.as_ref().is_some_and(|room| !room.members.is_empty());
+        let button = Button::new("mention").ghost().small().icon(mention_icon()).tooltip("Mention an agent");
+        button
+            .selected(self.is_picking())
+            .disabled(!has_members)
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_picker(window, cx)))
     }
 
     /// Who takes part, where the messages will be.
     fn members(&self, theme: Theme, cx: &gpui::App) -> Div {
         let members = self.room.as_ref().map(|room| &room.members[..]).unwrap_or_default();
-        let rows = members.iter().map(|member| {
-            let machine = self.machine_of(member, cx);
-            let name = div().min_w_0().truncate().text_color(theme.text).child(member.name.clone());
-            div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .max_w_full()
-                .child(avatar(Some(member), theme))
-                .child(name)
-                .child(
-                    div()
-                        .flex_none()
-                        .max_w(rems(8.75))
-                        .truncate()
-                        .text_xs()
-                        .child(format!("@{}", member.handle)),
-                )
-                .children(
-                    machine.map(|it| div().min_w_0().truncate().text_xs().text_color(theme.faint).child(it)),
-                )
-        });
+        let rows = members.iter().map(|member| member_line(member, self.machine_of(member, cx), theme));
         div().max_w_full().px_5().flex().flex_col().gap_2().children(rows.collect::<Vec<_>>())
     }
 }
 
 impl Render for RoomView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
         let error = self.error.clone();
@@ -695,6 +672,9 @@ impl Render for RoomView {
         let activity = self.activity(theme, cx);
         let activity = (!activity.is_empty()).then(|| div().flex().flex_col().children(activity));
         let takes_files = self.takes_files();
+        let failure = failure.map(IntoElement::into_any_element);
+        let cards = [failure, self.question(theme, window, cx), self.uncertain(theme, window, cx)];
+        let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
         div()
             .size_full()
             .flex()
@@ -710,14 +690,14 @@ impl Render for RoomView {
             }))
             .child(body)
             .child(
-                div().flex_none().px_5().pb_4().pt_1().child(
+                // The cards give way as in a chat, so that the message box stays in a low tile.
+                div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
                     column()
+                        .min_h_0()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .children(failure)
-                        .children(self.question(theme, cx))
-                        .children(self.uncertain(theme, cx))
+                        .children(cards)
                         .children(self.missing(theme, cx))
                         .children(activity)
                         .children(self.paused(theme, cx))

@@ -2,10 +2,11 @@
 
 use crate::{
     chat::Status,
+    effect::{self, Fact},
     groups::rooms::{self, Member},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{collections::HashMap, ops::Range};
 
 /// The answer of `groups.state`.
 #[derive(Debug, Default)]
@@ -51,6 +52,8 @@ pub enum Asked {
         request: String,
         command: String,
         description: String,
+        /// What it does, as far as Hermes says so.
+        facts: Vec<Fact>,
         /// Whether it shows what it would allow.
         can_allow: bool,
     },
@@ -78,7 +81,7 @@ impl Decision {
                 let request = text(&action["request_id"]);
                 let (command, description) = (text(&approval["command"]), text(&approval["description"]));
                 let can_allow = can_allow(&request, approval);
-                Asked::Approval { request, command, description, can_allow }
+                Asked::Approval { request, command, description, facts: effect::facts(approval), can_allow }
             }
             Some("retry") => Asked::Retry,
             _ => Asked::Other,
@@ -99,7 +102,10 @@ fn can_allow(request: &str, approval: &Value) -> bool {
     // A label such as `<tool> (…)` is no command. What it stands for is in the description.
     let label = command.strip_prefix('<').and_then(|rest| rest.split_once("> ("));
     let is_label = label.is_some_and(|(name, _)| !name.is_empty() && !name.contains('>'));
+    // Hermes wants to know which of several routines to save, and takes no such answer from a group.
+    let has_choice = approval["jobs"].as_array().is_some_and(|jobs| !jobs.is_empty());
     !request.is_empty()
+        && !has_choice
         && is_same(&approval["request_id"])
         && is_same(&approval["prompt_id"])
         && is_offered
@@ -175,27 +181,37 @@ impl State {
         }
     }
 
-    /// Who will answer a message, in a few words. Each answer costs money.
-    pub fn audience(&self, members: &[Member], text: &str) -> String {
+    /// Who will answer a message, in a few words. Each answer costs money. Whom a message names can ask others
+    /// in its answer. Hermes lets somebody choose only for a new thread, and asks all agents in any other.
+    pub fn audience(&self, members: &[Member], text: &str, is_new_thread: bool) -> String {
         let mentioned = mentioned(members, text);
         let name = |id: &str| members.iter().find(|it| it.id == id).map(|it| it.called.to_string());
-        match (&mentioned[..], &self.routing) {
+        match (&mentioned[..], if is_new_thread { &self.routing } else { &Routing::Everyone }) {
             ([], Routing::Lead(lead)) if name(lead).is_some() => {
-                format!("{} answers first", name(lead).unwrap_or_default())
+                format!("{} chooses who answers", name(lead).unwrap_or_default())
             }
             ([], Routing::Auto) => "Hermes chooses who answers".into(),
-            ([one], _) => format!("Only {} is asked", one.called),
+            ([one], _) => format!("Only {} is asked at first", one.called),
             (some, _) if some.is_empty() || some.len() == members.len() => match members.len() {
                 2 => "Both agents are asked".into(),
                 count => format!("All {count} agents are asked"),
             },
-            (some, _) => format!("{} of {} agents are asked", some.len(), members.len()),
+            (some, _) => format!("{} of {} agents are asked at first", some.len(), members.len()),
         }
     }
 }
 
-/// The members that a message names, as Hermes reads it. There are none if it asks nobody in particular.
-pub fn mentioned<'a>(members: &'a [Member], text: &str) -> Vec<&'a Member> {
+/// Whom a mention in a message names.
+#[derive(Debug, PartialEq)]
+pub enum Named<'a> {
+    Everyone,
+    Handle(&'a Member),
+    /// By the name of its profile.
+    Profile(&'a Member),
+}
+
+/// What names somebody in a message, and where it stands, as Hermes reads it.
+pub fn mentions<'a>(members: &'a [Member], text: &str) -> Vec<(Range<usize>, Named<'a>)> {
     let is_same = |one: &str, other: &str| one.to_lowercase() == other.to_lowercase();
     // A member on the machine of the room can be called by its profile too, if nobody else can.
     let aliases = |member: &Member| match (&member.peer, &*member.profile) {
@@ -204,30 +220,43 @@ pub fn mentioned<'a>(members: &'a [Member], text: &str) -> Vec<&'a Member> {
         (None, profile) => vec![profile.to_owned()],
     };
     let find = |name: &str| {
-        let by_handle = members.iter().position(|member| is_same(&member.handle, name));
-        by_handle.or_else(|| {
-            let has_alias = |member: &Member| aliases(member).iter().any(|alias| is_same(alias, name));
-            let mut found = members.iter().enumerate().filter(|(_, member)| has_alias(member));
-            let first = found.next().map(|(index, _)| index);
-            first.filter(|_| found.next().is_none())
+        if is_same(name, "all") || is_same(name, "everyone") {
+            return Some(Named::Everyone);
+        }
+        let by_handle = members.iter().find(|member| is_same(&member.handle, name));
+        by_handle.map(Named::Handle).or_else(|| {
+            let has_alias = |member: &&Member| aliases(member).iter().any(|alias| is_same(alias, name));
+            let mut found = members.iter().filter(has_alias);
+            let first = found.next();
+            first.filter(|_| found.next().is_none()).map(Named::Profile)
         })
     };
-    let mut is_named = vec![false; members.len()];
-    for (index, _) in text.match_indices('@') {
+    let named = text.match_indices('@').filter_map(|(index, _)| {
         let rest = &text[index + 1..];
-        let is_part = |it: char| it.is_ascii_alphanumeric() || "._:-".contains(it);
-        let name = &rest[..rest.find(|it| !is_part(it)).unwrap_or(rest.len())];
-        if !name.starts_with(|it: char| it.is_ascii_alphanumeric()) {
-            continue;
-        }
-        if is_same(name, "all") || is_same(name, "everyone") {
-            return members.iter().collect();
-        }
-        if let Some(index) = find(name) {
-            is_named[index] = true;
-        }
+        let name = &rest[..rest.find(|it| !is_in_handle(it)).unwrap_or(rest.len())];
+        let is_name = name.starts_with(|it: char| it.is_ascii_alphanumeric());
+        Some((index..index + 1 + name.len(), find(name).filter(|_| is_name)?))
+    });
+    named.collect()
+}
+
+/// Whether Hermes takes a letter after an `@` as a part of the name.
+pub fn is_in_handle(letter: char) -> bool {
+    letter.is_ascii_alphanumeric() || "._:-".contains(letter)
+}
+
+/// The members that a message asks, as Hermes reads it. There are none if it asks nobody in particular.
+pub fn mentioned<'a>(members: &'a [Member], text: &str) -> Vec<&'a Member> {
+    let named = mentions(members, text);
+    if named.iter().any(|(_, named)| *named == Named::Everyone) {
+        return members.iter().collect();
     }
-    members.iter().zip(is_named).filter(|(_, is_named)| *is_named).map(|(member, _)| member).collect()
+    let is_named = |member: &&Member| {
+        let is_it =
+            |named: &Named| matches!(named, Named::Handle(it) | Named::Profile(it) if it.id == member.id);
+        named.iter().any(|(_, named)| is_it(named))
+    };
+    members.iter().filter(is_named).collect()
 }
 
 #[cfg(test)]
@@ -268,6 +297,7 @@ mod tests {
             json!({"request_id": ""}),
             json!({"request_id": "r2"}),
             json!({"prompt_id": "r2"}),
+            json!({"jobs": [{"index": 1, "name": "News"}, {"index": 2, "name": "Tea"}]}),
         ];
         for change in wrong {
             assert!(!is_allowed(change.clone()), "{change}");
@@ -316,14 +346,28 @@ mod tests {
         // Hermes takes the point as a part of the name.
         assert_eq!(ids("mail me at a@b.c, @hermes."), [""; 0]);
 
-        let audience = |context: Value, text: &str| {
-            State::parse(&json!({"room": {}, "context": context})).audience(&members, text)
+        let text = "Ask @Hermes-Server, @default and me@b.c, or @all.";
+        let found = mentions(&members, text).into_iter().map(|(range, named)| (&text[range], named));
+        let expected =
+            [("@Hermes-Server", Named::Handle(&members[1])), ("@default", Named::Profile(&members[0]))];
+        assert_eq!(found.collect::<Vec<_>>(), expected, "the point is a part of the last one");
+
+        let audience = |context: &Value, text: &str, is_new_thread: bool| {
+            State::parse(&json!({"room": {}, "context": context})).audience(&members, text, is_new_thread)
         };
-        assert_eq!(audience(Value::Null, "Hi"), "Both agents are asked");
-        assert_eq!(audience(json!({"routing": "auto"}), "Hi"), "Hermes chooses who answers");
+        let auto = json!({"routing": "auto"});
         let lead = json!({"routing": "lead", "lead_member_id": "default"});
-        assert_eq!(audience(lead.clone(), "Hi"), "Hermes · Home answers first");
-        assert_eq!(audience(lead.clone(), "@hermes-server"), "Only Hermes · Server is asked");
-        assert_eq!(audience(lead, "@all"), "Both agents are asked");
+        assert_eq!(audience(&auto, "Hi", true), "Hermes chooses who answers");
+        assert_eq!(audience(&lead, "Hi", true), "Hermes · Home chooses who answers");
+        // Nobody chooses for a thread that goes on.
+        for context in [&Value::Null, &auto, &lead] {
+            assert_eq!(audience(context, "Hi", false), "Both agents are asked", "{context}");
+        }
+        assert_eq!(audience(&Value::Null, "Hi", true), "Both agents are asked");
+        for is_new_thread in [true, false] {
+            let audience = |text: &str| audience(&lead, text, is_new_thread);
+            assert_eq!(audience("@hermes-server"), "Only Hermes · Server is asked at first");
+            assert_eq!(audience("@all"), "Both agents are asked");
+        }
     }
 }

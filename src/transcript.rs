@@ -4,13 +4,15 @@
 use crate::{
     ago::now,
     device,
+    effect::{self, Fact},
     failure::{Failure, Turn},
+    joined::{self, Part},
     refs,
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     borrow::Cow,
-    collections::{HashSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
 };
 
 /// The most text that a tool call shows when it is open, in bytes.
@@ -55,6 +57,18 @@ impl Event {
     pub fn is_uncounted(&self) -> bool {
         matches!(self.kind.as_str(), REQUEST | "request.cancel")
     }
+
+    /// Hermes may have saved or changed a routine in a chat. It announces that itself only for the profile that it
+    /// was started with.
+    pub fn is_about_routines(&self) -> bool {
+        self.is_outcome() || self.kind == "tool.complete" && string(&self.payload, "name") == "cronjob_manage"
+    }
+
+    /// It says which new routines were saved after the user was asked, and which couldn't be.
+    fn is_outcome(&self) -> bool {
+        let has_text = !string(&self.payload, "text").trim().is_empty();
+        self.kind == "status.update" && string(&self.payload, "kind") == "schedule_outcome" && has_text
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +81,12 @@ pub enum Item {
     Tool(Tool),
     /// One line about what happened. `notice` makes it from what Hermes says.
     Notice(String),
+    /// News that Hermes answers together with messages of the user. `news` makes it.
+    News {
+        line: String,
+        /// The start of all that Hermes says about it.
+        whole: String,
+    },
     Error(String),
     /// Why a turn failed, if Hermes says enough about it to go on from there.
     Failure(Box<Failure>),
@@ -111,6 +131,16 @@ pub enum PromptKind {
     Approval {
         command: String,
         description: String,
+        /// What it does, as far as Hermes says so.
+        facts: Vec<Fact>,
+    },
+    /// Hermes wants to save new routines, or to change one. It calls them jobs.
+    Schedule {
+        text: String,
+        is_edit: bool,
+        /// Those that the user can choose from, in the order of their numbers, which is none if there is only
+        /// one. Missing if a part of them can't be read, since nobody can agree to that.
+        jobs: Option<Vec<Job>>,
     },
     Question {
         text: String,
@@ -124,6 +154,32 @@ pub enum PromptKind {
         /// It is to see the screen, and to use the mouse and the keyboard.
         is_screen: bool,
     },
+}
+
+/// One of several routines that Hermes wants to save.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Job {
+    /// What Hermes calls it in the answer.
+    pub index: u64,
+    pub label: String,
+}
+
+impl Job {
+    fn parse(value: &Value) -> Option<Self> {
+        let labels = ["name", "summary"].map(|key| one_line(string(value, key)));
+        let label = labels.into_iter().find(|label| !label.is_empty())?;
+        Some(Self { index: value["index"].as_u64()?, label })
+    }
+
+    fn parse_all(value: &Value) -> Option<Vec<Self>> {
+        if value.is_null() {
+            return Some(Vec::new());
+        }
+        let mut jobs = value.as_array()?.iter().map(Self::parse).collect::<Option<Vec<_>>>()?;
+        jobs.sort_by_key(|job| job.index);
+        let is_clear = !jobs.is_empty() && jobs.is_sorted_by(|one, next| one.index < next.index);
+        is_clear.then_some(jobs)
+    }
 }
 
 /// What the user types for Hermes and not for its model.
@@ -171,11 +227,37 @@ impl Prompt {
         Some(Self { id, generation: 0, kind, choices: Vec::new() })
     }
 
+    /// What to send for a choice of an approval, or nothing if the user can't choose it now. `unticked` has the
+    /// routines that the user doesn't want, each with the id of its prompt.
+    pub fn approval(&self, choice: &str, unticked: &BTreeSet<(String, u64)>) -> Option<Value> {
+        let answer = json!({"choice": choice});
+        let PromptKind::Schedule { text, jobs, .. } = &self.kind else { return Some(answer) };
+        if choice == "deny" {
+            return Some(answer);
+        }
+        // Nobody can agree to what isn't shown.
+        let jobs = jobs.as_ref().filter(|_| !text.trim().is_empty())?;
+        if jobs.is_empty() {
+            // Hermes refuses a list that it didn't ask for.
+            return Some(answer);
+        }
+        let ticked = jobs.iter().map(|job| job.index);
+        let ticked: Vec<_> = ticked.filter(|index| !unticked.contains(&(self.id.clone(), *index))).collect();
+        (!ticked.is_empty()).then(|| json!({"choice": choice, "include": ticked}))
+    }
+
     fn parse(value: &Value) -> Option<Self> {
+        let approval_kind = string(value, "approval_kind");
         let kind = match string(value, "kind") {
+            "approval" if matches!(approval_kind, "schedule" | "schedule_edit") => PromptKind::Schedule {
+                text: string(value, "description").to_owned(),
+                is_edit: approval_kind == "schedule_edit",
+                jobs: Job::parse_all(&value["jobs"]),
+            },
             "approval" => PromptKind::Approval {
                 command: string(value, "command").to_owned(),
                 description: string(value, "description").to_owned(),
+                facts: effect::facts(value),
             },
             "clarify" => PromptKind::Question {
                 text: string(value, "question").to_owned(),
@@ -211,7 +293,7 @@ impl Queued {
         let item = if string(row, "display_kind") == "hidden" {
             Item::Notice("Setup note".into())
         } else if row["automation"] == Value::Bool(true) {
-            notice(&brief(&text))
+            news(&text)
         } else {
             Item::User(text)
         };
@@ -225,7 +307,7 @@ impl Queued {
 
     pub fn text(&self) -> &str {
         match &self.item {
-            Item::User(text) | Item::Notice(text) => text,
+            Item::User(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
             _ => "",
         }
     }
@@ -271,6 +353,8 @@ pub enum Change {
     Added,
     /// The entry at this index has another text or state.
     Updated(usize),
+    /// There is a new one at this index, before others.
+    Inserted(usize),
     /// The entry that was at this index is gone.
     Removed(usize),
 }
@@ -286,6 +370,26 @@ struct Segment {
     entry: Option<usize>,
     /// It is spread over more than one entry.
     is_split: bool,
+}
+
+/// The start of a turn, which names only the first message that it answers. Hermes says later which others there are, and
+/// the reply can have begun by then.
+#[derive(Debug)]
+struct Begun {
+    /// The key of the last entry before the reply.
+    last: Option<u64>,
+    /// That entry is the first message.
+    is_shown: bool,
+    /// Hermes has said what the turn answers.
+    is_told: bool,
+    /// What the apps that sent them call the other messages in that entry.
+    others: Vec<String>,
+}
+
+impl Begun {
+    fn new(last: Option<u64>, is_shown: bool) -> Self {
+        Self { last, is_shown, is_told: false, others: Vec::new() }
+    }
 }
 
 #[derive(Default)]
@@ -304,6 +408,10 @@ pub struct Transcript {
     turn: Option<String>,
     /// The last turn answers a message of the user that is shown.
     is_question: bool,
+    /// It answers news of Hermes too.
+    has_news: bool,
+    /// Where the running turn began, if this app saw that.
+    begun: Option<Begun>,
     /// The gateway tells its queue, and so what it calls a message before the turn of that message starts.
     has_queue: bool,
     pub generation: Option<u64>,
@@ -311,19 +419,21 @@ pub struct Transcript {
     pub started_at: Option<f64>,
     /// Some of the turn wasn't seen, so the stored rows have to be read again when it ends.
     pub is_stale: bool,
+    /// The turn answers a message from another app, which only the stored rows have.
+    pub misses_question: bool,
     segment: Option<Segment>,
     thinking: Option<usize>,
     status: Option<Note>,
     results: Vec<BackgroundResult>,
 }
 
-/// What a task in the background had to say, which was started with `/bg` in another app. Hermes sends it once
-/// and doesn't store it.
+/// What a task in the background had to say, which was started with `/bg` in another app, or what became of
+/// new routines. Hermes sends it once and doesn't store it.
 struct BackgroundResult {
     id: String,
     /// When it came, in seconds since the Unix epoch.
     at: f64,
-    items: [Item; 2],
+    items: Vec<Item>,
     /// The key of its last entry, if it is shown.
     shown: Option<u64>,
 }
@@ -437,8 +547,9 @@ impl Transcript {
         (before..self.entries.len()).map(|_| Change::Added).collect()
     }
 
-    /// Takes the results of tasks in the background among the events that Hermes repeats. They have no time, so
-    /// each gets that of the turn that came after it. `rows` are the last ones of the chat.
+    /// Takes the results of tasks in the background, and of new routines, among the events that Hermes
+    /// repeats. They have no time, so each gets that of the turn that came after it. `rows` are the last ones
+    /// of the chat.
     pub fn take_missed(&mut self, events: &[Event], rows: &[Value]) {
         let mut turns = rows.iter().rev().filter(|row| string(row, "role") == "user");
         let mut at = now();
@@ -448,28 +559,37 @@ impl Transcript {
                 "message.start" => {
                     at = turns.next().and_then(|row| row["timestamp"].as_f64()).unwrap_or(0.);
                 }
-                RESULT => missed.push((&event.payload, at)),
+                RESULT => missed.push((event, at)),
+                _ if event.is_outcome() => missed.push((event, at)),
                 _ => {}
             }
         }
-        for (payload, at) in missed.into_iter().rev() {
-            self.take_result(payload, at);
+        for (event, at) in missed.into_iter().rev() {
+            self.take_result(event, at);
         }
     }
 
-    /// A task in the background has ended. Its event can come twice.
-    fn take_result(&mut self, payload: &Value, at: f64) {
-        let id = string(payload, "task_id").to_owned();
-        if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
-            return;
+    /// A task in the background has ended, or new routines were saved or not.
+    fn take_result(&mut self, event: &Event, at: f64) {
+        let text = string(&event.payload, "text").trim();
+        if event.is_outcome() {
+            let id = format!("{:?} {} {text}", event.generation, event.seq);
+            return self.add_result(id, vec![notice(text)], at);
         }
-        let text = string(payload, "text").trim();
         let (title, item) = match text.strip_prefix("error:") {
             Some(error) => ("Background task failed", Item::Error(error.trim().to_owned())),
             None if text.is_empty() => ("Background task finished", Item::Notice("It has no answer".into())),
             None => ("Background task finished", Item::Assistant(text.to_owned())),
         };
-        let items = [Item::Notice(title.into()), item];
+        let id = string(&event.payload, "task_id").to_owned();
+        self.add_result(id, vec![Item::Notice(title.into()), item], at);
+    }
+
+    /// The event of a result can come twice.
+    fn add_result(&mut self, id: String, items: Vec<Item>, at: f64) {
+        if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
+            return;
+        }
         let index = self.results.partition_point(|it| it.at <= at);
         self.results.insert(index, BackgroundResult { id, at, items, shown: None });
     }
@@ -499,7 +619,8 @@ impl Transcript {
         self.prompts.extend(list(&snapshot["prompts"]).filter_map(Prompt::parse));
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
-        self.turn = None;
+        (self.turn, self.begun) = (None, None);
+        self.misses_question = false;
         self.has_queue = snapshot["pending"].is_array();
         if self.has_queue {
             // The gateway doesn't know what is still being sent. That comes, or it fails, which says so.
@@ -510,7 +631,7 @@ impl Transcript {
             self.queued.clear();
             self.lost = None;
         }
-        self.follow_queue(snapshot);
+        self.follow_queue(snapshot, false);
         self.status = None;
         self.show_results();
         if !snapshot["running"].as_bool().unwrap_or(false) {
@@ -519,7 +640,7 @@ impl Transcript {
             return;
         }
         self.phase = Phase::Working;
-        self.is_question = false;
+        (self.is_question, self.has_news) = (false, false);
         self.started_at = last_user_message;
         // Finished parts of the turn are among the stored rows, so only what is still open is missing.
         // The two are read at different times, so the turn's end reads the rows again.
@@ -537,13 +658,16 @@ impl Transcript {
                 _ => None,
             })
             .collect();
+        // Hermes stores a reply without the space around it, and may wait for an answer after that.
+        let last = self.last_reply().map(|reply| reply.trim().to_owned());
+        let is_stored = |text: &str| last.as_deref() == Some(text.trim());
         let open_text = turn.segment.as_ref().and_then(|segment| segment.entry);
         for (index, entry) in turn.entries.into_iter().enumerate() {
             match &entry.item {
                 Item::Tool(tool) if tool.state == ToolState::Running && !known.contains(&tool.id) => {
                     self.push(entry.item);
                 }
-                Item::Assistant(text) if open_text == Some(index) && self.last_reply() != Some(text) => {
+                Item::Assistant(text) if open_text == Some(index) && !is_stored(text) => {
                     self.push(entry.item);
                     self.segment = turn
                         .segment
@@ -605,6 +729,110 @@ impl Transcript {
         is_failed
     }
 
+    /// Hermes can answer several messages in one turn, whose start names only the first. This shows the others before
+    /// the reply, as `state` has them. If there is news of Hermes among them, they can't be sent again without it.
+    fn join_others(&mut self, state: &Value) -> Vec<Change> {
+        let is_started = |row: &&Value| string(row, "status") == "started" && row["steering"] != true;
+        let rows = list(&state["pending"]).filter(is_started).collect::<Vec<_>>();
+        let is_first =
+            |row: &Value| self.turn.is_some() && row["admission_id"].as_str() == self.turn.as_deref();
+        let Some(begun) =
+            self.begun.as_mut().filter(|_| self.turn.is_none() || rows.iter().any(|it| is_first(it)))
+        else {
+            return Vec::new();
+        };
+        begun.is_told = true;
+        let count = rows.iter().filter(|row| row["automation"] == true).count();
+        if count == 0 {
+            return self.join_messages(&rows).into_iter().collect();
+        }
+        if self.has_news || count == rows.len() {
+            return Vec::new();
+        }
+        let is_shown = begun.is_shown;
+        let own = |row: &Value| self.queued.iter().find(|it| it.submission == string(row, "input_id"));
+        let others = rows.iter().filter(|row| !is_shown || !is_first(row));
+        let items = others
+            .map(|row| said(own(row).map_or_else(|| Queued::parse(row).item, |it| it.item.clone())))
+            .collect::<Vec<_>>();
+        (self.is_question, self.has_news, self.is_stale) = (false, true, true);
+        let place = self.reply_place();
+        if is_shown && let Some(entry) = place.checked_sub(1).and_then(|index| self.entries.get_mut(index)) {
+            entry.item = said(entry.item.clone());
+        }
+        items.into_iter().enumerate().map(|(index, item)| self.insert(place + index, item)).collect()
+    }
+
+    /// Shows those of `rows` that aren't there yet. Hermes stores messages without news as one, and nothing in it says
+    /// where the next one begins. So they are one here too, and nothing changes when the turn ends.
+    fn join_messages(&mut self, rows: &[&Value]) -> Option<Change> {
+        let begun = self.begun.as_ref()?;
+        let is_first = |(index, row): &(usize, &&Value)| match &self.turn {
+            Some(turn) => row["admission_id"] == turn.as_str(),
+            None => *index == 0,
+        };
+        let is_there = |row: &(usize, &&Value)| {
+            begun.is_shown && is_first(row) || begun.others.iter().any(|it| it == string(row.1, "input_id"))
+        };
+        let missing = rows.iter().enumerate().filter(|row| !is_there(row)).map(|(_, row)| *row);
+        let missing = missing.collect::<Vec<_>>();
+        let words = |row: &&Value| {
+            let own = self.queued.iter().find(|it| it.submission == string(row, "input_id"));
+            match own.map_or_else(|| Queued::parse(row).item, |it| it.item.clone()) {
+                Item::User(text) => Some(text),
+                // The stored rows say how Hermes shows it.
+                _ => None,
+            }
+        };
+        let mut texts = missing.iter().map(words).collect::<Option<Vec<_>>>()?;
+        texts.retain(|text| !text.is_empty());
+        if texts.is_empty() {
+            return None;
+        }
+        let text = texts.join("\n\n");
+        let names = missing.iter().map(|row| string(row, "input_id").to_owned()).collect::<Vec<_>>();
+        let (is_shown, place) = (begun.is_shown, self.reply_place());
+        self.is_stale = true;
+        let before = place.checked_sub(1).filter(|_| is_shown);
+        let mut last = None;
+        let change = match before.and_then(|index| Some((index, self.entries.get_mut(index)?))) {
+            Some((index, Entry { item: Item::User(first), .. })) => {
+                *first = format!("{first}\n\n{text}");
+                Change::Updated(index)
+            }
+            _ => {
+                let change = self.insert(place, Item::User(text));
+                last = Some(self.next_key);
+                change
+            }
+        };
+        let begun = self.begun.as_mut()?;
+        if last.is_some() {
+            (begun.last, begun.is_shown) = (last, true);
+        }
+        begun.others.extend(names);
+        Some(change)
+    }
+
+    /// Where the reply of the running turn starts, among the entries.
+    fn reply_place(&self) -> usize {
+        let Some(begun) = &self.begun else { return self.entries.len() };
+        let index = self.entries.iter().rposition(|entry| Some(entry.key) == begun.last);
+        index.map_or(0, |index| index + 1)
+    }
+
+    /// Puts an entry before what the running turn wrote.
+    fn insert(&mut self, index: usize, item: Item) -> Change {
+        if index >= self.entries.len() {
+            return self.push(item);
+        }
+        let entry = self.entry(item);
+        self.entries.insert(index, entry);
+        let open = self.segment.as_mut().and_then(|it| it.entry.as_mut());
+        open.into_iter().chain(self.thinking.as_mut()).filter(|it| **it >= index).for_each(|it| *it += 1);
+        Change::Inserted(index)
+    }
+
     /// The last message of the user, with its place among the entries, unless it can't be sent again.
     pub fn last_question(&self) -> Option<(usize, &str)> {
         let is_question = |entry: &Entry| matches!(entry.item, Item::User(_) | Item::Said(_));
@@ -638,7 +866,8 @@ impl Transcript {
     /// isn't part of it.
     fn end(&self) -> Option<(usize, &Item)> {
         let mut entries = self.entries.iter().enumerate().rev().filter(|_| self.phase == Phase::Idle);
-        let is_part = |entry: &Entry| !matches!(entry.item, Item::Notice(_)) && !self.is_result(entry);
+        let is_notice = |item: &Item| matches!(item, Item::Notice(_) | Item::News { .. });
+        let is_part = |entry: &Entry| !is_notice(&entry.item) && !self.is_result(entry);
         entries.find(|(_, entry)| is_part(entry)).map(|(index, entry)| (index, &entry.item))
     }
 
@@ -651,7 +880,11 @@ impl Transcript {
             {
                 // Its turn has started already, and nobody could tell that it was this one's.
                 self.is_stale = true;
-                return vec![self.push(queued.item)];
+                let change = self.insert(self.reply_place(), queued.item);
+                if let Some(begun) = &mut self.begun {
+                    (begun.last, begun.is_shown) = (Some(self.next_key), true);
+                }
+                return vec![change];
             }
         } else if let Some((sending, _)) = self.sending.as_mut().filter(|it| it.0.submission == submission) {
             sending.id = Some(id.to_owned());
@@ -677,7 +910,7 @@ impl Transcript {
     }
 
     /// Takes over the gateway's queue, if `state` has it.
-    fn follow_queue(&mut self, state: &Value) {
+    fn follow_queue(&mut self, state: &Value, waits_for_start: bool) {
         let Some(rows) = state["pending"].as_array() else { return };
         self.has_queue = true;
         self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
@@ -697,7 +930,13 @@ impl Transcript {
                 .any(|row| string(row, "input_id") == it.submission && string(row, "status") == "started")
         };
         self.is_stale |= known.iter().any(has_started);
-        for row in rows.iter().filter(|row| string(row, "status") == "queued") {
+        // Hermes can say that it took a message right before it starts the turn. Until then, the message waits here.
+        let is_early = |row: &Value| {
+            waits_for_start
+                && string(row, "status") == "started"
+                && known.iter().any(|it| it.submission == string(row, "input_id"))
+        };
+        for row in rows.iter().filter(|row| string(row, "status") == "queued" || is_early(row)) {
             let mut queued = Queued::parse(row);
             if let Some((sending, _)) =
                 self.sending.as_mut().filter(|it| it.0.submission == queued.submission)
@@ -796,7 +1035,7 @@ impl Transcript {
                 let changes = self.update_tool(&id, |tool| *tool = done.clone());
                 if changes.is_empty() { vec![self.push(Item::Tool(done))] } else { changes }
             }
-            "status.update" => {
+            "status.update" if !event.is_outcome() => {
                 let text = string(payload, "text").trim();
                 self.status = (!text.is_empty()).then(|| Note::Says(text.to_owned()));
                 Vec::new()
@@ -822,8 +1061,8 @@ impl Transcript {
                 self.settle(string(payload, "prompt_id"));
                 Vec::new()
             }
-            RESULT => {
-                self.take_result(payload, now());
+            RESULT | "status.update" => {
+                self.take_result(event, now());
                 Vec::new()
             }
             "error" => {
@@ -832,13 +1071,14 @@ impl Transcript {
                 vec![self.push(failure)]
             }
             "session.info" => {
-                self.follow_queue(payload);
+                let mut changes = self.join_others(payload);
+                self.follow_queue(payload, self.phase != Phase::Working);
                 // The end of a turn whose last event was lost.
                 if payload["running"] == Value::Bool(false) && self.phase == Phase::Working {
                     self.is_stale = true;
-                    return self.finish(ToolState::Done);
+                    changes.extend(self.finish(ToolState::Done));
                 }
-                Vec::new()
+                changes
             }
             _ => Vec::new(),
         }
@@ -917,8 +1157,12 @@ impl Transcript {
         self.thinking = None;
         self.status = None;
         self.is_question = true;
+        self.has_news = false;
+        self.begun = None;
+        self.misses_question = false;
         if is_sending {
-            self.sending = None;
+            let last = self.sending.take().map(|(_, key)| key);
+            self.begun = Some(Begun::new(last, true));
             return Vec::new();
         }
         let mut changes = Vec::new();
@@ -929,19 +1173,23 @@ impl Transcript {
         self.started_at = Some(now());
         self.is_question = queued.as_ref().is_some_and(|it| matches!(it.item, Item::User(_)));
         let item = match queued {
-            Some(Queued { item: Item::Notice(text), .. }) => {
+            Some(Queued { item: item @ (Item::Notice(_) | Item::News { .. }), .. }) => {
                 // The stored rows say how Hermes shows it.
                 self.is_stale = true;
-                Some(notice(if is_user { &text } else { card }))
+                Some(if is_user { item } else { notice(card) })
             }
             Some(queued) => Some(queued.item),
             None => {
                 // The turn came from somewhere else, and its message is only in the stored rows.
                 self.is_stale = true;
+                self.misses_question = is_user;
                 (!is_user).then(|| notice(card))
             }
         };
+        let is_shown = item.is_some();
         changes.extend(item.map(|item| self.push(item)));
+        let last = self.entries.last().map(|entry| entry.key);
+        self.begun = is_user.then(|| Begun::new(last, is_shown));
         changes
     }
 
@@ -1035,7 +1283,11 @@ impl Transcript {
         let Some(failure) = Failure::parse(payload, text.clone(), now()) else {
             return Item::Error(text);
         };
-        let mut since = self.entries.iter().rev().take_while(|entry| !matches!(entry.item, Item::User(_)));
+        let mut since = self
+            .entries
+            .iter()
+            .rev()
+            .take_while(|entry| !matches!(entry.item, Item::User(_) | Item::Said(_)));
         let mut parts = since.clone().filter(|entry| !self.is_result(entry));
         let stored = &payload["persisted_turn"];
         let turn = Turn {
@@ -1048,6 +1300,7 @@ impl Transcript {
             },
             has_written: parts.next().is_some_and(|entry| matches!(entry.item, Item::Assistant(_))),
             has_worked: since.any(|entry| matches!(entry.item, Item::Tool(_))),
+            has_news: self.has_news && self.phase == Phase::Working,
             is_unsure: false,
         };
         Item::Failure(Box::new(failure.of(turn)))
@@ -1057,6 +1310,9 @@ impl Transcript {
     fn finish(&mut self, state: ToolState) -> Vec<Change> {
         self.phase = Phase::Idle;
         self.started_at = None;
+        // The turn may have answered more than this app knows.
+        let is_told = self.begun.take().is_none_or(|begun| begun.is_told);
+        self.is_stale |= self.has_queue && !is_told;
         // What Hermes does in the background can still wait for this computer. It says so when it gives up.
         self.prompts.retain(Prompt::is_command);
         self.segment = None;
@@ -1178,10 +1434,23 @@ pub fn last_user_message(rows: &[Value]) -> Option<f64> {
 
 /// The last message of the user among stored rows, with the gateway's number for it.
 pub fn last_question(rows: &[Value]) -> Option<(i64, String)> {
-    rows.iter().rev().find_map(|row| match items_of(row).into_iter().next() {
-        Some(Item::User(text) | Item::Said(text)) => Some((row["row_id"].as_i64()?, text)),
+    rows.iter().rev().find_map(|row| Some((row["row_id"].as_i64()?, questions(row).into_iter().next()?)))
+}
+
+/// The messages of the user in a stored row. Hermes can have joined several.
+pub fn questions(row: &Value) -> Vec<String> {
+    let words = |item| match item {
+        Item::User(text) | Item::Said(text) => Some(text),
         _ => None,
-    })
+    };
+    items_of(row).into_iter().filter_map(words).collect()
+}
+
+/// Whether Hermes has put news into this message of the user, or may have, which it would forget with the message.
+pub fn has_news(row: &Value) -> bool {
+    let is_plain = matches!(string(row, "display_kind"), "" | "content_refused");
+    let is_message = string(row, "role") == "user" && string(row, "row_kind") != "compaction";
+    is_plain && is_message && joined::is_joined(row, &text_of(row))
 }
 
 /// Whether `rows`, which begin with a message of the user, have only the turn that answers it and failed, so
@@ -1255,7 +1524,8 @@ impl Reader {
             "user" if kind == "steer" => self.turn.is_question = false,
             "user" => {
                 let is_question = matches!(items[..], [Item::User(_)]);
-                let turn = Turn { row: row["row_id"].as_i64(), is_question, ..Turn::default() };
+                let has_news = has_news(row);
+                let turn = Turn { row: row["row_id"].as_i64(), is_question, has_news, ..Turn::default() };
                 *self = Self { turn, known: std::mem::take(&mut self.known), ..Self::default() };
             }
             "tool" => {
@@ -1299,6 +1569,7 @@ impl Reader {
         let is_answered = self.is_answered || self.text.is_some();
         Turn {
             is_question: self.turn.is_question && !is_answered,
+            has_news: self.turn.has_news && !is_answered,
             has_written: self.has_text,
             is_unsure: self.is_unsure,
             ..self.turn.clone()
@@ -1327,13 +1598,17 @@ fn wait(text: &str) -> Option<String> {
     Some(first.to_uppercase().chain(text.chars().skip(1)).collect())
 }
 
-/// The entries of one stored row.
-fn items_of(row: &Value) -> Vec<Item> {
+fn text_of(row: &Value) -> String {
     let text = match &row["text"] {
         Value::Null => plain(&row["content"]),
         text => plain(text),
     };
-    let text = text.trim().to_owned();
+    text.trim().to_owned()
+}
+
+/// The entries of one stored row.
+fn items_of(row: &Value) -> Vec<Item> {
+    let text = text_of(row);
     if string(row, "row_kind") == "compaction" {
         return vec![Item::Notice("Earlier messages were summarized".into())];
     }
@@ -1343,10 +1618,16 @@ fn items_of(row: &Value) -> Vec<Item> {
         // What the user added while Hermes worked.
         "steer" if !text.is_empty() => return vec![Item::User(text)],
         "skill_invocation" if !text.is_empty() => return vec![Item::Said(text)],
+        // A person wrote it somewhere else, such as in the chat of another agent. Only Hermes 1.1.0 says so.
+        "internal_notification" if !text.is_empty() && row["display_metadata"]["presentation"] == "user" => {
+            return vec![Item::Said(text)];
+        }
         "content_refused" if !text.is_empty() => {
             let reason = string(&row["display_metadata"]["content_refused"], "notice");
             let reason = if reason.is_empty() { "The model refused this message" } else { reason };
-            return vec![Item::Said(text), notice(reason)];
+            let mut items = words_of(row, text).into_iter().map(said).collect::<Vec<_>>();
+            items.push(notice(reason));
+            return items;
         }
         _ => {
             let shown = string(&row["display_metadata"], "display_text");
@@ -1369,20 +1650,50 @@ fn items_of(row: &Value) -> Vec<Item> {
             }
         }
         _ if text.is_empty() => {}
-        "user" => items.push(Item::User(text)),
+        "user" => items.extend(words_of(row, text)),
         _ => items.push(notice(&text)),
     }
     items
 }
 
+/// What a stored message of the user has. If Hermes has joined it, each part is on its own. If nobody can tell the
+/// parts apart, all of it is shown, but it isn't only what the user wrote.
+fn words_of(row: &Value, text: String) -> Vec<Item> {
+    let Some(parts) = joined::split(row, &text) else {
+        return vec![if joined::is_joined(row, &text) { Item::Said(text) } else { Item::User(text) }];
+    };
+    let item = |part| match part {
+        Part::User(words) => (!words.is_empty()).then_some(Item::Said(words)),
+        Part::Hermes(text) => Some(news(&text)),
+    };
+    parts.into_iter().filter_map(item).collect()
+}
+
+/// A message of the user that can't be sent again as it is.
+fn said(item: Item) -> Item {
+    match item {
+        Item::User(text) => Item::Said(text),
+        other => other,
+    }
+}
+
 /// One line of a sensible length, whatever Hermes sends.
 fn notice(text: &str) -> Item {
+    Item::Notice(limited(text))
+}
+
+/// What Hermes wrote for its model, as a line about it.
+fn news(text: &str) -> Item {
+    Item::News { line: limited(&brief(text)), whole: limited(text) }
+}
+
+fn limited(text: &str) -> String {
     let mut line = one_line(text);
     if let Some((end, _)) = line.char_indices().nth(MAX_NOTICE) {
         line.truncate(end);
         line.push('…');
     }
-    Item::Notice(line)
+    line
 }
 
 /// What a message is about that Hermes wrote for its model, which can have the whole output of a command. It
@@ -1400,13 +1711,18 @@ fn brief(text: &str) -> Cow<'_, str> {
         Some(command) => format!("{what}: {command}").into(),
         None => what.to_owned().into(),
     };
+    let count = || start.split_whitespace().find_map(|word| word.parse::<usize>().ok());
     match () {
-        _ if has("background processes") || has("background process results") => {
-            "Background commands finished".into()
-        }
+        _ if has("background processes") || has("background process results") => count()
+            .map_or("Background commands finished".into(), |count| {
+                format!("{count} background commands finished").into()
+            }),
         _ if has("background process") && has("exit code") => of_command("Background command finished"),
         _ if has("background process") => of_command("News from a background command"),
+        _ if has("subagent delegations") => count()
+            .map_or("News from subagents".into(), |count| format!("News from {count} subagents").into()),
         _ if has("delegation") => "News from a subagent".into(),
+        _ if has("[schedule]") => "News about routines".into(),
         _ => text.into(),
     }
 }
@@ -1482,7 +1798,6 @@ pub fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn event(kind: &str, payload: Value) -> Event {
         Event { kind: kind.into(), generation: Some(7), payload, ..Default::default() }
@@ -1663,7 +1978,7 @@ mod tests {
         assert!(chat.has_next());
         let start = |id: &str| Event { message: Some(id.into()), ..event("message.start", json!({})) };
         chat.apply(&start("id-wake"));
-        assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::Notice("wake".into())), 1));
+        assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(news("wake")), 1));
         chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
         chat.apply(&start("id-two"));
         assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(Item::User("two".into())), 0));
@@ -1688,15 +2003,14 @@ mod tests {
     fn a_message_of_hermes_itself_is_short() {
         let start = |payload| Event { message: Some("id-wake".into()), ..event("message.start", payload) };
         let card = json!({"display_kind": "process_complete", "display_text": "Finished:\n make", "text": long_message()});
-        for (payload, shown) in
-            [(card.clone(), "Finished: make"), (json!({}), "Background command finished: make")]
+        for (payload, shown) in [(card.clone(), notice("Finished: make")), (json!({}), news(&long_message()))]
         {
             let mut chat = working();
             chat.apply(&event("session.info", json!({"running": true, "pending": [wake()]})));
             assert_eq!(queue(&chat), [("Background command finished: make", Some("id-wake"))]);
             chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
             chat.apply(&start(payload));
-            assert_eq!(items(&chat).pop(), Some(Item::Notice(shown.into())));
+            assert_eq!(items(&chat).pop(), Some(shown));
             assert!(chat.queued.is_empty() && chat.is_stale);
         }
         // It never waited here, and must not take the place of what the user sent.
@@ -1849,12 +2163,14 @@ mod tests {
         // There is no one command to name.
         let several = "[IMPORTANT: 2 background process results arrived while this session was busy.]\n\n\
             [IMPORTANT: Background process p1 completed normally (exit code 0).\nCommand: make";
-        assert_eq!(brief(several), "Background commands finished");
+        assert_eq!(brief(several), "2 background commands finished");
         assert_eq!(
-            brief("[IMPORTANT: 2 background processes completed. Look"),
-            "Background commands finished"
+            brief("[IMPORTANT: 12 background processes completed. Look"),
+            "12 background commands finished"
         );
         assert_eq!(brief("[ASYNC DELEGATION COMPLETE — d1]\nGoal: x"), "News from a subagent");
+        let agents = "[IMPORTANT: 3 background subagent delegations completed for this session. Treat";
+        assert_eq!(brief(agents), "News from 3 subagents");
         assert_eq!(brief("[Something new]"), "[Something new]");
         assert_eq!(brief("The background process (exit code 1)"), "The background process (exit code 1)");
     }
@@ -2013,10 +2329,375 @@ mod tests {
         chat.apply(&running(json!([waiting("two", "started"), waiting("three", "queued")])));
         assert_eq!((chat.is_stale, queue(&chat)), (false, vec![("three", Some("id-three"))]));
         chat.apply(&running(json!([waiting("two", "started"), waiting("three", "started")])));
-        assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("two".into())], 0));
-        // The end of the turn reads the stored rows, which have both.
+        // It is there at once, in the same entry, as Hermes stores it.
+        assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("two\n\nthree".into())], 0));
         chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
         assert_eq!((chat.phase, chat.is_stale), (Phase::Idle, true));
+    }
+
+    const FOOTER: &str =
+        "[INTERNAL NOTIFICATION — generated by the Hermes gateway, not written by a human user.]";
+
+    /// What Hermes stores for a turn that answers news and messages of the user.
+    fn joined_row(id: i64, parts: &[(bool, &str)]) -> Value {
+        let part = |(is_user, text): &(bool, &str)| match is_user {
+            true => format!("[User message]\n{text}"),
+            false => format!("[Internal notification, not user input]\n{text}\n\n{FOOTER}"),
+        };
+        let own = parts.iter().filter(|part| part.0).map(|part| part.1).collect::<Vec<_>>();
+        let known = json!({"submission_id": own[0], "submission_ids": own});
+        let text = parts.iter().map(part).collect::<Vec<_>>().join("\n\n");
+        json!({"role": "user", "row_id": id, "text": text, "display_metadata": known})
+    }
+
+    #[test]
+    fn a_joined_message_has_only_the_words_of_the_user() {
+        let wake = long_message();
+        let rows = [
+            json!({"role": "user", "text": "first", "row_id": 1}),
+            json!({"role": "assistant", "text": "Done.", "row_id": 2}),
+            joined_row(3, &[(false, &wake), (true, "two"), (true, "three")]),
+        ];
+        let said = |text: &str| Item::Said(text.into());
+        let shown = [Item::User("first".into()), assistant("Done."), news(&wake), said("two"), said("three")];
+        let mut chat = Transcript::default();
+        chat.replace(&rows);
+        assert_eq!(items(&chat), shown);
+        let Item::News { line, whole } = &items(&chat)[2] else { panic!() };
+        assert_eq!(line, "Background command finished: make");
+        assert!(whole.contains("test search::case ... ok") && whole.chars().count() == MAX_NOTICE + 1);
+        // Older rows are the same.
+        let mut chat = Transcript::default();
+        chat.prepend(&rows);
+        assert_eq!(items(&chat), shown);
+        // To take it back would take the news away, and no older message is the last one.
+        assert_eq!((chat.last_question(), chat.count_questions()), (None, 3));
+        assert_eq!(last_question(&rows), Some((3, "two".into())));
+        assert_eq!(questions(&rows[2]), ["two", "three"]);
+        assert!(has_news(&rows[2]) && !has_news(&rows[0]));
+        assert!(is_submission(&rows[2], "three") && !has_only_failed(&rows[2..], &[]));
+        let mut refused = rows[2].clone();
+        refused["display_kind"] = "content_refused".into();
+        chat.replace(&[refused]);
+        let reason = Item::Notice("The model refused this message".into());
+        assert_eq!(items(&chat), [news(&wake), said("two"), said("three"), reason]);
+    }
+
+    #[test]
+    fn a_joined_turn_shows_all_that_it_answers() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let said = |text: &str| Item::Said(text.into());
+        let wake_line = || news(&long_message());
+        let (user, after) = (waiting("two", "queued"), waiting("three", "queued"));
+        for (order, expected) in [
+            ([wake(), user.clone(), after.clone()], [wake_line(), said("@file:a two"), said("three")]),
+            ([user.clone(), wake(), after.clone()], [said("@file:a two"), wake_line(), said("three")]),
+        ] {
+            let mut chat = working();
+            chat.send("two", "@file:a two".into(), 2.);
+            chat.apply(&running(order.clone().into()));
+            assert_eq!(chat.queued.len(), 3);
+            chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+            // The start names only the first one, without a card.
+            chat.apply(&starts(order[0]["admission_id"].as_str().unwrap(), ""));
+            assert_eq!(items(&chat).len(), 3);
+            let now = running(order.map(started).into());
+            assert_eq!(chat.apply(&now), [Change::Added, Change::Added]);
+            assert_eq!((&items(&chat)[2..], chat.queued.len()), (&expected[..], 0));
+            // It is said again during the turn.
+            chat.apply(&delta(0, 0, "Yes"));
+            assert_eq!(chat.apply(&now), []);
+            assert!(chat.last_question().is_none() && chat.is_stale);
+            // If it fails, the message can't go out again without the news.
+            chat.apply(&stops_at_limit(9));
+            let turn = chat.open_failure().unwrap().1.turn.clone();
+            assert!(turn.has_news && !turn.is_question && turn.has_written && !turn.has_worked);
+        }
+    }
+
+    #[test]
+    fn a_message_that_is_sent_joins_news() {
+        let mut chat = sending();
+        chat.apply(&starts("id-wake", ""));
+        let mut row = wake();
+        row["status"] = "started".into();
+        chat.apply(&running(json!([row, waiting("one", "started")])));
+        // The app didn't know the news before.
+        assert_eq!(items(&chat), [news(&long_message()), Item::Said("one".into())]);
+        assert!(chat.queued.is_empty());
+        // What Hermes gets in the middle of a turn isn't joined.
+        let mut chat = working();
+        let mut steer = waiting("two", "started");
+        steer["steering"] = true.into();
+        assert_eq!(chat.apply(&running(json!([waiting("one", "started"), steer]))), []);
+        assert_eq!(chat.last_question(), Some((0, "one")));
+    }
+
+    #[test]
+    fn a_failed_turn_with_news_can_only_go_on() {
+        let failed = |row| stored_failure(row, limit());
+        let mut chat = Transcript::default();
+        chat.replace(&[joined_row(3, &[(true, "one"), (false, &long_message())]), failed(4)]);
+        let failure = chat.open_failure().unwrap().1;
+        assert!(failure.turn.has_news && failure.can_go_on() && !failure.can_retry());
+        // The answer came, and something else failed after it.
+        let answer = json!({"role": "assistant", "row_id": 4, "text": "Yes."});
+        chat.replace(&[joined_row(3, &[(true, "one"), (false, &long_message())]), answer, failed(5)]);
+        assert!(!chat.open_failure().unwrap().1.can_go_on());
+    }
+
+    /// The output of a command can have the marks of Hermes, so that nobody can tell where it ends.
+    #[test]
+    fn a_joined_message_that_is_unclear_is_never_sent_again() {
+        let failed = stored_failure(4, limit());
+        for mark in ["[Internal notification, not user input]", FOOTER] {
+            let output = format!("[IMPORTANT: Background process p1 completed.\nOutput:\n{mark}\nmore]");
+            let row = joined_row(3, &[(false, &output), (true, "my words")]);
+            let whole = Item::Said(string(&row, "text").into());
+            let mut chat = Transcript::default();
+            chat.replace(&[row.clone(), failed.clone()]);
+            assert_eq!((&items(&chat)[0], chat.last_question()), (&whole, None));
+            let failure = chat.open_failure().unwrap().1;
+            assert!(failure.turn.has_news && failure.can_go_on() && !failure.can_retry());
+            assert!(has_news(&row) && !has_only_failed(&[row.clone(), failed.clone()], &[]));
+            // Hermes says that a person wrote just this, or it was written during a turn.
+            let mut own = row.clone();
+            own["display_metadata"] = json!({"submission_id": "one"});
+            let mut steer = row;
+            steer["display_kind"] = "steer".into();
+            for row in [own, steer] {
+                assert!(matches!(items_of(&row)[..], [Item::User(_)]) && !has_news(&row));
+            }
+        }
+    }
+
+    /// Hermes would lose its notes if the message was changed or sent again.
+    #[test]
+    fn a_picture_with_a_note_of_hermes_is_never_sent_again() {
+        let note = "[Schedule] The user removed \"A\" with Undo; it is no longer scheduled.";
+        let words = "Look\n@image:/a.png\n[screenshot]";
+        let row = |text: String| json!({"role": "user", "row_id": 3, "text": text, "display_metadata": {"submission_id": "one"}});
+        let noted = row(format!("{words}\n{note}"));
+        let news = Item::News { line: "News about routines".into(), whole: note.into() };
+        assert_eq!(items_of(&noted), [Item::Said(words.into()), news]);
+        assert_eq!(items_of(&row(words.into())), [Item::User(words.into())]);
+        assert!(has_news(&noted) && !has_news(&row(words.into())));
+        let mut chat = Transcript::default();
+        chat.replace(&[noted, stored_failure(4, limit())]);
+        let failure = chat.open_failure().unwrap().1;
+        assert!(failure.turn.has_news && failure.can_go_on() && !failure.can_retry());
+        // Nobody knows who wrote the last line, so all of it is shown.
+        let unclear = format!("{words}\n{note}\nAnd this?");
+        assert_eq!(items_of(&row(unclear.clone())), [Item::Said(unclear.clone())]);
+        assert!(has_news(&row(unclear)));
+    }
+
+    /// Follows events, and checks that a list which knows only the changes has the same entries.
+    fn follow(chat: &mut Transcript, events: &[Event]) {
+        let mut shown = items(chat).into_iter().map(Some).collect::<Vec<_>>();
+        for change in events.iter().flat_map(|event| chat.apply(event)).collect::<Vec<_>>() {
+            match change {
+                Change::Added => shown.push(None),
+                Change::Inserted(index) => shown.insert(index, None),
+                Change::Updated(index) => shown[index] = None,
+                Change::Removed(index) => _ = shown.remove(index),
+            }
+        }
+        assert_eq!(shown.len(), chat.entries.len());
+        let is_same = |(item, entry): (Option<Item>, &Entry)| {
+            item.is_none_or(|item| said(item) == said(entry.item.clone()))
+        };
+        assert!(shown.into_iter().zip(&chat.entries).all(is_same));
+    }
+
+    #[test]
+    fn an_entry_can_come_before_others() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let rows = |rows: [Value; 3]| running(rows.map(started).into());
+        let tool = |kind: &str| event(kind, json!({"tool_id": "t", "name": "terminal"}));
+        let (one, three) = (waiting("one", "queued"), waiting("three", "queued"));
+        let mut chat = sending();
+        let think = event("reasoning.delta", json!({"text": "Hm"}));
+        follow(&mut chat, &[starts("id-wake", ""), think.clone(), rows([wake(), one, three]), think]);
+        let said = |text: &str| Item::Said(text.into());
+        let shown = [news(&long_message()), said("one"), said("three"), Item::Thinking("HmHm".into())];
+        assert_eq!(items(&chat), shown);
+        let mut chat = sending();
+        let info = rows([waiting("one", "queued"), wake(), waiting("three", "queued")]);
+        let begin = [starts("id-one", ""), delta(0, 0, "I'll "), tool("tool.start")];
+        follow(&mut chat, &begin);
+        chat.accepted("one", "id-one");
+        follow(&mut chat, &[tool("tool.complete"), info, delta(1, 0, "Do"), delta(1, 2, "ne")]);
+        assert_eq!(
+            items(&chat)[..4],
+            [said("one"), news(&long_message()), said("three"), assistant("I'll ")]
+        );
+        assert_eq!((items(&chat).len(), items(&chat).pop()), (6, Some(assistant("Done"))));
+    }
+
+    /// Hermes says later what a turn answers if other events overtake that.
+    #[test]
+    fn what_a_turn_answers_comes_before_its_reply() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let said = |text: &str| Item::Said(text.into());
+        let info = || running(json!([started(wake()), started(waiting("one", "queued"))]));
+        let (wake_line, words) = (|| news(&long_message()), "I'll look");
+        let is_right = |chat: &Transcript, expected: &[Item]| {
+            assert_eq!(items(chat), expected);
+            assert!(chat.has_news && !chat.is_question && chat.is_stale && chat.queued.is_empty());
+        };
+        // The news come first, and the app doesn't know them.
+        let mut chat = sending();
+        chat.apply(&starts("id-wake", ""));
+        chat.apply(&delta(0, 0, "I'll "));
+        chat.accepted("one", "id-one");
+        // The message waits here as long as nobody has said that this turn answers it.
+        assert_eq!((items(&chat).len(), chat.queued.len()), (1, 1));
+        chat.apply(&info());
+        is_right(&chat, &[wake_line(), said("one"), assistant("I'll ")]);
+        // The reply goes on where it was.
+        chat.apply(&delta(0, 5, "look"));
+        chat.apply(&info());
+        is_right(&chat, &[wake_line(), said("one"), assistant(words)]);
+        chat.apply(&stops_at_limit(9));
+        assert!(chat.open_failure().unwrap().1.turn.has_news);
+        // The message comes first. The answer to it comes before or after the start and what Hermes says.
+        let info = || running(json!([started(waiting("one", "queued")), started(wake())]));
+        for place in 0..4 {
+            let mut chat = sending();
+            chat.prepend(&[json!({"role": "user", "text": "older"})]);
+            for (index, event) in [starts("id-one", ""), delta(0, 0, words), info()].iter().enumerate() {
+                if index == place {
+                    chat.accepted("one", "id-one");
+                }
+                chat.apply(event);
+                let own = items(&chat)
+                    .iter()
+                    .filter(|it| matches!(it, Item::User(text) | Item::Said(text) if text == "one"))
+                    .count();
+                assert_eq!(own + chat.queued.len(), 1, "it is always there once: {place} {index}");
+            }
+            if place == 3 {
+                chat.accepted("one", "id-one");
+            }
+            is_right(&chat, &[Item::User("older".into()), said("one"), wake_line(), assistant(words)]);
+        }
+        // What the turn answers is there before the message has its name, and older rows come meanwhile.
+        let mut chat = sending();
+        chat.apply(&starts("id-one", ""));
+        chat.apply(&delta(0, 0, words));
+        chat.accepted("one", "id-one");
+        assert_eq!(items(&chat), [Item::User("one".into()), assistant(words)]);
+        chat.prepend(&[json!({"role": "user", "text": "older"})]);
+        chat.apply(&info());
+        is_right(&chat, &[Item::User("older".into()), said("one"), wake_line(), assistant(words)]);
+    }
+
+    /// Hermes joins messages without news too, and stores them as one.
+    #[test]
+    fn messages_that_one_turn_answers_are_always_there_once() {
+        let started = |name: &str, text: &str| {
+            let mut row = waiting(name, "started");
+            row["text"] = text.into();
+            row
+        };
+        let two = "@image:`b.png`\n\ntwo";
+        let info =
+            || running(json!([started("one", "one"), started("two", "two"), started("three", "three")]));
+        let joined = Item::User(format!("one\n\n{two}\n\nthree"));
+        // The receipts, the start of the turn, the reply and what Hermes says about the queue come in any order.
+        for place in 0..4 {
+            let mut chat = sending();
+            chat.send("two", two.into(), 2.);
+            chat.send("three", "three".into(), 3.);
+            let accept = |chat: &mut Transcript, index: usize| {
+                if index == place {
+                    ["one", "two", "three"].iter().for_each(|it| _ = chat.accepted(it, &format!("id-{it}")));
+                }
+            };
+            let is_there_once = |chat: &Transcript, step: usize| {
+                let shown = items(chat).into_iter().chain(chat.queued.iter().map(|it| it.item.clone()));
+                let shown = shown.map(|item| format!("{item:?}")).collect::<String>();
+                for words in ["one", "two", "three", "b.png"] {
+                    assert_eq!(shown.matches(words).count(), 1, "{words} at {place} {step}: {shown}");
+                }
+            };
+            for (step, event) in [starts("id-one", ""), delta(0, 0, "I'll "), info()].iter().enumerate() {
+                accept(&mut chat, step);
+                follow(&mut chat, std::slice::from_ref(event));
+                is_there_once(&chat, step);
+            }
+            accept(&mut chat, 3);
+            // Hermes can say it again.
+            follow(&mut chat, &[info(), delta(0, 5, "look")]);
+            is_there_once(&chat, 4);
+            assert_eq!(items(&chat), [joined.clone(), assistant("I'll look")], "{place}");
+            assert!(chat.queued.is_empty() && chat.is_stale && !chat.has_news);
+            // The rows have the pictures after all words, and only one place for each.
+            let row = json!({"role": "user", "row_id": 3, "text": "one\n\ntwo\n\nthree\n@image:`/x/b.png`",
+                "display_metadata": {"submission_id": "one", "submission_ids": ["one", "two", "three"]}});
+            let words = |chat: &Transcript| refs::split_message(chat.last_question().unwrap().1).1;
+            let live = words(&chat);
+            chat.replace(&[row]);
+            assert_eq!((live.as_str(), words(&chat).as_str()), ("one\n\ntwo\n\nthree", live.as_str()));
+        }
+    }
+
+    /// What was written in another app is shown as soon as Hermes says it.
+    #[test]
+    fn a_message_from_elsewhere_is_shown_during_its_turn() {
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": false, "pending": []}), &[], None);
+        let info = || running(json!([waiting("one", "started"), waiting("two", "started")]));
+        follow(&mut chat, &[starts("id-one", ""), delta(0, 0, "Hi"), info(), info()]);
+        assert_eq!(items(&chat), [Item::User("one\n\ntwo".into()), assistant("Hi")]);
+        // Only the stored rows say whether it can be sent again.
+        assert!(!chat.is_question && chat.is_stale);
+    }
+
+    /// Another app can make Hermes tell its queue after it took the messages, and before the turn starts.
+    #[test]
+    fn a_message_waits_until_its_turn_starts() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let mut chat = working();
+        chat.send("two", "@file:a two".into(), 2.);
+        chat.apply(&running(json!([wake(), waiting("two", "queued")])));
+        chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+        let info = running(json!([started(wake()), started(waiting("two", "queued"))]));
+        chat.apply(&info);
+        assert_eq!(chat.queued.len(), 2);
+        chat.apply(&starts("id-wake", ""));
+        assert_eq!(chat.queued.len(), 1);
+        chat.apply(&info);
+        assert_eq!(items(&chat)[2..], [news(&long_message()), Item::Said("@file:a two".into())]);
+        assert!(chat.queued.is_empty());
+    }
+
+    /// The turn can end before Hermes says what it answered.
+    #[test]
+    fn a_turn_that_was_not_told_is_read_again() {
+        for is_told in [true, false] {
+            let mut chat = sending();
+            chat.accepted("one", "id-one");
+            chat.apply(&starts("id-one", ""));
+            if is_told {
+                chat.apply(&running(json!([waiting("one", "started")])));
+            }
+            chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+            assert_eq!(chat.is_stale, !is_told);
+        }
     }
 
     #[test]
@@ -2071,6 +2752,148 @@ mod tests {
         assert_eq!(chat.activity(true).unwrap(), "Waiting for your answer");
         chat.apply(&event("approval.settled", json!({"prompt_id": "p"})));
         assert_eq!(chat.activity(true).unwrap(), "Thinking");
+    }
+
+    fn approval(extra: Value) -> Prompt {
+        let mut value = json!({"kind": "approval", "prompt_id": "p", "execution_generation": 7,
+            "command": "rm x", "description": "Why: tea", "choices": ["once", "session", "always", "deny"]});
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        Prompt::parse(&value).unwrap()
+    }
+
+    fn schedule(jobs: Value) -> Prompt {
+        approval(json!({"approval_kind": "schedule", "jobs": jobs}))
+    }
+
+    fn two_jobs() -> Value {
+        json!([{"index": 2, "name": " ", "summary": "Tea\nat five"}, {"index": 1, "name": "News", "summary": "Daily"}])
+    }
+
+    #[test]
+    fn reads_what_an_approval_is_for() {
+        let command = PromptKind::Approval {
+            command: "rm x".into(),
+            description: "Why: tea".into(),
+            facts: Vec::new(),
+        };
+        for extra in
+            [json!({}), json!({"approval_kind": "network"}), json!({"approval_kind": "new", "jobs": []})]
+        {
+            assert_eq!(approval(extra).kind, command);
+        }
+        let kind = |is_edit, jobs| PromptKind::Schedule { text: "Why: tea".into(), is_edit, jobs };
+        assert_eq!(approval(json!({"approval_kind": "schedule"})).kind, kind(false, Some(vec![])));
+        assert_eq!(approval(json!({"approval_kind": "schedule_edit"})).kind, kind(true, Some(vec![])));
+        let job = |index, label: &str| Job { index, label: label.into() };
+        let jobs = vec![job(1, "News"), job(2, "Tea at five")];
+        assert_eq!(schedule(two_jobs()).kind, kind(false, Some(jobs)));
+        let good = json!({"index": 1, "name": "News"});
+        let broken = [
+            json!([]),
+            json!("News"),
+            json!([good, {"name": "Tea"}]),
+            json!([good, {"index": "2", "name": "Tea"}]),
+            json!([good, {"index": 2.5, "name": "Tea"}]),
+            json!([good, {"index": -2, "name": "Tea"}]),
+            json!([good, {"index": 2}]),
+            json!([good, good]),
+            json!([good, null]),
+        ];
+        for jobs in broken {
+            assert_eq!(schedule(jobs.clone()).kind, kind(false, None), "{jobs}");
+        }
+    }
+
+    #[test]
+    fn an_approval_names_routines_only_if_hermes_listed_them() {
+        let unticked =
+            |jobs: &[(&str, u64)]| jobs.iter().map(|(id, index)| (id.to_string(), *index)).collect();
+        let (none, all) = (unticked(&[]), unticked(&[("p", 1), ("p", 2)]));
+        let edit = approval(json!({"approval_kind": "schedule_edit", "choices": ["once", "deny"]}));
+        for prompt in [approval(json!({})), edit, schedule(Value::Null)] {
+            for choice in ["once", "session", "always", "deny"] {
+                assert_eq!(prompt.approval(choice, &all), Some(json!({"choice": choice})));
+            }
+        }
+        let (several, broken) = (schedule(two_jobs()), schedule(json!([{"name": "Tea"}])));
+        for choice in ["once", "session", "always"] {
+            let include = |jobs: Value| Some(json!({"choice": choice, "include": jobs}));
+            assert_eq!(several.approval(choice, &none), include(json!([1, 2])));
+            assert_eq!(several.approval(choice, &unticked(&[("p", 1)])), include(json!([2])));
+            // What was unticked for another prompt, or isn't there, changes nothing.
+            assert_eq!(several.approval(choice, &unticked(&[("q", 1), ("p", 3)])), include(json!([1, 2])));
+            assert_eq!(several.approval(choice, &all), None);
+            assert_eq!(broken.approval(choice, &none), None);
+        }
+        for prompt in [several, broken] {
+            assert_eq!(prompt.approval("deny", &none), Some(json!({"choice": "deny"})));
+            assert_eq!(prompt.approval("deny", &all), Some(json!({"choice": "deny"})));
+        }
+        // Without a text, nobody knows what it is.
+        for extra in [json!({}), json!({"jobs": two_jobs()}), json!({"approval_kind": "schedule_edit"})] {
+            let mut value = json!({"approval_kind": "schedule", "description": " \n"});
+            value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let prompt = approval(value);
+            assert_eq!(prompt.approval("once", &none), None);
+            assert_eq!(prompt.approval("deny", &none), Some(json!({"choice": "deny"})));
+        }
+    }
+
+    #[test]
+    fn unticked_routines_stay_when_the_prompt_comes_again() {
+        let ask = |id: &str| {
+            json!({"kind": "approval", "approval_kind": "schedule", "prompt_id": id, "execution_generation": 7,
+                "description": "Schedule these 2 jobs", "choices": ["once", "deny"], "jobs": two_jobs()})
+        };
+        let unticked = BTreeSet::from([("p".to_owned(), 1)]);
+        let included =
+            |chat: &Transcript| chat.prompts[0].approval("once", &unticked).unwrap()["include"].clone();
+        let mut chat = working();
+        for _ in 0..2 {
+            chat.apply(&event("approval.request", ask("p")));
+            assert_eq!((chat.prompts.len(), included(&chat)), (1, json!([2])));
+        }
+        chat.join(&json!({"running": true, "prompts": [ask("p")]}), &[], None);
+        assert_eq!((chat.prompts.len(), included(&chat)), (1, json!([2])));
+        chat.apply(&event("approval.settled", json!({"prompt_id": "p"})));
+        chat.apply(&event("approval.request", ask("q")));
+        assert_eq!(included(&chat), json!([1, 2]));
+    }
+
+    #[test]
+    fn says_what_became_of_new_routines() {
+        let status = |kind: &str, text: &str, seq| Event {
+            seq,
+            ..event("status.update", json!({"kind": kind, "text": text}))
+        };
+        let outcome = status("schedule_outcome", "Saved: News\n· Could not be saved: Tea", 5);
+        let line = Item::Notice("Saved: News · Could not be saved: Tea".into());
+        let count = |chat: &Transcript| items(chat).iter().filter(|item| **item == line).count();
+        assert!(outcome.is_about_routines() && !status("lifecycle", "Trying again", 5).is_about_routines());
+        let is_about = |name: &str| event("tool.complete", json!({"name": name})).is_about_routines();
+        assert!(is_about("cronjob_manage") && !is_about("terminal"));
+        let mut chat = working();
+        chat.apply(&delta(0, 0, "Hello"));
+        // It waits for the end of the reply, and comes only once.
+        assert_eq!(chat.apply(&outcome), []);
+        assert_eq!(chat.apply(&outcome), []);
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        assert_eq!(items(&chat)[1..], [assistant("Hello"), line.clone()]);
+        // Hermes doesn't store it, but can send it again when the chat is read again.
+        let rows = [json!({"role": "user", "text": "hi", "timestamp": 1.})];
+        chat.take_missed(std::slice::from_ref(&outcome), &rows);
+        chat.replace(&rows);
+        assert_eq!(count(&chat), 1);
+        let mut joined = Transcript::default();
+        joined.take_missed(std::slice::from_ref(&outcome), &rows);
+        joined.replace(&rows);
+        joined.join(&json!({"running": true}), std::slice::from_ref(&outcome), None);
+        assert_eq!(count(&joined), 1);
+        // The same can happen in a later turn, and any other status is none of the messages.
+        chat.apply(&Event { seq: 9, ..outcome.clone() });
+        chat.apply(&status("schedule_outcome", " ", 10));
+        chat.apply(&status("lifecycle", "Trying again", 11));
+        assert_eq!((count(&chat), items(&chat).len()), (2, 3));
     }
 
     #[test]
@@ -2155,6 +2978,21 @@ mod tests {
         let first = chat.entries()[0].key;
         assert_eq!(chat.prepend(&[json!({"role": "user", "text": "older"})]), 1);
         assert_eq!(chat.entries()[1].key, first);
+    }
+
+    #[test]
+    fn shows_what_a_person_wrote_elsewhere() {
+        let row = |known: Value| json!({"role": "user", "text": "one\ntwo", "display_kind": "internal_notification", "display_metadata": known});
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            row(json!({"presentation": "user"})),
+            row(json!({"presentation": "notice"})),
+            // Hermes 1.0.8 doesn't say who wrote it.
+            row(Value::Null),
+        ]);
+        let shown = items(&chat);
+        assert_eq!(shown[0], Item::Said("one\ntwo".into()));
+        assert!(!shown[1..].iter().any(|item| matches!(item, Item::Said(_) | Item::User(_))), "{shown:?}");
     }
 
     #[test]
@@ -2272,6 +3110,31 @@ mod tests {
         assert_eq!(chat.activity(true).unwrap(), "Running u");
     }
 
+    #[test]
+    fn a_stored_reply_shows_once_while_hermes_waits() {
+        let ask = json!({"kind": "approval", "prompt_id": "p", "execution_generation": 3,
+            "approval_kind": "schedule", "description": "Tea", "choices": ["once", "deny"]});
+        let snapshot =
+            json!({"running": true, "execution_generation": 3, "prompts": [ask.clone()], "pending": []});
+        let events = [event("message.start", json!({"turn_id": "t"})), delta(0, 0, "\nHello\n")];
+        let mut chat = Transcript::default();
+        chat.replace(&[json!({"role": "user", "text": "hi"}), json!({"role": "assistant", "text": "Hello"})]);
+        chat.join(&snapshot, &events, None);
+        assert_eq!(items(&chat), [Item::User("hi".into()), assistant("Hello")]);
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        assert_eq!(items(&chat).len(), 2);
+        // The message of another app is only in the stored rows, so they have to be read for it.
+        chat.apply(&event("message.start", json!({"turn_id": "u"})));
+        assert!(chat.misses_question);
+        chat.join(&snapshot, &events, None);
+        assert!(!chat.misses_question);
+        // What was sent here is there already.
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        chat.send("two", "two".into(), 1.);
+        chat.apply(&event("message.start", json!({"turn_id": "v"})));
+        assert!(!chat.misses_question);
+    }
+
     const LIMIT: f64 = 4_000_000_000.;
 
     fn limit() -> Value {
@@ -2352,6 +3215,10 @@ mod tests {
         let mut chat = stopped(4);
         chat.apply(&event(RESULT, json!({"task_id": "bg", "text": "Done"})));
         assert!(open(&chat).is_some());
+        // Neither is what became of new routines.
+        let outcome = json!({"kind": "schedule_outcome", "text": "Saved: News"});
+        chat.apply(&event("status.update", outcome));
+        assert!(items(&chat).contains(&Item::Notice("Saved: News".into())) && open(&chat).is_some());
 
         // The message of another app starts a turn, whose words are only in the stored rows.
         chat.apply(&event("message.start", json!({"turn_id": "u"})));

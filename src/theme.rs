@@ -149,11 +149,17 @@ fn is_installed(name: &SharedString, cx: &App) -> bool {
     text.resolve_font(&font(name.clone())) != text.resolve_font(&font("No font has this name"))
 }
 
-/// Shows a chat's whole title, for where there isn't enough room for it.
+/// Shows a chat's whole title, for where there isn't enough room for it. What is longer than the window is cut off
+/// at its end, or it would go over the edge.
 pub fn title_tooltip(title: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
     move |window, cx| {
         let title = title.clone();
-        Tooltip::element(move |_, _| div().max_w(rems(26.25)).child(title.clone())).build(window, cx)
+        Tooltip::element(move |window, _| {
+            let lines = (window.viewport_size().height / (window.rem_size() * 1.5)) as usize;
+            let text = div().max_w(rems(26.25)).line_clamp(lines.saturating_sub(2).max(1)).text_ellipsis();
+            text.child(title.clone())
+        })
+        .build(window, cx)
     }
 }
 
@@ -736,9 +742,13 @@ mod tests {
             assert!(on_card >= 4.5, "An error of {set} has only {on_card:.2}");
             // Where an agent asks for something, or a message wasn't sent.
             let card = theme.background.blend(theme.highlight.opacity(0.08));
-            for (name, color, least) in
-                [("text", theme.text, 8.), ("muted", theme.muted, 4.5), ("error", theme.error, 4.5)]
-            {
+            for (name, color, least) in [
+                ("text", theme.text, 8.),
+                ("muted", theme.muted, 4.5),
+                ("error", theme.error, 4.5),
+                // The line about the computer, while the message box takes an answer.
+                ("warning", theme.warning, 4.5),
+            ] {
                 let contrast = contrast(color, card);
                 assert!(contrast >= least, "{name} on a card of {set} has only {contrast:.2}");
             }
@@ -750,11 +760,14 @@ mod tests {
                     let contrast = contrast(color, behind.blend(color.opacity(0.15)));
                     assert!(contrast >= 4.5, "A tag of hue {hue} of {set} has only {contrast:.2}");
                 }
-                let contrast = contrast(color, theme.background);
-                assert!(
-                    contrast >= 4.5,
-                    "The name of an agent with hue {hue} of {set} has only {contrast:.2}"
-                );
+                // Its name above what it says, and its handle in a message of the user.
+                for behind in [theme.background, theme.raised] {
+                    let contrast = contrast(color, behind);
+                    assert!(
+                        contrast >= 4.5,
+                        "The name of an agent with hue {hue} of {set} has only {contrast:.2}"
+                    );
+                }
             }
         }
     }

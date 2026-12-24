@@ -71,7 +71,15 @@ impl RoomView {
         self.is_live() && self.state.status.is_some() && is_free
     }
 
+    /// The thread that a message goes on with now. Agents only see what is new in a thread, so the talk stays
+    /// in one. While they work in it, a message there would throw their answers away, so it starts another one.
+    pub(super) fn thread(&self) -> Option<&str> {
+        self.log.thread().filter(|_| self.status() == Status::Idle)
+    }
+
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // An `@` that only the button wrote isn't a part of the message.
+        self.leave_picker(window, cx);
         let text = self.composer.read(cx).value().trim().to_owned();
         if !self.is_ready(cx) || text.is_empty() && self.attachments.is_empty() {
             return;
@@ -82,9 +90,7 @@ impl RoomView {
         }
         self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
         let event = uuid::Uuid::new_v4().to_string();
-        // Agents only see what is new in a thread, so the talk stays in one. While they work in it, a message
-        // there would throw their answers away, so it starts another one.
-        let thread = self.log.thread().filter(|_| self.status() == Status::Idle).unwrap_or(&event).to_owned();
+        let thread = self.thread().unwrap_or(&event).to_owned();
         let payload = json!({"text": text, "thread_id": thread});
         let (after, files) = (self.log.cursor(), std::mem::take(&mut self.attachments));
         let start = |outbox: &mut Outbox| outbox.start(self.to_ref(), &event, payload, after, files.clone());

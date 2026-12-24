@@ -5,6 +5,7 @@
 
 mod files;
 mod log;
+mod mention;
 pub mod outbox;
 mod send;
 mod state;
@@ -13,13 +14,14 @@ mod view;
 use self::{
     files::RoomFiles,
     log::{Item, Kind, Log, PAGE},
+    mention::Picker,
     outbox::{Mark, Message, Stage},
     state::{Asked, Decision, State},
 };
 use crate::{
     ago::now,
     attachment::Attachment,
-    chat::{ChatKey, Reply, Shown, Status},
+    chat::{ChatKey, Reply, Status},
     gateway::{self, Gateway},
     groups::{
         Groups, GroupsEvent, is_final, reason,
@@ -99,6 +101,7 @@ pub struct RoomView {
     scroller: Entity<MessageScrollerState>,
     messages: Entity<view::Messages>,
     composer: Entity<TextareaState>,
+    picker: Picker,
     attachments: Vec<Attachment>,
     /// How many times files are being read to be attached.
     attaching: usize,
@@ -108,7 +111,6 @@ pub struct RoomView {
     is_continuing: bool,
     /// The question whose answer is on its way.
     answering: Option<String>,
-    shown_question: Shown,
     /// The agents of other machines that the room is being connected to, or why that didn't work.
     seating: HashMap<String, Option<SharedString>>,
     ticking: Option<Task<()>>,
@@ -150,10 +152,16 @@ impl RoomView {
         cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
             // Below it stands who the message is for.
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                this.look_for_mention(true, cx);
+                cx.notify();
+            }
+            InputEvent::Blur => this.leave_picker(window, cx),
             _ => {}
         })
         .detach();
+        // It doesn't say when only the cursor moves.
+        cx.observe(&composer, |this, _, cx| this.look_for_mention(false, cx)).detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let this = cx.weak_entity();
         let messages = cx.new(|_| view::Messages(this));
@@ -198,13 +206,13 @@ impl RoomView {
             scroller,
             messages,
             composer,
+            picker: Picker::default(),
             attachments: Vec::new(),
             attaching: 0,
             act_error: None,
             is_stopping: false,
             is_continuing: false,
             answering: None,
-            shown_question: Shown::default(),
             seating: HashMap::new(),
             ticking: None,
         }
@@ -599,7 +607,7 @@ impl RoomView {
     fn answer(&mut self, id: &str, is_allowed: bool, cx: &mut Context<Self>) {
         let decision = self.state.decisions.iter().find(|decision| decision.id() == id).cloned();
         let Some(Decision { member, task, generation, kind }) = decision else { return };
-        if self.answering.is_some() || is_allowed && !self.shown_question.is_seen(id) {
+        if self.answering.is_some() {
             return;
         }
         let mut params = json!({"member_id": member, "task_id": task, "execution_generation": generation});

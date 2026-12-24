@@ -15,6 +15,17 @@ const MINUTE: f64 = 60.;
 /// Until here, the time that is left is counted down. Further away, a time of day says more.
 const COUNTED: f64 = 6. * 60. * MINUTE;
 
+/// What can go away by itself.
+const PASSING: [&str; 7] = [
+    "overloaded",
+    "free_tier_at_capacity",
+    "server_error",
+    "free_tier_outage",
+    "timeout",
+    "stream_drop",
+    "truncated",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Kind {
     /// The allowance of a plan is used up.
@@ -56,6 +67,8 @@ pub struct Turn {
     pub rows: Vec<i64>,
     /// It answers a message of the user, which can be sent again as it is.
     pub is_question: bool,
+    /// It answers a message with news of Hermes in it, which would be gone if the message was sent again.
+    pub has_news: bool,
     /// It used tools, whose work is still there.
     pub has_worked: bool,
     /// Its reply had begun.
@@ -79,6 +92,8 @@ pub struct Failure {
     /// Where the user can pay. It is always `https`.
     pub billing_url: Option<String>,
     pub suggestion: Option<Suggestion>,
+    /// Hermes left out when the limit ends, so nobody knows whether that is soon.
+    has_no_end: bool,
     /// A sentence of Hermes for the user.
     said: Option<String>,
     /// All that Hermes said.
@@ -97,6 +112,10 @@ impl Failure {
         let limit = &surface["usage_limit"];
         let resets_at = surface["resets_at"].as_f64().or(limit["resets_at_ms"].as_f64().map(|it| it / 1000.));
         let resets_at = resets_at.filter(|it| *it > 0.);
+        // Hermes 1.1.0 calls no turn that used tools retryable, and leaves out when the limit ends. The codes
+        // below still say what happened, and the card warns before the tools are used again.
+        let has_worked = surface["tools_may_have_run"] == true;
+        let can_pass = surface["retryable"] == true || has_worked && PASSING.contains(&code);
         let is_unsure = code == "billing_unverified" || billing["unverified"] == true;
         let kind = match code {
             "usage_window" | "free_plan_limit" => Kind::Usage,
@@ -111,7 +130,7 @@ impl Failure {
             "billing" | "billing_unverified" => Kind::Credits { is_sure: !is_unsure },
             // The message may still get its turn, or needs another login first.
             "SESSION_OWNER_UNCONFIRMED" => return None,
-            _ if surface["retryable"] != true || surface["layer"] == "auth" => return None,
+            _ if !can_pass || surface["layer"] == "auth" => return None,
             "overloaded" | "free_tier_at_capacity" => Kind::Other(Reason::Overloaded),
             "server_error" | "free_tier_outage" => Kind::Other(Reason::Broken),
             "timeout" => Kind::Other(Reason::Slow),
@@ -136,8 +155,9 @@ impl Failure {
             billing_url: either("billing_url").filter(|url| is_web_page(url)),
             suggestion: limit["suggestions"].as_array().into_iter().flatten().find_map(Suggestion::parse),
             said: string(surface, "message").map(str::to_owned),
+            has_no_end: has_worked && resets_at.is_none(),
             text,
-            turn: Turn::default(),
+            turn: Turn { has_worked, ..Turn::default() },
         })
     }
 
@@ -151,9 +171,11 @@ impl Failure {
         self.turn.is_question && !self.turn.is_unsure && !self.can_go_on()
     }
 
-    /// Whether the reply only ended early, and something of it is there.
+    /// Whether Hermes can go on from here. The reply only ended early, and something of it is there, or the message
+    /// can't be sent again without a loss.
     pub fn can_go_on(&self) -> bool {
-        self.kind == Kind::Other(Reason::Unfinished) && (self.turn.has_written || self.turn.has_worked)
+        let is_begun = self.turn.has_written || self.turn.has_worked;
+        self.kind == Kind::Other(Reason::Unfinished) && is_begun || self.turn.has_news && !self.turn.is_unsure
     }
 
     pub fn title(&self) -> &'static str {
@@ -176,6 +198,9 @@ impl Failure {
                 let words = [self.period, name, Some("allowance")].into_iter().flatten().collect::<Vec<_>>();
                 format!("You have used your {} for now.", words.join(" "))
             }
+            Kind::Rate if self.has_no_end => {
+                format!("{who} is limiting requests. Hermes doesn't say until when.")
+            }
             Kind::Rate => format!("{who} is limiting requests right now."),
             Kind::Credits { is_sure: true } => {
                 format!("{who} says that your account has no credits left or can't be billed.")
@@ -197,7 +222,8 @@ impl Failure {
     }
 
     pub fn of(self, turn: Turn) -> Self {
-        Self { turn, ..self }
+        let has_worked = turn.has_worked || self.turn.has_worked;
+        Self { turn: Turn { has_worked, ..turn }, ..self }
     }
 
     /// Takes over what only the live event of the same turn said.
@@ -331,6 +357,30 @@ mod tests {
         );
         let unknown = other("loop_error", "runtime", json!(true)).unwrap();
         assert_eq!((unknown.kind, unknown.line(None)), (Kind::Other(Reason::Unknown), None));
+    }
+
+    #[test]
+    fn a_turn_that_used_tools_keeps_its_card() {
+        let worked = |code: &str, layer: &str| {
+            let surface =
+                json!({"layer": layer, "code": code, "retryable": false, "tools_may_have_run": true});
+            failure(json!({"error_surface": surface}))
+        };
+        for code in PASSING {
+            let failure = worked(code, "provider").unwrap().of(Turn { is_question: true, ..Turn::default() });
+            assert!(matches!(failure.kind, Kind::Other(reason) if reason != Reason::Unknown), "{code}");
+            assert!(failure.turn.has_worked && failure.can_retry() != failure.can_go_on(), "{code}");
+        }
+        assert!(worked("truncated", "provider").unwrap().can_go_on());
+        for (code, layer) in [("format_error", "provider"), ("timeout", "auth"), ("unknown", "provider")] {
+            assert!(worked(code, layer).is_none(), "{code}");
+        }
+        let limit = worked("rate_limit", "provider").unwrap();
+        assert_eq!(limit.kind, Kind::Rate);
+        assert_eq!(
+            limit.line(Some("Anthropic")).unwrap(),
+            "Anthropic is limiting requests. Hermes doesn't say until when."
+        );
     }
 
     #[test]

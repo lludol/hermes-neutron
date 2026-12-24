@@ -1,20 +1,24 @@
 //! The open chat: its messages, what Hermes does now, its questions, and the composer.
 
 mod access;
+mod answer;
 mod background;
+pub mod cards;
 mod find;
+pub mod guard;
 pub mod resend;
 mod retry;
 mod rewrite;
 mod run;
+mod schedule;
 
 use crate::{
     ago::now,
     api::Session,
     attachment::{Attachment, readable_size},
-    device,
+    device, effect,
     files::Files,
-    gateway::{Gateway, Refusal},
+    gateway::{Gateway, Refusal, Subscription},
     highlight::{self, Colors},
     lazy::{Heights, LazyColumn},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
@@ -32,15 +36,17 @@ use crate::{
     },
     work,
 };
-pub use access::{Shown, is_hidden, visible};
+pub use access::{is_hidden, visible};
+use answer::AnswerBox;
 use anyhow::{Result, anyhow, bail};
 use background::Background;
+use cards::{Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title};
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
-    Anchor, AnyElement, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths,
-    Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement, Task,
-    WeakEntity, Window, div, img, prelude::*, px, rems,
+    Anchor, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter,
+    ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement,
+    Task, WeakEntity, Window, div, img, prelude::*, px, rems,
 };
 use gpui_kit::{
     base::{SelectableText, TextView, TextViewState},
@@ -53,6 +59,7 @@ use gpui_kit::{
         popover::Popover,
     },
 };
+use guard::Look;
 use resend::Resends;
 use rewrite::Editing;
 use serde::{Deserialize, Serialize};
@@ -180,7 +187,8 @@ pub struct ChatView {
     finder: Option<Finder>,
     /// What it may do on this computer, if the user lets it use that.
     access: Option<device::Access>,
-    shown_question: access::Shown,
+    /// The card of what Hermes asks first.
+    asked: Option<Entity<Look>>,
     /// Why the chat can't use this computer.
     access_error: Option<SharedString>,
     /// Why the last message couldn't be changed.
@@ -195,6 +203,9 @@ pub struct ChatView {
     card: Option<retry::Card>,
     /// Keeps the time until a limit ends right.
     card_timer: Option<Task<()>>,
+    /// How many times it became another one.
+    card_changes: usize,
+    card_look: Option<Entity<Look>>,
     /// Hermes was asked for the names of the providers.
     has_asked_names: bool,
     /// Who began the chat, which matters for its first message.
@@ -231,8 +242,12 @@ pub struct ChatView {
     is_reading: bool,
     reading: Task<()>,
     composer: Entity<TextareaState>,
+    answer_box: AnswerBox,
     /// Choices picked for a question that takes more than one.
     picks: BTreeSet<usize>,
+    /// The new routines that the user doesn't want, each with the id of its prompt. So they stay when the
+    /// prompt comes again, and count for no other one.
+    unticked: BTreeSet<(String, u64)>,
     /// The prompt whose answer is on its way.
     answering: Option<String>,
     /// Where the user types what the first prompt asks for, if that is secret.
@@ -261,27 +276,6 @@ pub enum ReplyPart {
 struct Question {
     files: Rc<[String]>,
     text: SharedString,
-}
-
-/// Lets a chat's events come until it is dropped.
-struct Subscription {
-    gateway: Arc<Gateway>,
-    params: Value,
-}
-
-impl Subscription {
-    /// Takes the subscription that a chat's snapshot came with.
-    fn new(gateway: &Arc<Gateway>, snapshot: &Value, profile: &Value) -> Option<Self> {
-        let id = snapshot["subscription_id"].as_str()?;
-        let params = json!({"session_id": snapshot["session_id"], "profile": profile, "subscription_id": id});
-        Some(Self { gateway: gateway.clone(), params })
-    }
-}
-
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        self.gateway.tell("session.detach", self.params.take());
-    }
 }
 
 #[derive(PartialEq)]
@@ -393,7 +387,9 @@ impl ChatView {
             editing: None,
             finder: None,
             access: None,
-            shown_question: access::Shown::default(),
+            asked: None,
+            card_look: None,
+            card_changes: 0,
             access_error: None,
             rewrite_error: None,
             has_no_answer: false,
@@ -426,7 +422,9 @@ impl ChatView {
             is_reading: false,
             reading: Task::ready(()),
             composer,
+            answer_box: AnswerBox::default(),
             picks: BTreeSet::new(),
+            unticked: BTreeSet::new(),
             answering: None,
             fields: None,
             is_stopping: false,
@@ -583,11 +581,10 @@ impl ChatView {
         self.end_access(device::NOT_OPEN, cx);
         self.gateway = None;
         self.subscription = None;
+        // What is still being read isn't for this chat any more, and would follow it again.
+        self.reading = Task::ready(());
         self.background.clear();
-        let draft = match self.editing.take() {
-            Some(editing) => editing.into_draft(),
-            None => self.composer.read(cx).value(),
-        };
+        let draft = self.take_draft(cx);
         (self.looking, self.taken_back) = (None, None);
         (self.key.clone(), draft)
     }
@@ -601,6 +598,11 @@ impl ChatView {
 
     /// Reads the chat and follows its events. This also catches up after a lost connection.
     fn open(&mut self, cx: &mut Context<Self>) {
+        self.read(false, cx);
+    }
+
+    /// If `can_fail`, the chat is right as it is, and stays so if this doesn't work.
+    fn read(&mut self, can_fail: bool, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         if self.key.is_new() {
             self.loading = Loading::Done;
@@ -629,6 +631,11 @@ impl ChatView {
                     Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::is_not_found) => {
                         this.loading = Loading::Failed("Hermes doesn't have this chat any more.".into());
                         this.chat_is_gone(cx);
+                    }
+                    Err(_) if can_fail => {
+                        this.loading = Loading::Done;
+                        let early = std::mem::take(&mut this.early);
+                        this.receive(&early, cx);
                     }
                     Err(error) => this.loading = Loading::Failed(error.to_string().into()),
                 }
@@ -940,6 +947,7 @@ impl ChatView {
         }
         if is_ours {
             self.changed(changes, cx);
+            self.read_question(cx);
         }
         if has_work_changed {
             self.tick(cx);
@@ -961,6 +969,29 @@ impl ChatView {
                 cx.emit(ChatEvent::Finished);
             }
             _ => {}
+        }
+    }
+
+    /// Reads the chat again if Hermes waits for an answer in a turn of another app. That can take long, and until
+    /// then nobody would see here what the turn is about.
+    fn read_question(&mut self, cx: &mut Context<Self>) {
+        // Hermes only repeats these for sure.
+        let is_repeated =
+            |it: &Prompt| !matches!(it.kind, PromptKind::Secret(_) | PromptKind::Command { .. });
+        let prompts = &self.transcript.prompts;
+        let is_ready = self.transcript.misses_question
+            && !prompts.is_empty()
+            && prompts.iter().all(is_repeated)
+            && self.loading == Loading::Done
+            && !self.is_reading
+            // What is on its way has its place until Hermes has it.
+            && self.answering.is_none()
+            && !self.is_preparing
+            && self.transcript.queued.is_empty()
+            && !self.scroller.read(cx).is_scrolled_up();
+        if is_ready {
+            self.transcript.misses_question = false;
+            self.read(true, cx);
         }
     }
 
@@ -988,6 +1019,16 @@ impl ChatView {
                         .collect();
                     self.scroller.update(cx, |scroller, cx| scroller.splice(index..index + 1, 0, cx));
                 }
+                Change::Inserted(index) => {
+                    updated = updated.iter().map(|it| it + usize::from(*it >= index)).collect();
+                    // Its space depends on what is above.
+                    updated.insert(index + 1);
+                    self.scroller.update(cx, |scroller, cx| {
+                        // It can be before one that was added just now.
+                        scroller.append(std::mem::take(&mut added), cx);
+                        scroller.splice(index..index, 1, cx);
+                    });
+                }
                 Change::Updated(index) => {
                     updated.insert(index);
                 }
@@ -1001,6 +1042,8 @@ impl ChatView {
         self.open_reply = open_reply;
         for index in &updated {
             let entry = &self.transcript.entries()[*index];
+            // Hermes can join another message with it.
+            self.questions.remove(&entry.key);
             if let Item::Assistant(text) = &entry.item
                 && let Some(reply) = self.replies.get_mut(&entry.key)
             {
@@ -1054,16 +1097,17 @@ impl ChatView {
     /// Sends the composer's text, as an answer if Hermes waits for one.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().trim().to_owned();
-        let question = self.question().cloned();
+        let question = self.answered_question().cloned();
         let has_more = if question.is_some() { !self.picks.is_empty() } else { self.has_files() };
-        if !self.is_ready() || (text.is_empty() && !has_more) {
+        if !self.is_ready() || self.is_box_unsure() || (text.is_empty() && !has_more) {
+            return;
+        }
+        if question.is_some() && (self.answering.is_some() || !self.has_read_question(window, cx)) {
             return;
         }
         cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
-            if self.answering.is_some() {
-                return;
-            }
+            self.answer_box.send(&prompt.id, &text);
             self.answer_question(&prompt, text, cx);
         } else if self.editing.is_some() {
             return self.finish_edit(text, window, cx);
@@ -1132,7 +1176,7 @@ impl ChatView {
                 };
                 let changes = this.transcript.send_failed(&submission, error);
                 this.changed(changes, cx);
-                this.attachments.splice(0..0, attachments);
+                this.draft_files().splice(0..0, attachments);
                 this.give_back(text, kept, window, cx);
             })
             .ok();
@@ -1142,6 +1186,9 @@ impl ChatView {
 
     /// Puts a message that wasn't sent back to where the user writes.
     fn give_back(&mut self, text: String, kept: Vec<Kept>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.put_aside(&text, &kept) {
+            return;
+        }
         self.kept.splice(0..0, kept);
         self.composer.update(cx, |composer, cx| {
             // The user may have written more meanwhile.
@@ -1263,6 +1310,11 @@ impl ChatView {
         self.transcript.prompts.first().filter(|prompt| matches!(prompt.kind, PromptKind::Question { .. }))
     }
 
+    /// Whether the user could read what Hermes asks, so that what was typed can be the answer.
+    fn has_read_question(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.asked.as_ref().is_some_and(|look| look.update(cx, |look, _| look.is_read(window)))
+    }
+
     /// The first prompt, if it asks for something secret.
     fn secret(&self) -> Option<&Prompt> {
         self.transcript.prompts.first().filter(|prompt| matches!(prompt.kind, PromptKind::Secret(_)))
@@ -1282,7 +1334,8 @@ impl ChatView {
         let (id, secret) = (prompt.id.clone(), secret.clone());
         let fields = cx.new(|cx| Fields::new(id, secret, window, cx));
         cx.subscribe_in(&fields, window, |this, fields, SecretEvent(value), window, cx| {
-            if !this.is_live() {
+            // To skip it can't do any harm.
+            if !this.is_live() || !value.is_empty() && !this.has_read_question(window, cx) {
                 return;
             }
             let Some(gateway) = this.gateway.clone() else { return };
@@ -1326,12 +1379,17 @@ impl ChatView {
         cx.spawn(async move |this, cx| {
             let result = gateway.call(method, params).await;
             this.update(cx, |this, cx| match result {
-                Ok(_) => {
+                Ok(answer) => {
+                    // It can be answered elsewhere already, or be over.
+                    this.answer_box.settle(&id, answer["status"] != "already_resolved");
                     this.transcript.settle(&id);
                     this.changed(Vec::new(), cx);
                 }
                 // It may be answered elsewhere or too late, so look at what is true now.
-                Err(_) => this.open(cx),
+                Err(_) => {
+                    this.answer_box.settle(&id, false);
+                    this.open(cx);
+                }
             })
             .ok();
         })
@@ -1389,6 +1447,10 @@ impl ChatView {
         read: impl FnOnce() -> Vec<Result<Attachment>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
+        if self.answer_box.is_open() {
+            self.attach_error = Some(answer::NO_FILES.into());
+            return cx.notify();
+        }
         self.attaching += 1;
         self.attach_error = None;
         cx.notify();
@@ -1398,7 +1460,7 @@ impl ChatView {
                 this.attaching -= 1;
                 for result in results {
                     match result {
-                        Ok(attachment) => this.attachments.push(attachment),
+                        Ok(attachment) => this.draft_files().push(attachment),
                         Err(error) => this.attach_error = Some(format!("{error:#}").into()),
                     }
                 }
@@ -1588,9 +1650,10 @@ impl ChatView {
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, cx),
             Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
-            Item::Notice(text) => {
-                let line = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
-                let line = line.tooltip(title_tooltip(text.clone().into())).child(text.clone());
+            Item::Notice(line) | Item::News { line, .. } => {
+                let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
+                let row = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
+                let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
                 div().flex().justify_center().child(line).into_any_element()
             }
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
@@ -1820,7 +1883,7 @@ impl ChatView {
         let is_open = is_long && self.open_queued.contains(&message.submission);
         let text = if is_open { refs::readable(message.text()) } else { text };
         // What Hermes says is one line, as it is between the messages.
-        let lines = if matches!(message.item, Item::Notice(_)) { 1 } else { 2 };
+        let lines = if matches!(message.item, Item::Notice(_) | Item::News { .. }) { 1 } else { 2 };
         let submission = message.submission.clone();
         let id = message.id.clone();
         // The gateway can't be asked about a message that it doesn't have yet.
@@ -1871,30 +1934,31 @@ impl ChatView {
             .child(cancel)
     }
 
-    fn prompt(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn prompt(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let prompt = self.transcript.prompts.first()?;
         let is_busy = self.answering.is_some() || !self.is_ready();
-        let mut buttons = div().flex().flex_wrap().gap_2();
-        let card = card(theme.highlight).flex().flex_col().gap_3();
-        Some(match &prompt.kind {
+        let mut buttons = card_buttons();
+        let (title, content, answers) = match &prompt.kind {
             PromptKind::Secret(secret) => {
                 let command = match secret {
                     Secret::Sudo { command } if !command.is_empty() => Some(command.clone()),
                     _ => None,
                 };
                 let fields = self.fields.clone()?;
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child(secret::title(secret)))
-                    .children(secret::text(secret))
-                    .children(command.map(|it| code("command", it, theme, cx).max_h(rems(12.5))))
-                    .child(fields)
-                    .into_any_element()
+                let command = command.map(|it| code("command", visible(&it), theme, cx));
+                let text = secret::text(secret);
+                let content =
+                    (text.is_some() || command.is_some()).then(|| div().children(text).children(command));
+                (card_title(secret::title(secret)), content, div().child(fields))
             }
-            PromptKind::Command { .. } => return self.command_card(prompt, theme, cx),
-            PromptKind::Approval { command, description } => {
+            PromptKind::Command { .. } => return self.command_card(prompt, theme, window, cx),
+            PromptKind::Approval { command, description, facts } => {
                 // To refuse comes last, and not between two ways to agree.
-                let mut choices = prompt.choices.iter().enumerate().collect::<Vec<_>>();
-                choices.sort_by_key(|(_, choice)| *choice == "deny");
-                for (index, choice) in choices {
+                let mut choices = prompt.choices.iter().collect::<Vec<_>>();
+                choices.sort_by_key(|choice| *choice == "deny");
+                // The next prompt has other ids, so that it gets no click that was meant for this one.
+                let id = |choice: &str| SharedString::from(format!("{choice}-{}", prompt.id));
+                for choice in choices {
                     let label = match choice.as_str() {
                         "once" => "Allow once",
                         "session" => "Allow in this chat",
@@ -1902,114 +1966,135 @@ impl ChatView {
                         "deny" => "Deny",
                         other => other,
                     };
+                    let tooltip = match choice.as_str() {
+                        "session" => Some("Allows this, and later ones like it in this chat without asking"),
+                        "always" => Some("Allows this, and later ones like it in all chats without asking"),
+                        _ => None,
+                    };
                     let (prompt, choice) = (prompt.clone(), choice.clone());
-                    let button =
-                        Button::new(("choice", index)).small().label(label.to_owned()).disabled(is_busy);
+                    let button = card_button(id(&choice), label.to_owned())
+                        .when_some(tooltip, |button, tooltip| button.tooltip(tooltip))
+                        .disabled(is_busy);
                     let button = if choice == "once" { button.primary() } else { button.outline() };
                     buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
                         this.answer(&prompt, "approval.respond", json!({"choice": choice}), cx);
                     })));
                 }
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes asks for permission"))
-                    .when(!description.is_empty(), |card| card.child(description.clone()))
-                    .when(!command.is_empty(), |card| {
-                        card.child(code("command", command.clone(), theme, cx).max_h(rems(12.5)))
-                    })
-                    .child(buttons)
-                    .into_any_element()
+                let content = div()
+                    .when(!description.is_empty(), |content| content.child(visible(description)))
+                    .children(effect::rows(facts, theme))
+                    .when(!command.is_empty(), |content| {
+                        content.child(code("command", visible(command), theme, cx))
+                    });
+                (card_title("Hermes asks for permission"), Some(content), buttons)
             }
+            PromptKind::Schedule { .. } => return self.schedule_card(prompt, theme, window, cx),
             PromptKind::Question { text, is_multiple } => {
                 let is_multiple = *is_multiple;
+                // The next question has other ids, so that it gets no click that was meant for this one.
+                let id = |name: &str| SharedString::from(format!("{name}-{}", prompt.id));
                 for (index, choice) in prompt.choices.iter().enumerate() {
                     let is_picked = self.picks.contains(&index);
                     let (prompt, answer) = (prompt.clone(), choice.clone());
                     let button =
-                        Button::new(("choice", index)).small().label(choice.clone()).disabled(is_busy);
+                        card_button(id(&format!("choice-{index}")), choice.clone()).disabled(is_busy);
                     let button = if is_picked { button.primary() } else { button.outline() };
-                    buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
+                    buttons = buttons.child(button.on_click(cx.listener(move |this, _, window, cx| {
                         if !is_multiple {
                             return this.answer_question(&prompt, answer.clone(), cx);
                         }
+                        // The send button is for the answer from here on.
+                        this.answer_instead(window, cx);
                         if !this.picks.remove(&index) {
                             this.picks.insert(index);
                         }
+                        // More words can follow, and Enter sends it.
+                        this.focus(window, cx);
                         cx.notify();
                     })));
                 }
+                let is_box_free = self.answer_box.is_open();
                 let hint = match (is_multiple, prompt.choices.is_empty()) {
-                    (true, _) => "Pick one or more, or type an answer, and then send.",
-                    (false, false) => "Pick one, or type an answer below.",
+                    _ if !is_box_free => "What is in the box below is a draft, and goes out as a message.",
+                    (true, _) => "Pick one or more, or type your answer below, and then send.",
+                    (false, false) => "Pick one, or type your answer below.",
                     (false, true) => "Type your answer below.",
                 };
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes has a question"))
-                    .child(selectable("question", text.clone()))
-                    .when(!prompt.choices.is_empty(), |card| card.child(buttons))
-                    .child(div().text_xs().text_color(theme.muted).child(hint))
-                    .into_any_element()
+                let hint = div().max_w_full().text_xs().text_color(theme.muted).child(hint);
+                let instead = (!is_box_free).then(|| {
+                    card_button(id("answer-instead"), "Type your answer")
+                        .outline()
+                        .tooltip("Your draft comes back once you have answered")
+                        .disabled(is_busy)
+                        .on_click(cx.listener(|this, _, window, cx| this.answer_instead(window, cx)))
+                });
+                let hint = card_buttons().child(hint);
+                let text = selectable(id("question"), text.clone());
+                let answers = card_parts()
+                    .when(!prompt.choices.is_empty(), |answers| answers.child(buttons))
+                    .child(hint.children(instead));
+                (card_title("Hermes has a question"), Some(div().child(text)), answers)
             }
-        })
+        };
+        let (color, answers) = (theme.highlight, Some(answers));
+        let asking = Asking { id: card_id(prompt), color, title, content, most: rems(20.), answers };
+        Some(asking.draw(window, cx))
     }
 
     /// Says that Hermes lost a turn, and why new messages wait.
-    fn lost_card(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn lost_card(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lost = self.transcript.lost.clone()?;
-        let title = |text| div().font_weight(FontWeight::SEMIBOLD).child(text);
-        let card = card(theme.highlight).flex().flex_col().gap_3();
+        let id = SharedString::from(format!("lost-{}-{}", lost.id, lost.is_held));
+        let (color, most) = (theme.highlight, rems(20.));
         if lost.is_held {
             // Hermes stops looking after a while, and doesn't say so.
+            let title = card_title("Hermes may still work on the last answer");
             let text = "It can't tell yet. New messages wait until it can. If this stays, restart Hermes.";
-            return Some(card.child(title("Hermes may still work on the last answer")).child(text));
+            let content = Some(div().child(text));
+            return Some(Asking { id, color, title, content, most, answers: None }.draw(window, cx));
         }
-        let text = "It won't go on with it. New messages wait until you dismiss this.";
         // Hermes takes back what this turn asked.
         let is_asking = self.transcript.prompts.iter().any(|it| Some(it.generation) == lost.generation);
         let error = lost.error.clone();
-        let button = Button::new("dismiss-lost")
-            .small()
+        let button = card_button("dismiss-lost", "Dismiss")
             .primary()
-            .label("Dismiss")
             .disabled(self.is_dismissing || !self.is_ready())
             .on_click(cx.listener(move |this, _, _, cx| this.dismiss_lost(&lost, cx)));
-        Some(
-            card.child(title("Hermes may not have finished the last answer"))
-                .child(text)
-                .when(is_asking, |card| card.child("Answer the question first, or it is dismissed too."))
-                .children(error.map(|error| div().text_xs().text_color(theme.error).child(error)))
-                .child(div().flex().child(button)),
-        )
+        let title = card_title("Hermes may not have finished the last answer");
+        let content = div()
+            .child("It won't go on with it. New messages wait until you dismiss this.")
+            .when(is_asking, |it| it.child("Answer the question first, or it is dismissed too."))
+            .children(error.map(|error| div().text_xs().text_color(theme.error).child(error)));
+        let (content, answers) = (Some(content), Some(card_buttons().child(button)));
+        Some(Asking { id, color, title, content, most, answers }.draw(window, cx))
     }
 
     /// Hermes wants to be sure before it uses a model.
-    fn model_question(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn model_question(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let question = self.model.question.clone()?;
-        let title = format!("Use {}?", question.choice.model);
+        let title = card_title(format!("Use {}?", question.choice.model));
+        let id = format!("model-{}-{}", question.choice.provider, question.choice.model).into();
         let (choice, token) = (question.choice, question.token);
-        Some(
-            card(theme.highlight)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                .child(question.text)
-                .child(
-                    div()
-                        .flex()
-                        .gap_2()
-                        .child(Button::new("use-model").small().primary().label("Use it").on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_model(choice.clone(), Some(token.clone()), cx);
-                            }),
-                        ))
-                        .child(
-                            Button::new("keep-model").small().outline().label("Keep the old one").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.model.question = None;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                ),
-        )
+        let answers = card_buttons()
+            .child(card_button("use-model", "Use it").primary().on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.set_model(choice.clone(), Some(token.clone()), cx);
+                },
+            )))
+            .child(card_button("keep-model", "Keep the old one").outline().on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.model.question = None;
+                    cx.notify();
+                },
+            )));
+        let (content, answers) = (Some(div().child(question.text)), Some(answers));
+        let (color, most) = (theme.highlight, rems(20.));
+        Some(Asking { id, color, title, content, most, answers }.draw(window, cx))
     }
 
     fn model_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2120,11 +2205,18 @@ impl ChatView {
             .p_2()
             .rounded_md()
             .border_1()
-            .border_color(if self.has_computer() { theme.warning.opacity(0.5) } else { theme.border })
-            .bg(theme.panel)
+            .map(|composer| match () {
+                // It belongs to the card. That the chat can use the computer is said by its line in any case.
+                _ if self.answer_box.is_open() => {
+                    composer.border_color(theme.highlight.opacity(0.5)).bg(theme.highlight.opacity(0.08))
+                }
+                _ if self.has_computer() => composer.border_color(theme.warning.opacity(0.5)).bg(theme.panel),
+                _ => composer.border_color(theme.border).bg(theme.panel),
+            })
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
             .children(self.access_line(theme, cx))
             .children(self.work_line(theme, cx))
+            .children(self.answer_line(theme))
             .children(self.editing_line(theme, cx))
             .children(self.attachments(theme, cx))
             .child(
@@ -2135,7 +2227,7 @@ impl ChatView {
 
     /// The buttons below the text that the user writes.
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let is_question = self.question().is_some();
+        let is_question = self.answer_box.is_open();
         let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
         let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
         // What the user wrote can still be sent while Hermes works.
@@ -2149,7 +2241,8 @@ impl ChatView {
                     .ghost()
                     .small()
                     .icon(paperclip_icon())
-                    .tooltip("Attach files")
+                    .tooltip(if is_question { answer::NO_FILES } else { "Attach files" })
+                    .disabled(is_question)
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
             .children(self.access_button(cx))
@@ -2166,7 +2259,7 @@ impl ChatView {
                     .primary()
                     .small()
                     .icon(IconName::ArrowUp)
-                    .tooltip("Send (Enter)")
+                    .tooltip(if is_question { "Send your answer (Enter)" } else { "Send (Enter)" })
                     .disabled(is_empty || !self.is_ready())
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             })
@@ -2199,8 +2292,10 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         self.update_fields(window, cx);
+        self.update_answer_box(window, cx);
         self.restore_edit(window, cx);
-        self.note_question();
+        self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
+        self.follow_card(window, cx);
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
@@ -2239,12 +2334,24 @@ impl Render for ChatView {
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
+        let takes_files = !self.answer_box.is_open();
+        let cards = [
+            self.failure(theme, cx).map(IntoElement::into_any_element),
+            self.prompt(theme, window, cx),
+            self.lost_card(theme, window, cx),
+            self.unsent(theme, window, cx),
+            self.model_question(theme, window, cx),
+        ];
+        let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(theme.background)
-            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(theme.accent.opacity(0.12)))
+            .drag_over::<ExternalPaths>(move |style, _, _, _| match takes_files {
+                true => style.bg(theme.accent.opacity(0.12)),
+                false => style,
+            })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
                 this.attach_paths(paths.paths().to_vec(), cx);
                 this.focus(window, cx);
@@ -2252,16 +2359,14 @@ impl Render for ChatView {
             .children(self.finder_bar(theme, cx))
             .child(body)
             .child(
-                div().flex_none().px_5().pb_4().pt_1().child(
+                // The cards give way in a low tile, so that the message box stays.
+                div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
                     column()
+                        .min_h_0()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .children(self.failure(theme, cx))
-                        .children(self.prompt(theme, cx))
-                        .children(self.lost_card(theme, cx))
-                        .children(self.unsent(theme, cx))
-                        .children(self.model_question(theme, cx))
+                        .children(cards)
                         .children(self.activity(theme, cx))
                         .children(self.queue(theme, cx))
                         .children(problems)
@@ -2391,6 +2496,8 @@ async fn read_chat(
     heard: Heard,
 ) -> Result<Opened> {
     let profile = resume["profile"].clone();
+    // The chat may be left, or end what it had, before the answer comes.
+    let _asking = Subscription::ask(gateway, &resume["session_id"], &profile);
     // Both have to end even if one fails, since the first one subscribes.
     let (snapshot, page) = futures::join!(gateway.call("session.resume", resume), read_page(gateway, page));
     let snapshot = snapshot?;
@@ -2538,9 +2645,11 @@ pub fn column() -> Div {
 pub fn failure(error: SharedString, retry: Button, theme: Theme) -> Div {
     card(theme.error)
         .flex()
+        .flex_wrap()
         .items_center()
         .gap_3()
-        .child(div().flex_1().min_w_0().text_color(theme.error).child(error))
+        // In a narrow tile, the button is below the text.
+        .child(div().flex_1().flex_basis(rems(10.)).min_w_0().text_color(theme.error).child(error))
         .child(retry)
 }
 
@@ -2548,32 +2657,35 @@ pub fn card(color: Hsla) -> Div {
     div().p_3().rounded_md().border_1().border_color(color.opacity(0.5)).bg(color.opacity(0.08))
 }
 
-/// Says what became of a message that Hermes may not have. `files` are the names of its files.
-pub fn unsent_card(
-    title: &'static str,
-    why: Option<SharedString>,
-    files: String,
-    text: String,
-    about: &'static str,
-    buttons: Vec<Button>,
-    theme: Theme,
-) -> Div {
-    card(theme.highlight)
-        .flex()
-        .flex_col()
-        .gap_3()
-        .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-        .children(why.map(|why| div().text_color(theme.error).child(why)))
-        .when(!files.is_empty(), |card| card.child(div().text_xs().text_color(theme.muted).child(files)))
-        .when(!text.is_empty(), |card| {
-            let text = selectable("unsent", text);
-            card.child(div().id("unsent-box").max_h(rems(7.5)).overflow_y_scroll().child(text))
-        })
-        .child(about)
-        .child(div().flex().gap_2().children(buttons))
+/// Says what became of a message that Hermes may not have.
+pub struct UnsentCard {
+    /// It names the message.
+    pub id: SharedString,
+    pub title: &'static str,
+    pub why: Option<SharedString>,
+    /// What the user can do about it.
+    pub about: &'static str,
+    /// The names of its files.
+    pub files: String,
+    pub text: String,
+    pub buttons: Vec<Button>,
 }
 
-/// Text as it is, in a box that scrolls.
+impl UnsentCard {
+    pub fn draw(self, theme: Theme, window: &mut Window, cx: &mut App) -> AnyElement {
+        let Self { id, title, why, about, files, text, buttons } = self;
+        let content = div()
+            .children(why.map(|why| div().text_color(theme.error).child(why)))
+            .child(about)
+            .when(!files.is_empty(), |it| it.child(div().text_xs().text_color(theme.muted).child(files)))
+            .when(!text.is_empty(), |it| it.child(selectable("unsent", text)));
+        let (content, answers) = (Some(content), Some(card_buttons().children(buttons)));
+        let (title, color) = (card_title(title), theme.highlight);
+        Asking { id, color, title, content, most: rems(15.), answers }.draw(window, cx)
+    }
+}
+
+/// Text as it is, in a box.
 pub fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::App) -> Stateful<Div> {
     let id = id.into();
     div()

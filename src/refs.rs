@@ -2,7 +2,7 @@
 //! user names its files as `@file:path` and `@image:path`.
 
 /// Without a line for each of these, a stored message says that an image was there.
-const PLACEHOLDERS: [&str; 2] = ["[image]", "[screenshot]"];
+pub const PLACEHOLDERS: [&str; 2] = ["[image]", "[screenshot]"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Part {
@@ -187,9 +187,15 @@ fn lone_image(line: &str) -> Option<Part> {
 /// Splits a message of the user into the paths of its files and its own words.
 pub fn split_message(text: &str) -> (Vec<String>, String) {
     let mut files = Vec::new();
-    let mut lines = Vec::new();
+    let mut lines: Vec<&str> = Vec::new();
     let mut fence = Fence::default();
+    let mut is_after_file = false;
     for line in text.lines() {
+        // A file between two messages that Hermes joined has an empty line on both sides. One is enough.
+        let is_double = std::mem::take(&mut is_after_file) && line.trim().is_empty();
+        if is_double && lines.last().is_none_or(|last| last.trim().is_empty()) {
+            continue;
+        }
         if fence.covers(line) {
             lines.push(line);
             continue;
@@ -198,6 +204,7 @@ pub fn split_message(text: &str) -> (Vec<String>, String) {
         let count = files.len();
         if let Some(path) = rest.strip_prefix("[Image attached at: ").and_then(|it| it.strip_suffix(']')) {
             files.push(path.to_owned());
+            is_after_file = true;
             continue;
         }
         while let Some((path, after)) = reference(rest) {
@@ -208,6 +215,8 @@ pub fn split_message(text: &str) -> (Vec<String>, String) {
             lines.push(line);
         } else if !rest.is_empty() {
             lines.push(rest);
+        } else {
+            is_after_file = true;
         }
     }
     if files.iter().any(|path| is_image(path)) {
@@ -485,6 +494,7 @@ mod tests {
             split_message("@file:`my docs/a b.pdf`\n@image:/x/c.png\n[image]\n\nWhat is it?");
         assert_eq!(files, ["my docs/a b.pdf", "/x/c.png"]);
         assert_eq!(words, "What is it?");
+        assert_eq!(split_message("one\n\n@file:a\n@file:b\n\ntwo\n\n\nthree").1, "one\n\ntwo\n\n\nthree");
         assert_eq!(split_message("[Image attached at: /x/c.png]").0, ["/x/c.png"]);
         assert_eq!(split_message("mail me@file:x or [image]"), (vec![], "mail me@file:x or [image]".into()));
         let own = format!("{}\n{}\n\nHi\nyou", image_reference("a/b c.png"), file_reference("d.txt"));

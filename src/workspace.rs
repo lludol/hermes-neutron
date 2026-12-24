@@ -1153,7 +1153,7 @@ impl Workspace {
             self.inbox.update(cx, |inbox, cx| inbox.update_soon(id, &event.payload, cx));
             self.routines.update(cx, |routines, cx| routines.chats_changed(id, &event.payload, cx));
         }
-        if events.iter().any(|event| event.kind == "cron.changed") {
+        if events.iter().any(|event| event.kind == "cron.changed" || event.is_about_routines()) {
             self.routines.update(cx, |routines, cx| routines.routines_changed(id, cx));
         }
         self.rooms_changed(id, &events, cx);

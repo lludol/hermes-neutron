@@ -441,9 +441,15 @@ fn extras(job: &Value, script: Option<String>) -> Vec<(&'static str, String)> {
     let choice = |field: &str, yes: &str, no: &str| {
         job[field].as_bool().map(|is_on| if is_on { yes.to_owned() } else { no.to_owned() })
     };
-    // Without any, the agent has no tools at all.
-    let no_tools = job["enabled_toolsets"].as_array().is_some_and(Vec::is_empty);
-    let tools = texts(&job["enabled_toolsets"]).or_else(|| no_tools.then(|| "None".into()));
+    // Without any, the agent has no tools at all. `no_mcp` isn't one, but keeps those of MCP servers out.
+    let tools = job["enabled_toolsets"].as_array().map(|all| {
+        let names: Vec<_> = all.iter().filter_map(text).filter(|name| name != "no_mcp").collect();
+        match names.len() < all.len() {
+            _ if names.is_empty() => "None".into(),
+            true => format!("{}, no MCP servers", names.join(", ")),
+            false => names.join(", "),
+        }
+    });
     let count = |field: &str| job[field].as_i64();
     [
         ("Skills", texts(&job["skills"]).or_else(|| text(&job["skill"]))),
@@ -893,6 +899,10 @@ mod tests {
             ]
         );
         assert_eq!(extras(json!({"enabled_toolsets": null, "catch_up": null, "base_url": ""})), []);
+        let tools = |names: &[&str]| extras(json!({"enabled_toolsets": names}))[0].1.clone();
+        assert_eq!(tools(&["web", "search"]), "web, search");
+        assert_eq!(tools(&["web", "search", "no_mcp"]), "web, search, no MCP servers");
+        assert_eq!(tools(&["no_mcp"]), "None");
     }
 
     #[test]

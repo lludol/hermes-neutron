@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     fmt,
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -82,6 +82,74 @@ pub struct Gateway {
     next_id: AtomicU64,
     /// With the number of the last change, since an older one may end later.
     offer: Mutex<(u64, Offer)>,
+    /// The chats whose events come, by profile and session.
+    followed: Mutex<HashMap<(String, String), Followed>>,
+}
+
+#[derive(Default)]
+struct Followed {
+    /// How many parts of the app need the events.
+    count: usize,
+    /// What Hermes calls it.
+    id: Option<String>,
+    /// How many of them ask Hermes for it now.
+    asking: usize,
+}
+
+/// Lets a chat's events come, and messages go there, until the last one for the chat is dropped. Hermes has only
+/// one for each chat and connection, and gives the same again if the chat is read again. So an earlier one must
+/// not end it. Hermes can also answer with another name for the chat than the one it was asked for, so none ends
+/// while Hermes is asked for any.
+pub struct Subscription {
+    gateway: Arc<Gateway>,
+    chat: (String, String),
+    is_asking: bool,
+}
+
+impl Subscription {
+    /// Keeps what the chat has already, while Hermes is asked for it again.
+    pub fn ask(gateway: &Arc<Gateway>, session: &Value, profile: &Value) -> Self {
+        Self::add(gateway, session, profile, None)
+    }
+
+    fn add(gateway: &Arc<Gateway>, session: &Value, profile: &Value, id: Option<&str>) -> Self {
+        let [session, profile] = [session, profile].map(|it| it.as_str().unwrap_or_default().to_owned());
+        let (chat, is_asking) = ((profile, session), id.is_none());
+        let mut chats = gateway.followed();
+        let followed = chats.entry(chat.clone()).or_default();
+        followed.count += 1;
+        followed.asking += usize::from(is_asking);
+        if let Some(id) = id {
+            followed.id = Some(id.to_owned());
+        }
+        Self { gateway: gateway.clone(), chat, is_asking }
+    }
+
+    /// Takes the subscription that a chat's snapshot came with.
+    pub fn new(gateway: &Arc<Gateway>, snapshot: &Value, profile: &Value) -> Option<Self> {
+        let id = snapshot["subscription_id"].as_str()?;
+        Some(Self::add(gateway, &snapshot["session_id"], profile, Some(id)))
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        // Hermes is told before anybody can ask for the chat again, or else it would end the new one.
+        let mut followed = self.gateway.followed();
+        if let Some(chat) = followed.get_mut(&self.chat) {
+            chat.count -= 1;
+            chat.asking -= usize::from(self.is_asking);
+        }
+        if followed.values().any(|it| it.asking > 0) {
+            return;
+        }
+        for ((profile, session), chat) in followed.extract_if(|_, it| it.count == 0) {
+            if let Some(id) = chat.id {
+                let params = json!({"session_id": session, "profile": profile, "subscription_id": id});
+                self.gateway.tell("session.detach", params);
+            }
+        }
+    }
 }
 
 /// Connects to a `wss` address. The returned future drives the connection until it ends, which also ends
@@ -105,6 +173,7 @@ pub async fn connect(
         waiting: waiting.clone(),
         next_id: AtomicU64::new(1),
         offer: Mutex::new((0, Offer::TooOld)),
+        followed: Mutex::default(),
     });
 
     let driver = async move {
@@ -189,6 +258,10 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
 }
 
 impl Gateway {
+    fn followed(&self) -> MutexGuard<'_, HashMap<(String, String), Followed>> {
+        self.followed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
         self.call_within(TIMEOUT, method, params).await
     }
@@ -290,11 +363,72 @@ mod tests {
         assert!(!refusal(4001, "storage_unavailable").is_sure());
     }
 
+    fn gateway() -> (Arc<Gateway>, Receiver<String>) {
+        let (outgoing, sent) = async_channel::unbounded();
+        let gateway = Gateway {
+            outgoing,
+            waiting: Arc::default(),
+            next_id: AtomicU64::new(1),
+            offer: Mutex::new((0, Offer::TooOld)),
+            followed: Mutex::default(),
+        };
+        (Arc::new(gateway), sent)
+    }
+
+    /// Hermes refuses messages for a chat that isn't followed.
+    #[test]
+    fn a_chat_that_is_read_again_is_still_followed() {
+        let (gateway, sent) = gateway();
+        let detached = || {
+            let sent: Value = serde_json::from_str(&sent.try_recv().ok()?).unwrap();
+            assert_eq!(sent["method"], "session.detach");
+            Some(sent["params"]["subscription_id"].as_str().unwrap().to_owned())
+        };
+        let profile = json!("default");
+        let follow = |session: &str, id: &str| {
+            let snapshot = json!({"session_id": session, "subscription_id": id});
+            Subscription::new(&gateway, &snapshot, &profile)
+        };
+        let first = follow("a", "1");
+        let other = follow("b", "2");
+        // Hermes gives the same one again.
+        let second = follow("a", "1");
+        drop(first);
+        assert_eq!(detached(), None);
+        // The last one goes while Hermes is asked again.
+        let asking = Subscription::ask(&gateway, &json!("a"), &profile);
+        drop(second);
+        assert_eq!(detached(), None);
+        // Hermes had given up on the earlier one.
+        let third = follow("a", "3");
+        drop(asking);
+        assert_eq!(detached(), None);
+        drop(third);
+        assert_eq!(detached().as_deref(), Some("3"));
+        drop(other);
+        assert_eq!(detached().as_deref(), Some("2"));
+        // Hermes has refused, so there is nothing to end.
+        drop(Subscription::ask(&gateway, &json!("a"), &profile));
+        assert_eq!(detached(), None);
+        // Hermes knows an older name of the chat, and answers with the one of today.
+        let first = follow("new", "4");
+        let asking = Subscription::ask(&gateway, &json!("old"), &profile);
+        drop(first);
+        let second = follow("new", "4");
+        drop(asking);
+        assert_eq!(detached(), None);
+        // It refuses, so what nobody needs any more ends now.
+        let asking = Subscription::ask(&gateway, &json!("old"), &profile);
+        drop(second);
+        assert_eq!(detached(), None);
+        drop(asking);
+        assert_eq!(detached().as_deref(), Some("4"));
+        assert!(gateway.followed().is_empty());
+    }
+
     #[test]
     fn only_the_latest_offer_counts() {
-        let (outgoing, _sent) = async_channel::unbounded();
-        let offer = Mutex::new((0, Offer::TooOld));
-        let gateway = Gateway { outgoing, waiting: Arc::default(), next_id: AtomicU64::new(1), offer };
+        let (gateway, _sent) = gateway();
         assert_eq!(gateway.offer(), Offer::TooOld);
         // On, off and on again, before Hermes answered the first one.
         let [first, _, last] = [(); 3].map(|()| gateway.change_offer());

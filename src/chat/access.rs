@@ -3,7 +3,11 @@
 //! the chat can then run commands and use the screen without another question, and a line above the message
 //! says so until it ends.
 
-use super::{ChatEvent, ChatView, Loading, Status, card, code};
+use super::{
+    ChatEvent, ChatView, Loading, Status,
+    cards::{Asking, card_button, card_buttons, card_id, card_title},
+    code,
+};
 use crate::{
     ask,
     device::{self, Access, Candidate, Decision},
@@ -12,15 +16,12 @@ use crate::{
     theme::{Theme, icon_slot, monitor_icon},
     transcript::{Event, Phase, Prompt, PromptKind},
 };
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, rems};
+use gpui::{AnyElement, Context, Div, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
 };
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::thread;
 
 const TITLE: &str = "Let this chat use your computer?";
 
@@ -36,29 +37,8 @@ const TOO_OLD: &str = "This chat can't use your computer. Your Hermes is too old
 const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't get to know it. Turn “Let Hermes \
     ask for this computer” off and on again in the settings.";
 
-/// The user can agree to something that was there for this long. This question may take the place of another
-/// one, and a double click must not answer both.
-const LOOK: Duration = Duration::from_millis(600);
-
-/// How high the box of a command is, and how many lines fit into it.
-const BOX: (f32, usize) = (7.5, 5);
-
-/// The request that the user is asked about, and since when.
-#[derive(Default)]
-pub struct Shown(Option<(String, Instant)>);
-
-impl Shown {
-    pub fn note(&mut self, request: Option<String>) {
-        if self.0.as_ref().map(|(shown, _)| shown) != request.as_ref() {
-            self.0 = request.map(|request| (request, Instant::now()));
-        }
-    }
-
-    /// Whether a click was meant for this request, and not for what was there before.
-    pub fn is_seen(&self, request: &str) -> bool {
-        self.0.as_ref().is_some_and(|(shown, since)| shown == request && since.elapsed() > LOOK)
-    }
-}
+/// How many lines a command has before the card counts them.
+const FEW_LINES: usize = 5;
 
 impl ChatView {
     /// Whether this chat may run commands on this computer and use its screen.
@@ -161,15 +141,6 @@ impl ChatView {
         }
     }
 
-    /// Remembers since when the user sees the question about the computer.
-    pub(super) fn note_question(&mut self) {
-        let question = self.transcript.prompts.first().and_then(|prompt| match prompt.kind {
-            PromptKind::Command { .. } => Some(prompt.id.clone()),
-            _ => None,
-        });
-        self.shown_question.note(question);
-    }
-
     /// Whether Hermes still waits for an answer. The click may come from a frame that is out of date.
     fn is_asked(&self, id: &str) -> bool {
         self.transcript.prompts.iter().any(|prompt| prompt.id == id)
@@ -180,10 +151,9 @@ impl ChatView {
         if self.has_computer() || !self.is_asked(id) {
             return;
         }
-        if !is_allowed {
-            self.end_access(device::NOT_LET, cx);
-        } else if self.shown_question.is_seen(id) {
-            self.begin_access(cx);
+        match is_allowed {
+            true => self.begin_access(cx),
+            false => self.end_access(device::NOT_LET, cx),
         }
     }
 
@@ -192,48 +162,43 @@ impl ChatView {
         &self,
         prompt: &Prompt,
         theme: Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let PromptKind::Command { text, summary, is_screen } = &prompt.kind else { return None };
         let text = if text.trim().is_empty() { summary } else { text };
-        let (height, fitting) = BOX;
         let lines = text.lines().count();
-        let button = |name: &str, is_allowed: bool, cx: &mut Context<Self>| {
+        let button = |name: &str, label: &'static str, is_allowed: bool, cx: &mut Context<Self>| {
             let id = prompt.id.clone();
-            Button::new(SharedString::from(format!("{name}-{id}")))
-                .small()
+            card_button(SharedString::from(format!("{name}-{id}")), label)
                 .on_click(cx.listener(move |this, _, _, cx| this.answer_access(&id, is_allowed, cx)))
         };
         let count = self.transcript.prompts.iter().filter(|it| it.is_command()).count();
         let notes = [
-            (lines > fitting).then(|| format!("{lines} lines, scroll to see them all")),
+            (lines > FEW_LINES).then(|| format!("{lines} lines")),
             (count > 1).then(|| format!("{} more waiting", count - 1)),
         ];
         let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" · ");
-        let buttons = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(button("let", true, cx).primary().label("Allow"))
-            .child(button("keep", false, cx).outline().label("Refuse"))
-            .child(div().text_xs().text_color(theme.muted).child(notes));
+        let buttons = card_buttons()
+            .child(button("let", "Allow", true, cx).primary())
+            .child(button("keep", "Refuse", false, cx).outline())
+            .child(div().max_w_full().text_xs().text_color(theme.muted).child(notes));
         let first = match is_screen {
             true => "Hermes wants to use your screen, and starts with this:",
             false => "Hermes wants to run this first:",
         };
-        let command = code("device-command", visible(text), theme, cx).max_h(rems(height));
-        Some(
-            card(theme.warning)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(TITLE))
-                .child(WARNING)
-                .child(first)
-                .child(command)
-                .child(buttons)
-                .into_any_element(),
-        )
+        let command = code("device-command", visible(text), theme, cx);
+        let content = div().child(WARNING).child(first).child(command);
+        let asking = Asking {
+            id: card_id(prompt),
+            color: theme.warning,
+            title: card_title(TITLE),
+            content: Some(content),
+            // The warning alone can be high, and is seen without scrolling where there is space.
+            most: rems(30.),
+            answers: Some(buttons),
+        };
+        Some(asking.draw(window, cx))
     }
 
     /// Asks for the access. While the chat has it, `access_line` is there instead.
@@ -308,22 +273,6 @@ pub fn visible(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_double_click_answers_one_question() {
-        let mut shown = Shown::default();
-        let note = |shown: &mut Shown, id: &str| shown.note(Some(id.to_owned()));
-        note(&mut shown, "srq-1");
-        assert!(!shown.is_seen("srq-1"), "it has just come");
-        shown.0.as_mut().unwrap().1 -= LOOK * 2;
-        note(&mut shown, "srq-1");
-        assert!(shown.is_seen("srq-1") && !shown.is_seen("srq-2"));
-        // The next one takes its place.
-        note(&mut shown, "srq-2");
-        assert!(!shown.is_seen("srq-1") && !shown.is_seen("srq-2"));
-        shown.note(None);
-        assert!(!shown.is_seen("srq-2"));
-    }
 
     #[test]
     fn commands_hide_nothing() {

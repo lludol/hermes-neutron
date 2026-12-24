@@ -1,18 +1,20 @@
 //! The card of the failure that a chat stopped at, and the way on from there. Nothing is ever tried again by
 //! itself, since each message costs money.
 
-use super::{ChatView, card, code};
+use super::{
+    ChatView, card,
+    cards::{card_button, card_buttons},
+    code,
+    guard::{Look, guard},
+};
 use crate::{
     ago::{now, user_zone},
-    failure::{self, Failure, Kind},
+    failure::{self, Failure, Kind, Reason},
     models::Choice,
     theme::{Theme, clock_icon, icon_slot, selectable, title_tooltip},
 };
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, rems};
-use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
-};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, rems};
+use gpui_kit::component::{Disableable, Icon, IconName, Sizable, button::ButtonVariants};
 use jiff::tz::TimeZone;
 use std::time::Duration;
 
@@ -30,6 +32,8 @@ pub(super) struct Card {
     reset: Option<SharedString>,
     /// What to know before trying again.
     notes: Vec<SharedString>,
+    /// Some of that says how the next try differs.
+    has_changes: bool,
     /// There is a button for it, which works now or not.
     retry: Option<bool>,
     suggestion: Option<(Choice, SharedString)>,
@@ -57,6 +61,10 @@ impl Card {
     fn new(key: u64, failure: &Failure, around: Around, zone: &TimeZone) -> Self {
         let Around { name, model, source, is_ready, is_instruction, now } = around;
         let is_question = failure.can_retry() && !is_instruction;
+        let can_continue = failure.can_go_on() && !is_instruction;
+        // The message stays, but the next turn is about it too.
+        let keeps_news = can_continue && failure.turn.has_news;
+        let can_try = is_question || keeps_news;
         let differs = |old: &Option<String>, new: &str| old.as_ref().is_some_and(|old| old != new);
         // Hermes calls all providers that the user added like this, and then doesn't say which one it was.
         let is_unnamed = |provider: &str| provider == "custom";
@@ -66,12 +74,13 @@ impl Card {
             differs(&failure.model, &it.model) || has_provider && differs(&failed_at, &it.provider)
         });
         let mut notes = Vec::new();
-        if let Some(other) = other.filter(|_| is_question) {
+        if let Some(other) = other.filter(|_| can_try) {
             // Two providers can have the same model.
             let is_same = failure.model.as_deref() == Some(&*other.model);
             let source =
                 source.filter(|_| is_same).map(|source| format!(" from {source}")).unwrap_or_default();
-            notes.push(format!("Retry uses {}{source}.", other.model).into());
+            let button = if is_question { "Retry" } else { "Continue" };
+            notes.push(format!("{button} uses {}{source}.", other.model).into());
         }
         if failure.turn.has_worked && is_question {
             let text =
@@ -89,11 +98,17 @@ impl Card {
                 "Hermes doesn't say whether this was about your last message, which may have its answer.";
             notes.push(text.into());
         }
+        let has_changes = !notes.is_empty();
+        if keeps_news && failure.kind != Kind::Other(Reason::Unfinished) {
+            let text = "Hermes got news from the background with your message, and would lose it if the message \
+                was sent again. Continue keeps both.";
+            notes.push(text.into());
+        }
         let suggestion = failure.suggestion.as_ref().map(|it| {
             let choice = Choice { provider: it.provider.clone().into(), model: it.model.clone().into() };
             (choice, it.name.clone().into())
         });
-        let suggestion = suggestion.filter(|(choice, _)| is_question && model != Some(choice));
+        let suggestion = suggestion.filter(|(choice, _)| can_try && model != Some(choice));
         let is_about_model = !matches!(failure.kind, Kind::Other(_));
         Self {
             key,
@@ -102,11 +117,12 @@ impl Card {
             line: failure.line(name.as_deref()).map(Into::into),
             reset: failure.resets_at.map(|at| failure::reset(at, now, zone).into()),
             notes,
+            has_changes,
             retry: is_question.then_some(is_ready),
-            offers_models: is_question && is_about_model && suggestion.is_none(),
+            offers_models: can_try && is_about_model && suggestion.is_none(),
             suggestion,
             billing_url: failure.billing_url.clone().map(Into::into),
-            can_continue: (failure.can_go_on() && !is_instruction).then_some(is_ready),
+            can_continue: can_continue.then_some(is_ready),
         }
     }
 
@@ -114,7 +130,7 @@ impl Card {
     fn is_about_money(&self) -> bool {
         matches!(self.kind, Kind::Credits { .. })
             && self.billing_url.is_some()
-            && (self.retry.is_none() || self.notes.is_empty())
+            && (self.retry.is_none() && self.can_continue.is_none() || !self.has_changes)
     }
 }
 
@@ -179,6 +195,9 @@ impl ChatView {
             return;
         }
         let old = std::mem::replace(&mut self.card, card);
+        // The time until a reset is no reason to read it again.
+        let asks = |card: &Option<Card>| card.clone().map(|card| Card { reset: None, ..card });
+        self.card_changes += usize::from(asks(&old) != asks(&self.card));
         let keys = [&old, &self.card].map(|card| card.as_ref().map(|card| card.key));
         let entries = self.transcript.entries().iter().enumerate();
         let places = entries.filter(|(_, entry)| keys.contains(&Some(entry.key))).map(|(index, _)| index);
@@ -190,6 +209,12 @@ impl ChatView {
             }
         });
         self.redraw(cx);
+    }
+
+    /// Looks at the card for the messages, which are cached. It has to do so whenever the chat is drawn.
+    pub(super) fn follow_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.card.as_ref().map(|card| format!("failed-{}-{}", card.key, self.card_changes));
+        self.card_look = id.map(|id| Look::follow(id.into(), window, cx));
     }
 
     /// The card if the chat stopped at this failure, or else one line about it.
@@ -228,36 +253,35 @@ impl ChatView {
             .then(|| code(("failure-text", key), failure.text.clone(), theme, cx).max_h(rems(20.)));
         let reset = shown.reset.clone().map(|reset| {
             let clock = icon_slot().child(clock_icon().xsmall());
-            div().flex().items_center().gap_2().text_xs().text_color(theme.muted).child(clock).child(reset)
+            let line = div().flex().items_center().gap_2().min_w_0().text_xs().text_color(theme.muted);
+            line.child(clock).child(div().min_w_0().child(reset))
         });
         let details_button = has_details.then(|| {
-            Button::new("failure-details")
-                .ghost()
-                .small()
-                .label(if is_open { "Hide details" } else { "Details" })
-                .on_click(cx.listener(move |this, _, _, cx| {
+            card_button("failure-details", if is_open { "Hide details" } else { "Details" }).ghost().on_click(
+                cx.listener(move |this, _, _, cx| {
                     this.toggle(index, key, cx);
                     this.redraw(cx);
-                }))
+                }),
+            )
         });
         let is_about_money = shown.is_about_money();
         let billing = shown.billing_url.clone().map(|url| {
-            let button = Button::new("billing").small().label("Open billing page").tooltip(url.clone());
+            let button = card_button("billing", "Open billing page").tooltip(url.clone());
             let button = if is_about_money { button.primary() } else { button.outline() };
             button.on_click(move |_, _, cx| cx.open_url(&url))
         });
-        let is_ready = shown.retry == Some(true);
+        let is_ready = shown.retry.or(shown.can_continue) == Some(true);
         let model =
             match &shown.suggestion {
                 Some((choice, name)) => {
                     let choice = choice.clone();
-                    let button = Button::new("suggested-model").label(format!("Use {name}"));
+                    let button = card_button("suggested-model", format!("Use {name}"));
                     Some(button.on_click(
                         cx.listener(move |this, _, _, cx| this.set_model(choice.clone(), None, cx)),
                     ))
                 }
                 None if shown.offers_models => {
-                    let button = Button::new("other-model").label("Use another model");
+                    let button = card_button("other-model", "Use another model");
                     Some(button.on_click(cx.listener(|this, _, window, cx| {
                         if this.picker.is_none() {
                             this.open_picker(window, cx);
@@ -267,19 +291,20 @@ impl ChatView {
                 }
                 None => None,
             };
-        let model = model.map(|button| button.small().outline().disabled(!is_ready));
+        let model = model.map(|button| button.outline().disabled(!is_ready));
         let retry = shown.retry.map(|is_ready| {
-            let button = Button::new("retry-turn").small().label("Retry").disabled(!is_ready);
+            let button = card_button("retry-turn", "Retry").disabled(!is_ready);
             let button = if is_about_money { button.outline() } else { button.primary() };
             button.on_click(cx.listener(|this, _, window, cx| this.retry_failed(window, cx)))
         });
         let go_on = shown.can_continue.map(|is_ready| {
-            let button = Button::new("continue").small().primary().label("Continue").disabled(!is_ready);
+            let button = card_button("continue", "Continue").disabled(!is_ready);
+            let button = if is_about_money { button.outline() } else { button.primary() };
             button.on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx)))
         });
-        let buttons = div().flex().flex_wrap().flex_auto().justify_end().gap_2().children(details_button);
+        let buttons = card_buttons().flex_auto().max_w_full().justify_end().children(details_button);
         let buttons = buttons.children(model).children(billing).children(retry).children(go_on);
-        card(color)
+        let card = card(color)
             .flex()
             .flex_col()
             .gap_3()
@@ -287,15 +312,18 @@ impl ChatView {
             .child(text)
             .children(details)
             .children(notes)
-            .child(div().flex().flex_wrap().items_center().gap_2().children(reset).child(buttons))
-            .into_any_element()
+            .child(div().flex().flex_wrap().items_center().gap_2().children(reset).child(buttons));
+        match &self.card_look {
+            Some(look) => guard(card, look).into_any_element(),
+            None => card.into_any_element(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::failure::{Reason, Turn};
+    use crate::failure::Turn;
     use serde_json::json;
 
     const NOW: f64 = 1_800_000_000.;
@@ -408,6 +436,23 @@ mod tests {
         let card = draw(&failure, &choice("a"), NOW);
         assert!(card.retry.is_none() && card.can_continue.is_none());
         assert!(!draw(&self::failure("rate_limit", json!(null)), &choice("a"), NOW).can_continue.is_some());
+    }
+
+    #[test]
+    fn a_message_with_news_goes_on_without_a_retry() {
+        let mut failure = failure("rate_limit", json!(null));
+        (failure.turn.is_question, failure.turn.has_news) = (false, true);
+        let card = draw(&failure, &choice("a"), NOW);
+        assert_eq!((card.retry, card.can_continue, card.notes.len()), (None, Some(true), 1));
+        assert!(card.suggestion.is_some());
+        assert_eq!(draw(&failure, &choice("b"), NOW).notes[0], "Continue uses b.");
+        failure.turn.is_unsure = true;
+        let card = draw(&failure, &choice("a"), NOW);
+        assert!(card.retry.is_none() && card.can_continue.is_none() && card.suggestion.is_none());
+        let mut unpaid = self::failure("billing", json!({"billing_url": "https://example.com/"}));
+        (unpaid.turn.is_question, unpaid.turn.has_news) = (false, true);
+        assert!(draw(&unpaid, &choice("a"), NOW).is_about_money());
+        assert!(!draw(&unpaid, &choice("b"), NOW).is_about_money());
     }
 
     #[test]

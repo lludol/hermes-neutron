@@ -53,6 +53,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Times and days are written by `src/ago.rs` only, so that they have the same words everywhere: “Tomorrow at 09:00”, “in 5m”.
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
+- Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip. After a picture, Hermes can add notes about routines without any label. They are news too, if nothing else is there. If in doubt, all of it is shown as it is, and counts as joined.
+- Hermes says after the start of a turn what it answers, and events can overtake that. So a message of the user stays in the queue or in the chat until then, and is always there exactly once: `join_others` in `src/transcript.rs`. Messages without news that one turn answers are one bubble from its start, since Hermes stores them as one and doesn't say where the next one begins.
 
 ### Space
 
@@ -92,6 +94,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - An attempt that Hermes refused because a run goes on isn't a run, and says nothing about the routine.
 - For Hermes, the profile in a call is only a hint: it takes a routine with the same id from any other. So each change goes through `calls::change`, which looks first whether the profile still has it.
 - Hermes is asked for the routines only of profiles that are in view or open, when it says that something changed. It says so only for the profile it was started with, and for runs that have a chat. So the app also asks a while after a run was due, and more often only while one runs.
+- If a chat brings news of routines, they are asked for again too, since Hermes doesn't say so for other profiles: `Event::is_about_routines`.
+- Hermes asks in the chat before it saves routines (`src/chat/schedule.rs`). The answer has the numbers of the chosen ones, and a card that the app can't show whole can only be refused. In a group, several at once can only be refused, since Hermes takes no numbers there.
 - Only what the user changed goes out when a routine is saved, and the form names what it doesn't show. So a routine keeps its scripts, models, skills and conditions.
 - A new routine that follows the clock gets the time zone of the user, and one that is there keeps its own. If Hermes can't be told the zone, the form says whose clock it is before it is saved, and shows no next run. If that isn't the zone of the user, the app says so. Times of runs are always for the clock of the user.
 - A schedule that `src/routines/schedule.rs` can't read is shown as Hermes wrote it, without a guess. The same goes for expressions that Hermes reads in its own way, such as a range from a value to itself.
@@ -102,6 +106,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A group is named by its id alone, since two connections can lead to the same one, and it is shown once. All calls for it name the profile that stores it, which can be another one than those of its agents.
 - An agent is named by its `member_id`, never by its profile: two can both be `default`, on two machines. Its color comes from `rooms::members`, which keeps the colors of a group far apart.
 - Who says something is told by a name and by the letters of `avatar`, and never by a color alone. Messages of the same agent in a row have one name above them. Names come from other machines, so they go through `rooms::clean`.
+- An `@` at the start of a word opens the list of the agents, and so does the button: `src/room/mention.rs`. While it is open, Enter takes an agent and never sends. The list only writes text. Who is asked comes from `mentions` in `src/room/state.rs`, which reads the text as Hermes does, and the line below the box says it before anything goes out. A lead or Hermes chooses only for a new thread, and in one that goes on, all agents are asked: `RoomView::thread` in `src/room/send.rs`.
+- In a message of the user, the handle of a member has the color of this agent. Nothing else has one, since a color says that this agent was asked.
 - Links in what an agent writes there open only web pages, and no text names a file on a machine.
 - The log shows what was said, and one line for what the user has to know. What only Hermes needs stays out of it: `kind` in `src/room/log.rs`.
 - Each answer costs money. A message has one id from the start, and is sent again only by a click, with the same id. Nothing in a group is ever tried again by itself.
@@ -128,8 +134,10 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Such a message always has a row. If its chat isn't in the list, since it has no other message, was deleted elsewhere, is in the archive or belongs to a hidden profile, the row is above the pinned chats (`src/sidebar/unsent.rs`).
 - Only a clear refusal means that Hermes did nothing: `Refusal::is_sure`.
 - Nothing is forgotten that came after the failed turn, nor an answer. Hermes doesn't list the messages that it writes to itself, so a reply can be to one of those: `has_only_failed` in `src/transcript.rs`. Where it isn't sure, there is no “Retry”.
+- A message that Hermes joined with news is never changed or sent again, since Hermes would lose the news. If its turn failed, the card has “Continue”, which keeps both.
 - The first message of a run of a routine is what the routine says. It is never changed or sent again, since that would take it out of the run and wouldn't run the routine: `src/chat/run.rs`. The card says so, and where the app doesn't know yet whether it is a run, the buttons wait.
 - Hermes says `truncated` for many reasons, so the card only says that the reply isn't complete. If something was written or done, it has “Continue”, which sends a normal message, and otherwise “Retry”.
+- Once a tool ran, Hermes marks each failure as one not to send again, and leaves out when a limit ends. That is about doing things twice, so the card stays, with “Retry” only for what can pass (`PASSING`), and says that tools were used.
 - While Hermes tries again by itself, the line of what it does says so, and there is no button.
 - A page to pay on is opened only if Hermes gives one, and only with `https`.
 
@@ -138,6 +146,12 @@ Before you draw something new, find the thing in the app that is most like it, a
 - One `primary` button at most in a box, for what the user most likely wants. The others are `outline`, and those in a toolbar are `ghost`.
 - Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
 - To refuse or cancel never stands between two ways to agree.
+- One click answers one question of Hermes, and only if it was meant for it. So a click or a key press on a card counts only if nothing covered the card, its window was in use and it didn't move for a moment before: `src/chat/guard.rs`. All cards get this from `Asking`, and the one of a failed turn from `guard`, so a button needs no check of its own. What was typed as an answer asks `has_read_question`. A click too few costs another click, and one too many can't be taken back.
+- While a question waits, an empty message box takes the answer, and it says so and looks like the card: `src/chat/answer.rs`. What is in it before is a draft: it goes out as a message, or is put aside by a click and comes back after the answer. An answer that the question didn't wait for, or that didn't arrive, stays in the box, and a line there says what it is now. An answer has no files, so none can be added to it.
+- The buttons of a card are `card_button` in `card_buttons`, so that they fit into the narrowest tile: they go on another line, and a long label is cut off, with a tooltip.
+- All cards above the message box are an `Asking` in `src/chat/cards.rs`. What it is about scrolls inside if it is high or the tile is low, with a bar that always shows then, and its title and buttons stay in view. If a tile is too low even for that, the cards scroll together in `card_area`. The message box always stays in view.
+- What an approval does comes from the fields of Hermes only (`src/effect.rs`), and stands before the command and the buttons. What Hermes doesn't send isn't shown, and what it doesn't know is said to be unknown.
+- If Hermes asks in a turn that was begun elsewhere, the chat is read again once, so that the message is above the question: `ChatView::read_question`.
 - What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
 - What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `store_file`.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
@@ -153,6 +167,10 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Don't use GPUI Kit's `Spinner` or `ShimmerText`, which draw their view again for every frame. Use `loader()`.
 - Lists draw only the rows that can be seen (`uniform_list`, `MessageScroller`).
 - The list and the messages are cached views. Call `cx.notify` on the view that changed, and only when something did change.
+
+## Connection
+
+- Hermes takes messages, files and answers only for a chat that this connection follows, and has one subscription for each. So nothing but `Subscription` in `src/gateway.rs` ends one, once no part of the app needs it and no question for one is on its way.
 
 ## Security
 

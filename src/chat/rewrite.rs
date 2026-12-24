@@ -2,9 +2,11 @@
 //! after it, and then gets the message like any other. `resend` has what the user wrote meanwhile.
 
 use super::{
-    ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, Upload, mutate, newest_page, read_page,
+    ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, UnsentCard, Upload,
+    cards::card_button,
+    mutate, newest_page, read_page,
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
-    unsent_card, with_references,
+    with_references,
 };
 use crate::{
     ago::now,
@@ -17,7 +19,9 @@ use crate::{
     transcript::{self, Phase},
 };
 use anyhow::{Result, anyhow, bail};
-use gpui::{AsyncApp, ClipboardItem, Context, Div, SharedString, WeakEntity, Window, div, prelude::*};
+use gpui::{
+    AnyElement, AsyncApp, ClipboardItem, Context, Div, SharedString, WeakEntity, Window, div, prelude::*,
+};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -184,6 +188,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The edit is a message, and what was typed as an answer waits behind it like a draft.
+        self.leave_answer(window, cx);
         let draft = self.composer.read(cx).value();
         let attachments = std::mem::take(&mut self.attachments);
         self.editing = Some(Editing { row, last, draft, attachments });
@@ -444,6 +450,10 @@ impl ChatView {
 
     /// Opens the edit again that the user had finished, if Hermes still has the old message.
     pub(super) fn restore_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answer_box.is_open() {
+            // The box is for something else now, and has the edit again after that.
+            return;
+        }
         let Some(copy) = Resends::of(&self.key, cx).filter(|it| it.is_edited) else { return };
         let (id, words) = (copy.id().to_owned(), copy.parts().1);
         if copy.stage != Stage::Old {
@@ -484,7 +494,7 @@ impl ChatView {
                     this.start_editing(copy.row, None, kept, words, window, cx);
                     this.attachments = files;
                 } else {
-                    this.attachments.splice(0..0, files);
+                    this.draft_files().splice(0..0, files);
                     this.give_back(words, kept, window, cx);
                 }
                 this.attach_error = problem.map(Into::into);
@@ -518,7 +528,12 @@ impl ChatView {
     }
 
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.
-    pub(super) fn unsent(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn unsent(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let copy = Resends::of(&self.key, cx)?;
         let (is_settled, is_gone) = match copy.stage {
             Stage::Missing { is_settled } => (is_settled, false),
@@ -541,17 +556,13 @@ impl ChatView {
         };
         let is_taken = self.taken_back.as_deref() == Some(copy.id());
         let again = (copy.is_whole && !is_gone).then(|| {
-            Button::new("send-again")
-                .small()
+            card_button("send-again", "Try again")
                 .primary()
-                .label("Try again")
                 .disabled(!self.is_ready() || is_taken)
                 .on_click(cx.listener(|this, _, _, cx| this.send_copy(cx)))
         });
-        let dismiss = Button::new("take-back")
-            .small()
+        let dismiss = card_button("take-back", "Dismiss")
             .outline()
-            .label("Dismiss")
             .disabled(!is_settled || is_taken || self.editing.is_some())
             .on_click(cx.listener(|this, _, window, cx| this.take_back(window, cx)));
         let (kept, words) = copy.parts();
@@ -559,14 +570,14 @@ impl ChatView {
         let names = names.collect::<Vec<_>>().join(", ");
         let copy_words = is_gone.then(|| {
             let text = words.clone();
-            Button::new("copy-unsent")
-                .small()
+            card_button("copy-unsent", "Copy")
                 .primary()
-                .label("Copy")
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
         });
         let buttons = copy_words.into_iter().chain(again).chain([dismiss]).collect();
-        Some(unsent_card(title, copy.why.clone(), names, words, about, buttons, theme))
+        let id = SharedString::from(format!("unsent-{}", copy.id()));
+        let card = UnsentCard { id, title, why: copy.why.clone(), about, files: names, text: words, buttons };
+        Some(card.draw(theme, window, cx))
     }
 
     fn start_rewriting(&mut self, cx: &mut Context<Self>) {
@@ -593,6 +604,9 @@ async fn read_stored(gateway: &Gateway, params: Value, expected: &Expected) -> R
         params["cursor"] = cursor.into();
     };
     let start = rows.iter().position(|it| it["row_id"] == row).unwrap_or(0);
+    if rows.get(start).is_some_and(transcript::has_news) {
+        bail!("Hermes got it together with other news, which would be lost.");
+    }
     let (files, words) = refs::split_kept(&text);
     let stored = Stored { row, files, words, rows: rows.split_off(start) };
     if !expected.fits(&stored) {
