@@ -425,6 +425,10 @@ impl RoomView {
             };
             return vec![line(theme).child(busy(theme.warning)).child(text(problem)).into_any_element()];
         }
+        if self.groups.read(cx).is_deleting(&self.key.id) {
+            let line = line(theme).child(busy(theme.accent)).child(text("Deleting this group".into()));
+            return vec![line.into_any_element()];
+        }
         if !self.is_read {
             return Vec::new();
         }
@@ -465,7 +469,8 @@ impl RoomView {
 
     /// Says that the agents stopped at the limit of a discussion.
     fn paused(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let discussion = self.pause(cx).filter(|_| self.is_live())?;
+        let discussion =
+            self.pause(cx).filter(|_| self.is_live() && !self.groups.read(cx).is_deleting(&self.key.id))?;
         let button = Button::new("continue")
             .xsmall()
             .outline()

@@ -1400,27 +1400,26 @@ impl Render for Workspace {
         // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
         let list_style = StyleRefinement::default().flex_none().h_full().w(width);
         let edge = self.sidebar.update(cx, |sidebar, cx| sidebar.edge(theme, cx));
-        let list = match self.section {
+        let page = match self.section {
             Section::Chats => self.sidebar.clone().cached(list_style).into_any_element(),
-            section => {
-                let page = match section {
-                    Section::Groups => self.groups.clone().cached(list_style).into_any_element(),
-                    Section::Routines => self.routines.clone().cached(list_style).into_any_element(),
-                    _ => self.inbox.clone().cached(list_style).into_any_element(),
-                };
-                // A chat can also be changed while the list isn't there to say what didn't work.
-                let notice = self.sidebar.update(cx, |sidebar, cx| sidebar.notice(theme, cx));
-                div()
-                    .w(width)
-                    .h_full()
-                    .flex()
-                    .flex_col()
-                    .bg(theme.panel)
-                    .child(div().flex_1().min_h_0().child(page))
-                    .children(notice)
-                    .into_any_element()
-            }
+            Section::Groups => self.groups.clone().cached(list_style).into_any_element(),
+            Section::Routines => self.routines.clone().cached(list_style).into_any_element(),
+            Section::Inbox => self.inbox.clone().cached(list_style).into_any_element(),
         };
+        // A chat or a group can also be changed while its list isn't there to say what didn't work.
+        let of_chats = (self.section != Section::Chats)
+            .then(|| self.sidebar.update(cx, |sidebar, cx| sidebar.notice(theme, cx)));
+        let of_groups = (self.section != Section::Groups)
+            .then(|| self.groups.update(cx, |groups, cx| groups.change_notice(theme, cx)));
+        let list = div()
+            .w(width)
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme.panel)
+            .child(div().flex_1().min_h_0().child(page))
+            .children(of_chats.flatten())
+            .children(of_groups.flatten());
         div()
             .size_full()
             .flex()

@@ -28,11 +28,28 @@ impl Workspace {
             GroupsEvent::Refresh => self.wake_all(),
             // The room itself shows it.
             GroupsEvent::Sending(_) => {}
+            // The room and the list show the rest.
+            GroupsEvent::Changed(_) | GroupsEvent::Noticed => cx.notify(),
+            GroupsEvent::Deleted(key) => self.room_deleted(key, window, cx),
             // The rooms show the names of machines, and whether these are connected.
             GroupsEvent::MachinesChanged => {
                 self.tiles.read(cx).rooms().iter().for_each(|room| room.update(cx, |_, cx| cx.notify()));
             }
         }
+    }
+
+    /// The user knows that a group is gone, so its tab goes without a word.
+    fn room_deleted(&mut self, key: &ChatKey, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.tiles.read(cx).rooms().into_iter().find(|room| room.read(cx).key.id == key.id);
+        if let Some(room) = open {
+            let tag = tag(&room.read(cx).key);
+            if self.notified.remove(&tag) {
+                cx.dismiss_system_notification(&tag).detach();
+            }
+            self.tiles.update(cx, |tiles, cx| tiles.remove(&room.into(), window, cx));
+        }
+        self.drafts.remove(&draft_key(key));
+        cx.notify();
     }
 
     /// Shows a group, in a new tab if it isn't open.

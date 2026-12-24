@@ -34,6 +34,8 @@ pub struct Room {
     pub authority: String,
     pub epoch: u64,
     pub updated_at: f64,
+    /// The number of its last event.
+    pub latest: u64,
 }
 
 impl Room {
@@ -57,6 +59,7 @@ impl Room {
             authority: text(room, "authority_gateway_id").to_owned(),
             epoch: room["authority_epoch"].as_u64().unwrap_or(0),
             updated_at: room["updated_at"].as_f64().unwrap_or(0.),
+            latest: room["latest_seq"].as_u64().unwrap_or(0),
         })
     }
 
@@ -73,7 +76,15 @@ impl Room {
     /// A room that no list has, but the user wrote a message to it that wasn't sent.
     pub fn lost(at: RoomRef) -> Self {
         let authority = String::new();
-        Self { key: at.room, name: at.title, members: Vec::new(), authority, epoch: 0, updated_at: 0. }
+        Self {
+            key: at.room,
+            name: at.title,
+            members: Vec::new(),
+            authority,
+            epoch: 0,
+            updated_at: 0.,
+            latest: 0,
+        }
     }
 
     /// Every other room has members.
@@ -245,8 +256,13 @@ pub fn merge<'a>(
             .or_insert(room);
     }
     let mut rooms: Vec<_> = merged.into_values().cloned().collect();
-    rooms.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at).then_with(|| a.key.id.cmp(&b.key.id)));
+    sort(&mut rooms);
     rooms
+}
+
+/// The most recent first.
+pub fn sort(rooms: &mut [Room]) {
+    rooms.sort_by(|a, b| b.updated_at.total_cmp(&a.updated_at).then_with(|| a.key.id.cmp(&b.key.id)));
 }
 
 /// What goes on in a room, from the answer of `groups.state`.

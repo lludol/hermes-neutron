@@ -76,7 +76,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Above the line are the pinned chats and the projects, and below it all other chats, the most recent first. A chat of a project is in both places, so that nothing that happens hides in a closed project.
 - What opens and closes is a line like `pins_line`. It takes one line when it is closed, and buttons in it only show under the pointer.
 - What a profile has is hidden with it everywhere: ask `is_shown` before you list something new. Only a message that wasn't sent is always listed.
-- A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs. Only a right-click also has `add_read_item`, which marks it as read or unread. A group has none, since the app does nothing with it that isn't in the group itself.
+- A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs. Only a right-click also has `add_read_item`, which marks it as read or unread. A group has `add_group_menu` in the same places, with the same words.
 - A button with a menu has what the menu is for in its id, never only its place. GPUI Kit keeps an open menu by the id, and it would stay for another chat or project.
 - Moving a chat to a project doesn't change the folder that Hermes works in.
 - What Hermes is told about reading is decided in `src/sidebar/reads.rs` only: once for each change, and never for a chat that the user didn't look at. It fails without a message, unless the user marked the chat.
@@ -121,6 +121,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - What the user wrote is always in one place: in the message box, in `src/room/outbox.rs`, or in the log. The outbox belongs to no tab, and is on the disk before anything goes out. An answer of Hermes only counts for the message with its id.
 - A message that wasn't sent, or may not have arrived, stays in the outbox until the user decides. Until then its group has the dot and says so in the list, also after a start and if Hermes has the group no more. It can be dismissed only if Hermes was asked for the log a minute after it went out: a question can overtake a message there, and words that are sent again as a new message cost money twice.
 - Hermes is asked about a group when it says that it changed. Only one in view is asked about from time to time, as a backstop, and none that was ended.
+- A group is renamed and deleted in `src/groups/change.rs` only, and only by the machine that has it. Elsewhere, the menu says why it can't be done. A lost answer to a new name is asked for again with the same `event_id`. A new name isn't news, so the group keeps its place and gets no dot.
+- A group counts as deleted only if Hermes sends its tombstone, or says later that it is gone. Until then it stays in the list. `groups.disband` stops the agents and takes back all grants, or keeps the group if it can't. What the user wrote is lost with it only if the question said so.
 - A question of an agent shows its avatar, its handle and its machine, since the name alone doesn't say where a command would run.
 - `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`, and the one with all tabs in `layout-routines.json`. A new kind of tab needs a file of its own again.
 
