@@ -21,6 +21,9 @@ const LEAST: Rems = rems(3.25);
 /// The bar of GPUI Kit doesn't show in less, whatever the size of the text is.
 pub const LEAST_BAR: Pixels = px(63.);
 
+/// So much of the first of several rows is always there, if there are more.
+const MOST_FIRST: Rems = rems(6.);
+
 /// Labels of buttons with more letters may not fit into a card of the narrowest tile.
 const SHORT_LABEL: usize = 14;
 
@@ -73,6 +76,8 @@ struct Heights {
     content: Pixels,
     /// All but the content.
     around: Pixels,
+    /// The first row of the content.
+    first: Pixels,
     /// How wide the content was.
     width: Pixels,
 }
@@ -86,7 +91,7 @@ impl Asking {
             window.use_keyed_state((ElementId::from(id.clone()), "heights"), cx, |_, _| Heights::default());
         let heights = *known.read(cx);
         let look = Look::follow(id.clone(), window, cx);
-        let least = heights.content.min(LEAST.to_pixels(window.rem_size()).max(LEAST_BAR));
+        let least = least_content(heights, window);
         let measure = {
             let (known, look) = (known.clone(), look.clone());
             move |parts: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
@@ -122,6 +127,18 @@ impl Asking {
     }
 }
 
+/// The least height of the card with this id, by what was drawn the last time. It doesn't depend on how much space there was.
+pub fn least_height(id: &SharedString, window: &mut Window, cx: &mut App) -> Pixels {
+    let key = (ElementId::from(id.clone()), "heights");
+    let heights = *window.use_keyed_state(key, cx, |_, _| Heights::default()).read(cx);
+    heights.around + least_content(heights, window)
+}
+
+/// How low what scrolls inside of a card can get.
+fn least_content(heights: Heights, window: &Window) -> Pixels {
+    heights.content.min(LEAST.to_pixels(window.rem_size()).max(LEAST_BAR))
+}
+
 /// Remembers the heights, and draws the card with them if they are others.
 fn set(known: &gpui::Entity<Heights>, heights: Heights, window: &mut Window, cx: &mut App) {
     if *known.read(cx) != heights {
@@ -154,7 +171,7 @@ pub fn rows_height(id: &'static str, window: &mut Window, cx: &mut App) -> Pixel
 }
 
 /// Rows that scroll in a box with a space of `gap_3` at the right, where the bar is. They get `most` high, and give way in
-/// a low tile. Returns how low they can get, too.
+/// a low tile, but not below the first row. Returns how low they can get, too.
 pub fn scrolling_rows(
     id: &'static str,
     rows: Vec<AnyElement>,
@@ -163,12 +180,22 @@ pub fn scrolling_rows(
     cx: &mut App,
 ) -> (Div, Pixels) {
     let known = window.use_keyed_state((ElementId::from(id), "heights"), cx, |_, _| Heights::default());
-    let least = known.read(cx).content.min(LEAST_BAR);
+    let Heights { content, first, .. } = *known.read(cx);
+    let least = content.min(first.min(MOST_FIRST.to_pixels(window.rem_size())).max(LEAST_BAR));
+    let measure_first = {
+        let known = known.clone();
+        move |rows: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
+            let first = rows.first().map_or(Pixels::ZERO, |it| it.size.height);
+            set(&known, Heights { first, ..*known.read(cx) }, window, cx);
+        }
+    };
     let measure = move |parts: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
         let Some(size) = parts.first().map(|it| it.size) else { return };
         set(&known, Heights { content: size.height, width: size.width, ..*known.read(cx) }, window, cx);
     };
-    let rows = div().child(div().flex().flex_col().children(rows)).on_children_prepainted(measure);
+    let rows = div()
+        .child(div().flex().flex_col().on_children_prepainted(measure_first).children(rows))
+        .on_children_prepainted(measure);
     (scroll_box(id.into(), div().child(rows), -0.75, window, cx).min_h(least).max_h(most), least)
 }
 
