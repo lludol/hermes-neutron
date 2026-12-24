@@ -62,6 +62,8 @@ pub struct Job {
     pub is_awaited: bool,
     /// The user stopped it, and it hasn't ended yet.
     pub is_stopping: bool,
+    /// Hermes has it in its list, so it can stop it, also before it starts.
+    pub is_listed: bool,
     /// When Hermes said something about it last.
     heard_at: f64,
     /// The number of the event that changed it last.
@@ -174,6 +176,7 @@ impl Work {
             started_at: (!is_queued).then_some(now),
             is_awaited: false,
             is_stopping: false,
+            is_listed: false,
             heard_at: now,
             changed: count,
         });
@@ -220,22 +223,27 @@ impl Work {
         self.jobs.retain(|job| self.is_read[job.kind as usize] || now - job.heard_at < SILENT_TIME);
         self.sort();
         let shown = |job: &Job| {
-            (job.id.clone(), job.last_tool.clone(), job.started_at, job.is_awaited, job.is_stopping)
+            let flags = (job.is_awaited, job.is_stopping, job.is_listed);
+            (job.id.clone(), job.last_tool.clone(), job.started_at, flags)
         };
         before.1 != self.counts() || !before.0.iter().map(shown).eq(self.jobs.iter().map(shown))
     }
 
     fn take(&mut self, kind: Kind, rows: Vec<Job>, moment: u64, now: f64) {
         let listed: HashSet<_> = rows.iter().map(|job| job.id.clone()).collect();
-        // What waits does so because others run.
+        // What waits does so because others run. Once Hermes has listed it, only the list counts.
         let is_busy = !rows.is_empty();
         self.jobs.retain(|job| {
-            let is_waiting = job.started_at.is_none() && (is_busy || now - job.heard_at < QUEUED_TIME);
+            let is_new = is_busy || now - job.heard_at < QUEUED_TIME;
+            let is_waiting = job.started_at.is_none() && !job.is_listed && is_new;
             job.kind != kind || listed.contains(&job.id) || job.changed > moment || is_waiting
         });
         for mut row in rows {
             match self.jobs.iter_mut().find(|job| job.id == row.id) {
-                Some(job) if job.changed > moment => job.started_at = row.started_at.or(job.started_at),
+                Some(job) if job.changed > moment => {
+                    job.started_at = row.started_at.or(job.started_at);
+                    job.is_listed = true;
+                }
                 Some(job) => {
                     row.is_stopping = job.is_stopping;
                     row.changed = job.changed;
@@ -298,14 +306,17 @@ impl Work {
 
 impl Job {
     fn of_subagent(row: &Value, now: f64) -> Option<Self> {
+        // One that waits for a free slot hasn't started, whatever its time says.
+        let is_queued = text(row, "status") == "queued";
         Some(Self {
             id: row["subagent_id"].as_str()?.to_owned(),
             kind: Kind::Subagent,
             text: one_line(text(row, "goal")),
             last_tool: row["last_tool"].as_str().filter(|tool| !tool.is_empty()).map(str::to_owned),
-            started_at: Some(row["started_at"].as_f64().unwrap_or(now)),
+            started_at: (!is_queued).then(|| row["started_at"].as_f64().unwrap_or(now)),
             is_awaited: false,
             is_stopping: false,
+            is_listed: true,
             heard_at: now,
             changed: 0,
         })
@@ -326,6 +337,7 @@ impl Job {
             started_at: Some(row["started_epoch"].as_f64().unwrap_or(now)),
             is_awaited: row["notify_on_complete"] == true,
             is_stopping: false,
+            is_listed: true,
             heard_at: now,
             changed: 0,
         })
@@ -615,6 +627,46 @@ mod tests {
         work.apply(&event("spawn_requested", "b"), 0.);
         work.read(Some(&agents(&["a"])), None, work.moment(), 5000.);
         assert_eq!(ids(&work), ["a", "b"]);
+    }
+
+    #[test]
+    fn reads_what_waits_for_a_slot() {
+        let mut answer = agents(&["a"]);
+        answer["subagents"][0]["status"] = "queued".into();
+        answer["subagents"][0]["started_at"] = Value::Null;
+        let mut work = Work::default();
+        assert!(work.read(Some(&answer), None, 0, 1.));
+        assert!(!work.read(Some(&answer), None, 0, 2.));
+        assert_eq!((work.jobs()[0].started_at, work.jobs()[0].is_listed), (None, true));
+        assert!(work.apply(&event("start", "a"), 3.));
+        assert_eq!(work.jobs()[0].started_at, Some(3.));
+        assert!(work.read(Some(&agents(&["a"])), None, work.moment(), 4.));
+        assert_eq!(work.jobs()[0].started_at, Some(5.));
+    }
+
+    #[test]
+    fn what_is_in_the_list_is_listed() {
+        let mut work = Work::default();
+        work.apply(&event("spawn_requested", "a"), 1.);
+        assert!(!work.jobs()[0].is_listed);
+        let mut answer = agents(&["a"]);
+        answer["subagents"][0]["status"] = "queued".into();
+        assert!(work.read(Some(&answer), None, work.moment(), 2.));
+        assert!(work.jobs()[0].is_listed);
+        // It was stopped before it started, and others still run.
+        assert!(work.read(Some(&agents(&["b"])), None, work.moment(), 3.));
+        assert_eq!(ids(&work), ["b"]);
+    }
+
+    #[test]
+    fn a_start_is_newer_than_a_queued_row() {
+        let mut work = Work::default();
+        let moment = work.moment();
+        work.apply(&event("start", "a"), 1.);
+        let mut answer = agents(&["a"]);
+        answer["subagents"][0]["status"] = "queued".into();
+        assert!(work.read(Some(&answer), None, moment, 2.));
+        assert_eq!((work.jobs()[0].started_at, work.jobs()[0].is_listed), (Some(1.), true));
     }
 
     #[test]
