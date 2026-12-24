@@ -742,9 +742,13 @@ mod tests {
             assert!(on_card >= 4.5, "An error of {set} has only {on_card:.2}");
             // Where an agent asks for something, or a message wasn't sent.
             let card = theme.background.blend(theme.highlight.opacity(0.08));
-            for (name, color, least) in
-                [("text", theme.text, 8.), ("muted", theme.muted, 4.5), ("error", theme.error, 4.5)]
-            {
+            for (name, color, least) in [
+                ("text", theme.text, 8.),
+                ("muted", theme.muted, 4.5),
+                ("error", theme.error, 4.5),
+                // The line about the computer, while the message box takes an answer.
+                ("warning", theme.warning, 4.5),
+            ] {
                 let contrast = contrast(color, card);
                 assert!(contrast >= least, "{name} on a card of {set} has only {contrast:.2}");
             }

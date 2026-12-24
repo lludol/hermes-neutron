@@ -146,6 +146,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
 - To refuse or cancel never stands between two ways to agree.
 - One click answers one question of Hermes. A second click right after it must not reach the next card, so only a card that the user could see takes a yes: `shown_question`.
+- While a question waits, an empty message box takes the answer, and it says so and looks like the card: `src/chat/answer.rs`. What is in it before is a draft: it goes out as a message, or is put aside by a click and comes back after the answer. An answer that the question didn't wait for, or that didn't arrive, stays in the box, and a line there says what it is now. An answer has no files, so none can be added to it.
 - A card above the message box that is higher than its tile scrolls inside, and its buttons and the message box stay in view.
 - What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
 - What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `store_file`.

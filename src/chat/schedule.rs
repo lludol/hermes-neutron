@@ -123,7 +123,12 @@ fn choice_label(choice: &str, is_edit: bool) -> (&str, Option<&'static str>) {
 
 /// Something that scrolls if it is high, or if there is little space. The bar is always there then, so that nobody agrees to what is below
 /// without knowing of it.
-fn scroll_area(id: SharedString, content: impl IntoElement, window: &mut Window, cx: &mut App) -> Div {
+pub(super) fn scroll_area(
+    id: SharedString,
+    content: impl IntoElement,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
     let handle = window.use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new()).read(cx).clone();
     let bar = Scrollbar::vertical(&handle).id((ElementId::from(id.clone()), "bar"));
     let area = div().id(id).min_h_0().overflow_y_scroll().track_scroll(&handle);

@@ -184,6 +184,8 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The edit is a message, and what was typed as an answer waits behind it like a draft.
+        self.leave_answer(window, cx);
         let draft = self.composer.read(cx).value();
         let attachments = std::mem::take(&mut self.attachments);
         self.editing = Some(Editing { row, last, draft, attachments });
@@ -444,6 +446,10 @@ impl ChatView {
 
     /// Opens the edit again that the user had finished, if Hermes still has the old message.
     pub(super) fn restore_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.answer_box.is_open() {
+            // The box is for something else now, and has the edit again after that.
+            return;
+        }
         let Some(copy) = Resends::of(&self.key, cx).filter(|it| it.is_edited) else { return };
         let (id, words) = (copy.id().to_owned(), copy.parts().1);
         if copy.stage != Stage::Old {
@@ -484,7 +490,7 @@ impl ChatView {
                     this.start_editing(copy.row, None, kept, words, window, cx);
                     this.attachments = files;
                 } else {
-                    this.attachments.splice(0..0, files);
+                    this.draft_files().splice(0..0, files);
                     this.give_back(words, kept, window, cx);
                 }
                 this.attach_error = problem.map(Into::into);

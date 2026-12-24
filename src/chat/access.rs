@@ -38,7 +38,7 @@ const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't ge
 
 /// The user can agree to something that was there for this long. This question may take the place of another
 /// one, and a double click must not answer both.
-const LOOK: Duration = Duration::from_millis(600);
+pub(super) const LOOK: Duration = Duration::from_millis(600);
 
 /// How high the box of a command is, and how many lines fit into it.
 const BOX: (f32, usize) = (7.5, 5);
@@ -164,7 +164,7 @@ impl ChatView {
     /// Remembers since when the user sees a question that a click can agree to.
     pub(super) fn note_question(&mut self) {
         let question = self.transcript.prompts.first().and_then(|prompt| match prompt.kind {
-            PromptKind::Question { .. } | PromptKind::Secret(_) => None,
+            PromptKind::Secret(_) => None,
             _ => Some(prompt.id.clone()),
         });
         self.shown_question.note(question);
