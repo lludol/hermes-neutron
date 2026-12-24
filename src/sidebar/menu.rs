@@ -1,7 +1,7 @@
 //! What the user can do with a chat. Its row in the list, its tab and the button beside the tabs have the same
 //! menu.
 
-use super::{Action, Row, Sidebar, SidebarEvent, ask_for_name, projects};
+use super::{Action, Row, Sidebar, SidebarEvent, ask_for_name, export, projects};
 use crate::chat::{ChatKey, ChatRef, Status};
 use gpui::{Context, WeakEntity, Window};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -83,7 +83,8 @@ pub fn add_chat_menu(
     };
     // Hermes doesn't delete a chat that it works in.
     let delete = remove("Delete…", true).danger().disabled(is_leaving || status > Status::Running);
-    menu.item(rename).item(archive).item(delete)
+    let menu = export::add_item(menu.item(rename), sidebar, chat, is_leaving, cx);
+    menu.item(archive).item(delete)
 }
 
 /// Adds a way to mark a chat as unread, or as read if it is unread. It is only in the menus of a right-click. Nothing
