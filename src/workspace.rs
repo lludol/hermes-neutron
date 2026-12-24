@@ -22,7 +22,10 @@ use crate::{
     preferences::Preferences,
     routine::RoutineView,
     routines::{RoutineRef, Routines},
-    settings::{MachineState, SettingsEvent, SettingsView},
+    settings::{
+        MachineState, SettingsEvent, SettingsView,
+        defaults::{self, Defaults, DefaultsEvent},
+    },
     sidebar::{Sidebar, SidebarEvent, Statuses},
     store,
     theme::{self, Theme},
@@ -113,6 +116,8 @@ pub struct Workspace {
     drawn: Vec<Tab>,
     /// It is shown instead of the tiles.
     settings: Option<Entity<SettingsView>>,
+    /// The default models in the settings, where a change goes on if they are closed.
+    defaults: Entity<Defaults>,
     /// Why the machines can't be saved or read.
     problem: Option<SharedString>,
     /// The file of machines can't be read, so it must not be replaced.
@@ -183,6 +188,9 @@ impl Workspace {
             this.routines.update(cx, |routines, cx| routines.set_profiles(shown.clone(), cx));
             this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
             this.count(cx);
+            if this.settings.is_some() {
+                this.update_defaults(cx);
+            }
             if this.section != Section::Chats {
                 // Below the other pages is what the list says.
                 cx.notify();
@@ -215,6 +223,8 @@ impl Workspace {
 
         Self::listen(window, cx);
         Self::listen_to_close(window, cx);
+        let defaults = cx.new(|_| Defaults::new(window));
+        cx.subscribe(&defaults, Self::defaults_event).detach();
         let mut this = Self {
             window: window.window_handle(),
             hosts: Vec::new(),
@@ -227,6 +237,7 @@ impl Workspace {
             unread: Unread::default(),
             drawn: Vec::new(),
             settings: None,
+            defaults,
             problem: None,
             is_file_broken: false,
             kept: Vec::new(),
@@ -598,7 +609,10 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = cx.new(|cx| SettingsView::new(self.hosts.is_empty(), window, cx));
+        let defaults = self.defaults.clone();
+        // What was read before may have changed elsewhere.
+        defaults.update(cx, |defaults, _| defaults.reset());
+        let settings = cx.new(|cx| SettingsView::new(self.hosts.is_empty(), defaults, window, cx));
         cx.subscribe_in(&settings, window, Self::settings_event).detach();
         self.settings = Some(settings);
         self.update_settings(cx);
@@ -620,6 +634,29 @@ impl Workspace {
         let machines = self.hosts.iter().map(|host| (host.machine.clone(), state(host))).collect();
         let problem = self.problem.clone();
         settings.update(cx, |settings, cx| settings.set_machines(machines, problem, self.is_file_broken, cx));
+        self.update_defaults(cx);
+    }
+
+    /// Tells the settings which profiles can have a default model.
+    fn update_defaults(&mut self, cx: &mut Context<Self>) {
+        let choices = self.sidebar.read(cx).choices().into_iter();
+        let sources = choices.map(|(machine, name, profiles)| {
+            let connection = self.host(&machine).and_then(|host| host.connection.as_ref());
+            let session = connection.map(|(_, session)| session.clone());
+            defaults::Source { machine, name, session, profiles }
+        });
+        let sources = sources.collect();
+        self.defaults.update(cx, |defaults, cx| defaults.set_sources(sources, cx));
+    }
+
+    /// New chats that are there already show the default too.
+    fn defaults_event(&mut self, _: Entity<Defaults>, event: &DefaultsEvent, cx: &mut Context<Self>) {
+        let DefaultsEvent::Read { machine, profile, catalog } = event;
+        for chat in self.chats_of(machine, cx) {
+            if chat.read(cx).key.profile == *profile {
+                chat.update(cx, |chat, cx| chat.default_changed(catalog, cx));
+            }
+        }
     }
 
     fn save_machines(&mut self, cx: &mut Context<Self>) {

@@ -1657,6 +1657,17 @@ impl ChatView {
         .detach();
     }
 
+    /// What new chats use may have changed in the settings. One that isn't begun shows it, unless the user picked
+    /// a model there.
+    pub fn default_changed(&mut self, catalog: &Arc<Catalog>, cx: &mut Context<Self>) {
+        if !self.key.is_new() || self.is_preparing {
+            return;
+        }
+        self.catalog = Some(catalog.clone());
+        self.model.current = catalog.for_new_chats().cloned();
+        cx.notify();
+    }
+
     fn open_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let current = self.model.wanted.clone().or(self.model.current.clone());
         let catalog = self.catalog.clone();
@@ -1678,7 +1689,9 @@ impl ChatView {
         self.model.error = None;
         self.model.question = None;
         self.model.is_deferred = false;
-        if self.model.wanted.is_none() && self.model.current.as_ref() == Some(&choice) {
+        // In a new chat, a pick of the default holds too if the default changes.
+        let is_current = self.model.current.as_ref() == Some(&choice);
+        if !self.key.is_new() && self.model.wanted.is_none() && is_current {
             return;
         }
         self.model.wanted = Some(choice.clone());

@@ -74,6 +74,11 @@ impl Catalog {
         Self { providers: providers.collect(), default: Choice::parse(value) }
     }
 
+    /// What a new chat uses.
+    pub fn for_new_chats(&self) -> Option<&Choice> {
+        self.default.as_ref()
+    }
+
     /// The name of a provider for people.
     pub fn provider_name(&self, slug: &SharedString) -> SharedString {
         self.providers.iter().find(|it| it.slug == *slug).map_or_else(|| slug.clone(), |it| it.name.clone())

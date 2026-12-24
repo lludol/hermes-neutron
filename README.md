@@ -26,7 +26,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
 | **Usage** | | Statistics, and how much of your plan is left |
-| **Settings** | Several machines, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends, default model |
+| **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends |
 
 ## Roadmap
 
@@ -89,7 +89,6 @@ Routines:
 Settings:
 
 - Warn before the sign-in of a provider ends, and renew it (`provider.auth.status`, `provider.auth.refresh`, event `provider.auth.changed`, new in 1.1.0).
-- Choose the default model (`/api/model/set`).
 
 Chats:
 
@@ -127,6 +126,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them |
+| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 

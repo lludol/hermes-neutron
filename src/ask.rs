@@ -13,21 +13,21 @@ const MAX_TITLE: usize = 60;
 
 /// Asks in a dialog, and calls `act` if the user agrees. Enter and Escape cancel.
 pub fn confirm(
-    title: &'static str,
+    title: impl Into<SharedString>,
     text: impl Into<SharedString>,
     agree: &'static str,
     window: &mut Window,
     cx: &mut App,
     act: impl Fn(&mut App) + Clone + 'static,
 ) {
-    let text = text.into();
+    let (title, text) = (title.into(), text.into());
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let act = act.clone();
         dialog
             .confirm()
             .centered()
             .p_6()
-            .title(div().text_xl().child(title))
+            .title(div().text_xl().child(title.clone()))
             .description(text.clone())
             .ok_text(agree)
             .ok_variant(ButtonVariant::Danger)
