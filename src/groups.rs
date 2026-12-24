@@ -1,11 +1,15 @@
 //! The group chats of all machines, in which the user talks with several agents at once.
 
 pub mod agents;
+mod change;
 mod new;
 pub mod rooms;
 pub mod setup;
 
+pub use change::add_group_menu;
+
 use self::{
+    change::Changes,
     new::{NewGroup, NewGroupEvent},
     rooms::{Room, RoomRef},
     setup::{Calls, Failure, Guest, Machines, Place, Plan},
@@ -30,12 +34,13 @@ use futures::{
     select_biased,
 };
 use gpui::{
-    Anchor, AsyncApp, Context, Div, ElementId, Entity, EventEmitter, FontWeight, Rems, SharedString, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, rems, uniform_list,
+    Anchor, AsyncApp, Context, Div, ElementId, Entity, EventEmitter, FontWeight, MouseButton, Rems,
+    SharedString, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, rems, uniform_list,
 };
 use gpui_kit::component::{
     Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
+    menu::ContextMenuExt,
     popover::Popover,
 };
 use serde::{Deserialize, Serialize};
@@ -70,6 +75,12 @@ pub enum GroupsEvent {
     MachinesChanged,
     /// Something happened to the message that is on its way to this room.
     Sending(SharedString),
+    /// This room is being renamed or deleted, or that ended.
+    Changed(SharedString),
+    /// There is something else to say below the list.
+    Noticed,
+    /// Hermes has deleted this room, because the user wanted that here.
+    Deleted(ChatKey),
 }
 
 /// What the app has begun and has to go on with after a crash. There is no secret in it.
@@ -82,6 +93,8 @@ pub struct Unfinished {
     unsent: BTreeMap<String, Unsent>,
     /// When this app last let a room ask an agent of another machine, by both.
     seated: BTreeMap<String, f64>,
+    /// When this app renamed a room, and the last change before that.
+    renamed: BTreeMap<String, (f64, f64)>,
 }
 
 struct Machine {
@@ -93,6 +106,8 @@ struct Machine {
     shown: Vec<SharedString>,
     /// Whether its Hermes knows groups, once that is known.
     has_groups: Option<bool>,
+    /// Whether it can rename and delete them.
+    can_change: bool,
     installation: String,
     rooms: Vec<Room>,
     /// Why the last question failed. The rooms are older then.
@@ -143,6 +158,9 @@ pub struct Groups {
     /// The plans that are being worked on.
     active: HashSet<String>,
     selected: Option<ChatKey>,
+    changes: Changes,
+    /// The room whose menu was opened last. Its tooltip would cover the menu.
+    menu: Option<SharedString>,
     /// What didn't work, which is said below the list.
     notice: Option<SharedString>,
     new: Option<Entity<NewGroup>>,
@@ -176,6 +194,8 @@ impl Groups {
             renewals: HashMap::new(),
             active: HashSet::new(),
             selected: None,
+            changes: Changes::default(),
+            menu: None,
             notice: None,
             new: None,
             is_choosing: false,
@@ -219,6 +239,7 @@ impl Groups {
                 gateway: None,
                 shown: Vec::new(),
                 has_groups: None,
+                can_change: false,
                 installation: String::new(),
                 rooms: Vec::new(),
                 error: None,
@@ -352,6 +373,9 @@ impl Groups {
 
     /// Takes over what `groups.state` says about a room, whoever asked.
     pub fn take_state(&mut self, key: &ChatKey, state: &Value, cx: &mut Context<Self>) {
+        if self.changes.is_deleted(&key.id) {
+            return;
+        }
         let status = rooms::status(state);
         let has_changed = self.statuses.insert(key.id.clone(), status) != Some(status);
         let room = Room::parse(&key.machine, &key.profile, &state["room"]);
@@ -406,6 +430,8 @@ impl Groups {
             self.machines.iter().any(|machine| machine.id == *id && machine.gateway.is_some())
         };
         self.rows = rooms::merge(shown.into_iter(), is_connected);
+        self.changes.hold(&mut self.rows);
+        change::keep_places(&mut self.rows, &self.unfinished.renamed);
         // The words of the user can be reached even if their room can't.
         let is_known =
             |id: &SharedString| self.machines.iter().flat_map(|it| &it.rooms).any(|it| it.key.id == *id);
@@ -417,7 +443,10 @@ impl Groups {
         cx.notify();
     }
 
-    fn answered(&mut self, id: &SharedString, answer: Result<Listed>, cx: &mut Context<Self>) -> bool {
+    fn answered(&mut self, id: &SharedString, mut answer: Result<Listed>, cx: &mut Context<Self>) -> bool {
+        if let Ok(listed) = &mut answer {
+            listed.rooms.retain(|room| !self.changes.is_deleted(&room.key.id));
+        }
         let old = self.machine(id).map(|machine| machine.rooms.clone()).unwrap_or_default();
         for room in old.iter().filter(|room| answer.as_ref().is_ok_and(|it| it.has_no(room))) {
             self.room_gone(&room.key, cx);
@@ -833,7 +862,7 @@ impl Groups {
         let content = div()
             // The tooltip belongs to the room, and must go when another one moves here.
             .id(ElementId::Name(room.key.id.clone()))
-            .tooltip(title_tooltip(tooltip))
+            .when(self.menu.as_ref() != Some(&room.key.id), |it| it.tooltip(title_tooltip(tooltip)))
             .size_full()
             .flex()
             .items_center()
@@ -842,7 +871,9 @@ impl Groups {
             .child(texts)
             .child(time);
         let is_selected = self.selected.as_ref().is_some_and(|key| key.id == room.key.id);
-        let (opened, dragged) = (room.to_ref(), room.to_ref());
+        let (opened, dragged, named) = (room.to_ref(), room.to_ref(), room.to_ref());
+        let is_changing = self.changes.is_going(&room.key.id);
+        let (groups, id) = (cx.entity(), room.key.id.clone());
         let label = room.name.clone();
         div()
             .id(index)
@@ -855,6 +886,18 @@ impl Groups {
                 cx.new(|_| DragLabel(label))
             })
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(GroupsEvent::Open(opened.clone()))))
+            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
+                if *is_hovered && this.menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.menu = Some(id.clone());
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     // Without an id, GPUI doesn't draw again when the pointer enters or leaves.
@@ -862,12 +905,14 @@ impl Groups {
                     .size_full()
                     .px_2()
                     .rounded_md()
+                    .when(is_changing, |row| row.opacity(0.4))
                     .map(|row| match is_selected {
                         true => row.bg(theme.accent.opacity(0.14)),
                         false => row.hover(|style| style.bg(theme.hover)),
                     })
                     .child(content),
             )
+            .context_menu(move |menu, _, cx| add_group_menu(menu, &groups, &named, cx))
     }
 
     /// The message below the list.
@@ -937,6 +982,7 @@ impl Render for Groups {
             .children(nothing)
             .child(rows.track_scroll(&self.scroll).flex_1().min_h_0().pb_2())
             .children(self.notice(theme, cx))
+            .children(self.change_notice(theme, cx))
     }
 }
 
@@ -995,11 +1041,13 @@ async fn follow(
             let mut answer = Ok(());
             if asked.is_none() {
                 match reach(&gateway, &profiles).await {
-                    Ok((profile, installation)) => {
+                    Ok((profile, capabilities)) => {
                         asked = Some(profile);
                         let take = |this: &mut Groups, cx: &mut Context<Groups>| {
                             let machine = this.known_machine(&id);
-                            machine.installation = installation;
+                            let installation = capabilities["authority_gateway_id"].as_str();
+                            machine.installation = installation.unwrap_or_default().to_owned();
+                            machine.can_change = change::can_change(&capabilities);
                             // The page is there while the groups are still being read.
                             machine.has_groups.get_or_insert(true);
                             this.clean_up(&id, cx);
@@ -1096,16 +1144,13 @@ async fn read_state(gateway: &Arc<Gateway>, key: &ChatKey) -> Result<Value> {
     Calls::call(gateway, "groups.state", json!({"profile": key.profile, "room_id": key.id})).await
 }
 
-/// Finds a profile that this login can use, and names the Hermes of the machine, however it is reached. Some
-/// logins belong to one profile, and get no answer about the others.
-async fn reach(gateway: &impl Calls, profiles: &[SharedString]) -> Result<(SharedString, String)> {
+/// Finds a profile that this login can use, and what the Hermes of the machine says about itself. Some logins
+/// belong to one profile, and get no answer about the others.
+async fn reach(gateway: &impl Calls, profiles: &[SharedString]) -> Result<(SharedString, Value)> {
     let mut refusal = None;
     for profile in profiles {
         match gateway.call("groups.capabilities", json!({"profile": profile})).await {
-            Ok(answer) => {
-                let installation = answer["authority_gateway_id"].as_str().unwrap_or_default();
-                return Ok((profile.clone(), installation.to_owned()));
-            }
+            Ok(answer) => return Ok((profile.clone(), answer)),
             Err(error) if is_refused(&error, "profile_mismatch") => refusal = Some(error),
             Err(error) => return Err(error),
         }
