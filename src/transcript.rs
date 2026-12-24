@@ -339,7 +339,7 @@ impl Queued {
         // Hermes hands over only the text, and reads the files that it names only at the start of a turn.
         let raw = string(row, "text");
         let can = |control: &str| list(&row["controls"]).any(|it| it == control);
-        let can_push = can("steer") && refs::split_message(raw).0.is_empty();
+        let can_push = can("steer") && !has_files(raw);
         // It takes a picture only right after it was uploaded.
         let has_pictures = || refs::split_kept(raw).0.iter().any(|it| it.is_seen);
         let can_replace = can("replace") && matches!(item, Item::User(_)) && !has_pictures();
@@ -367,13 +367,12 @@ impl Queued {
     /// Why it can't be pushed. The reasons are those of `queued_controls` in `gateway/session_queued_controls.py` of
     /// Hermes, and the first one is of this app.
     pub fn why_not_pushed(&self) -> Option<&'static str> {
-        let has_files = || [&self.raw, self.text()].iter().any(|it| !refs::split_message(it).0.is_empty());
         // As `get_command` of Hermes, for which a path isn't a command.
         let command = self.raw.split_whitespace().next().and_then(|it| it.strip_prefix('/'));
         let is_command = command.is_some_and(|it| !it.contains('/'));
         match self.item {
             _ if self.can_push => None,
-            Item::User(_) if has_files() => Some(
+            Item::User(_) if has_files(&self.raw) || has_files(self.text()) => Some(
                 "Hermes would get only the names of its files, and not what is in them. So it waits for its turn.",
             ),
             Item::User(_) if self.can_replace && is_command => {
@@ -1860,12 +1859,20 @@ fn wait(text: &str) -> Option<String> {
     Some(first.to_uppercase().chain(text.chars().skip(1)).collect())
 }
 
+/// Whether Hermes would read files for a message, which it only does at the start of a turn.
+fn has_files(text: &str) -> bool {
+    !refs::split_message(text).0.is_empty() || refs::names_files(text)
+}
+
 fn text_of(row: &Value) -> String {
     let text = match &row["text"] {
         Value::Null => plain(&row["content"]),
         text => plain(text),
     };
-    text.trim().to_owned()
+    match string(row, "role") {
+        "user" => refs::authored(text.trim()).trim().to_owned(),
+        _ => text.trim().to_owned(),
+    }
 }
 
 /// The entries of one stored row.
@@ -2432,6 +2439,8 @@ mod tests {
         };
         assert!(parse(&|_| {}));
         assert!(!parse(&|row| row["text"] = "@file:/srv/a.txt\ntwo".into()));
+        assert!(!parse(&|row| row["text"] = "compare @file:src/a.rs with this".into()));
+        assert!(!parse(&|row| row["text"] = "look into @folder:docs/".into()));
         assert!(!parse(&|row| row["controls"] = json!(["replace"])));
         // An older Hermes doesn't say it.
         assert!(!parse(&|row| row["controls"] = Value::Null));
@@ -2489,6 +2498,7 @@ mod tests {
         let only_replace = |row: &mut Value| row["controls"] = json!(["replace"]);
         assert!(why(&|_| {})("", ""));
         assert!(why(&|row| row["text"] = "@file:/srv/a.txt\ntwo".into())("names of its files", ""));
+        assert!(why(&|row| row["text"] = "read @file:a.txt first".into())("names of its files", ""));
         assert!(why(&only_replace)("quote", ""));
         let command = |text: &'static str| {
             why(&move |row| {
@@ -3969,6 +3979,15 @@ mod tests {
         // The user added something, which isn't in the message.
         let steer = json!({"role": "user", "text": "Hurry", "row_id": 6, "display_kind": "steer"});
         assert!(!is_free(&[ask(), tool(), steer, failed(8)]));
+    }
+
+    /// Hermes stores what it read for a message behind its words.
+    #[test]
+    fn shows_a_stored_message_without_what_hermes_read_for_it() {
+        let read = "see @file:a.rs\n\n--- Attached Context ---\n\n\u{1f4c4} @file:a.rs (4 tokens)\n```rust\nfn a() {}\n```";
+        let mut chat = Transcript::default();
+        chat.replace(&[question(1, read)]);
+        assert_eq!(items(&chat), [Item::User("see @file:a.rs".into())]);
     }
 
     #[test]

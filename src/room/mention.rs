@@ -10,20 +10,12 @@ use super::{
 };
 use crate::{
     groups::rooms::Member,
-    theme::{Theme, groups_icon, scaled, title_tooltip},
+    suggest::{self, Place, Suggests, starts_word},
+    theme::{Theme, groups_icon},
 };
-use gpui::{
-    Bounds, Context, Div, EntityInputHandler, MouseButton, MouseDownEvent, Pixels, ScrollHandle,
-    SharedString, Window, deferred, div, prelude::*, px, rems,
-};
-use gpui_kit::{
-    base::ElementExt,
-    component::{
-        Sizable, ThemeStyled,
-        input::{Enter, Escape, IndentInline, MoveDown, MoveUp},
-    },
-};
-use std::{cell::Cell, ops::Range, rc::Rc};
+use gpui::{Context, Div, EntityInputHandler, ScrollHandle, SharedString, Window, div, prelude::*, rems};
+use gpui_kit::component::Sizable;
+use std::ops::Range;
 
 /// What Hermes takes for all agents. No agent can have this handle.
 const EVERYONE: SharedString = SharedString::new_static("all");
@@ -33,8 +25,7 @@ pub struct Picker {
     open: Option<Open>,
     /// Where the `@` is whose list the user closed. It stays closed for this word.
     closed_at: Option<usize>,
-    /// Where the message box is in the window. The list is above it.
-    place: Rc<Cell<Bounds<Pixels>>>,
+    place: Place,
 }
 
 /// The list while it is there.
@@ -49,12 +40,6 @@ struct Open {
     /// What the button wrote. It goes again if the user takes nobody.
     written: &'static str,
     scroll: ScrollHandle,
-}
-
-/// Whether a word can begin after a text. An address such as `a@b.c` names nobody.
-fn starts_word(before: &str) -> bool {
-    let is_start = |it: char| it.is_whitespace() || "([{<\"'“‘„«".contains(it);
-    before.chars().next_back().is_none_or(is_start)
 }
 
 /// Where the `@` of the word at the cursor is, and what is between the two.
@@ -246,64 +231,9 @@ impl RoomView {
         choices.iter().position(is_it).unwrap_or(0)
     }
 
-    /// Goes some places on, and around at the ends.
-    fn step(&mut self, by: usize, cx: &mut Context<Self>) {
-        let choices = self.choices();
-        if choices.is_empty() {
-            return;
-        }
-        cx.stop_propagation();
-        // The keys are for the list of the input method then.
-        if self.composer.read(cx).is_composing() {
-            return;
-        }
-        let index = (self.chosen(&choices) + by) % choices.len();
-        let chosen = handle(choices[index]);
-        if let Some(open) = &mut self.picker.open {
-            open.scroll.scroll_to_item(index);
-            open.chosen = Some(chosen);
-        }
-        cx.notify();
-    }
-
-    /// Enter and Tab. They do nothing else while the list is open, so that no message goes out by mistake.
-    fn take_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let choices = self.choices();
-        if choices.is_empty() {
-            return;
-        }
-        cx.stop_propagation();
-        if !self.composer.read(cx).is_composing() {
-            let handle = handle(choices[self.chosen(&choices)]);
-            self.take(&handle, window, cx);
-        }
-    }
-
     /// Gives the message box the list and its keys.
     pub(super) fn with_picker(&self, composer: Div, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let place = self.picker.place.clone();
-        composer
-            .relative()
-            .on_prepaint(move |bounds, _, _| place.set(bounds))
-            .capture_action(cx.listener(|this, enter: &Enter, window, cx| {
-                // With Shift, it is a new line as always.
-                if !enter.shift {
-                    this.take_chosen(window, cx);
-                }
-            }))
-            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| this.take_chosen(window, cx)))
-            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| this.step(1, cx)))
-            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                let count = this.choices().len();
-                this.step(count.saturating_sub(1), cx);
-            }))
-            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                if this.is_picking() && !this.composer.read(cx).is_composing() {
-                    cx.stop_propagation();
-                    this.dismiss_picker(window, cx);
-                }
-            }))
-            .children(self.picker_list(theme, cx))
+        suggest::with_keys(composer, &self.picker.place, cx).children(self.picker_list(theme, cx))
     }
 
     fn picker_list(&self, theme: Theme, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -330,50 +260,68 @@ impl RoomView {
                 }
             };
             let taken = handle.clone();
-            div()
-                .id(SharedString::from(format!("mention-{handle}")))
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(rems(2.))
-                .px_1()
-                .rounded_md()
-                .cursor_pointer()
-                .tooltip(title_tooltip(about.into()))
-                .when(index == chosen, |row| row.bg(theme.hover))
-                // The cursor stays in the text.
-                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                // There is one chosen row, for the pointer and the keys. It doesn't follow a pointer that rests.
-                .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                    let Some(open) = this.picker.open.as_mut() else { return };
-                    if open.chosen.as_ref() != Some(&handle) {
-                        open.chosen = Some(handle.clone());
-                        cx.notify();
-                    }
-                }))
+            let id = SharedString::from(format!("mention-{handle}"));
+            let choose = move |this: &mut Self| {
+                let Some(open) = this.picker.open.as_mut() else { return false };
+                let is_new = open.chosen.as_ref() != Some(&handle);
+                if is_new {
+                    open.chosen = Some(handle.clone());
+                }
+                is_new
+            };
+            suggest::row(id, about.into(), index == chosen, theme, choose, cx)
                 .on_click(cx.listener(move |this, _, window, cx| this.take(&taken, window, cx)))
                 .child(line)
         });
         let rows: Vec<_> = rows.collect();
-        // With the space around it, it ends below the top of the window.
-        let height = (self.picker.place.get().top() - scaled(px(16.), cx) - px(8.)).clamp(px(64.), px(420.));
-        let list = div()
-            .id("mentions")
-            .flex()
-            .flex_col()
-            .max_h(height)
-            .overflow_y_scroll()
-            .track_scroll(&open.scroll)
-            .children(rows);
-        let list = div().w(rems(24.)).max_w_full().p_1().popover_style(cx).occlude().child(list);
-        // A press on a blank place doesn't take the cursor away. In the box, the button closes the list itself.
-        let list = list.on_mouse_down_out(cx.listener(|this, press: &MouseDownEvent, window, cx| {
-            if !this.picker.place.get().contains(&press.position) {
-                this.leave_picker(window, cx);
-            }
-        }));
-        let place = div().absolute().left_0().bottom_full().w_full().pb_2().child(list);
-        (!choices.is_empty()).then(|| deferred(place))
+        let list = suggest::list("mentions", rows, &open.scroll, &self.picker.place, cx);
+        (!choices.is_empty()).then_some(list)
+    }
+}
+
+impl Suggests for RoomView {
+    /// Goes to the next row, and around at the ends.
+    fn step(&mut self, is_down: bool, cx: &mut Context<Self>) {
+        let choices = self.choices();
+        if choices.is_empty() {
+            return;
+        }
+        cx.stop_propagation();
+        // The keys are for the list of the input method then.
+        if self.composer.read(cx).is_composing() {
+            return;
+        }
+        let index = suggest::around(self.chosen(&choices), is_down, choices.len());
+        let chosen = handle(choices[index]);
+        if let Some(open) = &mut self.picker.open {
+            open.scroll.scroll_to_item(index);
+            open.chosen = Some(chosen);
+        }
+        cx.notify();
+    }
+
+    /// Enter and Tab. They do nothing else while the list is open, so that no message goes out by mistake.
+    fn take_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let choices = self.choices();
+        if choices.is_empty() {
+            return;
+        }
+        cx.stop_propagation();
+        if !self.composer.read(cx).is_composing() {
+            let handle = handle(choices[self.chosen(&choices)]);
+            self.take(&handle, window, cx);
+        }
+    }
+
+    fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_picking() && !self.composer.read(cx).is_composing() {
+            cx.stop_propagation();
+            self.dismiss_picker(window, cx);
+        }
+    }
+
+    fn leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.leave_picker(window, cx);
     }
 }
 

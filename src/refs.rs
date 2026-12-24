@@ -1,6 +1,8 @@
 //! Finds the files that messages name. Hermes sends a file as a `MEDIA:/path` line, and a message of the
 //! user names its files as `@file:path` and `@image:path`.
 
+use std::borrow::Cow;
+
 /// Without a line for each of these, a stored message says that an image was there.
 pub const PLACEHOLDERS: [&str; 2] = ["[image]", "[screenshot]"];
 
@@ -236,10 +238,7 @@ pub struct Kept {
 impl Kept {
     /// How a message to Hermes names it.
     pub fn reference(&self) -> String {
-        match self.path.contains(char::is_whitespace) {
-            true => file_reference(&self.path),
-            false => format!("@file:{}", self.path),
-        }
+        path_reference(false, &self.path).unwrap_or_else(|| file_reference(&self.path))
     }
 
     /// How a message that is shown names it.
@@ -274,6 +273,86 @@ pub fn image_reference(path: &str) -> String {
 /// Names another file in a message, as `split_message` reads it.
 pub fn file_reference(path: &str) -> String {
     format!("@file:`{path}`")
+}
+
+/// A file or folder, as Hermes reads it anywhere in a message: `parse_context_references` in
+/// `agent/context_references.py`. `None` if no way of writing it would be read as this path.
+pub fn path_reference(is_folder: bool, path: &str) -> Option<String> {
+    let kind = if is_folder { "folder" } else { "file" };
+    // What would end a bare path, be taken off its end, or be read as the lines that are meant.
+    let ends_in_lines = || {
+        let is_number = |it: &str| !it.is_empty() && it.bytes().all(|it| it.is_ascii_digit());
+        let lines = path.rsplit_once(':').map(|(_, lines)| lines.split_once('-').unwrap_or((lines, "0")));
+        lines.is_some_and(|(first, last)| is_number(first) && is_number(last))
+    };
+    let is_bare = !path.contains(|it: char| it.is_whitespace() || "()[]{}<>\"'`".contains(it))
+        && !path.ends_with([',', '.', ';', '!', '?'])
+        && !ends_in_lines();
+    if path.is_empty() || path.contains(['\n', '\r']) {
+        None
+    } else if is_bare {
+        Some(format!("@{kind}:{path}"))
+    } else {
+        let quote = ['`', '"', '\''].into_iter().find(|quote| !path.contains(*quote))?;
+        Some(format!("@{kind}:{quote}{path}{quote}"))
+    }
+}
+
+/// Whether Hermes reads a file or folder from somewhere in a text, also in the middle of a line.
+pub fn names_files(text: &str) -> bool {
+    has_reference(text, &["file:", "folder:"])
+}
+
+fn has_reference(text: &str, kinds: &[&str]) -> bool {
+    text.match_indices('@').any(|(index, _)| {
+        let is_within = |it: char| it.is_alphanumeric() || it == '_' || it == '/';
+        let rest = &text[index + 1..];
+        let is_it = |kind: &&str| {
+            let value = rest.strip_prefix(*kind);
+            value.is_some_and(|it| !kind.ends_with(':') || it.starts_with(|it: char| !it.is_whitespace()))
+        };
+        !text[..index].ends_with(is_within) && kinds.iter().any(is_it)
+    })
+}
+
+/// A stored message without what Hermes adds to one that names files or folders: what is in them, and what it
+/// couldn't read. The model needs that, and the user didn't write it.
+pub fn authored(text: &str) -> Cow<'_, str> {
+    const WARNINGS: &str = "\n\n--- Context Warnings ---\n- ";
+    const ATTACHED: &str = "\n\n--- Attached Context ---\n\n";
+    const KINDS: [&str; 6] = ["file:", "folder:", "git:", "url:", "diff", "staged"];
+    let is_block =
+        |it: &str| ["📄 ", "📁 ", "🧾 ", "🌐 ", "📌 ", "📎 "].iter().any(|mark| it.starts_with(mark));
+    let attached = text.match_indices(ATTACHED).find(|(index, _)| is_block(&text[index + ATTACHED.len()..]));
+    let starts = [text.find(WARNINGS), attached.map(|(index, _)| index)];
+    let start = starts.into_iter().flatten().min().filter(|start| has_reference(&text[..*start], &KINDS));
+    let Some(start) = start else { return Cow::Borrowed(text) };
+    // The names of pictures can come after all of it.
+    let is_picture = |line: &&str| {
+        let line = line.trim();
+        let is_name = line.starts_with("@image:") || line.starts_with("[Image attached");
+        line.is_empty() || is_name || PLACEHOLDERS.contains(&line)
+    };
+    let mut pictures: Vec<_> = text[start..].lines().rev().take_while(is_picture).collect();
+    pictures.reverse();
+    match pictures.iter().all(|line| line.trim().is_empty()) {
+        true => Cow::Borrowed(&text[..start]),
+        false => Cow::Owned(format!("{}\n{}", &text[..start], pictures.join("\n"))),
+    }
+}
+
+/// The start of a message as the lists of Hermes have it, on one line and cut off, without what Hermes added.
+pub fn authored_preview(text: &str) -> &str {
+    // The heading can be cut off too.
+    let is_heading = |rest: &str| {
+        let headings = ["Attached Context ---", "Context Warnings ---"];
+        headings.iter().any(|it| rest.starts_with(it) || it.starts_with(rest))
+    };
+    let mut marks = text.match_indices(" --- ").map(|(index, _)| index);
+    match marks.find(|index| is_heading(text[index + 5..].trim_end_matches("..."))) {
+        Some(start) if has_reference(&text[..start], &["file:", "folder:"]) => text[..start].trim_end(),
+        _ => text,
+    }
 }
 
 /// A message on one line, with the names of its files first.
@@ -402,6 +481,60 @@ mod tests {
             [("@file:/srv/a.jpg", true), ("@file:notes.txt", false), ("@file:`my list.png`", false)];
         assert_eq!(kept, expected.map(|(name, is_seen)| (name.to_owned(), is_seen)));
         assert_eq!(split_kept("Just words"), (vec![], "Just words".into()));
+    }
+
+    #[test]
+    fn writes_what_hermes_reads() {
+        let write = |path: &str| path_reference(false, path);
+        assert_eq!(write("src/a-b_c.rs").as_deref(), Some("@file:src/a-b_c.rs"));
+        assert_eq!(path_reference(true, "src/chat/").as_deref(), Some("@folder:src/chat/"));
+        assert_eq!(write("my docs/a b.pdf").as_deref(), Some("@file:`my docs/a b.pdf`"));
+        assert_eq!(write("a(1).txt").as_deref(), Some("@file:`a(1).txt`"));
+        assert_eq!(write("it`s here").as_deref(), Some("@file:\"it`s here\""));
+        for odd in ["really?", "v1.", "x:12", "x:3-9"] {
+            assert_eq!(write(odd), Some(format!("@file:`{odd}`")), "{odd}");
+        }
+        assert_eq!((write("a:b"), write("x:1-")), (Some("@file:a:b".into()), Some("@file:x:1-".into())));
+        assert_eq!((write("a\nb"), write("`\"' "), write("")), (None, None, None));
+        // The app reads it back.
+        for path in ["a b.txt", "a(1).txt", "it`s here", "x:12"] {
+            assert_eq!(split_message(&write(path).unwrap()).0, [path], "{path}");
+        }
+    }
+
+    #[test]
+    fn finds_references_anywhere() {
+        for text in ["@file:a", "see @file:a.rs now", "(@folder:`a b`)", "x\n@file:a", "é @file:ü"] {
+            assert!(names_files(text), "{text}");
+        }
+        for text in ["mail@file:a", "a/@file:a", "@file: a", "@file:", "@diff", "@image:/a.png", "file:a"] {
+            assert!(!names_files(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn hides_what_hermes_adds() {
+        let attached = "\n\n--- Attached Context ---\n\n📄 @file:a.rs (3 tokens)\n```rust\nfn a() {}\n```";
+        let warnings = "\n\n--- Context Warnings ---\n- @file:b: file not found";
+        for added in [attached, warnings, &format!("{warnings}{attached}")] {
+            assert_eq!(authored(&format!("Read @file:a.rs{added}")), "Read @file:a.rs", "{added}");
+        }
+        let pictured = format!("@file:a.rs{attached}\n@image:/x/p.png\n[screenshot]");
+        assert_eq!(authored(&pictured), "@file:a.rs\n@image:/x/p.png\n[screenshot]");
+        assert_eq!(authored(&format!("@diff{attached}")), "@diff");
+        // The user's own words stay, whatever they are.
+        for own in [
+            format!("No reference{attached}"),
+            "@file:a.rs\n\n--- Attached Context ---\n\nmy own list".into(),
+            "@file:a.rs\n\n--- Context Warnings ---\nnone".into(),
+        ] {
+            assert_eq!(authored(&own), own);
+        }
+        let preview = "look @file:a.rs --- Attached Context --- 📄 @file:a…";
+        assert_eq!(authored_preview(preview), "look @file:a.rs");
+        assert_eq!(authored_preview("look @file:a.rs  --- Attach..."), "look @file:a.rs");
+        assert_eq!(authored_preview("a --- Attached Context"), "a --- Attached Context");
+        assert_eq!(authored_preview("@file:a --- my own"), "@file:a --- my own");
     }
 
     #[test]
