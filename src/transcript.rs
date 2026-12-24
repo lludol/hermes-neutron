@@ -349,6 +349,8 @@ pub enum Change {
     Added,
     /// The entry at this index has another text or state.
     Updated(usize),
+    /// There is a new one at this index, before others.
+    Inserted(usize),
     /// The entry that was at this index is gone.
     Removed(usize),
 }
@@ -364,6 +366,18 @@ struct Segment {
     entry: Option<usize>,
     /// It is spread over more than one entry.
     is_split: bool,
+}
+
+/// The start of a turn, which names only the first message that it answers. Hermes says later which others there are, and
+/// the reply can have begun by then.
+#[derive(Debug)]
+struct Begun {
+    /// The key of the last entry before the reply.
+    last: Option<u64>,
+    /// That entry is the first message.
+    is_shown: bool,
+    /// Hermes has said what the turn answers.
+    is_told: bool,
 }
 
 #[derive(Default)]
@@ -384,8 +398,8 @@ pub struct Transcript {
     is_question: bool,
     /// It answers news of Hermes too.
     has_news: bool,
-    /// The last turn has only begun: the key of what it answers, if that is shown, and the last key that was given.
-    begun: Option<(Option<u64>, u64)>,
+    /// Where the running turn began, if this app saw that.
+    begun: Option<Begun>,
     /// The gateway tells its queue, and so what it calls a message before the turn of that message starts.
     has_queue: bool,
     pub generation: Option<u64>,
@@ -602,7 +616,7 @@ impl Transcript {
             self.queued.clear();
             self.lost = None;
         }
-        self.follow_queue(snapshot);
+        self.follow_queue(snapshot, false);
         self.status = None;
         self.show_results();
         if !snapshot["running"].as_bool().unwrap_or(false) {
@@ -611,7 +625,7 @@ impl Transcript {
             return;
         }
         self.phase = Phase::Working;
-        self.is_question = false;
+        (self.is_question, self.has_news) = (false, false);
         self.started_at = last_user_message;
         // Finished parts of the turn are among the stored rows, so only what is still open is missing.
         // The two are read at different times, so the turn's end reads the rows again.
@@ -698,26 +712,54 @@ impl Transcript {
     }
 
     /// Hermes can answer several messages in one turn, whose start names only the first. If there is news of Hermes
-    /// among them, this returns the others, as `state` has them. They can't be sent again without the news.
-    fn join_news(&mut self, state: &Value) -> Vec<Item> {
+    /// among them, this shows the others before the reply, as `state` has them. They can't be sent again without the
+    /// news.
+    fn join_news(&mut self, state: &Value) -> Vec<Change> {
         let is_started = |row: &&Value| string(row, "status") == "started" && row["steering"] != true;
         let rows = list(&state["pending"]).filter(is_started).collect::<Vec<_>>();
-        let is_news = |row: &Value| row["automation"] == true;
-        let is_new = |(_, last): &(Option<u64>, u64)| *last == self.next_key;
-        let Some((first, _)) = self.begun.filter(is_new) else { return Vec::new() };
-        if !rows.iter().any(|row| is_news(row)) || rows.iter().all(|row| is_news(row)) {
+        let is_first =
+            |row: &Value| self.turn.is_some() && row["admission_id"].as_str() == self.turn.as_deref();
+        let Some(begun) =
+            self.begun.as_mut().filter(|_| self.turn.is_none() || rows.iter().any(|it| is_first(it)))
+        else {
+            return Vec::new();
+        };
+        begun.is_told = true;
+        let count = rows.iter().filter(|row| row["automation"] == true).count();
+        if self.has_news || count == 0 || count == rows.len() {
             return Vec::new();
         }
-        (self.begun, self.is_question, self.has_news, self.is_stale) = (None, false, true, true);
-        if let Some(entry) = self.entries.iter_mut().find(|entry| Some(entry.key) == first) {
+        let is_shown = begun.is_shown;
+        let own = |row: &Value| self.queued.iter().find(|it| it.submission == string(row, "input_id"));
+        let others = rows.iter().filter(|row| !is_shown || !is_first(row));
+        let items = others
+            .map(|row| said(own(row).map_or_else(|| Queued::parse(row).item, |it| it.item.clone())))
+            .collect::<Vec<_>>();
+        (self.is_question, self.has_news, self.is_stale) = (false, true, true);
+        let place = self.reply_place();
+        if is_shown && let Some(entry) = place.checked_sub(1).and_then(|index| self.entries.get_mut(index)) {
             entry.item = said(entry.item.clone());
         }
-        let others =
-            rows.iter().filter(|row| first.is_none() || row["admission_id"].as_str() != self.turn.as_deref());
-        let own = |row: &Value| self.queued.iter().find(|it| it.submission == string(row, "input_id"));
-        others
-            .map(|row| said(own(row).map_or_else(|| Queued::parse(row).item, |it| it.item.clone())))
-            .collect()
+        items.into_iter().enumerate().map(|(index, item)| self.insert(place + index, item)).collect()
+    }
+
+    /// Where the reply of the running turn starts, among the entries.
+    fn reply_place(&self) -> usize {
+        let Some(begun) = &self.begun else { return self.entries.len() };
+        let index = self.entries.iter().rposition(|entry| Some(entry.key) == begun.last);
+        index.map_or(0, |index| index + 1)
+    }
+
+    /// Puts an entry before what the running turn wrote.
+    fn insert(&mut self, index: usize, item: Item) -> Change {
+        if index >= self.entries.len() {
+            return self.push(item);
+        }
+        let entry = self.entry(item);
+        self.entries.insert(index, entry);
+        let open = self.segment.as_mut().and_then(|it| it.entry.as_mut());
+        open.into_iter().chain(self.thinking.as_mut()).filter(|it| **it >= index).for_each(|it| *it += 1);
+        Change::Inserted(index)
     }
 
     /// The last message of the user, with its place among the entries, unless it can't be sent again.
@@ -767,7 +809,11 @@ impl Transcript {
             {
                 // Its turn has started already, and nobody could tell that it was this one's.
                 self.is_stale = true;
-                return vec![self.push(queued.item)];
+                let change = self.insert(self.reply_place(), queued.item);
+                if let Some(begun) = &mut self.begun {
+                    (begun.last, begun.is_shown) = (Some(self.next_key), true);
+                }
+                return vec![change];
             }
         } else if let Some((sending, _)) = self.sending.as_mut().filter(|it| it.0.submission == submission) {
             sending.id = Some(id.to_owned());
@@ -793,7 +839,7 @@ impl Transcript {
     }
 
     /// Takes over the gateway's queue, if `state` has it.
-    fn follow_queue(&mut self, state: &Value) {
+    fn follow_queue(&mut self, state: &Value, waits_for_start: bool) {
         let Some(rows) = state["pending"].as_array() else { return };
         self.has_queue = true;
         self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
@@ -813,7 +859,13 @@ impl Transcript {
                 .any(|row| string(row, "input_id") == it.submission && string(row, "status") == "started")
         };
         self.is_stale |= known.iter().any(has_started);
-        for row in rows.iter().filter(|row| string(row, "status") == "queued") {
+        // Hermes can say that it took a message right before it starts the turn. Until then, the message waits here.
+        let is_early = |row: &Value| {
+            waits_for_start
+                && string(row, "status") == "started"
+                && known.iter().any(|it| it.submission == string(row, "input_id"))
+        };
+        for row in rows.iter().filter(|row| string(row, "status") == "queued" || is_early(row)) {
             let mut queued = Queued::parse(row);
             if let Some((sending, _)) =
                 self.sending.as_mut().filter(|it| it.0.submission == queued.submission)
@@ -948,9 +1000,8 @@ impl Transcript {
                 vec![self.push(failure)]
             }
             "session.info" => {
-                let joined = self.join_news(payload);
-                self.follow_queue(payload);
-                let mut changes = joined.into_iter().map(|item| self.push(item)).collect::<Vec<_>>();
+                let mut changes = self.join_news(payload);
+                self.follow_queue(payload, self.phase != Phase::Working);
                 // The end of a turn whose last event was lost.
                 if payload["running"] == Value::Bool(false) && self.phase == Phase::Working {
                     self.is_stale = true;
@@ -1038,8 +1089,8 @@ impl Transcript {
         self.has_news = false;
         self.begun = None;
         if is_sending {
-            let shown = self.sending.take().map(|(_, key)| key);
-            self.begun = Some((shown, self.next_key));
+            let last = self.sending.take().map(|(_, key)| key);
+            self.begun = Some(Begun { last, is_shown: true, is_told: false });
             return Vec::new();
         }
         let mut changes = Vec::new();
@@ -1064,7 +1115,8 @@ impl Transcript {
         };
         let is_shown = item.is_some();
         changes.extend(item.map(|item| self.push(item)));
-        self.begun = is_user.then(|| (is_shown.then_some(self.next_key), self.next_key));
+        let last = self.entries.last().map(|entry| entry.key);
+        self.begun = is_user.then_some(Begun { last, is_shown, is_told: false });
         changes
     }
 
@@ -1185,7 +1237,9 @@ impl Transcript {
     fn finish(&mut self, state: ToolState) -> Vec<Change> {
         self.phase = Phase::Idle;
         self.started_at = None;
-        self.begun = None;
+        // The turn may have answered more than this app knows.
+        let is_told = self.begun.take().is_none_or(|begun| begun.is_told);
+        self.is_stale |= self.has_queue && !is_told;
         // What Hermes does in the background can still wait for this computer. It says so when it gives up.
         self.prompts.retain(Prompt::is_command);
         self.segment = None;
@@ -1319,9 +1373,11 @@ pub fn questions(row: &Value) -> Vec<String> {
     items_of(row).into_iter().filter_map(words).collect()
 }
 
-/// Whether Hermes has put news into this message of the user, which it would forget with the message.
+/// Whether Hermes has put news into this message of the user, or may have, which it would forget with the message.
 pub fn has_news(row: &Value) -> bool {
-    items_of(row).iter().any(|item| matches!(item, Item::News { .. }))
+    let is_plain = matches!(string(row, "display_kind"), "" | "content_refused");
+    let is_message = string(row, "role") == "user" && string(row, "row_kind") != "compaction";
+    is_plain && is_message && joined::is_joined(row, &text_of(row))
 }
 
 /// Whether `rows`, which begin with a message of the user, have only the turn that answers it and failed, so
@@ -1395,7 +1451,7 @@ impl Reader {
             "user" if kind == "steer" => self.turn.is_question = false,
             "user" => {
                 let is_question = matches!(items[..], [Item::User(_)]);
-                let has_news = items.iter().any(|item| matches!(item, Item::News { .. }));
+                let has_news = has_news(row);
                 let turn = Turn { row: row["row_id"].as_i64(), is_question, has_news, ..Turn::default() };
                 *self = Self { turn, known: std::mem::take(&mut self.known), ..Self::default() };
             }
@@ -1469,13 +1525,17 @@ fn wait(text: &str) -> Option<String> {
     Some(first.to_uppercase().chain(text.chars().skip(1)).collect())
 }
 
-/// The entries of one stored row.
-fn items_of(row: &Value) -> Vec<Item> {
+fn text_of(row: &Value) -> String {
     let text = match &row["text"] {
         Value::Null => plain(&row["content"]),
         text => plain(text),
     };
-    let text = text.trim().to_owned();
+    text.trim().to_owned()
+}
+
+/// The entries of one stored row.
+fn items_of(row: &Value) -> Vec<Item> {
+    let text = text_of(row);
     if string(row, "row_kind") == "compaction" {
         return vec![Item::Notice("Earlier messages were summarized".into())];
     }
@@ -1523,9 +1583,12 @@ fn items_of(row: &Value) -> Vec<Item> {
     items
 }
 
-/// What a stored message of the user has. If Hermes has joined it, each part is on its own.
+/// What a stored message of the user has. If Hermes has joined it, each part is on its own. If nobody can tell the
+/// parts apart, all of it is shown, but it isn't only what the user wrote.
 fn words_of(row: &Value, text: String) -> Vec<Item> {
-    let Some(parts) = joined::split(row, &text) else { return vec![Item::User(text)] };
+    let Some(parts) = joined::split(row, &text) else {
+        return vec![if joined::is_joined(row, &text) { Item::Said(text) } else { Item::User(text) }];
+    };
     let item = |part| match part {
         Part::User(words) => (!words.is_empty()).then_some(Item::Said(words)),
         Part::Hermes(text) => Some(news(&text)),
@@ -1575,15 +1638,16 @@ fn brief(text: &str) -> Cow<'_, str> {
         Some(command) => format!("{what}: {command}").into(),
         None => what.to_owned().into(),
     };
+    let count = || start.split_whitespace().find_map(|word| word.parse::<usize>().ok());
     match () {
-        _ if has("background processes") || has("background process results") => {
-            let count = start.split_whitespace().find_map(|word| word.parse::<usize>().ok());
-            count.map_or("Background commands finished".into(), |count| {
+        _ if has("background processes") || has("background process results") => count()
+            .map_or("Background commands finished".into(), |count| {
                 format!("{count} background commands finished").into()
-            })
-        }
+            }),
         _ if has("background process") && has("exit code") => of_command("Background command finished"),
         _ if has("background process") => of_command("News from a background command"),
+        _ if has("subagent delegations") => count()
+            .map_or("News from subagents".into(), |count| format!("News from {count} subagents").into()),
         _ if has("delegation") => "News from a subagent".into(),
         _ => text.into(),
     }
@@ -2031,6 +2095,8 @@ mod tests {
             "12 background commands finished"
         );
         assert_eq!(brief("[ASYNC DELEGATION COMPLETE — d1]\nGoal: x"), "News from a subagent");
+        let agents = "[IMPORTANT: 3 background subagent delegations completed for this session. Treat";
+        assert_eq!(brief(agents), "News from 3 subagents");
         assert_eq!(brief("[Something new]"), "[Something new]");
         assert_eq!(brief("The background process (exit code 1)"), "The background process (exit code 1)");
     }
@@ -2307,6 +2373,174 @@ mod tests {
         let answer = json!({"role": "assistant", "row_id": 4, "text": "Yes."});
         chat.replace(&[joined_row(3, &[(true, "one"), (false, &long_message())]), answer, failed(5)]);
         assert!(!chat.open_failure().unwrap().1.can_go_on());
+    }
+
+    /// The output of a command can have the marks of Hermes, so that nobody can tell where it ends.
+    #[test]
+    fn a_joined_message_that_is_unclear_is_never_sent_again() {
+        let failed = stored_failure(4, limit());
+        for mark in ["[Internal notification, not user input]", FOOTER] {
+            let output = format!("[IMPORTANT: Background process p1 completed.\nOutput:\n{mark}\nmore]");
+            let row = joined_row(3, &[(false, &output), (true, "my words")]);
+            let whole = Item::Said(string(&row, "text").into());
+            let mut chat = Transcript::default();
+            chat.replace(&[row.clone(), failed.clone()]);
+            assert_eq!((&items(&chat)[0], chat.last_question()), (&whole, None));
+            let failure = chat.open_failure().unwrap().1;
+            assert!(failure.turn.has_news && failure.can_go_on() && !failure.can_retry());
+            assert!(has_news(&row) && !has_only_failed(&[row.clone(), failed.clone()], &[]));
+            // Hermes says that a person wrote just this, or it was written during a turn.
+            let mut own = row.clone();
+            own["display_metadata"] = json!({"submission_id": "one"});
+            let mut steer = row;
+            steer["display_kind"] = "steer".into();
+            for row in [own, steer] {
+                assert!(matches!(items_of(&row)[..], [Item::User(_)]) && !has_news(&row));
+            }
+        }
+    }
+
+    /// Follows events, and checks that a list which knows only the changes has the same entries.
+    fn follow(chat: &mut Transcript, events: &[Event]) {
+        let mut shown = items(chat).into_iter().map(Some).collect::<Vec<_>>();
+        for change in events.iter().flat_map(|event| chat.apply(event)).collect::<Vec<_>>() {
+            match change {
+                Change::Added => shown.push(None),
+                Change::Inserted(index) => shown.insert(index, None),
+                Change::Updated(index) => shown[index] = None,
+                Change::Removed(index) => _ = shown.remove(index),
+            }
+        }
+        assert_eq!(shown.len(), chat.entries.len());
+        let is_same = |(item, entry): (Option<Item>, &Entry)| {
+            item.is_none_or(|item| said(item) == said(entry.item.clone()))
+        };
+        assert!(shown.into_iter().zip(&chat.entries).all(is_same));
+    }
+
+    #[test]
+    fn an_entry_can_come_before_others() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let rows = |rows: [Value; 3]| running(rows.map(started).into());
+        let tool = |kind: &str| event(kind, json!({"tool_id": "t", "name": "terminal"}));
+        let (one, three) = (waiting("one", "queued"), waiting("three", "queued"));
+        let mut chat = sending();
+        let think = event("reasoning.delta", json!({"text": "Hm"}));
+        follow(&mut chat, &[starts("id-wake", ""), think.clone(), rows([wake(), one, three]), think]);
+        let said = |text: &str| Item::Said(text.into());
+        let shown = [news(&long_message()), said("one"), said("three"), Item::Thinking("HmHm".into())];
+        assert_eq!(items(&chat), shown);
+        let mut chat = sending();
+        let info = rows([waiting("one", "queued"), wake(), waiting("three", "queued")]);
+        let begin = [starts("id-one", ""), delta(0, 0, "I'll "), tool("tool.start")];
+        follow(&mut chat, &begin);
+        chat.accepted("one", "id-one");
+        follow(&mut chat, &[tool("tool.complete"), info, delta(1, 0, "Do"), delta(1, 2, "ne")]);
+        assert_eq!(
+            items(&chat)[..4],
+            [said("one"), news(&long_message()), said("three"), assistant("I'll ")]
+        );
+        assert_eq!((items(&chat).len(), items(&chat).pop()), (6, Some(assistant("Done"))));
+    }
+
+    /// Hermes says later what a turn answers if other events overtake that.
+    #[test]
+    fn what_a_turn_answers_comes_before_its_reply() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let said = |text: &str| Item::Said(text.into());
+        let info = || running(json!([started(wake()), started(waiting("one", "queued"))]));
+        let (wake_line, words) = (|| news(&long_message()), "I'll look");
+        let is_right = |chat: &Transcript, expected: &[Item]| {
+            assert_eq!(items(chat), expected);
+            assert!(chat.has_news && !chat.is_question && chat.is_stale && chat.queued.is_empty());
+        };
+        // The news come first, and the app doesn't know them.
+        let mut chat = sending();
+        chat.apply(&starts("id-wake", ""));
+        chat.apply(&delta(0, 0, "I'll "));
+        chat.accepted("one", "id-one");
+        // The message waits here as long as nobody has said that this turn answers it.
+        assert_eq!((items(&chat).len(), chat.queued.len()), (1, 1));
+        chat.apply(&info());
+        is_right(&chat, &[wake_line(), said("one"), assistant("I'll ")]);
+        // The reply goes on where it was.
+        chat.apply(&delta(0, 5, "look"));
+        chat.apply(&info());
+        is_right(&chat, &[wake_line(), said("one"), assistant(words)]);
+        chat.apply(&stops_at_limit(9));
+        assert!(chat.open_failure().unwrap().1.turn.has_news);
+        // The message comes first. The answer to it comes before or after the start and what Hermes says.
+        let info = || running(json!([started(waiting("one", "queued")), started(wake())]));
+        for place in 0..4 {
+            let mut chat = sending();
+            chat.prepend(&[json!({"role": "user", "text": "older"})]);
+            for (index, event) in [starts("id-one", ""), delta(0, 0, words), info()].iter().enumerate() {
+                if index == place {
+                    chat.accepted("one", "id-one");
+                }
+                chat.apply(event);
+                let own = items(&chat)
+                    .iter()
+                    .filter(|it| matches!(it, Item::User(text) | Item::Said(text) if text == "one"))
+                    .count();
+                assert_eq!(own + chat.queued.len(), 1, "it is always there once: {place} {index}");
+            }
+            if place == 3 {
+                chat.accepted("one", "id-one");
+            }
+            is_right(&chat, &[Item::User("older".into()), said("one"), wake_line(), assistant(words)]);
+        }
+        // What the turn answers is there before the message has its name, and older rows come meanwhile.
+        let mut chat = sending();
+        chat.apply(&starts("id-one", ""));
+        chat.apply(&delta(0, 0, words));
+        chat.accepted("one", "id-one");
+        assert_eq!(items(&chat), [Item::User("one".into()), assistant(words)]);
+        chat.prepend(&[json!({"role": "user", "text": "older"})]);
+        chat.apply(&info());
+        is_right(&chat, &[Item::User("older".into()), said("one"), wake_line(), assistant(words)]);
+    }
+
+    /// Another app can make Hermes tell its queue after it took the messages, and before the turn starts.
+    #[test]
+    fn a_message_waits_until_its_turn_starts() {
+        let started = |mut row: Value| {
+            row["status"] = "started".into();
+            row
+        };
+        let mut chat = working();
+        chat.send("two", "@file:a two".into(), 2.);
+        chat.apply(&running(json!([wake(), waiting("two", "queued")])));
+        chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+        let info = running(json!([started(wake()), started(waiting("two", "queued"))]));
+        chat.apply(&info);
+        assert_eq!(chat.queued.len(), 2);
+        chat.apply(&starts("id-wake", ""));
+        assert_eq!(chat.queued.len(), 1);
+        chat.apply(&info);
+        assert_eq!(items(&chat)[2..], [news(&long_message()), Item::Said("@file:a two".into())]);
+        assert!(chat.queued.is_empty());
+    }
+
+    /// The turn can end before Hermes says what it answered.
+    #[test]
+    fn a_turn_that_was_not_told_is_read_again() {
+        for is_told in [true, false] {
+            let mut chat = sending();
+            chat.accepted("one", "id-one");
+            chat.apply(&starts("id-one", ""));
+            if is_told {
+                chat.apply(&running(json!([waiting("one", "started")])));
+            }
+            chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+            assert_eq!(chat.is_stale, !is_told);
+        }
     }
 
     #[test]

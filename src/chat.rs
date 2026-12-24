@@ -994,6 +994,16 @@ impl ChatView {
                         .collect();
                     self.scroller.update(cx, |scroller, cx| scroller.splice(index..index + 1, 0, cx));
                 }
+                Change::Inserted(index) => {
+                    updated = updated.iter().map(|it| it + usize::from(*it >= index)).collect();
+                    // Its space depends on what is above.
+                    updated.insert(index + 1);
+                    self.scroller.update(cx, |scroller, cx| {
+                        // It can be before one that was added just now.
+                        scroller.append(std::mem::take(&mut added), cx);
+                        scroller.splice(index..index, 1, cx);
+                    });
+                }
                 Change::Updated(index) => {
                     updated.insert(index);
                 }

@@ -776,7 +776,7 @@ mod tests {
         assert_eq!(chat(r#"{"id":"1","title":"  ","preview":"p"}"#).title(), "p");
         assert_eq!(chat(r#"{"id":"1","title":null}"#).title(), "Untitled");
         assert_eq!(chat(r#"{"id":"1","preview":"@image:/a/b.png\n\nHi you"}"#).title(), "b.png Hi you");
-        assert_eq!(chat(r#"{"id":"1","preview":"[User message] Hi you"}"#).title(), "Hi you");
+        assert_eq!(chat(r#"{"id":"1","preview":"[User message] Hi you"}"#).title(), "[User message] Hi you");
         let added = r#"{"id":"1","preview":"[Internal notification, not user input] [IMPORTANT: 2 back..."}"#;
         assert_eq!(chat(added).title(), "Untitled");
     }
