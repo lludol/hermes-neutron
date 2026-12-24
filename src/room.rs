@@ -170,6 +170,10 @@ impl RoomView {
         })
         .detach();
         cx.subscribe(&groups, |this, _, event, cx| {
+            if matches!(event, GroupsEvent::Changed(room) if *room == this.key.id) {
+                this.ask.try_send(()).ok();
+                cx.notify();
+            }
             if matches!(event, GroupsEvent::Sending(room) if *room == this.key.id) {
                 this.update_items(cx);
                 // The tab shows whether the user has to decide something.
@@ -211,6 +215,10 @@ impl RoomView {
             seating: HashMap::new(),
             ticking: None,
         }
+    }
+
+    pub fn groups(&self) -> &Entity<Groups> {
+        &self.groups
     }
 
     pub fn title(&self) -> &SharedString {

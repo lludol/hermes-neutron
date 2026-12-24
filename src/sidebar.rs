@@ -1470,7 +1470,7 @@ fn sort(rows: &mut [Row]) {
 }
 
 /// A box below the list, with its buttons at the end.
-fn notice_box(theme: Theme, text: impl IntoElement, buttons: Vec<Button>) -> Div {
+pub fn notice_box(theme: Theme, text: impl IntoElement, buttons: Vec<Button>) -> Div {
     div()
         .flex()
         .flex_none()

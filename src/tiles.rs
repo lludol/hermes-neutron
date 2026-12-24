@@ -3,7 +3,7 @@
 use crate::{
     ask,
     chat::{ChatKey, ChatRef, ChatView, Status},
-    groups::rooms::RoomRef,
+    groups::{add_group_menu, rooms::RoomRef},
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
     room::RoomView,
     routine::RoutineView,
@@ -553,7 +553,7 @@ impl Tiles {
             .w_full()
             .bg(theme.panel)
             .child(tabs)
-            .children(tile.shown().and_then(Tab::chat).map(|chat| self.menu_button(chat, theme, cx)));
+            .children(tile.shown().and_then(|tab| self.menu_button(tab, theme, cx)));
         let target = self.target.filter(|(tile, _)| *tile == id && cx.has_active_drag());
         let body = div()
             .id("body")
@@ -586,19 +586,16 @@ impl Tiles {
             .into_any_element()
     }
 
-    /// Opens the menu of the chat that is shown. The tabs scroll, and this stays.
-    fn menu_button(
-        &self,
-        chat: &Entity<ChatView>,
-        theme: Theme,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let is_new = chat.read(cx).key.is_new();
-        // An open menu stays with its id, and must go when another chat is shown.
-        let button = Button::new(("chat-menu", chat.entity_id())).ghost().small().icon(IconName::Ellipsis);
-        let button = button.tooltip("Archive, rename and more").disabled(is_new);
-        let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, chat_menu(chat, &self.sidebar, false));
-        div()
+    /// Opens the menu of the chat or group that is shown. The tabs scroll, and this stays.
+    fn menu_button(&self, tab: &Tab, theme: Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        let menu = tab_menu(tab, &self.sidebar, false)?;
+        let is_new = tab.key(cx).is_new();
+        let tooltip = if tab.room().is_some() { "Rename and delete" } else { "Archive, rename and more" };
+        // An open menu stays with its id, and must go when something else is shown.
+        let button = Button::new(("chat-menu", tab.id())).ghost().small().icon(IconName::Ellipsis);
+        let button = button.tooltip(tooltip).disabled(is_new);
+        let menu = button.dropdown_menu_with_anchor(Anchor::TopRight, menu);
+        let button = div()
             .flex()
             .flex_none()
             .items_center()
@@ -609,7 +606,8 @@ impl Tiles {
             .border_color(theme.border)
             .relative()
             .child(line_below(theme))
-            .child(menu)
+            .child(menu);
+        Some(button)
     }
 
     fn tab(
@@ -640,9 +638,8 @@ impl Tiles {
             Status::Idle => profile_dot(color).into_any_element(),
         };
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
-        // Hermes doesn't have a new chat yet, and what can be done with a group is in the group.
-        let has_menu = tab.chat().filter(|chat| !chat.read(cx).key.is_new());
-        let menu = has_menu.map(|chat| chat_menu(chat, &self.sidebar, true));
+        // Hermes doesn't have a new chat yet.
+        let menu = tab_menu(tab, &self.sidebar, true).filter(|_| !tab.key(cx).is_new());
         let (shown, middle, closed, id_of_menu) = (tab.clone(), tab.clone(), tab.clone(), tab.id());
         div()
             .id(("tab", tab.id()))
@@ -744,19 +741,27 @@ fn line_below(theme: Theme) -> Div {
     div().absolute().bottom_0().left_0().w_full().h(px(1.)).bg(theme.border)
 }
 
-/// The menu that a chat has in the list too. Only that of a right-click can mark it as unread.
-fn chat_menu(
-    chat: &Entity<ChatView>,
-    sidebar: &WeakEntity<Sidebar>,
-    is_right_click: bool,
-) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static + use<> {
-    let (chat, sidebar) = (chat.clone(), sidebar.clone());
-    move |menu, window, cx| {
+type Menu = Box<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
+
+/// The menu that a chat or a group has in its list too. Only that of a right-click can mark a chat as unread.
+fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> Option<Menu> {
+    let (chat, sidebar) = match tab {
+        Tab::Chat(chat) => (chat.clone(), sidebar.clone()),
+        Tab::Room(room) => {
+            let room = room.clone();
+            return Some(Box::new(move |menu, _, cx| {
+                let (groups, named) = (room.read(cx).groups().clone(), room.read(cx).to_ref());
+                add_group_menu(menu, &groups, &named, cx)
+            }));
+        }
+        Tab::Routine(_) => return None,
+    };
+    Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
         let (named, status) = (ChatRef { key: view.key.clone(), title: view.title().clone() }, view.status());
         let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
         add_chat_menu(menu, &sidebar, &named, status, window, cx)
-    }
+    }))
 }
 
 /// Shows where the dragged tab would go.
