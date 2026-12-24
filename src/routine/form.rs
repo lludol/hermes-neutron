@@ -602,12 +602,16 @@ impl RoutineView {
     /// The fields for when it runs.
     fn schedule_fields(&self, form: &Form, cx: &mut Context<Self>) -> Div {
         let short = |input: &Entity<InputState>| {
-            div().flex_none().w(rems(5.)).child(Input::new(input).small().disabled(form.is_saving))
+            div()
+                .flex_none()
+                .w(rems(5.))
+                .max_w_full()
+                .child(Input::new(input).small().disabled(form.is_saving))
         };
         let word = |text: &'static str| div().flex_none().child(text);
         let line = div().flex().flex_wrap().items_center().gap_2();
         let kinds = Select::new(&form.kinds).small().disabled(form.is_saving);
-        let line = line.child(div().flex_none().w(rems(10.)).child(kinds));
+        let line = line.child(div().flex_none().w(rems(10.)).max_w_full().child(kinds));
         match form.kind {
             Kind::Daily => line.child(word("at")).child(short(&form.time)),
             Kind::Weekly => line.child(word("at")).child(short(&form.time)).child(self.day_buttons(form, cx)),
@@ -615,13 +619,13 @@ impl RoutineView {
             Kind::Once => {
                 let date = DatePicker::new(&form.date).small().disabled(form.is_saving);
                 line.child(word("on"))
-                    .child(div().flex_none().w(rems(11.)).child(date))
+                    .child(div().flex_none().w(rems(11.)).max_w_full().child(date))
                     .child(word("at"))
                     .child(short(&form.time))
             }
             Kind::Custom => {
                 let custom = Input::new(&form.custom).small().disabled(form.is_saving);
-                line.child(div().flex_1().min_w(rems(10.)).child(custom))
+                line.child(div().flex_1().flex_basis(rems(10.)).min_w_0().child(custom))
             }
         }
     }
@@ -697,12 +701,16 @@ impl RoutineView {
             .child(
                 div()
                     .flex()
+                    // In a narrow tile, what doesn't fit beside the buttons goes below.
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(save.on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
                     .child(cancel.on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
                     .children(form.is_saving.then(|| loader(12., theme.accent)))
-                    .children(missing.map(|missing| hint(missing.into()).min_w_0())),
+                    .children(
+                        missing.map(|missing| hint(missing.into()).flex_1().flex_basis(rems(7.)).min_w_0()),
+                    ),
             )
     }
 }
