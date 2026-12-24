@@ -10,10 +10,11 @@ use crate::{
     ago::now,
     attachment::readable_size,
     chat::{
-        ReplyPart, Status, card,
-        cards::{FEW_LINES, card_area, card_button, card_buttons, is_long, low_card},
+        Asking, ReplyPart, Status, card,
+        cards::{card_area, card_button, card_buttons},
         chip, code, column, elapsed, failure, remove, reply_text, unsent_card, user_message, visible,
     },
+    effect,
     groups::rooms::Member,
     lazy::LazyColumn,
     preferences::Preferences,
@@ -315,11 +316,11 @@ impl RoomView {
         let buttons = card_buttons();
         let title = |text: String| self.asker(&decision.member, text, theme, cx);
         let is_known = self.room.as_ref().is_some_and(|room| room.member(&decision.member).is_some());
-        let card = div();
+        let card = card(theme.highlight).flex().flex_col().gap_3();
         let stop =
             || button("stop-work", "Stop").outline().on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
-        let card = match decision.kind {
-            Asked::Approval { command, description, can_allow, .. } => {
+        Some(match decision.kind {
+            Asked::Approval { command, description, facts, can_allow, .. } => {
                 let note = match is_known {
                     true => "This can't be allowed in a group, so you can only refuse it here.",
                     false => "This app doesn't know who asks, so you can only refuse it here.",
@@ -327,20 +328,31 @@ impl RoomView {
                 let can_allow = can_allow && is_known;
                 let allow = can_allow.then(|| button("allow", "Allow once").primary().on_click(answer(true)));
                 let deny = button("deny", "Deny").outline().on_click(answer(false));
-                card.child(title(format!("{name} asks for permission")))
-                    .when(!description.is_empty(), |card| card.child(visible(&description)))
-                    .when(!command.is_empty(), |card| {
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(!description.is_empty(), |it| it.child(visible(&description)))
+                    .children(effect::rows(&facts, theme))
+                    .when(!command.is_empty(), |it| {
                         let id = SharedString::from(format!("command-{id}"));
-                        let command = visible(&command);
-                        let is_long = is_long(&command);
-                        let command = code(id, command, theme, cx).max_h(rems(12.5));
-                        card.child(match is_long {
-                            true => command.min_h(FEW_LINES),
-                            false => command.flex_none(),
-                        })
-                    })
-                    .when(!can_allow, |card| card.child(div().text_xs().text_color(theme.muted).child(note)))
-                    .child(buttons.children(allow).child(deny).children(more))
+                        it.child(code(id, visible(&command), theme, cx))
+                    });
+                let answers = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(!can_allow, |it| it.child(div().text_xs().text_color(theme.muted).child(note)))
+                    .child(buttons.children(allow).child(deny).children(more));
+                let asking = Asking {
+                    id: SharedString::from(format!("asked-{id}")),
+                    color: theme.highlight,
+                    title: title(format!("{name} asks for permission")),
+                    content,
+                    most: rems(20.),
+                    answers: answers.into_any_element(),
+                };
+                asking.draw(window, cx)
             }
             // Hermes names no single agent if it couldn't start any.
             Asked::Retry if !is_known => {
@@ -363,8 +375,7 @@ impl RoomView {
                 .child(title(format!("{name} needs a decision")))
                 .child("This app doesn't know this kind of question. Answer it in the official app.")
                 .child(buttons.child(stop()).children(more)),
-        };
-        Some(low_card(format!("card-{id}").into(), theme.highlight, card, window, cx))
+        })
     }
 
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.

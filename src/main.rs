@@ -5,6 +5,7 @@ mod attachment;
 mod chat;
 mod config;
 mod device;
+mod effect;
 mod failure;
 mod files;
 mod fonts;

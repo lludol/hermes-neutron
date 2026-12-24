@@ -5,7 +5,8 @@
 
 use super::{
     ChatEvent, ChatView, Loading, Status,
-    cards::{card_button, card_buttons, low_card, scroll_area},
+    asking::Asking,
+    cards::{card_button, card_buttons},
     code,
 };
 use crate::{
@@ -44,8 +45,8 @@ const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't ge
 /// one, and a double click must not answer both.
 pub(super) const LOOK: Duration = Duration::from_millis(600);
 
-/// How high the box of a command is, and how many lines fit into it.
-const BOX: (f32, usize) = (7.5, 5);
+/// How many lines a command has before the card counts them.
+const FEW_LINES: usize = 5;
 
 /// The request that the user is asked about, and since when.
 #[derive(Default)]
@@ -201,7 +202,6 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let PromptKind::Command { text, summary, is_screen } = &prompt.kind else { return None };
         let text = if text.trim().is_empty() { summary } else { text };
-        let (height, fitting) = BOX;
         let lines = text.lines().count();
         let button = |name: &str, label: &'static str, is_allowed: bool, cx: &mut Context<Self>| {
             let id = prompt.id.clone();
@@ -210,7 +210,7 @@ impl ChatView {
         };
         let count = self.transcript.prompts.iter().filter(|it| it.is_command()).count();
         let notes = [
-            (lines > fitting).then(|| format!("{lines} lines, scroll to see them all")),
+            (lines > FEW_LINES).then(|| format!("{lines} lines")),
             (count > 1).then(|| format!("{} more waiting", count - 1)),
         ];
         let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" · ");
@@ -222,16 +222,19 @@ impl ChatView {
             true => "Hermes wants to use your screen, and starts with this:",
             false => "Hermes wants to run this first:",
         };
-        let command = code("device-command", visible(text), theme, cx).max_h(rems(height));
-        // The warning gives way first in a low tile, so that the command and the buttons stay in view.
-        let warning = scroll_area("access-warning".into(), WARNING, window, cx).max_h(rems(40.));
-        let content = div()
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(TITLE))
-            .child(warning)
-            .child(first)
-            .child(command.flex_none())
-            .child(buttons);
-        Some(low_card("access-card".into(), theme.warning, content, window, cx).into_any_element())
+        let command = code("device-command", visible(text), theme, cx);
+        let content = div().flex().flex_col().gap_3().child(WARNING).child(first).child(command);
+        let id = SharedString::from(format!("device-{}", prompt.id));
+        let asking = Asking {
+            id,
+            color: theme.warning,
+            title: div().font_weight(FontWeight::SEMIBOLD).child(TITLE),
+            content,
+            // The warning alone can be high, and is seen without scrolling where there is space.
+            most: rems(30.),
+            answers: buttons.into_any_element(),
+        };
+        Some(asking.draw(window, cx).into_any_element())
     }
 
     /// Asks for the access. While the chat has it, `access_line` is there instead.

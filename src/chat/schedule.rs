@@ -2,14 +2,16 @@
 
 use super::{
     ChatView,
-    cards::{card_button, card_buttons, is_long, low_card, scroll_area},
+    asking::Asking,
+    card,
+    cards::{card_button, card_buttons},
     visible,
 };
 use crate::{
     theme::{Theme, selectable, title_tooltip},
     transcript::{Prompt, PromptKind},
 };
-use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{Disableable, Sizable, button::ButtonVariants, checkbox::Checkbox};
 use std::collections::BTreeSet;
 
@@ -73,26 +75,32 @@ impl ChatView {
         let buttons = card_buttons().children(buttons.collect::<Vec<_>>());
         let can_agree = prompt.approval("once", &BTreeSet::new()).is_some();
         let note = "This app can't show all of what Hermes wants, so you can only refuse it here.";
+        let answers = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(!can_agree, |it| it.child(div().text_xs().text_color(theme.muted).child(note)))
+            .child(buttons);
         let content = div()
             .flex()
             .flex_col()
             .gap_3()
             .child(selectable(id("text"), visible(text)))
             .when(!rows.is_empty(), |it| it.child(div().flex().flex_col().gap_2().children(rows)));
-        let has_text = !text.trim().is_empty();
-        let content = has_text.then(|| match is_long(text) || !jobs.unwrap_or_default().is_empty() {
-            true => scroll_area(id("schedule"), content, window, cx),
-            false => content.flex_none(),
-        });
-        let card = div()
-            .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).child(title))
-            .children(content)
-            .when(!can_agree, |card| {
-                card.child(div().flex_none().text_xs().text_color(theme.muted).child(note))
-            })
-            .child(buttons);
-        let card = low_card(id("schedule-card"), theme.highlight, card, window, cx);
-        Some(card.into_any_element())
+        let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
+        if text.trim().is_empty() {
+            let card = card(theme.highlight).flex().flex_col().gap_3().child(title).child(answers);
+            return Some(card.into_any_element());
+        }
+        let asking = Asking {
+            id: id("schedule"),
+            color: theme.highlight,
+            title,
+            content,
+            most: rems(20.),
+            answers: answers.into_any_element(),
+        };
+        Some(asking.draw(window, cx).into_any_element())
     }
 }
 

@@ -161,6 +161,10 @@ impl Render for Fields {
                     .child(
                         card_button("send-secret", label)
                             .primary()
+                            // Its label is cut off in a narrow tile.
+                            .when(matches!(self.secret, Secret::Login { .. }), |button| {
+                                button.tooltip("Saves this login, and signs in with it")
+                            })
                             .disabled(!self.can_send(cx))
                             .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                     )
