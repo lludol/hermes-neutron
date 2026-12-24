@@ -12,6 +12,7 @@ mod rewrite;
 mod run;
 mod schedule;
 mod todo;
+mod waiting;
 
 use crate::{
     ago::now,
@@ -27,6 +28,7 @@ use crate::{
     projects::Home,
     refs::{self, Kept, Part},
     secret::{self, Fields, SecretEvent},
+    store,
     theme::{
         Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, message_box,
         paperclip_icon, push_icon, selectable, stop_icon, title_tooltip,
@@ -42,13 +44,16 @@ pub use answer::Unsent;
 use answer::{AnswerBox, Receipt};
 use anyhow::{Result, anyhow, bail};
 use background::Background;
-use cards::{Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title};
+use cards::{
+    Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title, rows_height, rows_width,
+    scrolling_rows,
+};
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter,
-    ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement,
-    Task, WeakEntity, Window, div, img, prelude::*, rems,
+    ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, Pixels, Rems, SharedString, Stateful,
+    StyleRefinement, Task, WeakEntity, Window, div, img, prelude::*, rems,
 };
 use gpui_kit::{
     base::{SelectableText, TextView, TextViewState},
@@ -62,7 +67,7 @@ use gpui_kit::{
         tooltip::Tooltip,
     },
 };
-use guard::Look;
+use guard::{Look, guard};
 use resend::Resends;
 use rewrite::Editing;
 use serde::{Deserialize, Serialize};
@@ -96,6 +101,15 @@ const MAX_FORMATTING: Duration = Duration::from_millis(200);
 
 /// A message in the queue can be opened if it has more characters than surely fit in its two lines.
 const SHORT_QUEUED: usize = 80;
+
+/// In a narrower queue, the buttons take only the space that they need.
+const WIDE_QUEUE: Rems = rems(24.);
+
+/// How high the messages of the queue can get before they scroll.
+const MOST_QUEUE: Rems = rems(13.75);
+
+/// What the queue has around its messages: its title, the space and the line.
+const AROUND_QUEUE: Rems = rems(2.125);
 
 /// How long the app says that a message couldn't be pushed.
 const PUSH_NOTE: Duration = Duration::from_secs(6);
@@ -397,6 +411,13 @@ impl ChatView {
         cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
         cx.observe_self(|this, cx| this.update_card(cx)).detach();
         cx.observe_global::<Resends>(|this, cx| this.copy_changed(cx)).detach();
+        // What the user made of a waiting message is only here until it is saved.
+        cx.on_release(|this, cx| this.keep_edit(cx)).detach();
+        cx.on_app_quit(|this, cx| {
+            this.keep_edit(cx);
+            store::finish()
+        })
+        .detach();
         Self {
             session_id: key.id.to_string(),
             key,
@@ -622,6 +643,7 @@ impl ChatView {
         // What is still being read isn't for this chat any more, and would follow it again.
         self.reading = Task::ready(());
         self.background.clear();
+        self.keep_edit(cx);
         let draft = self.take_draft(cx);
         (self.looking, self.taken_back) = (None, None);
         (self.key.clone(), draft)
@@ -1112,6 +1134,7 @@ impl ChatView {
             // What was typed must not stay in memory.
             self.fields = None;
         }
+        self.change_arrived(cx);
         self.repair(cx);
         self.tick(cx);
         self.search_again(cx);
@@ -1146,6 +1169,9 @@ impl ChatView {
         }
         if question.is_some() && (self.answering.is_some() || !self.has_read_question(window, cx)) {
             return;
+        }
+        if self.is_changing_queued() {
+            return self.save_queued(text, window, cx);
         }
         cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
@@ -1297,14 +1323,20 @@ impl ChatView {
         .detach();
     }
 
-    fn can_push(&self, message: &Queued) -> bool {
-        message.can_push && self.transcript.phase == Phase::Working && !self.is_stopping
+    /// The message with the arrow, also if it can't be pushed. The others wait until it is their turn.
+    fn next_to_push(&self) -> Option<&Queued> {
+        let is_running = self.transcript.phase == Phase::Working && !self.is_stopping;
+        self.transcript.top(&self.pushing).filter(|it| is_running && it.has_controls)
+    }
+
+    fn is_pushing(&self, message: &Queued) -> bool {
+        message.is_pushed || message.id.as_ref().is_some_and(|id| self.pushing.contains(id))
     }
 
     /// Hands a message in the queue to the running turn, which goes on. What became of it comes with the queue.
     fn push_queued(&mut self, id: String, cx: &mut Context<Self>) {
-        let message = self.transcript.queued.iter().find(|it| it.id.as_ref() == Some(&id));
-        let can_push = message.is_some_and(|it| self.can_push(it)) && !self.cancelling.contains(&id);
+        let message = self.next_to_push().filter(|it| it.id.as_ref() == Some(&id));
+        let can_push = message.is_some_and(|it| it.can_push) && !self.cancelling.contains(&id);
         let Some(gateway) = self.gateway.clone().filter(|_| can_push) else { return };
         if !self.pushing.insert(id.clone()) {
             return;
@@ -1550,8 +1582,10 @@ impl ChatView {
         read: impl FnOnce() -> Vec<Result<Attachment>> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.answer_box.is_open() {
-            self.attach_error = Some(answer::NO_FILES.into());
+        let is_changing = self.is_changing_queued();
+        if self.answer_box.is_open() || is_changing {
+            let why = if is_changing { waiting::NO_FILES } else { answer::NO_FILES };
+            self.attach_error = Some(why.into());
             return cx.notify();
         }
         self.attaching += 1;
@@ -1921,6 +1955,7 @@ impl ChatView {
             .items_center()
             .gap_2()
             .px_2()
+            .flex_none()
             .h(rems(1.75))
             .text_xs()
             .text_color(theme.muted)
@@ -1939,7 +1974,7 @@ impl ChatView {
     }
 
     /// The messages that wait for the current turn to end.
-    fn queue(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn queue(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let queued = &self.transcript.queued;
         let count = queued.len();
         if count == 0 {
@@ -1952,6 +1987,7 @@ impl ChatView {
             .items_center()
             .gap_2()
             .px_1()
+            .flex_none()
             .h(rems(1.5))
             .child(icon_slot().child(Icon::new(IconName::Inbox).xsmall()))
             .child(div().flex_none().child(if is_paused {
@@ -1974,19 +2010,56 @@ impl ChatView {
                         .on_click(cx.listener(|this, _, _, cx| this.resume_queue(cx))),
                 )
             });
+        // The buttons are below each other, with an empty place where a row has none. A narrow tile has no space for that.
+        let is_wide = rows_width("queue", window, cx) >= WIDE_QUEUE.to_pixels(window.rem_size());
+        // They stay between two turns, when nothing can be pushed.
+        let has_places = is_wide && queued.iter().any(|it| it.has_controls || self.is_pushing(it));
+        // The next message can come under the pointer, and gets no click that was meant for the one before it.
+        let next = self.next_to_push().map(|it| it.submission.clone());
+        let look = next.map(|it| (Look::follow(format!("push-{it}").into(), window, cx), it));
         let rows = queued.iter().enumerate().map(|(index, message)| {
-            self.queued_message(format!("{}/{count}", index + 1), message, theme, cx).into_any_element()
+            let look = look.as_ref().filter(|it| it.1 == message.submission).map(|it| &it.0);
+            let place = format!("{}/{count}", index + 1);
+            // Once a message is gone, another one can come under the pointer.
+            let cancel = Look::follow(format!("cancel-{}", message.submission).into(), window, cx);
+            self.queued_message(place, message, (look, &cancel), has_places, theme, cx).into_any_element()
         });
         let rows = rows.collect::<Vec<_>>();
-        let list = div().id("queue").flex().flex_col().max_h(rems(13.75)).overflow_y_scroll().children(rows);
-        let card = div().p_1().rounded_md().border_1().border_color(theme.border).bg(theme.panel).text_xs();
+        let (list, least) = scrolling_rows("queue", rows, MOST_QUEUE, window, cx);
+        // It gives way in a low tile, so that the message box stays.
+        let card = div()
+            .flex()
+            .flex_col()
+            .min_h(AROUND_QUEUE.to_pixels(window.rem_size()) + least)
+            .p_1()
+            .pr_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.panel)
+            .text_xs();
         Some(card.text_color(theme.muted).child(title).child(list).into_any_element())
     }
 
+    /// How high the queue is where it has all the space that it wants, with the space below it.
+    fn queue_height(&self, window: &mut Window, cx: &mut Context<Self>) -> Pixels {
+        if self.transcript.queued.is_empty() {
+            return Pixels::ZERO;
+        }
+        let rem = window.rem_size();
+        let rows = rows_height("queue", window, cx).min(MOST_QUEUE.to_pixels(rem));
+        rows + (AROUND_QUEUE + rems(0.5)).to_pixels(rem)
+    }
+
+    /// A message of the queue. It gets an arrow if there is a `look` at that, and the button
+    /// that cancels it always has one. If it `has_places` for the
+    /// pencil and the arrow, they stay empty where it has none.
     fn queued_message(
         &self,
         place: String,
         message: &Queued,
+        (look, cancel_look): (Option<&Entity<Look>>, &Entity<Look>),
+        has_places: bool,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -2001,8 +2074,11 @@ impl ChatView {
         // The gateway can't be asked about a message that it doesn't have yet.
         let is_cancelling = id.as_ref().is_some_and(|id| self.cancelling.contains(id));
         // Once the running turn has it, Hermes can't take it back.
-        let is_pushing = message.is_pushed || id.as_ref().is_some_and(|id| self.pushing.contains(id));
-        let can_cancel = self.is_ready() && id.is_some() && !is_cancelling && !is_pushing;
+        let is_pushing = self.is_pushing(message);
+        // While the user changes it, only that can happen to it.
+        let is_edited = id.is_some() && self.edited_queued() == id.as_deref();
+        let can_cancel = self.is_ready() && id.is_some() && !is_cancelling && !is_pushing && !is_edited;
+        let edit = self.edit_queued_button(message, theme, cx);
         let push = if is_pushing {
             // It has the size of the button, so that the other one stays where it is.
             let sign = div().id(SharedString::from(format!("pushing-{submission}")));
@@ -2011,22 +2087,23 @@ impl ChatView {
             let tooltip = "On its way into the running work";
             Some(sign.tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx)).into_any_element())
         } else {
-            let id = id.clone().filter(|_| self.can_push(message));
-            id.map(|id| {
-                Button::new(SharedString::from(format!("push-{submission}")))
+            let why_not = message.why_not_pushed();
+            id.clone().zip(look).map(|(id, look)| {
+                let button = Button::new(SharedString::from(format!("push-{submission}")))
                     .xsmall()
                     .ghost()
-                    .icon(push_icon().text_color(theme.muted))
-                    .tooltip("Push it into the running work")
-                    .disabled(!self.is_ready() || is_cancelling)
+                    // Without a color, it gets that of a button that can't be pressed.
+                    .icon(push_icon().when(why_not.is_none(), |icon| icon.text_color(theme.muted)))
+                    .tooltip(why_not.unwrap_or("Push it into the running work"))
+                    .disabled(why_not.is_some() || !self.is_ready() || is_cancelling || is_edited)
                     .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         // The second click of a double click can meet the next message.
                         if click.click_count() == 1 {
                             this.push_queued(id.clone(), cx);
                         }
-                    }))
-                    .into_any_element()
+                    }));
+                guard(div().child(button), look).into_any_element()
             })
         };
         let cancel = Button::new(SharedString::from(format!("cancel-{submission}")))
@@ -2035,18 +2112,34 @@ impl ChatView {
             .icon(Icon::new(IconName::Close).text_color(theme.muted))
             .tooltip("Cancel this message")
             .disabled(!can_cancel)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                if let Some(id) = id.clone() {
+                if let Some(id) = id.clone().filter(|_| click.click_count() == 1) {
                     this.cancel_queued(id, cx);
                 }
             }));
+        let cancel = guard(div().child(cancel), cancel_look);
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .text_color(theme.text)
+            .when(!is_open, |text| text.line_clamp(lines).text_ellipsis())
+            .child(SharedString::from(text));
+        let icon = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
+        let sign = is_long.then(|| Icon::new(icon).xsmall().mt(rems(0.3125)));
+        let edit = edit.map(IntoElement::into_any_element);
+        let buttons = [edit, push].into_iter().filter_map(|button| {
+            button.or_else(|| has_places.then(|| div().flex_none().size_5().into_any_element()))
+        });
+        let buttons = div().flex().children(buttons).child(cancel);
         div()
             .id(SharedString::from(format!("queued-{submission}")))
             .flex()
             .flex_none()
+            // In a narrow tile, the buttons go below the text, which would have no space beside them.
+            .flex_wrap()
             .items_start()
-            .gap_2()
+            .gap_x_2()
             .px_1()
             .py_1()
             .rounded_sm()
@@ -2059,21 +2152,16 @@ impl ChatView {
                     cx.notify();
                 }))
             })
-            .child(div().flex_none().child(place))
             .child(
                 div()
+                    .flex()
                     .flex_1()
-                    .min_w_0()
-                    .text_color(theme.text)
-                    .when(!is_open, |text| text.line_clamp(lines).text_ellipsis())
-                    .child(SharedString::from(text)),
+                    .min_w(rems(7.))
+                    .gap_2()
+                    .child(div().flex_none().child(place))
+                    .child(text),
             )
-            .when(is_long, |row| {
-                let icon = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
-                row.child(Icon::new(icon).xsmall().mt(rems(0.3125)))
-            })
-            .children(push)
-            .child(cancel)
+            .child(div().flex().flex_none().ml_auto().gap_2().children(sign).child(buttons))
     }
 
     fn prompt(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -2157,6 +2245,7 @@ impl ChatView {
                 }
                 let is_box_free = self.answer_box.is_open();
                 let hint = match (is_multiple, prompt.choices.is_empty()) {
+                    _ if self.is_changing_queued() => "What is in the box below changes a waiting message.",
                     _ if !is_box_free => "What is in the box below is a draft, and goes out as a message.",
                     (true, _) => "Pick one or more, or type your answer below, and then send.",
                     (false, false) => "Pick one, or type your answer below.",
@@ -2166,7 +2255,7 @@ impl ChatView {
                 let instead = (!is_box_free).then(|| {
                     card_button(id("answer-instead"), "Type your answer")
                         .outline()
-                        .tooltip("Your draft comes back once you have answered")
+                        .tooltip("What is in the box comes back once you have answered")
                         .disabled(is_busy)
                         .on_click(cx.listener(|this, _, window, cx| this.answer_instead(window, cx)))
                 });
@@ -2336,6 +2425,8 @@ impl ChatView {
     }
 
     fn composer(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        // What is saved is what the user sees.
+        let is_saving = self.is_preparing && self.is_changing_queued();
         let this = cx.weak_entity();
         let paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
             this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
@@ -2362,17 +2453,19 @@ impl ChatView {
             .children(self.answer_line(theme))
             .children(self.editing_line(theme, cx))
             .children(self.attachments(theme, cx))
-            .child(message_box(&self.composer, self.placeholders(), paste, theme))
+            .child(message_box(&self.composer, self.placeholders(), paste, is_saving, theme))
             .child(self.toolbar(theme, cx))
     }
 
     /// The buttons below the text that the user writes.
     fn toolbar(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let is_question = self.answer_box.is_open();
+        let is_changing = self.is_changing_queued();
         let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
         let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
         // What the user wrote can still be sent while Hermes works.
-        let can_stop = is_empty && self.gateway.is_some() && self.transcript.phase == Phase::Working;
+        let can_stop =
+            is_empty && !is_changing && self.gateway.is_some() && self.transcript.phase == Phase::Working;
         div()
             .flex()
             .items_center()
@@ -2382,8 +2475,12 @@ impl ChatView {
                     .ghost()
                     .small()
                     .icon(paperclip_icon())
-                    .tooltip(if is_question { answer::NO_FILES } else { "Attach files" })
-                    .disabled(is_question)
+                    .tooltip(match () {
+                        _ if is_question => answer::NO_FILES,
+                        _ if is_changing => waiting::NO_FILES,
+                        _ => "Attach files",
+                    })
+                    .disabled(is_question || is_changing)
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
             .children(self.access_button(cx))
@@ -2399,9 +2496,13 @@ impl ChatView {
                 false => Button::new("send")
                     .primary()
                     .small()
-                    .icon(IconName::ArrowUp)
-                    .tooltip(if is_question { "Send your answer (Enter)" } else { "Send (Enter)" })
-                    .disabled(is_empty || !self.is_ready())
+                    .icon(if is_changing { IconName::Check } else { IconName::ArrowUp })
+                    .tooltip(match () {
+                        _ if is_question => "Send your answer (Enter)",
+                        _ if is_changing => "Save the waiting message (Enter)",
+                        _ => "Send (Enter)",
+                    })
+                    .disabled(is_empty || !self.is_ready() || is_changing && !self.can_save_queued())
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             })
     }
@@ -2435,6 +2536,7 @@ impl Render for ChatView {
         self.update_fields(window, cx);
         self.update_answer_box(window, cx);
         self.restore_edit(window, cx);
+        self.follow_queued_edit();
         self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
         self.follow_card(window, cx);
         let has_entries = !self.transcript.entries().is_empty();
@@ -2475,7 +2577,7 @@ impl Render for ChatView {
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
-        let takes_files = !self.answer_box.is_open();
+        let takes_files = !self.answer_box.is_open() && !self.is_changing_queued();
         let cards = [
             self.failure(theme, cx).map(IntoElement::into_any_element),
             self.prompt(theme, window, cx),
@@ -2483,8 +2585,14 @@ impl Render for ChatView {
             self.unsent(theme, window, cx),
             self.model_question(theme, window, cx),
         ];
-        let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
-        let todos = self.todo_line(cards.is_some(), theme, window, cx);
+        let has_cards = cards.iter().any(Option::is_some);
+        let queue = self.queue(theme, window, cx);
+        let below = [
+            self.activity(theme, cx),
+            self.todo_line(has_cards, self.queue_height(window, cx), theme, window, cx),
+            queue,
+        ];
+        let cards = card_area(cards.into_iter().chain(below).flatten().collect(), window, cx);
         div()
             .on_children_prepainted(self.follow_tile(cx))
             .size_full()
@@ -2502,27 +2610,18 @@ impl Render for ChatView {
             .children(self.finder_bar(theme, cx))
             .child(body)
             .child(
-                // The cards give way in a low tile, so that the message box stays.
+                // The cards and the queue give way in a low tile, so that the message box stays.
                 div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
-                    column()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(cards)
-                        .children(self.activity(theme, cx))
-                        .children(todos)
-                        .child(
-                            div()
-                                .on_children_prepainted(self.follow_below(cx))
-                                .flex_none()
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .children(self.queue(theme, cx))
-                                .children(problems)
-                                .child(self.composer(theme, cx)),
-                        ),
+                    column().min_h_0().flex().flex_col().gap_2().children(cards).child(
+                        div()
+                            .on_children_prepainted(self.follow_below(cx))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(problems)
+                            .child(self.composer(theme, cx)),
+                    ),
                 ),
             )
     }

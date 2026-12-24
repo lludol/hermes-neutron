@@ -553,7 +553,7 @@ impl RoomView {
             this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
         };
         let placeholders = ("Message the group".into(), "Message".into());
-        let text = message_box(&self.composer, placeholders, paste, theme);
+        let text = message_box(&self.composer, placeholders, paste, false, theme);
         let composer = div()
             .flex()
             .flex_col()

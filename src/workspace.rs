@@ -425,6 +425,7 @@ impl Workspace {
                 }
                 self.ahead.retain(|ahead| ahead.key != *key);
                 self.drafts.remove(key);
+                Resends::retain(cx, |copy| copy.chat != *key || !copy.is_unsaved());
                 self.chats_changed(&key.machine, cx);
             }
             SidebarEvent::Marked { key, is_unread } => {

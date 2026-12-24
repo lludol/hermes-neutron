@@ -63,6 +63,8 @@ enum Note {
     Late(Instant),
     /// They are an answer that may not have arrived.
     Returned,
+    /// The box has a change of a waiting message again, so they come back after it.
+    Behind,
 }
 
 /// A message that isn't finished.
@@ -101,6 +103,24 @@ impl AnswerBox {
     /// Whether the box takes an answer.
     pub fn is_open(&self) -> bool {
         self.question.is_some()
+    }
+
+    /// The edit that waits behind the answer.
+    pub fn put_aside_edit(&self) -> Option<&Editing> {
+        self.draft.as_ref()?.editing.as_ref()
+    }
+
+    /// Its words and files.
+    pub fn put_aside_words(&self) -> Option<(String, Vec<Kept>)> {
+        let draft = self.draft.as_ref().filter(|it| it.editing.is_some())?;
+        Some((draft.text.clone(), draft.kept.clone()))
+    }
+
+    /// What was typed for a question before is back in the box.
+    pub fn edit_ended(&mut self) {
+        if self.note == Some(Note::Behind) {
+            self.note = Some(Note::Late(Instant::now()));
+        }
     }
 
     /// Whether what the user typed was meant for something else a moment ago.
@@ -168,6 +188,7 @@ impl ChatView {
     pub(super) fn placeholders(&self) -> (SharedString, SharedString) {
         match self.answer_box.is_open() {
             true => ("Type your answer…".into(), "Answer…".into()),
+            false if self.is_changing_queued() => ("Change the waiting message…".into(), "Change…".into()),
             false => (format!("Message {}", self.key.profile).into(), "Message".into()),
         }
     }
@@ -252,7 +273,15 @@ impl ChatView {
             self.answer_box.note = Some(Note::Late(Instant::now()));
         }
         self.attach_error.take_if(|error| **error == *NO_FILES);
-        let Some(draft) = self.answer_box.draft.take() else { return };
+        let Some(mut draft) = self.answer_box.draft.take() else { return };
+        if let Some(editing) = draft.editing.as_mut().filter(|it| it.waiting().is_some())
+            && !typed.trim().is_empty()
+        {
+            // An answer never becomes a part of the change.
+            editing.draft = joined(&editing.draft, &typed).into();
+            typed = SharedString::default();
+            self.answer_box.note = Some(Note::Behind);
+        }
         self.attachments.splice(0..0, draft.attachments);
         self.kept.splice(0..0, draft.kept);
         self.editing = draft.editing;
@@ -268,14 +297,27 @@ impl ChatView {
 
     /// Where the files of the message are that the user writes.
     pub(super) fn draft_files(&mut self) -> &mut Vec<Attachment> {
-        match self.answer_box.is_open() {
-            true => &mut self.answer_box.draft.get_or_insert_default().attachments,
-            false => &mut self.attachments,
-        }
+        let (editing, attachments) = match self.answer_box.is_open() {
+            true => {
+                let draft = self.answer_box.draft.get_or_insert_default();
+                (&mut draft.editing, &mut draft.attachments)
+            }
+            false => (&mut self.editing, &mut self.attachments),
+        };
+        let changed = editing.as_mut().filter(|it| it.waiting().is_some());
+        changed.map_or(attachments, |editing| &mut editing.attachments)
     }
 
-    /// Takes a message back that wasn't sent, if the box is for an answer now. It comes after that.
+    /// Takes a message back that wasn't sent, if the box is for an answer or for a change of a waiting message now. It
+    /// comes after that.
     pub(super) fn put_aside(&mut self, text: &str, kept: &[Kept]) -> bool {
+        let put_aside = self.answer_box.draft.as_mut().and_then(|it| it.editing.as_mut());
+        let mut editing = self.editing.as_mut().or(put_aside);
+        if let Some(editing) = editing.take_if(|it| it.waiting().is_some()) {
+            editing.draft = joined(text, &editing.draft).into();
+            editing.kept.splice(0..0, kept.iter().cloned());
+            return true;
+        }
         if self.answer_box.is_open() {
             let draft = self.answer_box.draft.get_or_insert_default();
             draft.text = joined(text, &draft.text);
@@ -343,6 +385,10 @@ impl ChatView {
         let text = match (&self.answer_box.note, &self.answer_box.draft) {
             (Some(Note::Returned), _) => "Your answer may not have arrived. Send it again.",
             (Some(Note::Late(_)), _) => "The question is over. What you typed goes out as a message now.",
+            (Some(Note::Behind), _) => "The question is over. What you typed comes back after this change.",
+            (None, Some(draft)) if draft.editing.is_some() => {
+                "Your change comes back once you have answered."
+            }
             (None, Some(_)) => "Your draft comes back once you have answered.",
             (None, None) => return None,
         };
@@ -472,5 +518,17 @@ mod tests {
     fn joins_what_is_there() {
         assert_eq!(joined("one\n", "two"), "one\n\ntwo");
         assert_eq!((joined("", "two"), joined("one", " ")), ("two".into(), "one".into()));
+    }
+
+    #[test]
+    fn says_what_a_late_answer_is_once_it_is_back() {
+        let mut answers = waiting("a");
+        answers.note = Some(Note::Behind);
+        answers.edit_ended();
+        // Enter was meant for the change a moment ago.
+        assert!(matches!(answers.note, Some(Note::Late(_))) && answers.has_just_changed());
+        answers.note = None;
+        answers.edit_ended();
+        assert_eq!(answers.note, None);
     }
 }

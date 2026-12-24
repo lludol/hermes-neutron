@@ -1,6 +1,8 @@
 //! What a chat shows, built from stored rows and then kept up to date by the gateway's live events.
 //! It knows nothing of the UI or of the connection.
 
+mod edited;
+
 use crate::{
     ago::now,
     device,
@@ -9,6 +11,8 @@ use crate::{
     joined::{self, Part},
     refs,
 };
+use edited::Edited;
+pub use edited::Fate;
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -283,10 +287,16 @@ pub struct Queued {
     pub id: Option<String>,
     /// What to show for it.
     pub item: Item,
+    /// Its text as Hermes has it.
+    pub raw: String,
     /// The gateway had it in its queue, so it is gone once it isn't there any more.
     is_listed: bool,
+    /// Hermes says what can be done with it while it waits. An older one doesn't.
+    pub has_controls: bool,
     /// Hermes can take it into the running turn, and nothing of it gets lost.
     pub can_push: bool,
+    /// Hermes can take another text in its place, and nothing of it gets lost.
+    pub can_replace: bool,
     /// It was handed to the running turn, which hasn't read it yet as far as this app knows.
     pub is_pushed: bool,
     /// A tool ended since then. Hermes reads it before it goes on.
@@ -306,9 +316,12 @@ impl Queued {
         Self {
             submission: submission.to_owned(),
             id: None,
+            raw: text.clone(),
             item: Item::User(text),
             is_listed: false,
+            has_controls: false,
             can_push: false,
+            can_replace: false,
             is_pushed: false,
             is_due: false,
         }
@@ -324,14 +337,21 @@ impl Queued {
             Item::User(text)
         };
         // Hermes hands over only the text, and reads the files that it names only at the start of a turn.
-        let has_files = || !refs::split_message(string(row, "text")).0.is_empty();
-        let can_push = list(&row["controls"]).any(|it| it == "steer") && !has_files();
+        let raw = string(row, "text");
+        let can = |control: &str| list(&row["controls"]).any(|it| it == control);
+        let can_push = can("steer") && refs::split_message(raw).0.is_empty();
+        // It takes a picture only right after it was uploaded.
+        let has_pictures = || refs::split_kept(raw).0.iter().any(|it| it.is_seen);
+        let can_replace = can("replace") && matches!(item, Item::User(_)) && !has_pictures();
         Self {
             submission: string(row, "input_id").to_owned(),
             id: row["admission_id"].as_str().map(str::to_owned),
             item,
+            raw: raw.to_owned(),
             is_listed: true,
+            has_controls: row["controls"].is_array() && string(row, "status") == "queued",
             can_push,
+            can_replace,
             is_pushed: is_pushed(row),
             is_due: false,
         }
@@ -341,6 +361,40 @@ impl Queued {
         match &self.item {
             Item::User(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
             _ => "",
+        }
+    }
+
+    /// Why it can't be pushed. The reasons are those of `queued_controls` in `gateway/session_queued_controls.py` of
+    /// Hermes, and the first one is of this app.
+    pub fn why_not_pushed(&self) -> Option<&'static str> {
+        let has_files = || [&self.raw, self.text()].iter().any(|it| !refs::split_message(it).0.is_empty());
+        // As `get_command` of Hermes, for which a path isn't a command.
+        let command = self.raw.split_whitespace().next().and_then(|it| it.strip_prefix('/'));
+        let is_command = command.is_some_and(|it| !it.contains('/'));
+        match self.item {
+            _ if self.can_push => None,
+            Item::User(_) if has_files() => Some(
+                "Hermes would get only the names of its files, and not what is in them. So it waits for its turn.",
+            ),
+            Item::User(_) if self.can_replace && is_command => {
+                Some("Hermes runs a command only in its own turn.")
+            }
+            Item::User(_) if self.can_replace => Some("Its quote would get lost. So it waits for its turn."),
+            Item::User(_) => Some("Hermes takes this message only in its own turn."),
+            _ => Some("Only your own messages can be pushed. This one waits for its turn."),
+        }
+    }
+
+    /// Why its text can't be changed.
+    pub fn why_not_changed(&self) -> Option<&'static str> {
+        let has = |text: &str| refs::split_kept(text).0.iter().any(|it| it.is_seen);
+        match self.item {
+            _ if self.can_replace => None,
+            Item::User(_) if has(&self.raw) || has(self.text()) => {
+                Some("A message with a picture can't be changed, since the picture would get lost.")
+            }
+            Item::User(_) => Some("Hermes can't change this message."),
+            _ => Some("Only your own messages can be changed."),
         }
     }
 }
@@ -433,6 +487,10 @@ pub struct Transcript {
     pub queued: VecDeque<Queued>,
     /// The messages that the running turn has read, as long as Hermes lists them.
     taken: Vec<Taken>,
+    /// The one that the user changes.
+    edited: Option<Edited>,
+    /// Those that were changed, by what the gateway called them, with what came in their place.
+    replaced: Vec<(String, Queued)>,
     /// What the stored rows of the last turn have of such messages. Each is between two line breaks.
     stored: Vec<String>,
     /// Another app stopped a turn and the messages after it, until someone resumes them.
@@ -662,7 +720,9 @@ impl Transcript {
         if self.has_queue {
             // The gateway doesn't know what is still being sent. That comes, or it fails, which says so.
             self.hold();
-            self.queued.retain(|it| it.id.is_none() && !it.is_listed);
+            let mut waiting = std::mem::take(&mut self.queued);
+            waiting.retain(|it| it.id.is_none() && !it.is_listed && !self.is_replacement(it));
+            self.queued = waiting;
         } else {
             self.sending = None;
             self.queued.clear();
@@ -937,6 +997,9 @@ impl Transcript {
 
     /// Takes a message out of the queue that will never run on its own.
     pub fn cancelled(&mut self, id: &str) -> Vec<Change> {
+        if self.edited_was_cancelled(id) {
+            return Vec::new();
+        }
         let pushed = self.queued.iter().position(|it| it.is_pushed && it.id.as_deref() == Some(id));
         if let Some(message) = pushed.and_then(|index| self.queued.remove(index)) {
             // The turn read it, and has ended.
@@ -956,6 +1019,19 @@ impl Transcript {
     /// A message starts the next turn as soon as this one ends.
     pub fn has_next(&self) -> bool {
         self.queued.iter().any(|it| !it.is_pushed) && !self.is_paused
+    }
+
+    /// The only message that can be pushed, so that none is read before an earlier one: the first that the turn doesn't
+    /// have, nor gets right now, as those `pushing` do.
+    pub fn top(&self, pushing: &HashSet<String>) -> Option<&Queued> {
+        let is_pushing = |it: &Queued| it.id.as_ref().is_some_and(|id| pushing.contains(id));
+        self.queued.iter().find(|it| !it.is_pushed && !is_pushing(it))
+    }
+
+    /// The only message that the user can begin to change, since Hermes puts it at the end. One that is still on its
+    /// way to Hermes is behind the others.
+    pub fn last(&self) -> Option<&Queued> {
+        self.queued.back().filter(|it| !it.is_pushed)
     }
 
     /// Remembers which messages that were pushed are in the stored rows of the last turn, and shows only those there.
@@ -1055,7 +1131,9 @@ impl Transcript {
     fn follow_queue(&mut self, state: &Value, waits_for_start: bool) -> Vec<Change> {
         let mut changes = Vec::new();
         let Some(rows) = state["pending"].as_array() else { return changes };
+        let rows = &*self.without_replaced(rows);
         self.has_queue = true;
+        self.follow_edited(rows);
         self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
         let before = self.lost.take();
         self.lost = rows.iter().find(|row| string(row, "status") == "unknown").map(Lost::parse);
@@ -1303,6 +1381,7 @@ impl Transcript {
     /// `card` can say in a few words what it is about.
     fn start(&mut self, id: Option<&str>, card: &str) -> Vec<Change> {
         let mut changes = Vec::new();
+        self.edited_starts(id);
         if let Some(message) = id.and_then(|id| self.give_back(id, &mut changes)) {
             self.queued.push_front(message);
         }
@@ -2356,6 +2435,81 @@ mod tests {
         assert!(!parse(&|row| row["controls"] = json!(["replace"])));
         // An older Hermes doesn't say it.
         assert!(!parse(&|row| row["controls"] = Value::Null));
+    }
+
+    #[test]
+    fn only_the_top_message_can_be_pushed_and_only_the_last_one_changed() {
+        let mut chat = working();
+        let rows = |rows: Vec<Value>| running([vec![waiting("one", "started")], rows].concat().into());
+        let names = |chat: &Transcript, pushing: &[&str]| {
+            let pushing = pushing.iter().map(|it| format!("id-{it}")).collect();
+            let name = |it: Option<&Queued>| it.map(|it| it.text().to_owned()).unwrap_or_default();
+            (name(chat.top(&pushing)), name(chat.last()))
+        };
+        let are = |top: &str, last: &str| (top.to_owned(), last.to_owned());
+        chat.apply(&rows(["a", "b", "c"].map(|it| pushable(it, false)).into()));
+        assert_eq!(names(&chat, &[]), are("a", "c"));
+        // The app has asked for the first one, and then Hermes has it.
+        assert_eq!(names(&chat, &["a"]), are("b", "c"));
+        chat.apply(&rows(vec![pushable("a", true), pushable("b", false), pushable("c", false)]));
+        assert_eq!(names(&chat, &[]), are("b", "c"));
+        assert_eq!(names(&chat, &["b", "c"]), are("", "c"));
+        // One that can't be pushed keeps the others from it.
+        let mut file = pushable("b", false);
+        file["text"] = "@file:/srv/a.txt".into();
+        chat.apply(&rows(vec![file, pushable("c", false)]));
+        assert!(!chat.top(&HashSet::new()).unwrap().can_push);
+        // One that Hermes doesn't have yet is behind, and can't be changed.
+        chat.send("app-d", "d".into(), 2.);
+        assert_eq!(names(&chat, &[]).1, "d");
+        assert!(!chat.last().unwrap().has_controls);
+        chat.apply(&rows(vec![pushable("c", true)]));
+        chat.queued.retain(|it| it.is_pushed);
+        assert_eq!(names(&chat, &[]), are("", ""));
+    }
+
+    #[test]
+    fn says_why_a_message_cannot_be_pushed_or_changed() {
+        let why = |change: &dyn Fn(&mut Value)| {
+            let mut row = pushable("two", false);
+            change(&mut row);
+            let it = Queued::parse(&row);
+            assert_eq!(
+                (it.can_push, it.can_replace),
+                (it.why_not_pushed().is_none(), it.why_not_changed().is_none())
+            );
+            let has = |why: Option<&'static str>, word: &str| why.is_some_and(|it| it.contains(word));
+            move |push: &str, edit: &str| {
+                let is = |why: Option<&'static str>, word: &str| {
+                    if word.is_empty() { why.is_none() } else { has(why, word) }
+                };
+                is(it.why_not_pushed(), push) && is(it.why_not_changed(), edit)
+            }
+        };
+        let only_replace = |row: &mut Value| row["controls"] = json!(["replace"]);
+        assert!(why(&|_| {})("", ""));
+        assert!(why(&|row| row["text"] = "@file:/srv/a.txt\ntwo".into())("names of its files", ""));
+        assert!(why(&only_replace)("quote", ""));
+        let command = |text: &'static str| {
+            why(&move |row| {
+                only_replace(row);
+                row["text"] = text.into();
+            })
+        };
+        assert!(command("/compact now")("command", "") && command("/srv/a.txt is wrong")("quote", ""));
+        let none = |row: &mut Value| row["controls"] = json!([]);
+        assert!(why(&none)("its own turn", "can't change"));
+        let picture = |row: &mut Value| (none(row), row["text"] = "@image:/srv/a.png\ntwo".into()).1;
+        assert!(why(&picture)("names of its files", "picture"));
+        let automation = |row: &mut Value| (none(row), row["automation"] = true.into()).1;
+        assert!(why(&automation)("Only your own", "Only your own"));
+        // An older Hermes offers nothing, and one that has started has nothing to offer.
+        let has = |controls: Value, status: &str| {
+            let mut row = waiting("two", status);
+            row["controls"] = controls;
+            Queued::parse(&row).has_controls
+        };
+        assert!(has(json!([]), "queued") && !has(Value::Null, "queued") && !has(json!([]), "started"));
     }
 
     /// Hermes would forget the pushed message together with the one that is sent again.

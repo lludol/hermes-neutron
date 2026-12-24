@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, push a waiting message into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice, export |
+| **Chats** | Write, queue, edit and retry messages, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice, export |
 | **Inbox** | The results of routines from all machines | Notifications |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
@@ -35,12 +35,11 @@ What comes next, more or less in this order. The names of the API are from Herme
 <details>
 <summary>All planned features</summary>
 
-#### 1. Push a waiting message
+#### 1. Stop and go on with a message
 
-A message sent while Hermes works waits until the turn is over, or until you push it into the running turn.
+A message sent while Hermes works waits until the turn is over, or until you push it into the running turn, which you can do with the first one that waits.
 
 - See what `session.redirect` does differently (stop and go on with the message), and offer it only if it helps.
-- Change the text of a waiting message without sending it again: `prompt.replace_queued`.
 
 #### 2. More for sending messages
 
@@ -147,7 +146,8 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `groups.send`, `groups.stop`, `groups.continue`, `groups.approve`, `groups.retry`, `groups.attachment.*` | Talking with a group |
 | `session.interrupt` | Stopping Hermes |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |
-| `prompt.steer_queued` | Pushing a message of the queue into the running turn |
+| `prompt.steer_queued` | Pushing the first message of the queue into the running turn |
+| `prompt.replace_queued` | Changing the text of the last message of the queue |
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
 | `model.options`, `session.mutate` | Changing the model of a chat |
 | `session.mutate` | Editing your last message, or sending it again |

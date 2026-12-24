@@ -11,9 +11,7 @@ use crate::{
     todo::{Item, State, Todos},
     transcript::Event,
 };
-use gpui::{
-    AnyElement, App, Bounds, Context, Div, Pixels, Rems, SharedString, Window, div, prelude::*, rems,
-};
+use gpui::{AnyElement, App, Bounds, Context, Pixels, Rems, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, Sizable, tooltip::Tooltip};
 use serde_json::Value;
 use std::{cell::RefCell, rc::Rc};
@@ -52,8 +50,8 @@ pub(super) struct Plan {
 struct Drawn {
     /// All of it, without the bar for searching.
     tile: Option<Pixels>,
-    /// The message box with all that is in it, such as a long draft, files and what runs in the background, and what
-    /// is between it and the line, such as the queue.
+    /// The message box with all that is in it, such as a long draft, files and what runs in the background, and the
+    /// errors above it. The queue isn't in it, since that gives way, so its height would depend on the line.
     below: Pixels,
     /// All items of the list, also those that aren't in view.
     items: Pixels,
@@ -61,11 +59,11 @@ struct Drawn {
 
 impl Drawn {
     /// What is left for the list once everything else has its space. If it is less than nothing, there is no space for
-    /// the line either.
-    fn space(&self, has_cards: bool, rem: Pixels) -> Pixels {
+    /// the line either. `queue` is how high the queue wants to be, so that the line goes before a message of it does.
+    fn space(&self, has_cards: bool, queue: Pixels, rem: Pixels) -> Pixels {
         let Some(tile) = self.tile else { return Pixels::ZERO };
         let card = if has_cards { CARD.to_pixels(rem) } else { Pixels::ZERO };
-        tile - LEAST.to_pixels(rem).max(ABOVE.to_pixels(rem) + self.below + card)
+        tile - LEAST.to_pixels(rem).max(ABOVE.to_pixels(rem) + queue + self.below + card)
     }
 
     /// Below this, the list is cut off without a bar that says so.
@@ -129,7 +127,7 @@ impl ChatView {
         })
     }
 
-    /// Remembers how high all is that comes after the line.
+    /// Remembers how high all is that comes after the line and the queue.
     pub(super) fn follow_below(
         &self,
         cx: &mut Context<Self>,
@@ -164,13 +162,14 @@ impl ChatView {
     pub(super) fn todo_line(
         &self,
         has_cards: bool,
+        queue: Pixels,
         theme: Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    ) -> Option<AnyElement> {
         let Plan { todos, is_open, heights, drawn } = &self.plan;
         let (done, all) = todos.progress();
-        let space = drawn.space(has_cards, window.rem_size());
+        let space = drawn.space(has_cards, queue, window.rem_size());
         if all == 0 || space < Pixels::ZERO {
             return None;
         }
@@ -207,7 +206,7 @@ impl ChatView {
         let least = LINE.to_pixels(window.rem_size()) + if list.is_some() { least } else { Pixels::ZERO };
         let plan = div().flex().flex_col().text_xs().text_color(theme.muted);
         let plan = plan.min_h(least).overflow_hidden().flex_shrink(1000.);
-        Some(plan.child(line).children(list))
+        Some(plan.child(line).children(list).into_any_element())
     }
 }
 
@@ -262,7 +261,7 @@ mod tests {
     }
 
     fn has_line(tile: f32, below: f32, has_cards: bool) -> bool {
-        drawn(tile, below).space(has_cards, REM) >= Pixels::ZERO
+        drawn(tile, below).space(has_cards, Pixels::ZERO, REM) >= Pixels::ZERO
     }
 
     #[test]
@@ -285,10 +284,18 @@ mod tests {
     }
 
     #[test]
+    fn the_line_goes_before_the_queue_scrolls() {
+        let queue = rems(6.).to_pixels(REM);
+        let has_line = |tile, has_cards| drawn(tile, 5.5).space(has_cards, queue, REM) >= Pixels::ZERO;
+        assert!(has_line(17., false) && !has_line(16.9, false));
+        assert!(has_line(29., true) && !has_line(28.9, true), "a card needs its space besides");
+    }
+
+    #[test]
     fn all_of_it_grows_with_the_text() {
         let tile = Drawn { tile: Some(px(23. * 16.)), below: px(17. * 16.), items: px(0.) };
-        assert!(tile.space(false, REM) >= Pixels::ZERO);
-        assert!(tile.space(false, px(20.)) < Pixels::ZERO);
+        assert!(tile.space(false, Pixels::ZERO, REM) >= Pixels::ZERO);
+        assert!(tile.space(false, Pixels::ZERO, px(20.)) < Pixels::ZERO);
     }
 
     #[test]

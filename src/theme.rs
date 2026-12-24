@@ -148,9 +148,11 @@ pub fn message_box(
     state: &Entity<TextareaState>,
     (long, short): (SharedString, SharedString),
     on_paste: impl Fn(&ClipboardItem, &mut Window, &mut App) -> bool + 'static,
+    is_readonly: bool,
     theme: Theme,
 ) -> Div {
     let text = Textarea::new(state).appearance(false).bordered(false).aria_label(long.clone());
+    let text = text.readonly(is_readonly);
     let state = state.clone();
     let placeholder = canvas(
         |_, _, _| {},
