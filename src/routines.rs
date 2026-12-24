@@ -1,7 +1,7 @@
 //! The routines: what Hermes does on a schedule, which it calls cron jobs. This is the list, and it has all that the
 //! tiles with a single one show too.
 
-mod calls;
+pub mod calls;
 pub mod due;
 pub mod job;
 pub mod schedule;

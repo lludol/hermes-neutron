@@ -1,5 +1,8 @@
 //! The settings page, for the machines that run Hermes and for how chats look.
 
+pub mod defaults;
+
+use self::defaults::Defaults;
 use crate::{
     api::{Client, Session, SignInError},
     config::{self, Machine},
@@ -55,6 +58,7 @@ pub struct SettingsView {
     fonts: Option<[Entity<Choices<Font>>; 2]>,
     size: Entity<Choices<TextSize>>,
     mode: Entity<Choices<Mode>>,
+    defaults: Entity<Defaults>,
 }
 
 /// A list that can be searched.
@@ -107,7 +111,12 @@ struct Form {
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 impl SettingsView {
-    pub fn new(is_first_machine: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        is_first_machine: bool,
+        defaults: Entity<Defaults>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let size = Preferences::of(cx).font_size;
         let sizes = TEXT_SIZES.map(TextSize).collect();
         let size = choices(sizes, &size, window, cx, |it, size| it.font_size = size);
@@ -121,6 +130,7 @@ impl SettingsView {
             fonts: None,
             size,
             mode,
+            defaults,
         };
         this.read_fonts(window, cx);
         if is_first_machine {
@@ -482,6 +492,7 @@ impl Render for SettingsView {
                     )
                 })
                 .when(!self.machines.is_empty(), |page| {
+                    let page = page.child(self.defaults.clone());
                     page.child(self.appearance(theme, cx).pt_4()).child(chats(theme, cx).pt_4())
                 }),
         )
