@@ -94,6 +94,11 @@ pub fn terminal_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/terminal.svg"))
 }
 
+/// Hands a message that waits to the work that goes on.
+pub fn push_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/corner-down-right.svg"))
+}
+
 pub fn clock_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/clock.svg"))
 }
