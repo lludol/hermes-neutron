@@ -3,7 +3,7 @@
 //! the chat can then run commands and use the screen without another question, and a line above the message
 //! says so until it ends.
 
-use super::{ChatEvent, ChatView, Loading, Status, card, code};
+use super::{ChatEvent, ChatView, Loading, Status, asking::Asking, code};
 use crate::{
     ask,
     device::{self, Access, Candidate, Decision},
@@ -40,8 +40,8 @@ const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't ge
 /// one, and a double click must not answer both.
 const LOOK: Duration = Duration::from_millis(600);
 
-/// How high the box of a command is, and how many lines fit into it.
-const BOX: (f32, usize) = (7.5, 5);
+/// How many lines a command has before the card counts them.
+const FEW_LINES: usize = 5;
 
 /// The request that the user is asked about, and since when.
 #[derive(Default)]
@@ -192,11 +192,11 @@ impl ChatView {
         &self,
         prompt: &Prompt,
         theme: Theme,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let PromptKind::Command { text, summary, is_screen } = &prompt.kind else { return None };
         let text = if text.trim().is_empty() { summary } else { text };
-        let (height, fitting) = BOX;
         let lines = text.lines().count();
         let button = |name: &str, is_allowed: bool, cx: &mut Context<Self>| {
             let id = prompt.id.clone();
@@ -206,12 +206,13 @@ impl ChatView {
         };
         let count = self.transcript.prompts.iter().filter(|it| it.is_command()).count();
         let notes = [
-            (lines > fitting).then(|| format!("{lines} lines, scroll to see them all")),
+            (lines > FEW_LINES).then(|| format!("{lines} lines")),
             (count > 1).then(|| format!("{} more waiting", count - 1)),
         ];
         let notes = notes.into_iter().flatten().collect::<Vec<_>>().join(" · ");
         let buttons = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .child(button("let", true, cx).primary().label("Allow"))
@@ -221,19 +222,19 @@ impl ChatView {
             true => "Hermes wants to use your screen, and starts with this:",
             false => "Hermes wants to run this first:",
         };
-        let command = code("device-command", visible(text), theme, cx).max_h(rems(height));
-        Some(
-            card(theme.warning)
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(TITLE))
-                .child(WARNING)
-                .child(first)
-                .child(command)
-                .child(buttons)
-                .into_any_element(),
-        )
+        let command = code("device-command", visible(text), theme, cx);
+        let content = div().flex().flex_col().gap_3().child(WARNING).child(first).child(command);
+        let id = SharedString::from(format!("device-{}", prompt.id));
+        let asking = Asking {
+            id,
+            color: theme.warning,
+            title: div().font_weight(FontWeight::SEMIBOLD).child(TITLE),
+            content,
+            // The warning alone can be high, and is seen without scrolling where there is space.
+            most: rems(30.),
+            answers: buttons.into_any_element(),
+        };
+        Some(asking.draw(window, cx).into_any_element())
     }
 
     /// Asks for the access. While the chat has it, `access_line` is there instead.

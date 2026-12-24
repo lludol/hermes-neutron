@@ -2,6 +2,7 @@
 
 use crate::{
     chat::Status,
+    effect::{self, Fact},
     groups::rooms::{self, Member},
 };
 use serde_json::Value;
@@ -51,6 +52,8 @@ pub enum Asked {
         request: String,
         command: String,
         description: String,
+        /// What it does, as far as Hermes says so.
+        facts: Vec<Fact>,
         /// Whether it shows what it would allow.
         can_allow: bool,
     },
@@ -78,7 +81,7 @@ impl Decision {
                 let request = text(&action["request_id"]);
                 let (command, description) = (text(&approval["command"]), text(&approval["description"]));
                 let can_allow = can_allow(&request, approval);
-                Asked::Approval { request, command, description, can_allow }
+                Asked::Approval { request, command, description, facts: effect::facts(approval), can_allow }
             }
             Some("retry") => Asked::Retry,
             _ => Asked::Other,

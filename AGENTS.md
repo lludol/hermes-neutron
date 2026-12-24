@@ -142,7 +142,9 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
 - To refuse or cancel never stands between two ways to agree.
 - One click answers one question of Hermes. A second click right after it must not reach the next card, so only a card that the user could see takes a yes: `shown_question`.
-- A card above the message box that is higher than its tile scrolls inside, and its buttons and the message box stay in view.
+- A card that asks to allow something is an `Asking` (`src/chat/asking.rs`). What it is about scrolls inside if it is high, with a bar that always shows, and its buttons stay in view. If a tile is too low even for that, all that is below the messages scrolls, so that the message box can be reached.
+- What an approval does comes from the fields of Hermes only (`src/effect.rs`), and stands before the command and the buttons. What Hermes doesn't send isn't shown, and what it doesn't know is said to be unknown.
+- If Hermes asks in a turn that was begun elsewhere, the chat is read again once, so that the message is above the question: `ChatView::read_question`.
 - What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
 - What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `store_file`.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.

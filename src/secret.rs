@@ -155,12 +155,18 @@ impl Render for Fields {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         Button::new("send-secret")
                             .small()
+                            .max_w_full()
                             .primary()
                             .label(label)
+                            // Its label is cut off in a narrow tile.
+                            .when(matches!(self.secret, Secret::Login { .. }), |button| {
+                                button.tooltip("Saves this login, and signs in with it")
+                            })
                             .disabled(!self.can_send(cx))
                             .on_click(cx.listener(|this, _, _, cx| this.send(cx))),
                     )

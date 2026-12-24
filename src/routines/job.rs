@@ -444,7 +444,11 @@ fn extras(job: &Value, script: Option<String>) -> Vec<(&'static str, String)> {
     // Without any, the agent has no tools at all. `no_mcp` isn't one, but keeps those of MCP servers out.
     let tools = job["enabled_toolsets"].as_array().map(|all| {
         let names: Vec<_> = all.iter().filter_map(text).filter(|name| name != "no_mcp").collect();
-        if names.is_empty() { "None".into() } else { names.join(", ") }
+        match names.len() < all.len() {
+            _ if names.is_empty() => "None".into(),
+            true => format!("{}, no MCP servers", names.join(", ")),
+            false => names.join(", "),
+        }
     });
     let count = |field: &str| job[field].as_i64();
     [
@@ -896,7 +900,8 @@ mod tests {
         );
         assert_eq!(extras(json!({"enabled_toolsets": null, "catch_up": null, "base_url": ""})), []);
         let tools = |names: &[&str]| extras(json!({"enabled_toolsets": names}))[0].1.clone();
-        assert_eq!(tools(&["web", "search", "no_mcp"]), "web, search");
+        assert_eq!(tools(&["web", "search"]), "web, search");
+        assert_eq!(tools(&["web", "search", "no_mcp"]), "web, search, no MCP servers");
         assert_eq!(tools(&["no_mcp"]), "None");
     }
 

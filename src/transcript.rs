@@ -4,6 +4,7 @@
 use crate::{
     ago::now,
     device,
+    effect::{self, Fact},
     failure::{Failure, Turn},
     refs,
 };
@@ -123,6 +124,8 @@ pub enum PromptKind {
     Approval {
         command: String,
         description: String,
+        /// What it does, as far as Hermes says so.
+        facts: Vec<Fact>,
     },
     /// Hermes wants to save new routines, or to change one. It calls them jobs.
     Schedule {
@@ -247,6 +250,7 @@ impl Prompt {
             "approval" => PromptKind::Approval {
                 command: string(value, "command").to_owned(),
                 description: string(value, "description").to_owned(),
+                facts: effect::facts(value),
             },
             "clarify" => PromptKind::Question {
                 text: string(value, "question").to_owned(),
@@ -382,6 +386,8 @@ pub struct Transcript {
     pub started_at: Option<f64>,
     /// Some of the turn wasn't seen, so the stored rows have to be read again when it ends.
     pub is_stale: bool,
+    /// The turn answers a message from another app, which only the stored rows have.
+    pub misses_question: bool,
     segment: Option<Segment>,
     thinking: Option<usize>,
     status: Option<Note>,
@@ -581,6 +587,7 @@ impl Transcript {
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
         self.turn = None;
+        self.misses_question = false;
         self.has_queue = snapshot["pending"].is_array();
         if self.has_queue {
             // The gateway doesn't know what is still being sent. That comes, or it fails, which says so.
@@ -618,13 +625,16 @@ impl Transcript {
                 _ => None,
             })
             .collect();
+        // Hermes stores a reply without the space around it, and may wait for an answer after that.
+        let last = self.last_reply().map(|reply| reply.trim().to_owned());
+        let is_stored = |text: &str| last.as_deref() == Some(text.trim());
         let open_text = turn.segment.as_ref().and_then(|segment| segment.entry);
         for (index, entry) in turn.entries.into_iter().enumerate() {
             match &entry.item {
                 Item::Tool(tool) if tool.state == ToolState::Running && !known.contains(&tool.id) => {
                     self.push(entry.item);
                 }
-                Item::Assistant(text) if open_text == Some(index) && self.last_reply() != Some(text) => {
+                Item::Assistant(text) if open_text == Some(index) && !is_stored(text) => {
                     self.push(entry.item);
                     self.segment = turn
                         .segment
@@ -998,6 +1008,7 @@ impl Transcript {
         self.thinking = None;
         self.status = None;
         self.is_question = true;
+        self.misses_question = false;
         if is_sending {
             self.sending = None;
             return Vec::new();
@@ -1019,6 +1030,7 @@ impl Transcript {
             None => {
                 // The turn came from somewhere else, and its message is only in the stored rows.
                 self.is_stale = true;
+                self.misses_question = is_user;
                 (!is_user).then(|| notice(card))
             }
         };
@@ -2170,7 +2182,11 @@ mod tests {
 
     #[test]
     fn reads_what_an_approval_is_for() {
-        let command = PromptKind::Approval { command: "rm x".into(), description: "Why: tea".into() };
+        let command = PromptKind::Approval {
+            command: "rm x".into(),
+            description: "Why: tea".into(),
+            facts: Vec::new(),
+        };
         for extra in
             [json!({}), json!({"approval_kind": "network"}), json!({"approval_kind": "new", "jobs": []})]
         {
@@ -2488,6 +2504,31 @@ mod tests {
         assert_eq!(items(&chat)[3], assistant("Hello"));
         assert_eq!((chat.started_at, chat.is_stale), (Some(5.5), true));
         assert_eq!(chat.activity(true).unwrap(), "Running u");
+    }
+
+    #[test]
+    fn a_stored_reply_shows_once_while_hermes_waits() {
+        let ask = json!({"kind": "approval", "prompt_id": "p", "execution_generation": 3,
+            "approval_kind": "schedule", "description": "Tea", "choices": ["once", "deny"]});
+        let snapshot =
+            json!({"running": true, "execution_generation": 3, "prompts": [ask.clone()], "pending": []});
+        let events = [event("message.start", json!({"turn_id": "t"})), delta(0, 0, "\nHello\n")];
+        let mut chat = Transcript::default();
+        chat.replace(&[json!({"role": "user", "text": "hi"}), json!({"role": "assistant", "text": "Hello"})]);
+        chat.join(&snapshot, &events, None);
+        assert_eq!(items(&chat), [Item::User("hi".into()), assistant("Hello")]);
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        assert_eq!(items(&chat).len(), 2);
+        // The message of another app is only in the stored rows, so they have to be read for it.
+        chat.apply(&event("message.start", json!({"turn_id": "u"})));
+        assert!(chat.misses_question);
+        chat.join(&snapshot, &events, None);
+        assert!(!chat.misses_question);
+        // What was sent here is there already.
+        chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
+        chat.send("two", "two".into(), 1.);
+        chat.apply(&event("message.start", json!({"turn_id": "v"})));
+        assert!(!chat.misses_question);
     }
 
     const LIMIT: f64 = 4_000_000_000.;

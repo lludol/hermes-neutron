@@ -10,9 +10,10 @@ use crate::{
     ago::now,
     attachment::readable_size,
     chat::{
-        ReplyPart, Status, card, chip, code, column, elapsed, failure, remove, reply_text, unsent_card,
-        user_message, visible,
+        Asking, ReplyPart, Status, below, card, chip, code, column, elapsed, failure, remove, reply_text,
+        unsent_card, user_message, visible,
     },
+    effect,
     groups::rooms::Member,
     lazy::LazyColumn,
     preferences::Preferences,
@@ -257,7 +258,7 @@ impl RoomView {
     }
 
     /// What an agent waits for. An answer is never easier to give than in a chat.
-    fn question(&mut self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn question(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let first = self.state.decisions.first().filter(|_| self.is_live()).cloned();
         self.shown_question.note(first.as_ref().map(Decision::id));
         let decision = first?;
@@ -276,11 +277,11 @@ impl RoomView {
         let buttons = div().flex().flex_wrap().items_center().gap_2();
         let title = |text: String| self.asker(&decision.member, text, theme, cx);
         let is_known = self.room.as_ref().is_some_and(|room| room.member(&decision.member).is_some());
-        let card = card(theme.highlight).min_h_0().flex().flex_col().gap_3();
+        let card = card(theme.highlight).flex().flex_col().gap_3();
         let stop =
             || button("stop-work", "Stop").outline().on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
         Some(match decision.kind {
-            Asked::Approval { command, description, can_allow, .. } => {
+            Asked::Approval { command, description, facts, can_allow, .. } => {
                 let note = match is_known {
                     true => "This can't be allowed in a group, so you can only refuse it here.",
                     false => "This app doesn't know who asks, so you can only refuse it here.",
@@ -288,14 +289,31 @@ impl RoomView {
                 let can_allow = can_allow && is_known;
                 let allow = can_allow.then(|| button("allow", "Allow once").primary().on_click(answer(true)));
                 let deny = button("deny", "Deny").outline().on_click(answer(false));
-                card.child(title(format!("{name} asks for permission")))
-                    .when(!description.is_empty(), |card| card.child(visible(&description)))
-                    .when(!command.is_empty(), |card| {
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(!description.is_empty(), |it| it.child(visible(&description)))
+                    .children(effect::rows(&facts, theme))
+                    .when(!command.is_empty(), |it| {
                         let id = SharedString::from(format!("command-{id}"));
-                        card.child(code(id, visible(&command), theme, cx).min_h(rems(3.)).max_h(rems(12.5)))
-                    })
-                    .when(!can_allow, |card| card.child(div().text_xs().text_color(theme.muted).child(note)))
-                    .child(buttons.children(allow).child(deny).children(more))
+                        it.child(code(id, visible(&command), theme, cx))
+                    });
+                let answers = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(!can_allow, |it| it.child(div().text_xs().text_color(theme.muted).child(note)))
+                    .child(buttons.children(allow).child(deny).children(more));
+                let asking = Asking {
+                    id: SharedString::from(format!("asked-{id}")),
+                    color: theme.highlight,
+                    title: title(format!("{name} asks for permission")),
+                    content,
+                    most: rems(20.),
+                    answers: answers.into_any_element(),
+                };
+                asking.draw(window, cx)
             }
             // Hermes names no single agent if it couldn't start any.
             Asked::Retry if !is_known => {
@@ -659,7 +677,7 @@ impl RoomView {
 }
 
 impl Render for RoomView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
         let error = self.error.clone();
@@ -695,6 +713,7 @@ impl Render for RoomView {
         let activity = self.activity(theme, cx);
         let activity = (!activity.is_empty()).then(|| div().flex().flex_col().children(activity));
         let takes_files = self.takes_files();
+        let (parts, bar) = below(window, cx);
         div()
             .size_full()
             .flex()
@@ -711,21 +730,25 @@ impl Render for RoomView {
             .child(body)
             .child(
                 // A high card gives way as in a chat, so that the message box stays in a low tile.
-                div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
-                    column()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(failure)
-                        .children(self.question(theme, cx))
-                        .children(self.uncertain(theme, cx))
-                        .children(self.missing(theme, cx))
-                        .children(activity)
-                        .children(self.paused(theme, cx))
-                        .children(problems)
-                        .child(self.composer(theme, cx)),
-                ),
+                div()
+                    .relative()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .pb_4()
+                    .pt_1()
+                    .child(
+                        parts
+                            .children(failure)
+                            .children(self.question(theme, window, cx))
+                            .children(self.uncertain(theme, cx))
+                            .children(self.missing(theme, cx))
+                            .children(activity)
+                            .children(self.paused(theme, cx))
+                            .children(problems)
+                            .child(self.composer(theme, cx)),
+                    )
+                    .child(bar),
             )
     }
 }

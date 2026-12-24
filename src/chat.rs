@@ -1,6 +1,7 @@
 //! The open chat: its messages, what Hermes does now, its questions, and the composer.
 
 mod access;
+mod asking;
 mod background;
 mod find;
 pub mod resend;
@@ -13,7 +14,7 @@ use crate::{
     ago::now,
     api::Session,
     attachment::{Attachment, readable_size},
-    device,
+    device, effect,
     files::Files,
     gateway::{Gateway, Refusal},
     highlight::{self, Colors},
@@ -35,6 +36,7 @@ use crate::{
 };
 pub use access::{Shown, is_hidden, visible};
 use anyhow::{Result, anyhow, bail};
+pub use asking::{Asking, below};
 use background::Background;
 use find::Finder;
 use futures::channel::oneshot;
@@ -945,6 +947,7 @@ impl ChatView {
         }
         if is_ours {
             self.changed(changes, cx);
+            self.read_question(cx);
         }
         if has_work_changed {
             self.tick(cx);
@@ -966,6 +969,25 @@ impl ChatView {
                 cx.emit(ChatEvent::Finished);
             }
             _ => {}
+        }
+    }
+
+    /// Reads the chat again if Hermes waits for an answer in a turn of another app. That can take long, and until
+    /// then nobody would see here what the turn is about.
+    fn read_question(&mut self, cx: &mut Context<Self>) {
+        // Hermes only repeats these for sure.
+        let is_repeated =
+            |it: &Prompt| !matches!(it.kind, PromptKind::Secret(_) | PromptKind::Command { .. });
+        let prompts = &self.transcript.prompts;
+        let is_ready = self.transcript.misses_question
+            && !prompts.is_empty()
+            && prompts.iter().all(is_repeated)
+            && self.loading == Loading::Done
+            && !self.is_reading
+            && !self.scroller.read(cx).is_scrolled_up();
+        if is_ready {
+            self.transcript.misses_question = false;
+            self.open(cx);
         }
     }
 
@@ -1881,6 +1903,7 @@ impl ChatView {
         let is_busy = self.answering.is_some() || !self.is_ready();
         let mut buttons = div().flex().flex_wrap().gap_2();
         let card = card(theme.highlight).flex().flex_col().gap_3();
+        let area = SharedString::from(format!("asked-{}", prompt.id));
         Some(match &prompt.kind {
             PromptKind::Secret(secret) => {
                 let command = match secret {
@@ -1888,14 +1911,28 @@ impl ChatView {
                     _ => None,
                 };
                 let fields = self.fields.clone()?;
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child(secret::title(secret)))
-                    .children(secret::text(secret))
-                    .children(command.map(|it| code("command", it, theme, cx).max_h(rems(12.5))))
-                    .child(fields)
-                    .into_any_element()
+                let title = secret::title(secret);
+                let Some(command) = command else {
+                    return Some(
+                        card.child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                            .children(secret::text(secret))
+                            .child(fields)
+                            .into_any_element(),
+                    );
+                };
+                let content = div().flex().flex_col().gap_3().children(secret::text(secret));
+                let asking = Asking {
+                    id: area,
+                    color: theme.highlight,
+                    title: div().font_weight(FontWeight::SEMIBOLD).child(title),
+                    content: content.child(code("command", visible(&command), theme, cx)),
+                    most: rems(20.),
+                    answers: fields.into_any_element(),
+                };
+                asking.draw(window, cx).into_any_element()
             }
-            PromptKind::Command { .. } => return self.command_card(prompt, theme, cx),
-            PromptKind::Approval { command, description } => {
+            PromptKind::Command { .. } => return self.command_card(prompt, theme, window, cx),
+            PromptKind::Approval { command, description, facts } => {
                 // To refuse comes last, and not between two ways to agree.
                 let mut choices = prompt.choices.iter().collect::<Vec<_>>();
                 choices.sort_by_key(|choice| *choice == "deny");
@@ -1909,11 +1946,17 @@ impl ChatView {
                         "deny" => "Deny",
                         other => other,
                     };
+                    let tooltip = match choice.as_str() {
+                        "session" => Some("Allows this, and later ones like it in this chat without asking"),
+                        "always" => Some("Allows this, and later ones like it in all chats without asking"),
+                        _ => None,
+                    };
                     let (prompt, choice) = (prompt.clone(), choice.clone());
                     let button = Button::new(id(&choice))
                         .small()
                         .max_w_full()
                         .label(label.to_owned())
+                        .when_some(tooltip, |button, tooltip| button.tooltip(tooltip))
                         .disabled(is_busy);
                     let button = if choice == "once" { button.primary() } else { button.outline() };
                     buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
@@ -1923,13 +1966,24 @@ impl ChatView {
                         }
                     })));
                 }
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes asks for permission"))
-                    .when(!description.is_empty(), |card| card.child(description.clone()))
-                    .when(!command.is_empty(), |card| {
-                        card.child(code("command", command.clone(), theme, cx).max_h(rems(12.5)))
-                    })
-                    .child(buttons)
-                    .into_any_element()
+                let content = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(!description.is_empty(), |content| content.child(visible(description)))
+                    .children(effect::rows(facts, theme))
+                    .when(!command.is_empty(), |content| {
+                        content.child(code("command", visible(command), theme, cx))
+                    });
+                let asking = Asking {
+                    id: area,
+                    color: theme.highlight,
+                    title: div().font_weight(FontWeight::SEMIBOLD).child("Hermes asks for permission"),
+                    content,
+                    most: rems(20.),
+                    answers: buttons.into_any_element(),
+                };
+                asking.draw(window, cx).into_any_element()
             }
             PromptKind::Schedule { .. } => return self.schedule_card(prompt, theme, window, cx),
             PromptKind::Question { text, is_multiple } => {
@@ -2253,6 +2307,7 @@ impl Render for ChatView {
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
+        let (parts, bar) = below(window, cx);
         div()
             .size_full()
             .flex()
@@ -2267,22 +2322,26 @@ impl Render for ChatView {
             .child(body)
             .child(
                 // A high card that can scroll gives way, so that its buttons and the message box stay in a low tile.
-                div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
-                    column()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(self.failure(theme, cx))
-                        .children(self.prompt(theme, window, cx))
-                        .children(self.lost_card(theme, cx))
-                        .children(self.unsent(theme, cx))
-                        .children(self.model_question(theme, cx))
-                        .children(self.activity(theme, cx))
-                        .children(self.queue(theme, cx))
-                        .children(problems)
-                        .child(self.composer(theme, cx)),
-                ),
+                div()
+                    .relative()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .pb_4()
+                    .pt_1()
+                    .child(
+                        parts
+                            .children(self.failure(theme, cx))
+                            .children(self.prompt(theme, window, cx))
+                            .children(self.lost_card(theme, cx))
+                            .children(self.unsent(theme, cx))
+                            .children(self.model_question(theme, cx))
+                            .children(self.activity(theme, cx))
+                            .children(self.queue(theme, cx))
+                            .children(problems)
+                            .child(self.composer(theme, cx)),
+                    )
+                    .child(bar),
             )
     }
 }
