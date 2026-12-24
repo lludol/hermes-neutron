@@ -35,6 +35,14 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// “Stop”, “Stopping…” and “Run now” are at least this wide, in rems, so that the buttons beside them stay put.
 const RUN_WIDTH: f32 = 6.;
 
+// The page goes by the width of its tile: what doesn't have this much space, in rems, goes on a line of its own.
+/// The name of a detail, and the least that its value has beside it.
+const LABEL_WIDTH: f32 = 8.;
+const VALUE_WIDTH: f32 = 9.;
+/// The time of a run, and the least that its text has beside it.
+const TIME_WIDTH: f32 = 10.;
+const REST_WIDTH: f32 = 5.5;
+
 /// The place that “Stop” and “Run now” share.
 #[derive(Default)]
 struct RunPlace {
@@ -340,8 +348,11 @@ impl RoutineView {
         });
         let about = div()
             .flex()
+            // The state goes below, before the names are cut off.
+            .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_x_2()
+            .gap_y_1()
             .text_xs()
             .children(machine.map(|it| div().min_w_0().truncate().text_color(theme.faint).child(it)))
             .child(
@@ -406,9 +417,11 @@ impl RoutineView {
         rows.extend(routine.script.clone().map(|script| ("Script", script)));
         rows.extend(routine.extras.iter().cloned());
         let rows = rows.into_iter().enumerate().map(|(index, (label, value))| {
-            let label = div().flex_none().w(rems(8.)).text_color(theme.muted).child(label);
+            let label =
+                div().flex_none().w(rems(LABEL_WIDTH)).max_w_full().text_color(theme.muted).child(label);
             let value = selectable(("detail", index), value);
-            div().flex().items_start().gap_2().child(label).child(div().flex_1().min_w_0().child(value))
+            let value = div().flex_1().flex_basis(rems(VALUE_WIDTH)).min_w_0().child(value);
+            div().flex().flex_wrap().items_start().gap_x_2().child(label).child(value)
         });
         div().flex().flex_col().gap_1().children(rows)
     }
@@ -447,20 +460,38 @@ impl RoutineView {
         let tooltip = [time.clone(), said.unwrap_or_default().into(), preview.to_string(), about.into()];
         let tooltip = tooltip.into_iter().filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n");
         let color = if outcome.is_some_and(Outcome::is_bad) { theme.error } else { theme.muted };
+        let rest = div()
+            .flex_1()
+            .flex_basis(rems(REST_WIDTH))
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .children(said.map(|said| div().min_w_0().truncate().text_xs().text_color(color).child(said)))
+            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted).child(preview))
+            .children(took.map(|took| div().flex_none().text_xs().text_color(theme.muted).child(took)));
+        let texts = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            // In a narrow tile, the time has a line of its own, so that it is always whole.
+            .flex_wrap()
+            .items_center()
+            .gap_x_2()
+            .child(div().flex_basis(rems(TIME_WIDTH)).min_w_0().child(time))
+            .child(rest);
         let row = div()
             .id(("run", index))
             .flex()
             .items_center()
             .gap_2()
-            .h(rems(1.875))
+            .min_h(rems(1.875))
             .px_2()
+            .py_0p5()
             .rounded_md()
             .tooltip(title_tooltip(tooltip.into()))
             .child(mark)
-            .child(div().flex_none().w(rems(10.)).truncate().child(time))
-            .children(said.map(|said| div().flex_none().text_xs().text_color(color).child(said)))
-            .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted).child(preview))
-            .children(took.map(|took| div().flex_none().text_xs().text_color(theme.muted).child(took)));
+            .child(texts);
         let Some(chat) = run.chat.clone() else { return row.into_any_element() };
         row.cursor_pointer()
             .hover(|style| style.bg(theme.hover))
@@ -582,6 +613,21 @@ impl Render for RoutineView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{TEXT_SIZE, TEXT_SIZES};
+
+    #[test]
+    fn narrow_tiles_have_space_for_each_line() {
+        // A rem is 16 pixels at the usual text size, and grows with it. The page has 1.25 of them at each side.
+        let content = |tile: f32, text: u8| tile / (16. * f32::from(text) / f32::from(TEXT_SIZE)) - 2.5;
+        let detail = LABEL_WIDTH + 0.5 + VALUE_WIDTH;
+        // Three tiles beside each other in the usual window have the narrow page.
+        assert!(content(260., TEXT_SIZE) < detail);
+        // The narrowest tile with the largest text still has the space that a text asks for.
+        assert!(content(220., *TEXT_SIZES.end()) >= REST_WIDTH);
+        // Details and runs change at about the same width. A run has an icon and a space before its time.
+        let run = 1. + 0.5 + TIME_WIDTH + 0.5 + REST_WIDTH;
+        assert!((detail - run).abs() <= 0.5);
+    }
 
     #[test]
     fn run_now_waits_after_stop_left() {
