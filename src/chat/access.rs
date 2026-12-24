@@ -5,7 +5,7 @@
 
 use super::{
     ChatEvent, ChatView, Loading, Status,
-    cards::{Asking, card_button, card_buttons, card_title},
+    cards::{Asking, card_button, card_buttons, card_id, card_title},
     code,
 };
 use crate::{
@@ -21,10 +21,7 @@ use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
 };
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::thread;
 
 const TITLE: &str = "Let this chat use your computer?";
 
@@ -40,29 +37,8 @@ const TOO_OLD: &str = "This chat can't use your computer. Your Hermes is too old
 const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't get to know it. Turn “Let Hermes \
     ask for this computer” off and on again in the settings.";
 
-/// The user can agree to something that was there for this long. This question may take the place of another
-/// one, and a double click must not answer both.
-pub(super) const LOOK: Duration = Duration::from_millis(600);
-
 /// How many lines a command has before the card counts them.
 const FEW_LINES: usize = 5;
-
-/// The request that the user is asked about, and since when.
-#[derive(Default)]
-pub struct Shown(Option<(String, Instant)>);
-
-impl Shown {
-    pub fn note(&mut self, request: Option<String>) {
-        if self.0.as_ref().map(|(shown, _)| shown) != request.as_ref() {
-            self.0 = request.map(|request| (request, Instant::now()));
-        }
-    }
-
-    /// Whether a click was meant for this request, and not for what was there before.
-    pub fn is_seen(&self, request: &str) -> bool {
-        self.0.as_ref().is_some_and(|(shown, since)| shown == request && since.elapsed() > LOOK)
-    }
-}
 
 impl ChatView {
     /// Whether this chat may run commands on this computer and use its screen.
@@ -165,15 +141,6 @@ impl ChatView {
         }
     }
 
-    /// Remembers since when the user sees a question that a click can agree to.
-    pub(super) fn note_question(&mut self) {
-        let question = self.transcript.prompts.first().and_then(|prompt| match prompt.kind {
-            PromptKind::Secret(_) => None,
-            _ => Some(prompt.id.clone()),
-        });
-        self.shown_question.note(question);
-    }
-
     /// Whether Hermes still waits for an answer. The click may come from a frame that is out of date.
     fn is_asked(&self, id: &str) -> bool {
         self.transcript.prompts.iter().any(|prompt| prompt.id == id)
@@ -184,10 +151,9 @@ impl ChatView {
         if self.has_computer() || !self.is_asked(id) {
             return;
         }
-        if !is_allowed {
-            self.end_access(device::NOT_LET, cx);
-        } else if self.shown_question.is_seen(id) {
-            self.begin_access(cx);
+        match is_allowed {
+            true => self.begin_access(cx),
+            false => self.end_access(device::NOT_LET, cx),
         }
     }
 
@@ -223,9 +189,8 @@ impl ChatView {
         };
         let command = code("device-command", visible(text), theme, cx);
         let content = div().child(WARNING).child(first).child(command);
-        let id = SharedString::from(format!("device-{}", prompt.id));
         let asking = Asking {
-            id,
+            id: card_id(prompt),
             color: theme.warning,
             title: card_title(TITLE),
             content: Some(content),
@@ -308,22 +273,6 @@ pub fn visible(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_double_click_answers_one_question() {
-        let mut shown = Shown::default();
-        let note = |shown: &mut Shown, id: &str| shown.note(Some(id.to_owned()));
-        note(&mut shown, "srq-1");
-        assert!(!shown.is_seen("srq-1"), "it has just come");
-        shown.0.as_mut().unwrap().1 -= LOOK * 2;
-        note(&mut shown, "srq-1");
-        assert!(shown.is_seen("srq-1") && !shown.is_seen("srq-2"));
-        // The next one takes its place.
-        note(&mut shown, "srq-2");
-        assert!(!shown.is_seen("srq-1") && !shown.is_seen("srq-2"));
-        shown.note(None);
-        assert!(!shown.is_seen("srq-2"));
-    }
 
     #[test]
     fn commands_hide_nothing() {

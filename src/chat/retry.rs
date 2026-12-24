@@ -5,6 +5,7 @@ use super::{
     ChatView, card,
     cards::{card_button, card_buttons},
     code,
+    guard::{Look, guard},
 };
 use crate::{
     ago::{now, user_zone},
@@ -12,7 +13,7 @@ use crate::{
     models::Choice,
     theme::{Theme, clock_icon, icon_slot, selectable, title_tooltip},
 };
-use gpui::{AnyElement, Context, FontWeight, SharedString, div, prelude::*, rems};
+use gpui::{AnyElement, Context, FontWeight, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{Disableable, Icon, IconName, Sizable, button::ButtonVariants};
 use jiff::tz::TimeZone;
 use std::time::Duration;
@@ -194,6 +195,9 @@ impl ChatView {
             return;
         }
         let old = std::mem::replace(&mut self.card, card);
+        // The time until a reset is no reason to read it again.
+        let asks = |card: &Option<Card>| card.clone().map(|card| Card { reset: None, ..card });
+        self.card_changes += usize::from(asks(&old) != asks(&self.card));
         let keys = [&old, &self.card].map(|card| card.as_ref().map(|card| card.key));
         let entries = self.transcript.entries().iter().enumerate();
         let places = entries.filter(|(_, entry)| keys.contains(&Some(entry.key))).map(|(index, _)| index);
@@ -205,6 +209,12 @@ impl ChatView {
             }
         });
         self.redraw(cx);
+    }
+
+    /// Looks at the card for the messages, which are cached. It has to do so whenever the chat is drawn.
+    pub(super) fn follow_card(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = self.card.as_ref().map(|card| format!("failed-{}-{}", card.key, self.card_changes));
+        self.card_look = id.map(|id| Look::follow(id.into(), window, cx));
     }
 
     /// The card if the chat stopped at this failure, or else one line about it.
@@ -294,7 +304,7 @@ impl ChatView {
         });
         let buttons = card_buttons().flex_auto().max_w_full().justify_end().children(details_button);
         let buttons = buttons.children(model).children(billing).children(retry).children(go_on);
-        card(color)
+        let card = card(color)
             .flex()
             .flex_col()
             .gap_3()
@@ -302,8 +312,11 @@ impl ChatView {
             .child(text)
             .children(details)
             .children(notes)
-            .child(div().flex().flex_wrap().items_center().gap_2().children(reset).child(buttons))
-            .into_any_element()
+            .child(div().flex().flex_wrap().items_center().gap_2().children(reset).child(buttons));
+        match &self.card_look {
+            Some(look) => guard(card, look).into_any_element(),
+            None => card.into_any_element(),
+        }
     }
 }
 

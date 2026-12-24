@@ -5,6 +5,7 @@ mod answer;
 mod background;
 pub mod cards;
 mod find;
+pub mod guard;
 pub mod resend;
 mod retry;
 mod rewrite;
@@ -35,11 +36,11 @@ use crate::{
     },
     work,
 };
-pub use access::{Shown, is_hidden, visible};
+pub use access::{is_hidden, visible};
 use answer::AnswerBox;
 use anyhow::{Result, anyhow, bail};
 use background::Background;
-use cards::{Asking, card_area, card_button, card_buttons, card_parts, card_title};
+use cards::{Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title};
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
@@ -58,6 +59,7 @@ use gpui_kit::{
         popover::Popover,
     },
 };
+use guard::Look;
 use resend::Resends;
 use rewrite::Editing;
 use serde::{Deserialize, Serialize};
@@ -185,7 +187,8 @@ pub struct ChatView {
     finder: Option<Finder>,
     /// What it may do on this computer, if the user lets it use that.
     access: Option<device::Access>,
-    shown_question: access::Shown,
+    /// The card of what Hermes asks first.
+    asked: Option<Entity<Look>>,
     /// Why the chat can't use this computer.
     access_error: Option<SharedString>,
     /// Why the last message couldn't be changed.
@@ -200,6 +203,9 @@ pub struct ChatView {
     card: Option<retry::Card>,
     /// Keeps the time until a limit ends right.
     card_timer: Option<Task<()>>,
+    /// How many times it became another one.
+    card_changes: usize,
+    card_look: Option<Entity<Look>>,
     /// Hermes was asked for the names of the providers.
     has_asked_names: bool,
     /// Who began the chat, which matters for its first message.
@@ -381,7 +387,9 @@ impl ChatView {
             editing: None,
             finder: None,
             access: None,
-            shown_question: access::Shown::default(),
+            asked: None,
+            card_look: None,
+            card_changes: 0,
             access_error: None,
             rewrite_error: None,
             has_no_answer: false,
@@ -590,6 +598,11 @@ impl ChatView {
 
     /// Reads the chat and follows its events. This also catches up after a lost connection.
     fn open(&mut self, cx: &mut Context<Self>) {
+        self.read(false, cx);
+    }
+
+    /// If `can_fail`, the chat is right as it is, and stays so if this doesn't work.
+    fn read(&mut self, can_fail: bool, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         if self.key.is_new() {
             self.loading = Loading::Done;
@@ -618,6 +631,11 @@ impl ChatView {
                     Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::is_not_found) => {
                         this.loading = Loading::Failed("Hermes doesn't have this chat any more.".into());
                         this.chat_is_gone(cx);
+                    }
+                    Err(_) if can_fail => {
+                        this.loading = Loading::Done;
+                        let early = std::mem::take(&mut this.early);
+                        this.receive(&early, cx);
                     }
                     Err(error) => this.loading = Loading::Failed(error.to_string().into()),
                 }
@@ -973,7 +991,7 @@ impl ChatView {
             && !self.scroller.read(cx).is_scrolled_up();
         if is_ready {
             self.transcript.misses_question = false;
-            self.open(cx);
+            self.read(true, cx);
         }
     }
 
@@ -1084,7 +1102,7 @@ impl ChatView {
         if !self.is_ready() || self.is_box_unsure() || (text.is_empty() && !has_more) {
             return;
         }
-        if question.is_some() && self.answering.is_some() {
+        if question.is_some() && (self.answering.is_some() || !self.has_read_question(window, cx)) {
             return;
         }
         cx.emit(ChatEvent::Sent);
@@ -1292,6 +1310,11 @@ impl ChatView {
         self.transcript.prompts.first().filter(|prompt| matches!(prompt.kind, PromptKind::Question { .. }))
     }
 
+    /// Whether the user could read what Hermes asks, so that what was typed can be the answer.
+    fn has_read_question(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        self.asked.as_ref().is_some_and(|look| look.update(cx, |look, _| look.is_read(window)))
+    }
+
     /// The first prompt, if it asks for something secret.
     fn secret(&self) -> Option<&Prompt> {
         self.transcript.prompts.first().filter(|prompt| matches!(prompt.kind, PromptKind::Secret(_)))
@@ -1311,7 +1334,8 @@ impl ChatView {
         let (id, secret) = (prompt.id.clone(), secret.clone());
         let fields = cx.new(|cx| Fields::new(id, secret, window, cx));
         cx.subscribe_in(&fields, window, |this, fields, SecretEvent(value), window, cx| {
-            if !this.is_live() {
+            // To skip it can't do any harm.
+            if !this.is_live() || !value.is_empty() && !this.has_read_question(window, cx) {
                 return;
             }
             let Some(gateway) = this.gateway.clone() else { return };
@@ -1914,7 +1938,6 @@ impl ChatView {
         let prompt = self.transcript.prompts.first()?;
         let is_busy = self.answering.is_some() || !self.is_ready();
         let mut buttons = card_buttons();
-        let area = SharedString::from(format!("asked-{}", prompt.id));
         let (title, content, answers) = match &prompt.kind {
             PromptKind::Secret(secret) => {
                 let command = match secret {
@@ -1954,10 +1977,7 @@ impl ChatView {
                         .disabled(is_busy);
                     let button = if choice == "once" { button.primary() } else { button.outline() };
                     buttons = buttons.child(button.on_click(cx.listener(move |this, _, _, cx| {
-                        // A second click must not agree to the card that comes next.
-                        if choice == "deny" || this.shown_question.is_seen(&prompt.id) {
-                            this.answer(&prompt, "approval.respond", json!({"choice": choice}), cx);
-                        }
+                        this.answer(&prompt, "approval.respond", json!({"choice": choice}), cx);
                     })));
                 }
                 let content = div()
@@ -1980,9 +2000,6 @@ impl ChatView {
                         card_button(id(&format!("choice-{index}")), choice.clone()).disabled(is_busy);
                     let button = if is_picked { button.primary() } else { button.outline() };
                     buttons = buttons.child(button.on_click(cx.listener(move |this, _, window, cx| {
-                        if !this.shown_question.is_seen(&prompt.id) {
-                            return;
-                        }
                         if !is_multiple {
                             return this.answer_question(&prompt, answer.clone(), cx);
                         }
@@ -2020,14 +2037,15 @@ impl ChatView {
             }
         };
         let (color, answers) = (theme.highlight, Some(answers));
-        let asking = Asking { id: area, color, title, content, most: rems(20.), answers };
+        let asking = Asking { id: card_id(prompt), color, title, content, most: rems(20.), answers };
         Some(asking.draw(window, cx))
     }
 
     /// Says that Hermes lost a turn, and why new messages wait.
     fn lost_card(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let lost = self.transcript.lost.clone()?;
-        let (id, color, most) = ("lost".into(), theme.highlight, rems(20.));
+        let id = SharedString::from(format!("lost-{}-{}", lost.id, lost.is_held));
+        let (color, most) = (theme.highlight, rems(20.));
         if lost.is_held {
             // Hermes stops looking after a while, and doesn't say so.
             let title = card_title("Hermes may still work on the last answer");
@@ -2060,6 +2078,7 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let question = self.model.question.clone()?;
         let title = card_title(format!("Use {}?", question.choice.model));
+        let id = format!("model-{}-{}", question.choice.provider, question.choice.model).into();
         let (choice, token) = (question.choice, question.token);
         let answers = card_buttons()
             .child(card_button("use-model", "Use it").primary().on_click(cx.listener(
@@ -2074,9 +2093,8 @@ impl ChatView {
                 },
             )));
         let (content, answers) = (Some(div().child(question.text)), Some(answers));
-        let asking =
-            Asking { id: "model".into(), color: theme.highlight, title, content, most: rems(20.), answers };
-        Some(asking.draw(window, cx))
+        let (color, most) = (theme.highlight, rems(20.));
+        Some(Asking { id, color, title, content, most, answers }.draw(window, cx))
     }
 
     fn model_button(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
@@ -2276,7 +2294,8 @@ impl Render for ChatView {
         self.update_fields(window, cx);
         self.update_answer_box(window, cx);
         self.restore_edit(window, cx);
-        self.note_question();
+        self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
+        self.follow_card(window, cx);
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();

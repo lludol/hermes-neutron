@@ -1,6 +1,10 @@
 //! What all cards share: buttons that fit into a narrow tile, and content that scrolls in a low one.
 
-use super::card;
+use super::{
+    card,
+    guard::{Look, Part, guard},
+};
+use crate::transcript::Prompt;
 use gpui::{
     AnyElement, App, Bounds, Div, ElementId, FontWeight, Hsla, Pixels, Rems, ScrollHandle, SharedString,
     Window, div, prelude::*, px, rems,
@@ -33,6 +37,11 @@ pub fn card_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
     button.when(may_not_fit, |button| button.tooltip(label))
 }
 
+/// The id of the card for this prompt.
+pub fn card_id(prompt: &Prompt) -> SharedString {
+    format!("asked-{}", prompt.id).into()
+}
+
 /// The parts of a card below each other.
 pub fn card_parts() -> Div {
     div().flex().flex_col().gap_3()
@@ -45,7 +54,8 @@ pub fn card_title(text: impl Into<SharedString>) -> Div {
 /// A card above the message box. What it is about scrolls if it is high or if there is little space, and the buttons
 /// below it stay in view.
 pub struct Asking {
-    /// It names what the card is for, so that the next one begins at its top.
+    /// It names what the card is for, so that the next one begins at its top, and gets no click that was meant for
+    /// this one.
     pub id: SharedString,
     pub color: Hsla,
     pub title: Div,
@@ -73,11 +83,14 @@ impl Asking {
         let known =
             window.use_keyed_state((ElementId::from(id.clone()), "heights"), cx, |_, _| Heights::default());
         let heights = *known.read(cx);
+        let look = Look::follow(id.clone(), window, cx);
         let least = heights.content.min(LEAST.to_pixels(window.rem_size()).max(LEAST_BAR));
         let measure = {
-            let known = known.clone();
+            let (known, look) = (known.clone(), look.clone());
             move |parts: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
-                let [first, content, .., last] = parts[..] else { return };
+                // The guard is the last of them.
+                let [first, content, last, _] = parts[..] else { return };
+                look.update(cx, |look, _| look.place(Part::Buttons, last));
                 // The space and the line around all of it are a part of the card.
                 let edge = rems(1.5).to_pixels(window.rem_size()) + px(2.);
                 let around = last.bottom() - first.top() - content.size.height + edge;
@@ -103,7 +116,7 @@ impl Asking {
                 .child(answers.unwrap_or_else(div).flex_none()),
             None => card.children(answers.map(|it| it.flex_none())),
         };
-        card.into_any_element()
+        guard(card, &look).into_any_element()
     }
 }
 

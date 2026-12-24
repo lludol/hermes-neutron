@@ -2,7 +2,7 @@
 
 use super::{
     ChatView,
-    cards::{Asking, card_button, card_buttons, card_parts, card_title},
+    cards::{Asking, card_button, card_buttons, card_id, card_parts, card_title},
     visible,
 };
 use crate::{
@@ -62,9 +62,7 @@ impl ChatView {
             let (prompt, choice) = (prompt.clone(), choice.clone());
             button.when_some(tooltip, |button, tooltip| button.tooltip(tooltip)).on_click(cx.listener(
                 move |this, _, _, cx| {
-                    // A second click must not agree to the card that comes next.
-                    let is_meant = choice == "deny" || this.shown_question.is_seen(&prompt.id);
-                    if is_meant && let Some(answer) = prompt.approval(&choice, &this.unticked) {
+                    if let Some(answer) = prompt.approval(&choice, &this.unticked) {
                         this.answer(&prompt, "approval.respond", answer, cx);
                     }
                 },
@@ -82,7 +80,7 @@ impl ChatView {
             div().child(text).children(rows)
         });
         let (title, answers) = (card_title(title), Some(answers));
-        let (id, color, most) = (id("schedule"), theme.highlight, rems(20.));
+        let (id, color, most) = (card_id(prompt), theme.highlight, rems(20.));
         Some(Asking { id, color, title, content, most, answers }.draw(window, cx))
     }
 }

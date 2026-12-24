@@ -2,7 +2,7 @@
 //! the card. What was there before stays a message until the user puts it aside, so that no draft goes out as an
 //! answer. In the same way, an answer that comes too late never goes out as a message without a word about it.
 
-use super::{ChatView, access::LOOK, rewrite::Editing};
+use super::{ChatView, guard::LOOK, rewrite::Editing};
 use crate::{attachment::Attachment, refs::Kept, theme::Theme, transcript::Prompt};
 use gpui::{Context, Div, SharedString, Window, div, prelude::*};
 use std::time::Instant;

@@ -21,7 +21,7 @@ use self::{
 use crate::{
     ago::now,
     attachment::Attachment,
-    chat::{ChatKey, Reply, Shown, Status},
+    chat::{ChatKey, Reply, Status},
     gateway::{self, Gateway},
     groups::{
         Groups, GroupsEvent, is_final, reason,
@@ -111,7 +111,6 @@ pub struct RoomView {
     is_continuing: bool,
     /// The question whose answer is on its way.
     answering: Option<String>,
-    shown_question: Shown,
     /// The agents of other machines that the room is being connected to, or why that didn't work.
     seating: HashMap<String, Option<SharedString>>,
     ticking: Option<Task<()>>,
@@ -214,7 +213,6 @@ impl RoomView {
             is_stopping: false,
             is_continuing: false,
             answering: None,
-            shown_question: Shown::default(),
             seating: HashMap::new(),
             ticking: None,
         }
@@ -609,7 +607,7 @@ impl RoomView {
     fn answer(&mut self, id: &str, is_allowed: bool, cx: &mut Context<Self>) {
         let decision = self.state.decisions.iter().find(|decision| decision.id() == id).cloned();
         let Some(Decision { member, task, generation, kind }) = decision else { return };
-        if self.answering.is_some() || is_allowed && !self.shown_question.is_seen(id) {
+        if self.answering.is_some() {
             return;
         }
         let mut params = json!({"member_id": member, "task_id": task, "execution_generation": generation});
