@@ -20,10 +20,10 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, answer questions and permissions, cards for limits, shared read state | Commands with `/`, live to-do list, voice, export |
+| **Chats** | Write, queue, edit and retry messages, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice, export |
 | **Inbox** | The results of routines from all machines | Notifications |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
-| **Routines** | Make, change, run, pause and delete them, see earlier runs | Stop one that runs, templates, model and skills |
+| **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
 | **Usage** | | Statistics, and how much of your plan is left |
 | **Settings** | Several machines, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends, default model |
@@ -53,42 +53,37 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 - A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
 - Reply to one message (`reply_to` of `prompt.submit`). First find out what Hermes does with it.
 
-#### 3. The to-do list of Hermes
-
-- Show it live in the chat while Hermes works (event `todo.updated`).
-
-#### 4. Usage of the plan
+#### 3. Usage of the plan
 
 - Show how much of the plan is used and when it resets (`session.account_usage`). It should always be visible. Ideas: a status bar at the bottom, or the sidebar at the left with details on hover. Not decided yet.
 
-#### 5. Groups: rename, change members, delete
+#### 4. Groups: rename, change members, delete
 
 - Today this works only in the official app.
 
-#### 6. Undo for a routine
+#### 5. Undo for a routine
 
 - Hermes 1.1.0 saves a routine that was clearly asked for without a question. Show that in the chat, with an Undo.
 
-#### 7. Notifications for the inbox
+#### 6. Notifications for the inbox
 
 - Tell the desktop about new results of routines, with a way to turn it off.
 
-#### 8. Usage page
+#### 7. Usage page
 
 A page with good statistics about the use of Hermes over time.
 
 - See first what `/api/analytics/usage`, `/api/analytics/models`, `/api/sessions/stats` and `usage.bars` give, for all profiles and machines.
 - Use for each day, week and month, by model, profile and machine: tokens, chats, and cost where it is known. A subscription has no cost for each message, so don't show a made-up one.
 - Clear charts in all sets of colors, light and dark, that can also be read in a narrow window.
-- Fits together with the usage of the plan (4).
+- Fits together with the usage of the plan (3).
 
-#### 9. What is missing in the pages we have
+#### 8. What is missing in the pages we have
 
 Found by comparing the API of Hermes 1.1.0 with the app, by name only. Check first whether a part is there already.
 
 Routines:
 
-- Stop a routine that runs (`/api/cron/jobs/{id}/cancel`). Small, and it can save money.
 - Start from a template (`/api/cron/blueprints`).
 - Change the model and the skills of a routine.
 
@@ -133,14 +128,14 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
-| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, pausing and deleting them |
+| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 
 | WebSocket | For |
 |---|---|
 | `session.create`, `prompt.submit` | Starting a chat and sending messages |
-| `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live |
+| `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live, with the to-do list of Hermes (`todo_state`, events `todo.updated` and `tool.complete`) |
 | `session.active_list` | Showing where Hermes works or waits for you |
 | `subagent.roster`, `subagent.list`, `process.list` | Showing where subagents and background commands go on |
 | `subagent.interrupt`, `process.kill` | Stopping one of them |

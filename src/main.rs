@@ -37,6 +37,7 @@ mod store;
 mod tags;
 mod theme;
 mod tiles;
+mod todo;
 mod transcript;
 mod work;
 mod workspace;

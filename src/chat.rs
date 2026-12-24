@@ -11,6 +11,7 @@ mod retry;
 mod rewrite;
 mod run;
 mod schedule;
+mod todo;
 mod waiting;
 
 use crate::{
@@ -44,13 +45,14 @@ use answer::{AnswerBox, Receipt};
 use anyhow::{Result, anyhow, bail};
 use background::Background;
 use cards::{
-    Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title, rows_width, scrolling_rows,
+    Asking, card_area, card_button, card_buttons, card_id, card_parts, card_title, rows_height, rows_width,
+    scrolling_rows,
 };
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
     Anchor, AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter,
-    ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, Rems, SharedString, Stateful,
+    ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, Pixels, Rems, SharedString, Stateful,
     StyleRefinement, Task, WeakEntity, Window, div, img, prelude::*, rems,
 };
 use gpui_kit::{
@@ -102,6 +104,12 @@ const SHORT_QUEUED: usize = 80;
 
 /// In a narrower queue, the buttons take only the space that they need.
 const WIDE_QUEUE: Rems = rems(24.);
+
+/// How high the messages of the queue can get before they scroll.
+const MOST_QUEUE: Rems = rems(13.75);
+
+/// What the queue has around its messages: its title, the space and the line.
+const AROUND_QUEUE: Rems = rems(2.125);
 
 /// How long the app says that a message couldn't be pushed.
 const PUSH_NOTE: Duration = Duration::from_secs(6);
@@ -298,6 +306,8 @@ pub struct ChatView {
     is_stopping: bool,
     /// What goes on besides the turn.
     background: Background,
+    /// The to-do list of Hermes.
+    plan: todo::Plan,
 }
 
 /// A reply as it is drawn.
@@ -392,6 +402,7 @@ impl ChatView {
         cx.observe_global::<Preferences>(|this, cx| {
             // The steps take space or not, and the text may have another size.
             this.replies.values().for_each(|reply| reply.heights.borrow_mut().forget_all());
+            this.plan.forget_heights();
             this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             cx.notify();
         })
@@ -476,6 +487,7 @@ impl ChatView {
             fields: None,
             is_stopping: false,
             background: Background::default(),
+            plan: todo::Plan::default(),
         }
     }
 
@@ -718,6 +730,7 @@ impl ChatView {
         }
         let shown = self.transcript.entries().len();
         self.transcript.join(&snapshot, &events, last_user_message);
+        self.read_todos(&snapshot, &events);
         for event in &events {
             self.follow_work(event, cx);
         }
@@ -727,10 +740,12 @@ impl ChatView {
             if event.session_id == self.session_id && (event.seq > last_seq || event.is_uncounted()) {
                 self.remember(&event);
                 self.follow_work(&event, cx);
+                self.follow_todos(&event);
                 self.transcript.apply(&event);
                 self.model.follow(&event);
             }
         }
+        self.end_todos();
         self.open_reply = self.transcript.open_reply();
         let count = self.transcript.entries().len();
         if !is_same || count != shown || self.transcript.phase != Phase::Idle {
@@ -968,8 +983,8 @@ impl ChatView {
                 return self.open(cx);
             }
             self.remember(event);
-            has_work_changed |= self.follow_work(event, cx);
-            if work::is_ours(event) {
+            has_work_changed |= self.follow_work(event, cx) | self.follow_todos(event);
+            if work::is_ours(event) || crate::todo::is_ours(event) {
                 // There can be many of them, and they change nothing else.
                 continue;
             }
@@ -993,6 +1008,7 @@ impl ChatView {
             changes.extend(self.transcript.apply(event));
             self.model.follow(event);
         }
+        self.end_todos();
         if is_ours {
             self.changed(changes, cx);
             self.read_question(cx);
@@ -2004,15 +2020,17 @@ impl ChatView {
         let rows = queued.iter().enumerate().map(|(index, message)| {
             let look = look.as_ref().filter(|it| it.1 == message.submission).map(|it| &it.0);
             let place = format!("{}/{count}", index + 1);
-            self.queued_message(place, message, look, has_places, theme, cx).into_any_element()
+            // Once a message is gone, another one can come under the pointer.
+            let cancel = Look::follow(format!("cancel-{}", message.submission).into(), window, cx);
+            self.queued_message(place, message, (look, &cancel), has_places, theme, cx).into_any_element()
         });
         let rows = rows.collect::<Vec<_>>();
-        let (list, least) = scrolling_rows("queue", rows, rems(13.75), window, cx);
+        let (list, least) = scrolling_rows("queue", rows, MOST_QUEUE, window, cx);
         // It gives way in a low tile, so that the message box stays.
         let card = div()
             .flex()
             .flex_col()
-            .min_h(rems(2.125).to_pixels(window.rem_size()) + least)
+            .min_h(AROUND_QUEUE.to_pixels(window.rem_size()) + least)
             .p_1()
             .pr_3()
             .rounded_md()
@@ -2023,13 +2041,24 @@ impl ChatView {
         Some(card.text_color(theme.muted).child(title).child(list).into_any_element())
     }
 
-    /// A message of the queue. It gets an arrow if there is a `look` at that. If it `has_places` for the
+    /// How high the queue is where it has all the space that it wants, with the space below it.
+    fn queue_height(&self, window: &mut Window, cx: &mut Context<Self>) -> Pixels {
+        if self.transcript.queued.is_empty() {
+            return Pixels::ZERO;
+        }
+        let rem = window.rem_size();
+        let rows = rows_height("queue", window, cx).min(MOST_QUEUE.to_pixels(rem));
+        rows + (AROUND_QUEUE + rems(0.5)).to_pixels(rem)
+    }
+
+    /// A message of the queue. It gets an arrow if there is a `look` at that, and the button
+    /// that cancels it always has one. If it `has_places` for the
     /// pencil and the arrow, they stay empty where it has none.
     fn queued_message(
         &self,
         place: String,
         message: &Queued,
-        look: Option<&Entity<Look>>,
+        (look, cancel_look): (Option<&Entity<Look>>, &Entity<Look>),
         has_places: bool,
         theme: Theme,
         cx: &mut Context<Self>,
@@ -2083,12 +2112,13 @@ impl ChatView {
             .icon(Icon::new(IconName::Close).text_color(theme.muted))
             .tooltip("Cancel this message")
             .disabled(!can_cancel)
-            .on_click(cx.listener(move |this, _, _, cx| {
+            .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                if let Some(id) = id.clone() {
+                if let Some(id) = id.clone().filter(|_| click.click_count() == 1) {
                     this.cancel_queued(id, cx);
                 }
             }));
+        let cancel = guard(div().child(cancel), cancel_look);
         let text = div()
             .flex_1()
             .min_w_0()
@@ -2554,11 +2584,17 @@ impl Render for ChatView {
             self.lost_card(theme, window, cx),
             self.unsent(theme, window, cx),
             self.model_question(theme, window, cx),
-            self.activity(theme, cx),
-            self.queue(theme, window, cx),
         ];
-        let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
+        let has_cards = cards.iter().any(Option::is_some);
+        let queue = self.queue(theme, window, cx);
+        let below = [
+            self.activity(theme, cx),
+            self.todo_line(has_cards, self.queue_height(window, cx), theme, window, cx),
+            queue,
+        ];
+        let cards = card_area(cards.into_iter().chain(below).flatten().collect(), window, cx);
         div()
+            .on_children_prepainted(self.follow_tile(cx))
             .size_full()
             .flex()
             .flex_col()
@@ -2576,14 +2612,16 @@ impl Render for ChatView {
             .child(
                 // The cards and the queue give way in a low tile, so that the message box stays.
                 div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
-                    column()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(cards)
-                        .children(problems)
-                        .child(self.composer(theme, cx)),
+                    column().min_h_0().flex().flex_col().gap_2().children(cards).child(
+                        div()
+                            .on_children_prepainted(self.follow_below(cx))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(problems)
+                            .child(self.composer(theme, cx)),
+                    ),
                 ),
             )
     }

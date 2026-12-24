@@ -99,6 +99,20 @@ pub fn push_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/corner-down-right.svg"))
 }
 
+pub fn todo_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/list-todo.svg"))
+}
+
+/// Something that nobody has begun.
+pub fn circle_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/circle.svg"))
+}
+
+/// What is being done now.
+pub fn arrow_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/arrow-right.svg"))
+}
+
 pub fn clock_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/clock.svg"))
 }

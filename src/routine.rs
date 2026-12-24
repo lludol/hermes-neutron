@@ -24,10 +24,39 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
 };
 use jiff::Timestamp;
+use std::time::{Duration, Instant};
 
 /// How many runs are read at first, and if the user wants more.
 const FEW_RUNS: usize = 20;
 const MORE_RUNS: usize = 50;
+
+/// How long “Run now” takes no click after “Stop” left its place, so that a click meant for “Stop” starts nothing.
+const SETTLE: Duration = Duration::from_millis(1500);
+/// “Stop”, “Stopping…” and “Run now” are at least this wide, in rems, so that the buttons beside them stay put.
+const RUN_WIDTH: f32 = 6.;
+
+/// The place that “Stop” and “Run now” share.
+#[derive(Default)]
+struct RunPlace {
+    has_stop: bool,
+    stop_left: Option<Instant>,
+}
+
+impl RunPlace {
+    /// Takes note of what is there now. Says whether “Stop” has just left.
+    fn see(&mut self, has_stop: bool, now: Instant) -> bool {
+        let has_left = self.has_stop && !has_stop;
+        self.has_stop = has_stop;
+        if has_left {
+            self.stop_left = Some(now);
+        }
+        has_left
+    }
+
+    fn is_settling(&self, now: Instant) -> bool {
+        self.stop_left.is_some_and(|left| now.saturating_duration_since(left) < SETTLE)
+    }
+}
 
 pub enum RoutineEvent {
     /// Its tab looks different now.
@@ -59,6 +88,9 @@ pub struct RoutineView {
     latest: Option<String>,
     is_connected: bool,
     status: Status,
+    run_place: RunPlace,
+    /// Draws the page again once “Run now” takes a click, since nothing else may.
+    settling: Option<Task<()>>,
     /// What Hermes said when it made the routine.
     warning: Option<SharedString>,
 }
@@ -87,6 +119,8 @@ impl RoutineView {
             latest: None,
             is_connected: false,
             status: Status::Idle,
+            run_place: RunPlace::default(),
+            settling: None,
             warning: None,
         };
         if this.key.is_new() {
@@ -130,6 +164,7 @@ impl RoutineView {
         self.is_connected = is_connected;
         let is_starting = routines.is_starting(&self.key);
         let routine = routines.routine(&self.key);
+        let has_stop = routine.map(|it| it.stoppable.is_some());
         let known = routine.map(|it| (it.title.clone(), it.is_running, it.latest.clone()));
         let is_running = is_starting || known.as_ref().is_some_and(|(_, is_running, _)| *is_running);
         let status = if is_running { Status::Working } else { Status::Idle };
@@ -137,6 +172,12 @@ impl RoutineView {
         if self.title != title || self.status != status {
             (self.title, self.status) = (title, status);
             cx.emit(RoutineEvent::Changed);
+        }
+        if has_stop.is_some_and(|has_stop| self.run_place.see(has_stop, Instant::now())) {
+            self.settling = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(SETTLE).await;
+                this.update(cx, |_, cx| cx.notify()).ok();
+            }));
         }
         if let Some((.., latest)) = known {
             let is_new = self.latest.as_ref() != Some(&latest);
@@ -206,8 +247,31 @@ impl RoutineView {
         });
     }
 
+    /// Takes the place of “Run now” while Hermes has a run that it can stop.
+    fn stop_button(&self, routine: &Routine, cx: &mut Context<Self>) -> Option<Button> {
+        let run = routine.stoppable.clone()?;
+        let routines = self.routines.read(cx);
+        let is_stopping = routines.is_stopping(&self.key, &run);
+        let is_busy = routines.is_changing(&self.key) || !self.is_connected;
+        let label = if is_stopping { "Stopping…" } else { "Stop" };
+        let button = Button::new("stop").small().outline().min_w(rems(RUN_WIDTH)).label(label);
+        let button = button.disabled(is_busy || is_stopping);
+        let (is_last, title) = (routine.is_last_run, routine.title.clone());
+        Some(button.on_click(cx.listener(move |this, _, window, cx| {
+            let (routines, key, run) = (this.routines.clone(), this.key.clone(), run.clone());
+            if !is_last {
+                return routines.update(cx, |routines, cx| routines.stop(&key, run.clone(), cx));
+            }
+            let text = format!("This is the last run of “{title}”. If you stop it, the routine is finished and can't run again.");
+            ask::confirm("Stop its last run?", text, "Stop", window, cx, move |cx| {
+                routines.update(cx, |routines, cx| routines.stop(&key, run.clone(), cx));
+            });
+        })))
+    }
+
     /// What can be done with the routine.
     fn buttons(&self, routine: &Routine, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let stop = self.stop_button(routine, cx);
         let routines = self.routines.read(cx);
         let is_busy = routines.is_changing(&self.key) || !self.is_connected;
         let is_running = self.status == Status::Working;
@@ -219,11 +283,15 @@ impl RoutineView {
             (false, true) => "Resume and run now",
             (false, false) => "Run now",
         };
-        let run = Button::new("run").small().primary().label(label).disabled(is_busy || is_running);
+        let is_settling = self.run_place.is_settling(Instant::now());
+        let run = Button::new("run").small().primary().min_w(rems(RUN_WIDTH)).label(label);
+        let run = run.disabled(is_busy || is_running || is_settling);
         let run = run.on_click(cx.listener(|this, _, _, cx| {
             let key = this.key.clone();
             this.routines.update(cx, |routines, cx| routines.start(&key, cx));
         }));
+        // Hermes refuses to run what is finished.
+        let run = stop.or_else(|| (!is_finished).then_some(run));
         let switch = (!is_finished).then(|| {
             let button =
                 Button::new("switch").small().outline().label(if is_paused { "Resume" } else { "Pause" });
@@ -242,8 +310,6 @@ impl RoutineView {
             let text = "It is over, and can't run or be changed any more. Make a new one to do it again.";
             div().text_xs().text_color(theme.muted).child(text)
         });
-        // Hermes refuses to run what is finished.
-        let run = (!is_finished).then_some(run);
         div()
             .flex()
             .flex_wrap()
@@ -510,5 +576,28 @@ impl Render for RoutineView {
             },
         };
         div().size_full().bg(theme.background).track_focus(&self.focus).child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_now_waits_after_stop_left() {
+        let start = Instant::now();
+        let later = |millis| start + Duration::from_millis(millis);
+        let mut place = RunPlace::default();
+        // A page that was just opened for a routine that doesn't run.
+        assert!(!place.see(false, start) && !place.is_settling(start));
+        assert!(!place.see(true, later(100)) && !place.is_settling(later(100)));
+        assert!(place.see(false, later(5000)));
+        assert!(place.is_settling(later(5000)) && place.is_settling(later(6499)));
+        // More news don't make it wait longer.
+        assert!(!place.see(false, later(6000)));
+        assert!(!place.is_settling(later(6500)));
+        // Each time that “Stop” leaves counts anew.
+        place.see(true, later(7000));
+        assert!(place.see(false, later(8000)) && place.is_settling(later(9000)));
     }
 }
