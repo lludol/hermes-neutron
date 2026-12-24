@@ -31,17 +31,14 @@ pub fn split(row: &Value, text: &str) -> Option<Vec<Part>> {
     if !text.starts_with(USER) && !text.starts_with(HERMES) {
         return None;
     }
-    let known = &row["display_metadata"];
-    let count = known["submission_ids"].as_array().map(Vec::len);
-    // Hermes names all messages of a turn that it joined, and only one if somebody wrote just this.
-    if count.is_none() && known["submission_id"].is_string() {
+    if is_single(row) {
         return None;
     }
-    let (text, files) = split_files(text);
-    let mut parts = match count {
-        None if !lines(text).any(|(_, line)| is_end(line)) => split_unmarked(text)?,
-        _ => split_marked(text)?,
-    };
+    let count = row["display_metadata"]["submission_ids"].as_array().map(Vec::len);
+    let has_marks = count.is_some() || lines(text).any(|(_, line)| is_end(line));
+    // Without a mark after it, a file at the end can be one that the news name.
+    let (text, files) = split_files(text, |line| is_file(line) && (has_marks || !line.contains("@file:")));
+    let mut parts = if has_marks { split_marked(text, count.is_some())? } else { split_unmarked(text)? };
     let own = parts.iter().filter(|part| matches!(part, Part::User(_))).count();
     if own == 0 || own == parts.len() || count.is_some_and(|count| count != own) {
         return None;
@@ -53,13 +50,32 @@ pub fn split(row: &Value, text: &str) -> Option<Vec<Part>> {
     Some(parts)
 }
 
-/// Splits what the gateway joined. Each part of Hermes has a mark at its end.
-fn split_marked(mut rest: &str) -> Option<Vec<Part>> {
+/// Whether Hermes has joined this message of the user with news, or may have done so. The parts of some can't be told
+/// apart, since the output of a command can have any text.
+pub fn is_joined(row: &Value, text: &str) -> bool {
+    let text = text.trim();
+    let other = match () {
+        _ if text.starts_with(USER) => HERMES,
+        _ if text.starts_with(HERMES) => USER,
+        _ => return false,
+    };
+    !is_single(row) && lines(text).any(|(_, line)| line == other)
+}
+
+/// Whether somebody wrote just this. Hermes names all messages of a turn that it joined, and else only one.
+fn is_single(row: &Value) -> bool {
+    let known = &row["display_metadata"];
+    !known["submission_ids"].is_array() && known["submission_id"].is_string()
+}
+
+/// Splits what the gateway joined. Each part of Hermes has a mark at its end. If Hermes doesn't say how many messages of
+/// the user there are, a label between two of them stays, since a person can have written it.
+fn split_marked(mut rest: &str, is_counted: bool) -> Option<Vec<Part>> {
     let mut parts = Vec::new();
     while !rest.is_empty() {
         let (part, after) = match after_label(rest, HERMES) {
             Some(text) => news(text)?,
-            None => words(after_label(rest, USER)?)?,
+            None => words(after_label(rest, USER)?, is_counted)?,
         };
         parts.push(part);
         rest = after;
@@ -78,11 +94,13 @@ fn news(text: &str) -> Option<(Part, &str)> {
 }
 
 /// Reads a message of the user, and returns what comes after it.
-fn words(text: &str) -> Option<(Part, &str)> {
-    let is_next = |start: usize| text[..start].ends_with("\n\n") && starts_part(&text[start..]);
+fn words(text: &str, is_counted: bool) -> Option<(Part, &str)> {
+    let is_own = |start: usize| !is_counted && text[start..].starts_with(USER);
+    let is_next =
+        |start: usize| text[..start].ends_with("\n\n") && starts_part(&text[start..]) && !is_own(start);
     let end = lines(text).map(|(start, _)| start).find(|start| is_next(*start)).unwrap_or(text.len());
     let own = &text[..end];
-    let has_marks = lines(own).any(|(_, line)| is_end(line) || line == HERMES || line == USER);
+    let has_marks = lines(own).any(|(_, line)| is_end(line) || line == HERMES || is_counted && line == USER);
     (!has_marks).then(|| (Part::User(own.trim().to_owned()), &text[end..]))
 }
 
@@ -99,7 +117,7 @@ fn split_unmarked(text: &str) -> Option<Vec<Part>> {
 }
 
 /// Cuts the lines at the end off that only name files.
-fn split_files(text: &str) -> (&str, &str) {
+fn split_files(text: &str, is_file: impl Fn(&str) -> bool) -> (&str, &str) {
     let is_file = |line: &&str| line.trim().is_empty() || is_file(line.trim());
     let files = text.rsplit('\n').take_while(is_file).map(|line| line.len() + 1).sum::<usize>();
     let end = text.len().saturating_sub(files);
@@ -141,14 +159,10 @@ fn lines(text: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 /// The start of the first message of a chat, which Hermes has put on one line. If that is only what Hermes
-/// added, nothing is left.
+/// added, nothing is left. The label of the user stays, since a person can have written it.
 pub fn preview(line: &str) -> &str {
-    let after = |label: &str| line.strip_prefix(label)?.strip_prefix(' ');
-    match (after(HERMES), after(USER)) {
-        (Some(added), _) if is_news(added) => "",
-        (_, Some(words)) => words,
-        _ => line,
-    }
+    let added = line.strip_prefix(HERMES).and_then(|line| line.strip_prefix(' '));
+    if added.is_some_and(is_news) { "" } else { line }
 }
 
 /// The words around the hits of a search, `marked` with `>>>` and `<<<`, without the labels next to them.
@@ -210,7 +224,15 @@ mod tests {
     fn check(count: usize, parts: &[String], expected: &[Part]) {
         let text = parts.join("\n\n");
         assert_eq!(split(&row(count), &text).as_deref(), Some(expected));
-        assert_eq!(split(&json!({"role": "user"}), &text).as_deref(), Some(expected));
+        // Without the number of messages, a label between two of them stays.
+        let mut whole: Vec<Part> = Vec::new();
+        for part in expected {
+            match (whole.last_mut(), part) {
+                (Some(Part::User(before)), Part::User(next)) => *before += &format!("\n\n{USER}\n{next}"),
+                _ => whole.push(part.clone()),
+            }
+        }
+        assert_eq!(split(&json!({"role": "user"}), &text), Some(whole));
     }
 
     #[track_caller]
@@ -289,6 +311,17 @@ mod tests {
     }
 
     #[test]
+    fn a_label_that_nobody_counted_stays_visible() {
+        let make = command("make", "ok");
+        let words = format!("See:\n\n{USER}\nfoo");
+        // The user can have written the second one.
+        let parts = [added(&make), own(&words)].join("\n\n");
+        assert_eq!(split(&json!({}), &parts), Some(vec![hermes(&make), user(&words)]));
+        assert_eq!(split(&row(1), &parts), None);
+        assert_eq!(split(&row(2), &parts), Some(vec![hermes(&make), user("See:"), user("foo")]));
+    }
+
+    #[test]
     fn a_text_that_was_cut_stays_whole() {
         let news = added(&command("make", "ok"));
         is_whole(&row(1), &[news.replace(FOOTER, ""), own("Hi")]);
@@ -324,6 +357,12 @@ mod tests {
         assert_eq!(split(&text), Some(vec![user("one\n\ntwo"), hermes(&news)]));
         let with_picture = split(&format!("{text}\n@image:/a.png")).unwrap();
         assert_eq!(with_picture, [user("one\n\ntwo\n@image:/a.png"), hermes(&news)]);
+        // A file at the end can be what a subagent names, and Hermes adds only pictures.
+        let agent = "[ASYNC DELEGATION COMPLETE — d1]\n--- RESULT ---\nDone:\n@file:/srv/out.png";
+        let with_file = format!("{USER}\nHi\n\n{HERMES}\n{agent}");
+        assert_eq!(split(&with_file), Some(vec![user("Hi"), hermes(agent)]));
+        let with_both = split(&format!("{with_file}\n@image:/a.png\n[image]")).unwrap();
+        assert_eq!(with_both, [user("Hi\n@image:/a.png\n[image]"), hermes(agent)]);
         assert_eq!(split(&format!("{USER}\n{HERMES}\n\n{HERMES}\n{news}")), None);
         assert_eq!(split(&format!("{USER}\nHi\n{HERMES}\n{news}")), None);
         assert_eq!(
@@ -335,10 +374,9 @@ mod tests {
 
     #[test]
     fn a_title_has_no_label() {
-        assert_eq!(preview("[User message] Fix the login page"), "Fix the login page");
         assert_eq!(preview("[Internal notification, not user input] [IMPORTANT: 2 backgr..."), "");
         for text in
-            ["[Internal notification, not user input] is what?", "[User message]s", "Hi [User message] a"]
+            ["[Internal notification, not user input] is what?", "[User message] Hi", "Hi [User message] a"]
         {
             assert_eq!(preview(text), text);
         }

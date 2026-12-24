@@ -53,7 +53,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Times and days are written by `src/ago.rs` only, so that they have the same words everywhere: “Tomorrow at 09:00”, “in 5m”.
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
-- Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. If in doubt, all of it is shown as it is. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip.
+- Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip. If in doubt, all of it is shown as it is, and counts as joined.
+- Hermes says after the start of a turn what it answers, and events can overtake that. So a message of the user stays in the queue or in the chat until then, and is always there exactly once: `join_news` in `src/transcript.rs`.
 
 ### Space
 
