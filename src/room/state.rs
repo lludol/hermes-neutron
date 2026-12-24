@@ -178,21 +178,22 @@ impl State {
         }
     }
 
-    /// Who will answer a message, in a few words. Each answer costs money.
-    pub fn audience(&self, members: &[Member], text: &str) -> String {
+    /// Who will answer a message, in a few words. Each answer costs money. Whom a message names can ask others
+    /// in its answer. Hermes lets somebody choose only for a new thread, and asks all agents in any other.
+    pub fn audience(&self, members: &[Member], text: &str, is_new_thread: bool) -> String {
         let mentioned = mentioned(members, text);
         let name = |id: &str| members.iter().find(|it| it.id == id).map(|it| it.called.to_string());
-        match (&mentioned[..], &self.routing) {
+        match (&mentioned[..], if is_new_thread { &self.routing } else { &Routing::Everyone }) {
             ([], Routing::Lead(lead)) if name(lead).is_some() => {
-                format!("{} answers first", name(lead).unwrap_or_default())
+                format!("{} chooses who answers", name(lead).unwrap_or_default())
             }
             ([], Routing::Auto) => "Hermes chooses who answers".into(),
-            ([one], _) => format!("Only {} is asked", one.called),
+            ([one], _) => format!("Only {} is asked at first", one.called),
             (some, _) if some.is_empty() || some.len() == members.len() => match members.len() {
                 2 => "Both agents are asked".into(),
                 count => format!("All {count} agents are asked"),
             },
-            (some, _) => format!("{} of {} agents are asked", some.len(), members.len()),
+            (some, _) => format!("{} of {} agents are asked at first", some.len(), members.len()),
         }
     }
 }
@@ -348,14 +349,22 @@ mod tests {
             [("@Hermes-Server", Named::Handle(&members[1])), ("@default", Named::Profile(&members[0]))];
         assert_eq!(found.collect::<Vec<_>>(), expected, "the point is a part of the last one");
 
-        let audience = |context: Value, text: &str| {
-            State::parse(&json!({"room": {}, "context": context})).audience(&members, text)
+        let audience = |context: &Value, text: &str, is_new_thread: bool| {
+            State::parse(&json!({"room": {}, "context": context})).audience(&members, text, is_new_thread)
         };
-        assert_eq!(audience(Value::Null, "Hi"), "Both agents are asked");
-        assert_eq!(audience(json!({"routing": "auto"}), "Hi"), "Hermes chooses who answers");
+        let auto = json!({"routing": "auto"});
         let lead = json!({"routing": "lead", "lead_member_id": "default"});
-        assert_eq!(audience(lead.clone(), "Hi"), "Hermes · Home answers first");
-        assert_eq!(audience(lead.clone(), "@hermes-server"), "Only Hermes · Server is asked");
-        assert_eq!(audience(lead, "@all"), "Both agents are asked");
+        assert_eq!(audience(&auto, "Hi", true), "Hermes chooses who answers");
+        assert_eq!(audience(&lead, "Hi", true), "Hermes · Home chooses who answers");
+        // Nobody chooses for a thread that goes on.
+        for context in [&Value::Null, &auto, &lead] {
+            assert_eq!(audience(context, "Hi", false), "Both agents are asked", "{context}");
+        }
+        assert_eq!(audience(&Value::Null, "Hi", true), "Both agents are asked");
+        for is_new_thread in [true, false] {
+            let audience = |text: &str| audience(&lead, text, is_new_thread);
+            assert_eq!(audience("@hermes-server"), "Only Hermes · Server is asked at first");
+            assert_eq!(audience("@all"), "Both agents are asked");
+        }
     }
 }
