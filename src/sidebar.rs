@@ -1,5 +1,6 @@
 //! The list of chats.
 
+mod export;
 mod menu;
 mod profiles;
 mod projects;
@@ -281,6 +282,7 @@ pub struct Sidebar {
     /// The chat whose menu was opened last. Its tooltip would cover the menu.
     menu: Option<ChatKey>,
     notice: Option<Notice>,
+    exports: export::Exports,
     /// Chats that Hermes archives or deletes now.
     leaving: HashSet<ChatKey>,
     /// Chats that are archived or deleted, and since when.
@@ -345,6 +347,7 @@ impl Sidebar {
             hovering: Task::ready(()),
             menu: None,
             notice: None,
+            exports: Default::default(),
             leaving: HashSet::new(),
             gone: HashMap::new(),
         }
@@ -1015,8 +1018,14 @@ impl Sidebar {
         self.update_soon(&key.machine, cx);
     }
 
-    /// The message below the list.
+    /// The messages below the list.
     pub fn notice(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+        let mut notices = self.export_notices(theme, cx);
+        notices.extend(self.failure(theme, cx));
+        (!notices.is_empty()).then(|| div().flex().flex_none().flex_col().children(notices))
+    }
+
+    fn failure(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let button = |id: &'static str, label: &'static str| Button::new(id).small().label(label);
         let close = |label| {
             button("close-notice", label).outline().on_click(cx.listener(|this, _, _, cx| {
@@ -1035,20 +1044,8 @@ impl Sidebar {
                 (text.clone(), vec![close("Cancel"), again])
             }
         };
-        Some(
-            div()
-                .flex()
-                .flex_none()
-                .flex_col()
-                .gap_2()
-                .px_4()
-                .py_3()
-                .border_t_1()
-                .border_color(theme.border)
-                .text_xs()
-                .child(div().line_clamp(4).text_ellipsis().text_color(theme.error).child(text))
-                .child(div().flex().justify_end().gap_2().children(buttons)),
-        )
+        let text = div().line_clamp(4).text_ellipsis().text_color(theme.error).child(text);
+        Some(notice_box(theme, text, buttons))
     }
 
     /// Marks the active chat.
@@ -1470,6 +1467,22 @@ fn ask_for_name(
 /// The most recent first. Rows with the same time keep the order of the gateway.
 fn sort(rows: &mut [Row]) {
     rows.sort_by(|a, b| b.updated_at.unwrap_or(0.).total_cmp(&a.updated_at.unwrap_or(0.)));
+}
+
+/// A box below the list, with its buttons at the end.
+fn notice_box(theme: Theme, text: impl IntoElement, buttons: Vec<Button>) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .flex_col()
+        .gap_2()
+        .px_4()
+        .py_3()
+        .border_t_1()
+        .border_color(theme.border)
+        .text_xs()
+        .child(text)
+        .child(div().flex().justify_end().gap_2().children(buttons))
 }
 
 /// Why the gateway refuses to change a chat.
