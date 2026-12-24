@@ -16,9 +16,114 @@ And because I use maybe 10% of the features of the Hermes desktop app. I don't n
 
 So this is the 10% that I use, with no browser inside. It is written in Rust with [GPUI](https://github.com/zed-industries/gpui), the UI framework of the Zed editor, which draws on the GPU.
 
-## What it covers
+## What it can do
 
-It talks to your own Hermes gateway, and uses only these parts of its API. Everything else is left out on purpose.
+| | Works | Planned |
+|---|---|---|
+| **Chats** | Write, queue, edit and retry messages, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, answer questions and permissions, cards for limits, shared read state | Push a waiting message, commands with `/`, live to-do list, voice, export |
+| **Inbox** | The results of routines from all machines | Notifications |
+| **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
+| **Routines** | Make, change, run, pause and delete them, see earlier runs | Stop one that runs, templates, model and skills |
+| **Your computer** | Commands and the screen, only after you allow it | |
+| **Usage** | | Statistics, and how much of your plan is left |
+| **Settings** | Several machines, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends, default model |
+
+## Roadmap
+
+What comes next, more or less in this order. The names of the API are from Hermes 1.1.0.
+
+<details>
+<summary>All planned features</summary>
+
+#### 1. Push a waiting message
+
+A message sent while Hermes works waits until the turn is over. You will be able to push it into the running turn.
+
+- A button on a waiting message that does it now: `prompt.steer_queued`. Say what it does, since the running work gets a new direction.
+- See what `session.redirect` does differently (stop and go on with the message), and offer it only if it helps.
+- Change the text of a waiting message without sending it again: `prompt.replace_queued`.
+
+#### 2. More for sending messages
+
+Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app for the small things that the API doesn't show, such as shortcuts.
+
+- Commands: typing `/` suggests them (`commands.catalog`, `complete.slash`).
+- Files: suggest paths while typing (`complete.path`).
+- Earlier messages: bring them back into the box (`prompt.history.list`, `prompt.history.add`).
+- The next message, suggested in gray in the empty box, never sent by itself (event `prompt.suggestion`).
+- A quick question on the side, without disturbing the running work (`prompt.btw`, event `btw.complete`).
+- A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
+- Reply to one message (`reply_to` of `prompt.submit`). First find out what Hermes does with it.
+
+#### 3. The to-do list of Hermes
+
+- Show it live in the chat while Hermes works (event `todo.updated`).
+
+#### 4. Usage of the plan
+
+- Show how much of the plan is used and when it resets (`session.account_usage`). It should always be visible. Ideas: a status bar at the bottom, or the sidebar at the left with details on hover. Not decided yet.
+
+#### 5. Groups: rename, change members, delete
+
+- Today this works only in the official app.
+
+#### 6. Undo for a routine
+
+- Hermes 1.1.0 saves a routine that was clearly asked for without a question. Show that in the chat, with an Undo.
+
+#### 7. Notifications for the inbox
+
+- Tell the desktop about new results of routines, with a way to turn it off.
+
+#### 8. Usage page
+
+A page with good statistics about the use of Hermes over time.
+
+- See first what `/api/analytics/usage`, `/api/analytics/models`, `/api/sessions/stats` and `usage.bars` give, for all profiles and machines.
+- Use for each day, week and month, by model, profile and machine: tokens, chats, and cost where it is known. A subscription has no cost for each message, so don't show a made-up one.
+- Clear charts in all sets of colors, light and dark, that can also be read in a narrow window.
+- Fits together with the usage of the plan (4).
+
+#### 9. What is missing in the pages we have
+
+Found by comparing the API of Hermes 1.1.0 with the app, by name only. Check first whether a part is there already.
+
+Routines:
+
+- Stop a routine that runs (`/api/cron/jobs/{id}/cancel`). Small, and it can save money.
+- Start from a template (`/api/cron/blueprints`).
+- Change the model and the skills of a routine.
+
+Settings:
+
+- Warn before the sign-in of a provider ends, and renew it (`provider.auth.status`, `provider.auth.refresh`, event `provider.auth.changed`, new in 1.1.0).
+- Choose the default model (`/api/model/set`).
+
+Chats:
+
+- Follow what a subagent does live, and send it a correction (`subagent.tail`, `subagent.steer`).
+- Goals and loops, with which Hermes goes on by itself (`session.control`, event `session.control.update`). They cost money, so show clearly that one runs, and how to stop it.
+- Voice: dictate a message, and have an answer read aloud (`voice.*`).
+- Export a chat (`session.export`).
+- Clean up empty and old chats at once (`/api/sessions/empty`, `/api/sessions/prune`), with a question that says how many.
+
+Groups:
+
+- A purpose and shared notes that all agents see (`groups.context`).
+- Search in a group.
+
+#### Later
+
+- Delete `vendor/` when a release of GPUI uses the first Wayland seat, see [`vendor/README.md`](vendor/README.md) and [zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205).
+
+</details>
+
+## What it uses of Hermes
+
+It talks to your own Hermes gateway, and uses only a small part of its API.
+
+<details>
+<summary>All parts of the API that it uses</summary>
 
 | HTTP | For |
 |---|---|
@@ -55,6 +160,8 @@ It talks to your own Hermes gateway, and uses only these parts of its API. Every
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |
 
+</details>
+
 ## Group chats
 
 In a group, you talk with two to six agents, and they see what the others say. This needs a Hermes with groups, such as 1.0.8. The page of the groups is only there if one of your machines knows them.
@@ -63,7 +170,7 @@ In a group, you talk with two to six agents, and they see what the others say. T
 - The agents can be on different machines, if all of these are connected in the app when you make the group. One machine keeps the group and asks the others, so it must be able to reach them, and they need a public address and their API server for that. If a part of this fails, the app takes back what is there already.
 - For each agent of another machine, that machine gives the one with the group a permission to ask it. The app hands it over and keeps it nowhere. It works for a day, and the machines renew it for up to 30 days. The app renews it too when you write.
 - Agents in a group can't use your computer.
-- Renaming a group, changing its agents and ending it are left to the official app.
+- To rename a group, change its agents or end it, you still need the official app.
 
 ## Commands on your computer
 
