@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
+| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
 | **Inbox** | The results of routines from all machines | Notifications |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
@@ -47,7 +47,6 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 
 - Commands: typing `/` suggests them (`commands.catalog`, `complete.slash`).
 - Files: suggest paths while typing (`complete.path`).
-- Earlier messages: bring them back into the box (`prompt.history.list`, `prompt.history.add`).
 - The next message, suggested in gray in the empty box, never sent by itself (event `prompt.suggestion`).
 - A quick question on the side, without disturbing the running work (`prompt.btw`, event `btw.complete`).
 - A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
@@ -143,6 +142,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, and following them |
 | `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails |
 | `groups.send`, `groups.stop`, `groups.continue`, `groups.approve`, `groups.retry`, `groups.attachment.*` | Talking with a group |
+| `prompt.history.list`, `prompt.history.add` | Bringing back earlier messages with Up and Down in an empty message box. The history belongs to a profile, is shared with the other apps of Hermes, and only its owner gets it. The app keeps it in memory only |
 | `session.interrupt` | Stopping Hermes |
 | `session.export` | Saving a chat as a Markdown file, with the keys and passwords that Hermes recognizes hidden |
 | `prompt.cancel`, `prompt.resume_queue` | The queue of messages |

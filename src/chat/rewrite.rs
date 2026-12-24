@@ -13,6 +13,7 @@ use crate::{
     api::Session,
     attachment::Attachment,
     gateway::{Gateway, Refusal},
+    history::History,
     refs::{self, Kept},
     store,
     theme::{Theme, pencil_icon, retry_icon},
@@ -28,7 +29,10 @@ use gpui_kit::component::{
     input::MoveToEnd,
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// The gateway takes no larger picture.
 const MAX_PICTURE: u64 = 25 * 1024 * 1024;
@@ -284,7 +288,7 @@ impl ChatView {
         cx.emit(ChatEvent::Sent);
         // What the user was writing isn't a part of this.
         let (attachments, kept) = (std::mem::take(&mut self.attachments), std::mem::take(&mut self.kept));
-        self.send("Continue".into(), window, cx);
+        self.send_message("Continue".into(), false, window, cx);
         (self.attachments, self.kept) = (attachments, kept);
     }
 
@@ -776,14 +780,17 @@ async fn rewind(
 
 /// Sends a message that Hermes has made place for. If there is no answer, the copy stays until the rows of the
 /// chat say what became of it.
-async fn deliver(gateway: &Gateway, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> Result<Value> {
+async fn deliver(gateway: &Arc<Gateway>, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> Result<Value> {
     let mut message = Value::Null;
     let mut was_sent = false;
+    // A changed message is new to the history, and one that is only sent again isn't.
+    let mut typed = None;
     let saving = cx.update(|cx| {
         Resends::change(chat, id, cx, |copy| {
             was_sent = copy.sent_at.replace(now()).is_some();
             copy.stage = Stage::Going;
             message = copy.message.clone();
+            typed = copy.is_edited.then(|| copy.parts().1);
         })
     });
     let result = match saving.await {
@@ -796,7 +803,12 @@ async fn deliver(gateway: &Gateway, chat: &ChatKey, id: &str, cx: &mut AsyncApp)
         })),
     };
     cx.update(|cx| match &result {
-        Ok(_) => Resends::end(chat, id, cx),
+        Ok(_) => {
+            Resends::end(chat, id, cx);
+            if let Some(typed) = &typed {
+                History::add(gateway, (chat.machine.clone(), chat.profile.clone()), typed, cx);
+            }
+        }
         Err(error) => drop(Resends::change(chat, id, cx, |copy| {
             // An earlier try may have arrived, whatever is said about this one.
             if is_refused(error) && !was_sent {

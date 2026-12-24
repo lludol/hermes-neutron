@@ -19,6 +19,7 @@ use super::{
 use crate::{
     ago::now,
     gateway::{Gateway, Refusal},
+    history::History,
     refs::{self, Kept},
     theme::{Theme, pencil_icon},
     transcript::{Fate, Queued},
@@ -30,7 +31,10 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
 };
 use serde_json::{Value, json};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(super) const NO_FILES: &str = "Files can't be added to a waiting message.";
 
@@ -177,14 +181,16 @@ fn is_changed(before: &str, words: &str, kept: &[Kept]) -> bool {
 }
 
 /// Asks for a change, with the ids that it always had. It is on the disk before.
-async fn ask(gateway: &Gateway, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> (Outcome, bool) {
+async fn ask(gateway: &Arc<Gateway>, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> (Outcome, bool) {
     let (mut message, mut was_asked) = (Value::Null, false);
+    let mut typed = String::new();
     let saving = cx.update(|cx| {
         Resends::change(chat, id, cx, |copy| {
             was_asked = copy.sent_at.is_some();
             copy.sent_at.get_or_insert_with(now);
             (copy.stage, copy.why) = (Stage::Going, None);
             message = copy.message.clone();
+            typed = copy.parts().1;
             message["admission_id"] = copy.replaces().into();
         })
     });
@@ -192,7 +198,11 @@ async fn ask(gateway: &Gateway, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> 
         let why = "It can't be saved on this computer.".to_owned();
         return (if was_asked { Outcome::Unsure(why) } else { Outcome::Refused(why) }, was_asked);
     }
-    (Outcome::of(gateway.call("prompt.replace_queued", message).await, was_asked), was_asked)
+    let outcome = Outcome::of(gateway.call("prompt.replace_queued", message).await, was_asked);
+    if matches!(outcome, Outcome::Taken(_)) {
+        cx.update(|cx| History::add(gateway, (chat.machine.clone(), chat.profile.clone()), &typed, cx));
+    }
+    (outcome, was_asked)
 }
 
 fn settle(chat: &ChatKey, id: &str, outcome: &Outcome, has_words: bool, was_asked: bool, cx: &mut App) {
