@@ -2,11 +2,11 @@
 //! after it, and then gets the message like any other. `resend` has what the user wrote meanwhile.
 
 use super::{
-    ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, Upload,
+    ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, UnsentCard, Upload,
     cards::card_button,
     mutate, newest_page, read_page,
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
-    unsent_card, with_references,
+    with_references,
 };
 use crate::{
     ago::now,
@@ -19,7 +19,9 @@ use crate::{
     transcript::{self, Phase},
 };
 use anyhow::{Result, anyhow, bail};
-use gpui::{AsyncApp, ClipboardItem, Context, Div, SharedString, WeakEntity, Window, div, prelude::*};
+use gpui::{
+    AnyElement, AsyncApp, ClipboardItem, Context, Div, SharedString, WeakEntity, Window, div, prelude::*,
+};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -526,7 +528,12 @@ impl ChatView {
     }
 
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.
-    pub(super) fn unsent(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn unsent(
+        &self,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let copy = Resends::of(&self.key, cx)?;
         let (is_settled, is_gone) = match copy.stage {
             Stage::Missing { is_settled } => (is_settled, false),
@@ -568,7 +575,9 @@ impl ChatView {
                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.clone())))
         });
         let buttons = copy_words.into_iter().chain(again).chain([dismiss]).collect();
-        Some(unsent_card(title, copy.why.clone(), names, words, about, buttons, theme))
+        let id = SharedString::from(format!("unsent-{}", copy.id()));
+        let card = UnsentCard { id, title, why: copy.why.clone(), about, files: names, text: words, buttons };
+        Some(card.draw(theme, window, cx))
     }
 
     fn start_rewriting(&mut self, cx: &mut Context<Self>) {

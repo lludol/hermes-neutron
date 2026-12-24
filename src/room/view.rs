@@ -10,9 +10,9 @@ use crate::{
     ago::now,
     attachment::readable_size,
     chat::{
-        Asking, ReplyPart, Status, card,
-        cards::{card_area, card_button, card_buttons},
-        chip, code, column, elapsed, failure, remove, reply_text, unsent_card, user_message, visible,
+        ReplyPart, Status, UnsentCard, card,
+        cards::{Asking, card_area, card_button, card_buttons, card_parts, card_title},
+        chip, code, column, elapsed, failure, remove, reply_text, user_message, visible,
     },
     effect,
     groups::rooms::Member,
@@ -295,7 +295,7 @@ impl RoomView {
     }
 
     /// What an agent waits for. An answer is never easier to give than in a chat.
-    fn question(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+    fn question(&mut self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let first = self.state.decisions.first().filter(|_| self.is_live()).cloned();
         // The list of the agents can cover it. A second click there must not agree to what comes into view.
         let seen = first.as_ref().filter(|_| !self.is_picking());
@@ -316,10 +316,9 @@ impl RoomView {
         let buttons = card_buttons();
         let title = |text: String| self.asker(&decision.member, text, theme, cx);
         let is_known = self.room.as_ref().is_some_and(|room| room.member(&decision.member).is_some());
-        let card = card(theme.highlight).flex().flex_col().gap_3();
         let stop =
             || button("stop-work", "Stop").outline().on_click(cx.listener(|this, _, _, cx| this.stop(cx)));
-        Some(match decision.kind {
+        let (title, content, answers) = match decision.kind {
             Asked::Approval { command, description, facts, can_allow, .. } => {
                 let note = match is_known {
                     true => "This can't be allowed in a group, so you can only refuse it here.",
@@ -329,57 +328,45 @@ impl RoomView {
                 let allow = can_allow.then(|| button("allow", "Allow once").primary().on_click(answer(true)));
                 let deny = button("deny", "Deny").outline().on_click(answer(false));
                 let content = div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
                     .when(!description.is_empty(), |it| it.child(visible(&description)))
                     .children(effect::rows(&facts, theme))
                     .when(!command.is_empty(), |it| {
                         let id = SharedString::from(format!("command-{id}"));
                         it.child(code(id, visible(&command), theme, cx))
                     });
-                let answers = div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
+                let answers = card_parts()
                     .when(!can_allow, |it| it.child(div().text_xs().text_color(theme.muted).child(note)))
                     .child(buttons.children(allow).child(deny).children(more));
-                let asking = Asking {
-                    id: SharedString::from(format!("asked-{id}")),
-                    color: theme.highlight,
-                    title: title(format!("{name} asks for permission")),
-                    content,
-                    most: rems(20.),
-                    answers: answers.into_any_element(),
-                };
-                asking.draw(window, cx)
+                (title(format!("{name} asks for permission")), content, answers)
             }
             // Hermes names no single agent if it couldn't start any.
             Asked::Retry if !is_known => {
                 let text = "Hermes tried it several times, and no agent did anything. If you try again and it \
                     works, the agents answer, and that costs money.";
                 let again = button("again", "Try again").primary().on_click(answer(true));
-                card.child(div().font_weight(FontWeight::SEMIBOLD).child("Hermes couldn't start the agents"))
-                    .child(text)
-                    .child(buttons.child(again).child(stop()).children(more))
+                let answers = buttons.child(again).child(stop()).children(more);
+                (card_title("Hermes couldn't start the agents"), div().child(text), answers)
             }
             Asked::Retry => {
                 let text = "It may have done a part of its work already. To try again can do that part twice, \
                     and costs money again.";
                 let again = button("again", "Try again").primary().on_click(answer(true));
-                card.child(title(format!("{name} may not have finished")))
-                    .child(text)
-                    .child(buttons.child(again).child(stop()).children(more))
+                let answers = buttons.child(again).child(stop()).children(more);
+                (title(format!("{name} may not have finished")), div().child(text), answers)
             }
-            Asked::Other => card
-                .child(title(format!("{name} needs a decision")))
-                .child("This app doesn't know this kind of question. Answer it in the official app.")
-                .child(buttons.child(stop()).children(more)),
-        })
+            Asked::Other => {
+                let text = "This app doesn't know this kind of question. Answer it in the official app.";
+                let answers = buttons.child(stop()).children(more);
+                (title(format!("{name} needs a decision")), div().child(text), answers)
+            }
+        };
+        let (color, content, answers) = (theme.highlight, Some(content), Some(answers));
+        let id = SharedString::from(format!("asked-{id}"));
+        Some(Asking { id, color, title, content, most: rems(20.), answers }.draw(window, cx))
     }
 
     /// Says that a message wasn't sent, or that nobody knows whether it arrived.
-    fn uncertain(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn uncertain(&self, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let message = self.sending(cx).filter(|message| message.is_undecided())?;
         let is_unsent = message.stage == Stage::Unsent;
         let (text, why, is_whole) = (message.text().to_owned(), message.why.clone(), message.is_whole());
@@ -419,7 +406,9 @@ impl RoomView {
             .disabled(!can_give_up)
             .on_click(cx.listener(|this, _, window, cx| this.give_up(window, cx)));
         let buttons = copy.into_iter().chain(again).chain([dismiss]).collect();
-        Some(unsent_card(title, why, String::new(), text, about, buttons, theme))
+        let id = SharedString::from(format!("unsent-{}", message.unsent.event));
+        let card = UnsentCard { id, title, why, about, files: String::new(), text, buttons };
+        Some(card.draw(theme, window, cx))
     }
 
     /// What goes on now, a line for each agent that works.
@@ -687,9 +676,9 @@ impl Render for RoomView {
         let activity = self.activity(theme, cx);
         let activity = (!activity.is_empty()).then(|| div().flex().flex_col().children(activity));
         let takes_files = self.takes_files();
-        let cards = [failure, self.question(theme, window, cx), self.uncertain(theme, cx)];
-        let cards = cards.into_iter().flatten().map(IntoElement::into_any_element).collect();
-        let cards = card_area("cards", cards, window, cx);
+        let failure = failure.map(IntoElement::into_any_element);
+        let cards = [failure, self.question(theme, window, cx), self.uncertain(theme, window, cx)];
+        let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
         div()
             .size_full()
             .flex()
@@ -705,7 +694,7 @@ impl Render for RoomView {
             }))
             .child(body)
             .child(
-                // A high card gives way as in a chat, so that the message box stays in a low tile.
+                // The cards give way as in a chat, so that the message box stays in a low tile.
                 div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
                     column()
                         .min_h_0()

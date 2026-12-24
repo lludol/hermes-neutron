@@ -1722,6 +1722,7 @@ fn brief(text: &str) -> Cow<'_, str> {
         _ if has("subagent delegations") => count()
             .map_or("News from subagents".into(), |count| format!("News from {count} subagents").into()),
         _ if has("delegation") => "News from a subagent".into(),
+        _ if has("[schedule]") => "News about routines".into(),
         _ => text.into(),
     }
 }
@@ -2471,6 +2472,27 @@ mod tests {
                 assert!(matches!(items_of(&row)[..], [Item::User(_)]) && !has_news(&row));
             }
         }
+    }
+
+    /// Hermes would lose its notes if the message was changed or sent again.
+    #[test]
+    fn a_picture_with_a_note_of_hermes_is_never_sent_again() {
+        let note = "[Schedule] The user removed \"A\" with Undo; it is no longer scheduled.";
+        let words = "Look\n@image:/a.png\n[screenshot]";
+        let row = |text: String| json!({"role": "user", "row_id": 3, "text": text, "display_metadata": {"submission_id": "one"}});
+        let noted = row(format!("{words}\n{note}"));
+        let news = Item::News { line: "News about routines".into(), whole: note.into() };
+        assert_eq!(items_of(&noted), [Item::Said(words.into()), news]);
+        assert_eq!(items_of(&row(words.into())), [Item::User(words.into())]);
+        assert!(has_news(&noted) && !has_news(&row(words.into())));
+        let mut chat = Transcript::default();
+        chat.replace(&[noted, stored_failure(4, limit())]);
+        let failure = chat.open_failure().unwrap().1;
+        assert!(failure.turn.has_news && failure.can_go_on() && !failure.can_retry());
+        // Nobody knows who wrote the last line, so all of it is shown.
+        let unclear = format!("{words}\n{note}\nAnd this?");
+        assert_eq!(items_of(&row(unclear.clone())), [Item::Said(unclear.clone())]);
+        assert!(has_news(&row(unclear)));
     }
 
     /// Follows events, and checks that a list which knows only the changes has the same entries.

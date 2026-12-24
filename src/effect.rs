@@ -83,11 +83,11 @@ pub fn rows(facts: &[Fact], theme: Theme) -> Option<Div> {
         let label = div().flex_none().text_color(theme.muted).child(fact.label);
         div()
             .flex()
-            // In a narrow tile, the text goes below its label.
+            // In a narrow tile, the text goes below its label, so that an address stays on one line.
             .flex_wrap()
             .gap_x_2()
             .when(!fact.label.is_empty(), |row| row.child(label))
-            .child(div().flex_1().min_w(rems(6.)).text_color(color).child(fact.text.clone()))
+            .child(div().flex_1().flex_basis(rems(9.)).min_w_0().text_color(color).child(fact.text.clone()))
     });
     (!facts.is_empty()).then(|| div().flex().flex_col().gap_1().children(rows.collect::<Vec<_>>()))
 }

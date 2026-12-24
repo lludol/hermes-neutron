@@ -2,7 +2,8 @@
 
 use super::card;
 use gpui::{
-    AnyElement, App, Div, ElementId, Hsla, Rems, ScrollHandle, SharedString, Window, div, prelude::*, rems,
+    AnyElement, App, Bounds, Div, ElementId, FontWeight, Hsla, Pixels, Rems, ScrollHandle, SharedString,
+    Window, div, prelude::*, px, rems,
 };
 use gpui_kit::component::{
     Sizable,
@@ -10,19 +11,14 @@ use gpui_kit::component::{
     scroll::{Scrollbar, ScrollbarMode},
 };
 
-/// A card whose content scrolls gets no lower than this.
-const LOW_CARD: Rems = rems(6.);
+/// What scrolls inside of a card gets no lower than two lines. What is less high is there whole.
+const LEAST: Rems = rems(3.25);
 
-/// What scrolls inside of a card gets no lower than this, or nobody would see that there is more.
-pub const FEW_LINES: Rems = rems(4.5);
+/// The bar of GPUI Kit doesn't show in less, whatever the size of the text is.
+const LEAST_BAR: Pixels = px(63.);
 
 /// Labels of buttons with more letters may not fit into a card of the narrowest tile.
 const SHORT_LABEL: usize = 14;
-
-/// Whether a text scrolls by itself in a card. A shorter one is there whole, and has no empty space below it.
-pub fn is_long(text: &str) -> bool {
-    text.lines().count() > 2 || text.chars().count() > 250
-}
 
 /// The place for the buttons of a card. Those that don't fit go on another line.
 pub fn card_buttons() -> Div {
@@ -37,13 +33,90 @@ pub fn card_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
     button.when(may_not_fit, |button| button.tooltip(label))
 }
 
-/// Something that scrolls if it is high, or if there is little space.
-pub fn scroll_area(id: SharedString, content: impl IntoElement, window: &mut Window, cx: &mut App) -> Div {
-    scroll_box(id, div().child(div().pr_3().child(content)), 0., window, cx).min_h(FEW_LINES).max_h(rems(20.))
+/// The parts of a card below each other.
+pub fn card_parts() -> Div {
+    div().flex().flex_col().gap_3()
+}
+
+pub fn card_title(text: impl Into<SharedString>) -> Div {
+    div().font_weight(FontWeight::SEMIBOLD).child(text.into())
+}
+
+/// A card above the message box. What it is about scrolls if it is high or if there is little space, and the buttons
+/// below it stay in view.
+pub struct Asking {
+    /// It names what the card is for, so that the next one begins at its top.
+    pub id: SharedString,
+    pub color: Hsla,
+    pub title: Div,
+    /// What it is about.
+    pub content: Option<Div>,
+    /// How high that can get.
+    pub most: Rems,
+    /// The buttons, and what has to stay beside them.
+    pub answers: Option<Div>,
+}
+
+/// How high the parts of a card were when it was drawn the last time.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Heights {
+    content: Pixels,
+    /// All but the content.
+    around: Pixels,
+}
+
+impl Asking {
+    pub fn draw(self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let Self { id, color, title, content, most, answers } = self;
+        // The card can't get lower than its least height, or its buttons would be below its edge. The layout can't tell
+        // that, since it only knows how high all of the content is.
+        let known =
+            window.use_keyed_state((ElementId::from(id.clone()), "heights"), cx, |_, _| Heights::default());
+        let heights = *known.read(cx);
+        let least = heights.content.min(LEAST.to_pixels(window.rem_size()).max(LEAST_BAR));
+        let measure = {
+            let known = known.clone();
+            move |parts: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
+                let [first, content, .., last] = parts[..] else { return };
+                // The space and the line around all of it are a part of the card.
+                let edge = rems(1.5).to_pixels(window.rem_size()) + px(2.);
+                let around = last.bottom() - first.top() - content.size.height + edge;
+                set(&known, Heights { around, ..*known.read(cx) }, window, cx);
+            }
+        };
+        let content = content.map(|content| {
+            let measure = move |parts: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
+                let Some(content) = parts.first().map(|it| it.size.height) else { return };
+                set(&known, Heights { content, ..*known.read(cx) }, window, cx);
+            };
+            // What scrolls isn't told how high its children are, so there is another element around the content.
+            let content = div().child(content.flex().flex_col().gap_3()).on_children_prepainted(measure);
+            scroll_box(id, div().child(content), -0.75, window, cx).min_h(least).max_h(most)
+        });
+        let card = card(color).flex().flex_col().gap_3().child(title.flex_none());
+        let card = match content {
+            Some(content) => card
+                .min_h(heights.around + least)
+                .on_children_prepainted(measure)
+                .child(content)
+                // Without buttons, this stands for them, and the space before it is that below the content.
+                .child(answers.unwrap_or_else(div).flex_none()),
+            None => card.children(answers.map(|it| it.flex_none())),
+        };
+        card.into_any_element()
+    }
+}
+
+/// Remembers the heights, and draws the card with them if they are others.
+fn set(known: &gpui::Entity<Heights>, heights: Heights, window: &mut Window, cx: &mut App) {
+    if *known.read(cx) != heights {
+        known.update(cx, |known, _| *known = heights);
+        window.on_next_frame(|window, _| window.refresh());
+    }
 }
 
 /// Lets `area` scroll if there is less space than it needs. The bar is always there then, so that nobody agrees to
-/// what is below without knowing of it. It stands `right` rems from the edge.
+/// what is below without knowing of it. It stands `right` rems from the edge, in the space beside the area.
 fn scroll_box(id: SharedString, area: Div, right: f32, window: &mut Window, cx: &mut App) -> Div {
     let handle = window.use_keyed_state(id.clone(), cx, |_, _| ScrollHandle::new()).read(cx).clone();
     let bar = Scrollbar::vertical(&handle).id((ElementId::from(id.clone()), "bar"));
@@ -54,25 +127,9 @@ fn scroll_box(id: SharedString, area: Div, right: f32, window: &mut Window, cx: 
     div().relative().min_h_0().flex().flex_col().child(area).child(bar)
 }
 
-/// A card for a low tile. What scrolls in `content` gives way first, and then all of it scrolls.
-pub fn low_card(id: SharedString, color: Hsla, content: Div, window: &mut Window, cx: &mut App) -> Div {
-    let content = scroll_box(id, content.flex().flex_col().gap_3(), -0.75, window, cx);
-    card(color).min_h(LOW_CARD).flex().flex_col().child(content)
-}
-
-/// The cards above a message box. If all of them are higher than the tile, they scroll, and the message box stays.
-pub fn card_area(id: &'static str, cards: Vec<AnyElement>, window: &mut Window, cx: &mut App) -> Option<Div> {
+/// The cards above a message box. If even the least of them is higher than the tile, they scroll together, and the
+/// message box stays.
+pub fn card_area(cards: Vec<AnyElement>, window: &mut Window, cx: &mut App) -> Option<Div> {
     let area = div().flex().flex_col().gap_2();
-    (!cards.is_empty()).then(|| scroll_box(id.into(), area.children(cards), -1., window, cx))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_long;
-
-    #[test]
-    fn only_long_text_gives_way() {
-        assert!(!is_long("") && !is_long("One line\nand another"));
-        assert!(is_long("1\n2\n3") && is_long(&"word ".repeat(60)));
-    }
+    (!cards.is_empty()).then(|| scroll_box("cards".into(), area.children(cards), -1., window, cx))
 }

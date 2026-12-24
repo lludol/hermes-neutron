@@ -5,8 +5,7 @@
 
 use super::{
     ChatEvent, ChatView, Loading, Status,
-    asking::Asking,
-    cards::{card_button, card_buttons},
+    cards::{Asking, card_button, card_buttons, card_title},
     code,
 };
 use crate::{
@@ -17,7 +16,7 @@ use crate::{
     theme::{Theme, icon_slot, monitor_icon},
     transcript::{Event, Phase, Prompt, PromptKind},
 };
-use gpui::{AnyElement, Context, Div, FontWeight, SharedString, Window, div, prelude::*, rems};
+use gpui::{AnyElement, Context, Div, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
@@ -223,18 +222,18 @@ impl ChatView {
             false => "Hermes wants to run this first:",
         };
         let command = code("device-command", visible(text), theme, cx);
-        let content = div().flex().flex_col().gap_3().child(WARNING).child(first).child(command);
+        let content = div().child(WARNING).child(first).child(command);
         let id = SharedString::from(format!("device-{}", prompt.id));
         let asking = Asking {
             id,
             color: theme.warning,
-            title: div().font_weight(FontWeight::SEMIBOLD).child(TITLE),
-            content,
+            title: card_title(TITLE),
+            content: Some(content),
             // The warning alone can be high, and is seen without scrolling where there is space.
             most: rems(30.),
-            answers: buttons.into_any_element(),
+            answers: Some(buttons),
         };
-        Some(asking.draw(window, cx).into_any_element())
+        Some(asking.draw(window, cx))
     }
 
     /// Asks for the access. While the chat has it, `access_line` is there instead.
