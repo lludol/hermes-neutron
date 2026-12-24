@@ -23,7 +23,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Chats** | Write, queue, edit and retry messages, push a waiting message into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice, export |
 | **Inbox** | The results of routines from all machines | Notifications |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
-| **Routines** | Make, change, run, pause and delete them, see earlier runs | Stop one that runs, templates, model and skills |
+| **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
 | **Usage** | | Statistics, and how much of your plan is left |
 | **Settings** | Several machines, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends, default model |
@@ -85,7 +85,6 @@ Found by comparing the API of Hermes 1.1.0 with the app, by name only. Check fir
 
 Routines:
 
-- Stop a routine that runs (`/api/cron/jobs/{id}/cancel`). Small, and it can save money.
 - Start from a template (`/api/cron/blueprints`).
 - Change the model and the skills of a routine.
 
@@ -130,7 +129,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
-| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, pausing and deleting them |
+| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 

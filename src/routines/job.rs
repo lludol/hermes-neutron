@@ -151,6 +151,10 @@ pub struct Routine {
     pub is_running: bool,
     /// The attempt that runs now.
     pub live: Option<String>,
+    /// The run that Hermes can be told to stop. An older one doesn't say, and can't stop any.
+    pub stoppable: Option<String>,
+    /// Whether it is finished for good once this run is over, also if the user stops it.
+    pub is_last_run: bool,
     /// It has ended with an error, and won't run again on its own.
     is_spent: bool,
     problem: Option<(Issue, String)>,
@@ -263,6 +267,8 @@ impl Routine {
             outcome,
             is_running,
             live: text(&live["id"]),
+            stoppable: text(&job["live_execution"]["id"]),
+            is_last_run: is_last_run(job),
             is_spent,
             problem: None,
             deliver: text(&job["deliver"])
@@ -354,6 +360,7 @@ impl Routine {
     pub fn keep_runs(&mut self, old: &Self) {
         (self.is_running, self.outcome, self.last) = (old.is_running, old.outcome, old.last);
         self.live = old.live.clone();
+        (self.stoppable, self.is_last_run) = (old.stoppable.clone(), old.is_last_run);
         self.latest = old.latest.clone();
         if self.state == old.state {
             self.problem = old.problem.clone();
@@ -424,6 +431,20 @@ impl Routine {
 fn last_execution(job: &Value) -> &Value {
     let last = &job["latest_execution"];
     if last["error"] == NOT_BEGUN { &Value::Null } else { last }
+}
+
+/// Follows `_advance_after_run` in `cron/jobs.py`. A run that the user started before its time counts for nothing.
+/// One that runs only once is counted when it starts, the others when they end.
+fn is_last_run(job: &Value) -> bool {
+    if job["fire_claim"]["extra_slot"].is_string() {
+        return false;
+    }
+    let is_once = job["schedule"]["kind"] == "once";
+    let done = job["repeat"]["completed"].as_i64().unwrap_or(0) + i64::from(!is_once);
+    match job["repeat"]["times"].as_i64().filter(|times| *times > 0) {
+        Some(times) => done >= times,
+        None => is_once,
+    }
 }
 
 /// What a routine has that this app shows but doesn't change. It stays when the routine is edited, since Hermes
@@ -1026,5 +1047,44 @@ mod tests {
             json!({"name": "Morning", "prompt": "Read", "schedule": "0 9 * * *", "deliver": "local"});
         assert_eq!(Fields { name: "Morning".into(), ..old.clone() }.to_new(), expected);
         assert_eq!(Fields { name: String::new(), ..old }.to_new().get("name"), None);
+    }
+
+    #[test]
+    fn knows_the_run_that_can_be_stopped() {
+        let read = |job: Value| {
+            let now = "2026-02-03T09:00:00Z".parse().unwrap();
+            Routine::parse(&"m".into(), &"p".into(), &job, &TimeZone::UTC, now).unwrap()
+        };
+        let running = json!({"id": "a", "latest_execution": {"id": "e", "status": "running"}});
+        // An older Hermes doesn't say, and then there is nothing to stop.
+        assert_eq!(read(running).stoppable, None);
+        assert_eq!(read(json!({"id": "a", "live_execution": null})).stoppable, None);
+        // The newest row can be a run that was refused, while the one before goes on.
+        let hidden = json!({
+            "id": "a",
+            "latest_execution": {"id": "f", "status": "failed", "error": NOT_BEGUN},
+            "live_execution": {"id": "e", "status": "running"},
+        });
+        assert_eq!(read(hidden).stoppable.as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn knows_the_last_run() {
+        let job = |kind: &str, times: Value, completed: i64, extra: bool| {
+            let mut job =
+                json!({"schedule": {"kind": kind}, "repeat": {"times": times, "completed": completed}});
+            if extra {
+                job["fire_claim"] = json!({"extra_slot": "2026-02-04T09:00:00Z"});
+            }
+            is_last_run(&job)
+        };
+        // Once is counted when it starts.
+        assert!(job("once", json!(1), 1, false));
+        assert!(job("once", Value::Null, 0, false));
+        assert!(!job("once", json!(1), 0, true));
+        assert!(!job("interval", Value::Null, 7, false));
+        assert!(!job("interval", json!(3), 1, false));
+        assert!(job("interval", json!(3), 2, false));
+        assert!(!job("interval", json!(3), 2, true));
     }
 }

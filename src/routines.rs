@@ -5,6 +5,7 @@ mod calls;
 pub mod due;
 pub mod job;
 pub mod schedule;
+mod stop;
 
 pub use self::calls::Created;
 use self::{
@@ -60,6 +61,9 @@ const START_TIME: i64 = 70;
 
 /// What was read longer ago is read again when the user comes back to it.
 const FRESH: Duration = Duration::from_secs(60);
+
+/// By now, Hermes has the run that the user started, as a rule.
+const START_SHOWS: Duration = Duration::from_secs(2);
 
 /// If a run that the user started doesn't show for so long, nobody knows whether it began.
 const SHOW_TIME: Duration = Duration::from_secs(120);
@@ -187,6 +191,8 @@ pub struct Routines {
     selected: Option<ChatKey>,
     starts: HashMap<ChatKey, Start>,
     switches: HashMap<ChatKey, Switch>,
+    /// The run of each routine that the user told Hermes to stop.
+    stops: HashMap<ChatKey, stop::Stop>,
     /// What is being deleted.
     deleting: Vec<ChatKey>,
     /// What didn't work, for the tile of the routine.
@@ -221,6 +227,7 @@ impl Routines {
             selected: None,
             starts: HashMap::new(),
             switches: HashMap::new(),
+            stops: HashMap::new(),
             deleting: Vec::new(),
             problems: HashMap::new(),
             notice: None,
@@ -629,9 +636,11 @@ impl Routines {
                 shelf.pace.failed(true);
             }
         }
-        let pause = shelf.pace.pause;
         self.check_starts(id, profile, asked_at);
+        self.check_stops(id, profile, asked_at);
         self.watch(id, profile, cx);
+        // Read after `watch`, which shortens it while a run begins or ends.
+        let pause = self.shelf(id, profile)?.pace.pause;
         self.arrange(cx);
         for key in gone {
             self.forget(&key);
@@ -643,6 +652,7 @@ impl Routines {
     fn forget(&mut self, key: &ChatKey) {
         self.starts.remove(key);
         self.switches.remove(key);
+        self.stops.remove(key);
         self.problems.remove(key);
         self.deleting.retain(|it| it != key);
     }
@@ -671,7 +681,12 @@ impl Routines {
     fn watch(&mut self, id: &SharedString, profile: &SharedString, cx: &mut Context<Self>) {
         let is_seen = self.is_seen(id, profile);
         let has_start = self.starts.keys().any(|key| key.machine == *id && key.profile == *profile);
+        let changes_soon = self.changes_soon(id, profile);
         let Some(shelf) = self.shelf_mut(id, profile) else { return };
+        // Answers that bring nothing new are asked for less and less often, which would show the end late.
+        if changes_soon && shelf.error.is_none() {
+            (shelf.watched, shelf.pace) = (0, Pace::default());
+        }
         shelf.watching = Task::ready(());
         if !is_seen || shelf.error.is_some() {
             return;
@@ -812,6 +827,8 @@ impl Routines {
         })
         .detach();
         self.watch_anew(&machine, &profile, cx);
+        // Soon, so that the run can be stopped.
+        self.ask(&machine, &profile, START_SHOWS, cx);
         cx.notify();
     }
 

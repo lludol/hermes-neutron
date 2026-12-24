@@ -135,6 +135,11 @@ pub fn switch(key: &ChatKey, is_paused: bool) -> Request {
     act(key, if is_paused { "pause" } else { "resume" })
 }
 
+/// Stops the run that goes on, and leaves the schedule as it is.
+pub fn cancel(key: &ChatKey) -> Request {
+    act(key, "cancel")
+}
+
 /// Starts a run now. Its answer can take as long as the run does.
 pub fn start(key: &ChatKey) -> Request {
     Request { patience: Some(LONGEST_RUN), ..act(key, "trigger") }
@@ -315,6 +320,7 @@ mod tests {
         assert_eq!(runs(&key, 20).path, "/api/cron/jobs/a%2F1/runs?limit=20&profile=my%20work");
         assert_eq!(switch(&key, true).path, "/api/cron/jobs/a%2F1/pause?profile=my%20work");
         assert_eq!(start(&key).path, "/api/cron/jobs/a%2F1/trigger?profile=my%20work");
+        assert_eq!(cancel(&key).path, "/api/cron/jobs/a%2F1/cancel?profile=my%20work");
         assert!(start(&key).patience.is_some() && list("work").patience.is_none());
         assert_eq!(update(&key, json!({"name": "A"})).body, Some(json!({"updates": {"name": "A"}})));
     }
