@@ -18,6 +18,8 @@ pub struct Item {
     pub key: ChatKey,
     /// The name of the routine.
     pub name: SharedString,
+    /// The routine itself.
+    pub job: SharedString,
     /// The start of what Hermes wrote. It can be empty.
     pub preview: SharedString,
     /// In seconds since the Unix epoch.
@@ -47,6 +49,7 @@ pub fn parse(machine: &SharedString, profile: &SharedString, answer: &Value) -> 
         Some(Item {
             key: ChatKey { machine: machine.clone(), profile: profile.clone(), id },
             name: name.unwrap_or_else(|| "Untitled".into()).into(),
+            job: text("job_id").into(),
             preview: text("preview").into(),
             delivered_at: item["delivered_at"].as_f64().unwrap_or(0.),
             is_unread: item["unread"] == true,

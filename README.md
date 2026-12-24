@@ -21,7 +21,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | | Works | Planned |
 |---|---|---|
 | **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, send and get files, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
-| **Inbox** | The results of routines from all machines | Notifications |
+| **Inbox** | The results of routines from all machines, with a desktop notification for new ones | |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make a group | Rename, change the agents, delete, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
@@ -63,10 +63,6 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 #### 5. Undo for a routine
 
 - Hermes 1.1.0 saves a routine that was clearly asked for without a question. Show that in the chat, with an Undo.
-
-#### 6. Notifications for the inbox
-
-- Tell the desktop about new results of routines, with a way to turn it off.
 
 #### 7. Usage page
 
@@ -125,7 +121,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
-| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them |
+| `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, and whether a new result failed, for its notification |
 | `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
@@ -216,7 +212,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes is told which chats you read, so that its other apps know it too.
 - **When you last saw which group** is in `seen-groups.json` in the same folder. A message to a group that wasn't sent or may not have arrived, and groups of several machines that aren't complete yet, are in `groups.json` there, until that is settled.
 - **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
-- **Colors, light or dark mode, fonts, text size**, whether steps are shown and whether Hermes may ask for your computer are in `~/.config/hermes-neutron/preferences.json`.
+- **Colors, light or dark mode, fonts, text size**, whether steps are shown, whether Hermes may ask for your computer and what a notification of a new result says are in `~/.config/hermes-neutron/preferences.json`.
 - **Open chats, groups and routines** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 

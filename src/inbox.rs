@@ -1,8 +1,12 @@
 //! The inbox: the results of routines, which Hermes calls cron jobs.
 
+pub mod announce;
 pub mod mail;
 
-use self::mail::{Changed, Item, Pace, Reads};
+use self::{
+    announce::Heard,
+    mail::{Changed, Item, Pace, Reads},
+};
 use crate::{
     ago::{ago, now},
     chat::{ChatKey, ChatRef},
@@ -45,6 +49,8 @@ pub enum InboxEvent {
     Open(ChatRef),
     /// The user wants everything to be tried again now.
     Refresh,
+    /// Results that weren't there before.
+    Arrived(Vec<Item>),
 }
 
 /// What a profile has.
@@ -60,6 +66,7 @@ struct Mailbox {
     /// Something changed since then.
     is_outdated: bool,
     pace: Pace,
+    heard: Heard,
     asking: Task<()>,
 }
 
@@ -73,6 +80,7 @@ impl Mailbox {
             is_asking: false,
             is_outdated: false,
             pace: Pace::default(),
+            heard: Heard::default(),
             asking: Task::ready(()),
         }
     }
@@ -137,6 +145,15 @@ impl Inbox {
     /// How many items have the dot for that in the list.
     pub fn unread(&self) -> usize {
         self.rows.iter().filter(|item| Sidebar::has_dot(item.status(), item.is_unread)).count()
+    }
+
+    /// Whether the user waits for the items of any profile.
+    pub fn is_loading(&self) -> bool {
+        self.machines.iter().flat_map(|machine| &machine.boxes).any(|mailbox| mailbox.is_loading)
+    }
+
+    pub fn is_unread(&self, key: &ChatKey) -> bool {
+        self.rows.iter().any(|item| item.key == *key && item.is_unread)
     }
 
     /// Whether the Hermes of a machine is known to have an inbox.
@@ -335,6 +352,7 @@ impl Inbox {
         mailbox.is_loading = false;
         mailbox.error = None;
         let mut watched = Vec::new();
+        let mut new = Vec::new();
         match answer {
             Ok(answer) => {
                 machine.has_inbox = Some(true);
@@ -342,6 +360,7 @@ impl Inbox {
                 self.reads.correct(id, profile, &mut items, asked_at);
                 mailbox.pace.answered(mailbox.items != items);
                 watched = mail::just_finished(&mailbox.items, &items);
+                new = mailbox.heard.take(&items);
                 mailbox.items = items;
             }
             Err(error) => {
@@ -366,6 +385,9 @@ impl Inbox {
         self.arrange(cx);
         self.unseen.extend(watched);
         self.read_seen(cx);
+        if !new.is_empty() {
+            cx.emit(InboxEvent::Arrived(new));
+        }
         Some(pause)
     }
 
