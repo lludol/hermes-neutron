@@ -169,6 +169,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ### Shortcuts
 
 - They are all in `workspace::bind_keys`. They work wherever the cursor is, but not behind a dialog.
+- Up and Down in the message box are not among them. They bring back earlier messages only if the box is empty, or has one of them unchanged with the cursor at its end: `src/chat/recall.rs`. Only what the user typed, and Hermes took, goes into that history: never an answer, a secret or a text of the app. It stays in memory: `src/history.rs`.
 
 ## Files
 
