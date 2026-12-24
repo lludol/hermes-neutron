@@ -57,6 +57,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
 - Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip. After a picture, Hermes can add notes about routines without any label. They are news too, if nothing else is there. If in doubt, all of it is shown as it is, and counts as joined.
 - Hermes says after the start of a turn what it answers, and events can overtake that. So a message of the user stays in the queue or in the chat until then, and is always there exactly once: `join_others` in `src/transcript.rs`. Messages without news that one turn answers are one bubble from its start, since Hermes stores them as one and doesn't say where the next one begins.
+- A message of the queue that was pushed stays there until the turn reads it, since Hermes gives it back if the turn ends before that. Hermes doesn't say when it reads it. So `take_due` in `src/transcript.rs` takes the first words after the tools for it, and what Hermes says of the queue decides. One that names files can't be pushed, since Hermes would get only their names.
 
 ### Space
 

@@ -28,7 +28,7 @@ use crate::{
     secret::{self, Fields, SecretEvent},
     theme::{
         Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, message_box,
-        paperclip_icon, selectable, stop_icon, title_tooltip,
+        paperclip_icon, push_icon, selectable, stop_icon, title_tooltip,
     },
     transcript::{
         self, Change, Event, Item, Lost, Phase, Prompt, PromptKind, Queued, Secret, Tool, ToolState,
@@ -45,7 +45,7 @@ use cards::{Asking, card_area, card_button, card_buttons, card_id, card_parts, c
 use find::Finder;
 use futures::channel::oneshot;
 use gpui::{
-    Anchor, AnyElement, App, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter,
+    Anchor, AnyElement, App, ClickEvent, ClipboardEntry, ClipboardItem, Context, Div, Entity, EventEmitter,
     ExternalPaths, Focusable, FontWeight, Hsla, PathPromptOptions, SharedString, Stateful, StyleRefinement,
     Task, WeakEntity, Window, div, img, prelude::*, rems,
 };
@@ -58,6 +58,7 @@ use gpui_kit::{
         input::{Escape, InputEvent, TextareaState},
         message_scroller::{MessageScroller, MessageScrollerState},
         popover::Popover,
+        tooltip::Tooltip,
     },
 };
 use guard::Look;
@@ -94,6 +95,36 @@ const MAX_FORMATTING: Duration = Duration::from_millis(200);
 
 /// A message in the queue can be opened if it has more characters than surely fit in its two lines.
 const SHORT_QUEUED: usize = 80;
+
+/// How long the app says that a message couldn't be pushed.
+const PUSH_NOTE: Duration = Duration::from_secs(6);
+
+const STAYS_QUEUED: &str = "Must wait its turn";
+
+/// Why a message that waits didn't get into the running turn.
+#[derive(Debug, PartialEq)]
+enum PushFailure {
+    /// The turn can't take it, so it waits as before.
+    Waits,
+    Started,
+    /// Hermes did nothing for another reason.
+    Refused,
+    /// Hermes may have done it.
+    Unsure,
+}
+
+impl PushFailure {
+    fn of(error: &anyhow::Error) -> Self {
+        match error.downcast_ref::<Refusal>() {
+            Some(refusal) if refusal.is_sure() => match refusal.message.as_str() {
+                "steer_unavailable" | "session_idle" => Self::Waits,
+                "admission_started" => Self::Started,
+                _ => Self::Refused,
+            },
+            _ => Self::Unsure,
+        }
+    }
+}
 
 /// Two machines or two profiles can have a chat with the same id.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -219,6 +250,10 @@ pub struct ChatView {
     open_queued: HashSet<String>,
     /// The messages in the queue that are being cancelled, by their id.
     cancelling: HashSet<String>,
+    /// Those that are being handed to the running turn, by their id.
+    pushing: HashSet<String>,
+    /// Why one wasn't, for a moment, with what takes it away.
+    push_note: Option<(SharedString, Task<()>)>,
     model: Selection,
     catalog: Option<Arc<Catalog>>,
     picker: Option<Entity<ModelPicker>>,
@@ -400,6 +435,8 @@ impl ChatView {
             is_dismissing: false,
             open_queued: HashSet::new(),
             cancelling: HashSet::new(),
+            pushing: HashSet::new(),
+            push_note: None,
             model: Selection::default(),
             catalog: None,
             picker: None,
@@ -1225,7 +1262,7 @@ impl ChatView {
 
     /// Takes a message out of the queue. If its turn started meanwhile, Hermes stops it.
     fn cancel_queued(&mut self, id: String, cx: &mut Context<Self>) {
-        let Some(gateway) = self.gateway.clone() else { return };
+        let Some(gateway) = self.gateway.clone().filter(|_| !self.pushing.contains(&id)) else { return };
         self.cancelling.insert(id.clone());
         self.queue_error = None;
         cx.notify();
@@ -1249,6 +1286,65 @@ impl ChatView {
             .ok();
         })
         .detach();
+    }
+
+    fn can_push(&self, message: &Queued) -> bool {
+        message.can_push && self.transcript.phase == Phase::Working && !self.is_stopping
+    }
+
+    /// Hands a message in the queue to the running turn, which goes on. What became of it comes with the queue.
+    fn push_queued(&mut self, id: String, cx: &mut Context<Self>) {
+        let message = self.transcript.queued.iter().find(|it| it.id.as_ref() == Some(&id));
+        let can_push = message.is_some_and(|it| self.can_push(it)) && !self.cancelling.contains(&id);
+        let Some(gateway) = self.gateway.clone().filter(|_| can_push) else { return };
+        if !self.pushing.insert(id.clone()) {
+            return;
+        }
+        self.queue_error = None;
+        self.push_note = None;
+        cx.notify();
+        let params = self.params(json!({"admission_id": id}));
+        cx.spawn(async move |this, cx| {
+            let result = gateway.call("prompt.steer_queued", params).await;
+            this.update(cx, |this, cx| {
+                this.pushing.remove(&id);
+                if let Err(error) = result {
+                    this.push_failed(&id, &error, cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn push_failed(&mut self, id: &str, error: &anyhow::Error, cx: &mut Context<Self>) {
+        match PushFailure::of(error) {
+            PushFailure::Waits => self.note_push(STAYS_QUEUED, cx),
+            // It has left the queue, or does so any moment.
+            PushFailure::Started => {
+                if self.transcript.queued.iter().any(|it| it.id.as_deref() == Some(id)) {
+                    self.note_push("It runs already", cx);
+                }
+            }
+            PushFailure::Refused => {
+                self.queue_error = Some(format!("Can't push the message. It stays queued. {error}").into());
+            }
+            // Hermes may have it, so look at what is true, and never send it again.
+            PushFailure::Unsure => self.open(cx),
+        }
+    }
+
+    fn note_push(&mut self, note: &'static str, cx: &mut Context<Self>) {
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PUSH_NOTE).await;
+            this.update(cx, |this, cx| {
+                this.push_note = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.push_note = Some((note.into(), timer));
     }
 
     fn resume_queue(&mut self, cx: &mut Context<Self>) {
@@ -1841,6 +1937,7 @@ impl ChatView {
             return None;
         }
         let is_paused = self.transcript.is_paused;
+        let note = self.push_note.as_ref().map(|(note, _)| note.clone());
         let title = div()
             .flex()
             .items_center()
@@ -1848,8 +1945,16 @@ impl ChatView {
             .px_1()
             .h(rems(1.5))
             .child(icon_slot().child(Icon::new(IconName::Inbox).xsmall()))
-            .child(if is_paused { format!("{count} queued, paused") } else { format!("{count} queued") })
-            .child(div().flex_1())
+            .child(div().flex_none().child(if is_paused {
+                format!("{count} queued, paused")
+            } else {
+                format!("{count} queued")
+            }))
+            .child(div().id("push-note").flex_1().min_w_0().truncate().when_some(note, |line, note| {
+                line.text_color(theme.warning)
+                    .child(note.clone())
+                    .tooltip(move |window, cx| Tooltip::new(note.clone()).build(window, cx))
+            }))
             .when(is_paused, |title| {
                 title.child(
                     Button::new("resume-queue")
@@ -1885,7 +1990,36 @@ impl ChatView {
         let submission = message.submission.clone();
         let id = message.id.clone();
         // The gateway can't be asked about a message that it doesn't have yet.
-        let can_cancel = self.is_ready() && id.as_ref().is_some_and(|id| !self.cancelling.contains(id));
+        let is_cancelling = id.as_ref().is_some_and(|id| self.cancelling.contains(id));
+        // Once the running turn has it, Hermes can't take it back.
+        let is_pushing = message.is_pushed || id.as_ref().is_some_and(|id| self.pushing.contains(id));
+        let can_cancel = self.is_ready() && id.is_some() && !is_cancelling && !is_pushing;
+        let push = if is_pushing {
+            // It has the size of the button, so that the other one stays where it is.
+            let sign = div().id(SharedString::from(format!("pushing-{submission}")));
+            let sign = sign.flex().flex_none().size_5().items_center().justify_center();
+            let sign = sign.child(loader(12., theme.accent)).on_click(|_, _, cx| cx.stop_propagation());
+            let tooltip = "On its way into the running work";
+            Some(sign.tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx)).into_any_element())
+        } else {
+            let id = id.clone().filter(|_| self.can_push(message));
+            id.map(|id| {
+                Button::new(SharedString::from(format!("push-{submission}")))
+                    .xsmall()
+                    .ghost()
+                    .icon(push_icon().text_color(theme.muted))
+                    .tooltip("Push it into the running work")
+                    .disabled(!self.is_ready() || is_cancelling)
+                    .on_click(cx.listener(move |this, click: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        // The second click of a double click can meet the next message.
+                        if click.click_count() == 1 {
+                            this.push_queued(id.clone(), cx);
+                        }
+                    }))
+                    .into_any_element()
+            })
+        };
         let cancel = Button::new(SharedString::from(format!("cancel-{submission}")))
             .xsmall()
             .ghost()
@@ -1929,6 +2063,7 @@ impl ChatView {
                 let icon = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
                 row.child(Icon::new(icon).xsmall().mt(rems(0.3125)))
             })
+            .children(push)
             .child(cancel)
     }
 
@@ -2723,7 +2858,24 @@ pub fn elapsed(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::elapsed;
+    use super::{PushFailure, elapsed};
+    use crate::gateway::Refusal;
+    use anyhow::anyhow;
+    use serde_json::Value;
+
+    #[test]
+    fn a_message_that_was_not_pushed_is_never_lost_or_sent_twice() {
+        let refused = |code, message: &str| {
+            PushFailure::of(&Refusal { code, message: message.into(), data: Value::Null }.into())
+        };
+        assert_eq!(refused(4001, "steer_unavailable"), PushFailure::Waits);
+        assert_eq!(refused(4001, "session_idle"), PushFailure::Waits);
+        assert_eq!(refused(4001, "admission_started"), PushFailure::Started);
+        assert_eq!(refused(4001, "unsupported_control"), PushFailure::Refused);
+        // It may have happened, so the app looks.
+        assert_eq!(refused(5010, "storage_unavailable"), PushFailure::Unsure);
+        assert_eq!(PushFailure::of(&anyhow!("The connection is lost.")), PushFailure::Unsure);
+    }
 
     #[test]
     fn elapsed_time_is_short() {
