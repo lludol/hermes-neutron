@@ -254,8 +254,8 @@ impl ChatView {
         let whole = format!("{name}{more}");
         let code_font = (job.kind == Kind::Command).then(|| cx.theme().mono_font_family.clone());
         let stopped = job.clone();
-        // Hermes can't stop a subagent before it starts.
-        let can_stop = self.is_live() && !job.is_stopping && job.started_at.is_some();
+        // An older Hermes can't stop a subagent before it starts, and doesn't list it then.
+        let can_stop = self.is_live() && !job.is_stopping && (job.started_at.is_some() || job.is_listed);
         let stop = Button::new(SharedString::from(format!("stop-{}", job.id)))
             .xsmall()
             .ghost()
