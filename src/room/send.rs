@@ -68,6 +68,8 @@ impl RoomView {
     /// Why the user can't send anything.
     pub(super) fn is_ready(&self, cx: &gpui::App) -> bool {
         let is_free = self.sending(cx).is_none() && self.attaching == 0;
+        // Nobody would read it any more.
+        let is_free = is_free && !self.groups.read(cx).is_deleting(&self.key.id);
         self.is_live() && self.state.status.is_some() && is_free
     }
 
