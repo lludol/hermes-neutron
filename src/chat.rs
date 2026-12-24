@@ -4,6 +4,7 @@ mod access;
 mod answer;
 mod background;
 pub mod cards;
+mod files_at;
 mod find;
 pub mod guard;
 mod recall;
@@ -298,6 +299,8 @@ pub struct ChatView {
     answer_box: AnswerBox,
     /// Where Up has brought the user among the earlier messages.
     recall: recall::Recall,
+    /// The list that an `@` opens.
+    files_at: files_at::FileList,
     /// Choices picked for a question that takes more than one.
     picks: BTreeSet<usize>,
     /// The new routines that the user doesn't want, each with the id of its prompt. So they stay when the
@@ -385,13 +388,25 @@ impl ChatView {
     pub fn new(chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ChatRef { key, title } = chat;
         let composer = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 10).submit_on_enter(true));
-        cx.subscribe_in(&composer, window, |this, _, event, window, cx| match event {
+        cx.subscribe_in(&composer, window, |this, composer, event, window, cx| match event {
             InputEvent::PressEnter { secondary, shift } if *secondary || !shift => this.submit(window, cx),
             InputEvent::Focus => this.load_history(cx),
-            InputEvent::Change | InputEvent::Blur => this.stop_waiting_for_history(),
+            InputEvent::Change => {
+                this.stop_waiting_for_history();
+                // An earlier message that Up brought back wasn't typed.
+                let is_typed = !this.recall.shows(&composer.read(cx).value());
+                this.look_for_file(is_typed, cx);
+            }
+            InputEvent::Blur => {
+                this.stop_waiting_for_history();
+                this.files_at.close();
+                cx.notify();
+            }
             _ => {}
         })
         .detach();
+        // It doesn't say when only the cursor moves.
+        cx.observe(&composer, |this, _, cx| this.look_for_file(false, cx)).detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let this = cx.weak_entity();
         let messages = cx.new(|_| Messages { chat: this });
@@ -489,6 +504,7 @@ impl ChatView {
             composer,
             answer_box: AnswerBox::default(),
             recall: recall::Recall::default(),
+            files_at: files_at::FileList::default(),
             picks: BTreeSet::new(),
             unticked: BTreeSet::new(),
             answering: None,
@@ -582,6 +598,7 @@ impl ChatView {
 
     pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
         self.lose_access(cx);
+        self.files_at.reset();
         self.gateway = Some(gateway);
         self.session = Some(session.clone());
         self.files.update(cx, |files, cx| files.connected(session, cx));
@@ -1180,6 +1197,7 @@ impl ChatView {
             return;
         }
         self.stop_waiting_for_history();
+        self.files_at.close();
         if self.is_changing_queued() {
             return self.save_queued(text, window, cx);
         }
@@ -2463,21 +2481,17 @@ impl ChatView {
         let paste = move |item: &ClipboardItem, _: &mut Window, cx: &mut gpui::App| {
             this.update(cx, |this, cx| this.paste(item, cx)).unwrap_or(false)
         };
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .map(|composer| match () {
+        let composer =
+            div().flex().flex_col().gap_2().p_2().rounded_md().border_1().map(|composer| match () {
                 // It belongs to the card. That the chat can use the computer is said by its line in any case.
                 _ if self.answer_box.is_open() => {
                     composer.border_color(theme.highlight.opacity(0.5)).bg(theme.highlight.opacity(0.08))
                 }
                 _ if self.has_computer() => composer.border_color(theme.warning.opacity(0.5)).bg(theme.panel),
                 _ => composer.border_color(theme.border).bg(theme.panel),
-            })
+            });
+        // The list comes first, so that Escape closes only it.
+        self.with_files(composer, theme, cx)
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
             .children(self.access_line(theme, cx))
             .children(self.work_line(theme, cx))
@@ -2623,6 +2637,7 @@ impl Render for ChatView {
             self.model_question(theme, window, cx),
         ];
         let has_cards = cards.iter().any(Option::is_some);
+        self.files_at.follow_cards(has_cards, Instant::now());
         let queue = self.queue(theme, window, cx);
         let below = [
             self.activity(theme, cx),

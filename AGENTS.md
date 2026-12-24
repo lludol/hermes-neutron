@@ -126,6 +126,14 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A question of an agent shows its avatar, its handle and its machine, since the name alone doesn't say where a command would run.
 - `layout.json` has only chats, since earlier versions read it too. The arrangement with the groups is in `layout-groups.json`, and the one with all tabs in `layout-routines.json`. A new kind of tab needs a file of its own again.
 
+### Files in a message
+
+- In a chat, `@` lists the files and folders where the chat works: `src/chat/files_at.rs`. It is the list of the agents of a group, and both are in `src/suggest.rs`.
+- It offers only what Hermes reads as a file or a folder, and writes it as `refs::path_reference` does. The other kinds that Hermes completes need their own look at what Hermes does with them.
+- Enter takes what is in the list and never sends. Right after typing, it waits a moment for the answer of Hermes: `FileList` in `src/chat/files_at.rs`.
+- The list never covers a card above the message box. A card closes it at once, and there is none while one is there. For the moment that a card takes no click, Enter and Tab do nothing, since they were meant for the list.
+- Hermes stores what it read behind the words of the user. `refs::authored` cuts it off, so that a message is always shown, changed and sent again as it was written.
+
 ### Signs
 
 - A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.

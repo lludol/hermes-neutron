@@ -35,6 +35,7 @@ mod shell;
 mod sidebar;
 mod snippet;
 mod store;
+mod suggest;
 mod tags;
 mod theme;
 mod tiles;
