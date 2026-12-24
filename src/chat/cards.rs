@@ -73,6 +73,8 @@ struct Heights {
     content: Pixels,
     /// All but the content.
     around: Pixels,
+    /// How wide the content was.
+    width: Pixels,
 }
 
 impl Asking {
@@ -140,7 +142,31 @@ fn scroll_box(id: SharedString, area: Div, right: f32, window: &mut Window, cx: 
     div().relative().min_h_0().flex().flex_col().child(area).child(bar)
 }
 
-/// The cards above a message box. If even the least of them is higher than the tile, they scroll together, and the
+/// How wide the `scrolling_rows` with this id were when they were drawn the last time.
+pub fn rows_width(id: &'static str, window: &mut Window, cx: &mut App) -> Pixels {
+    window.use_keyed_state((ElementId::from(id), "heights"), cx, |_, _| Heights::default()).read(cx).width
+}
+
+/// Rows that scroll in a box with a space of `gap_3` at the right, where the bar is. They get `most` high, and give way in
+/// a low tile. Returns how low they can get, too.
+pub fn scrolling_rows(
+    id: &'static str,
+    rows: Vec<AnyElement>,
+    most: Rems,
+    window: &mut Window,
+    cx: &mut App,
+) -> (Div, Pixels) {
+    let known = window.use_keyed_state((ElementId::from(id), "heights"), cx, |_, _| Heights::default());
+    let least = known.read(cx).content.min(LEAST_BAR);
+    let measure = move |parts: Vec<Bounds<Pixels>>, window: &mut Window, cx: &mut App| {
+        let Some(size) = parts.first().map(|it| it.size) else { return };
+        set(&known, Heights { content: size.height, width: size.width, ..*known.read(cx) }, window, cx);
+    };
+    let rows = div().child(div().flex().flex_col().children(rows)).on_children_prepainted(measure);
+    (scroll_box(id.into(), div().child(rows), -0.75, window, cx).min_h(least).max_h(most), least)
+}
+
+/// What is above a message box, such as cards. If even the least of them is higher than the tile, they scroll together, and the
 /// message box stays.
 pub fn card_area(cards: Vec<AnyElement>, window: &mut Window, cx: &mut App) -> Option<Div> {
     let area = div().flex().flex_col().gap_2();

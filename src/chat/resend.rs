@@ -34,6 +34,9 @@ pub struct Resend {
     pub title: SharedString,
     /// The earlier message, by its row.
     pub row: i64,
+    /// If the earlier message only waits in the queue. Then `row` says nothing, and Hermes changes it in one step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting: Option<Waiting>,
     /// The revision of the chat that Hermes was asked to change. It never changes another one. Without it, Hermes
     /// wasn't asked.
     pub revision: Option<u64>,
@@ -59,6 +62,15 @@ pub struct File {
     pub name: String,
     /// Its name among the files of the app.
     pub file: String,
+}
+
+/// A message of the queue. See `waiting.rs`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Waiting {
+    /// What the gateway calls it.
+    pub id: String,
+    /// It surely doesn't wait any more, so the new one never comes in its place.
+    pub is_over: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -103,6 +115,10 @@ impl Resend {
             if transcript::is_submission(row, self.id()) {
                 return Some(Found::New);
             }
+            if self.waiting.is_some() {
+                // Each Hermes that can change it says so, and the same words can be in an earlier message.
+                continue;
+            }
             // The calls of tools have no number.
             match row["row_id"].as_i64() {
                 Some(id) if id == self.row => return Some(Found::Old),
@@ -134,7 +150,7 @@ impl Resend {
 
     /// Whether Hermes can't forget the earlier message any more, if it is still there.
     pub fn is_over(&self, revision: Option<u64>) -> bool {
-        revision > self.revision
+        self.waiting.is_some() || revision > self.revision
     }
 
     /// What the list says about its chat, if the user has to look at it.
@@ -297,6 +313,7 @@ mod tests {
             chat,
             title: "Roof".into(),
             row: ROW,
+            waiting: None,
             revision: Some(7),
             message,
             files: Vec::new(),

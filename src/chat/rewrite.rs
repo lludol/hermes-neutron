@@ -28,24 +28,57 @@ use gpui_kit::component::{
     input::MoveToEnd,
 };
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The gateway takes no larger picture.
 const MAX_PICTURE: u64 = 25 * 1024 * 1024;
 
 /// The message that the user changes now.
 pub(super) struct Editing {
-    row: i64,
-    /// The last row that the chat had when the user began, unless the user knows that it has more now.
-    last: Option<i64>,
+    pub of: Target,
     /// What was in the composer before, which comes back after this.
-    draft: SharedString,
-    attachments: Vec<Attachment>,
+    pub draft: SharedString,
+    pub attachments: Vec<Attachment>,
+    pub kept: Vec<Kept>,
+}
+
+/// Which message that is.
+pub(super) enum Target {
+    /// The last one of the chat.
+    Last {
+        row: i64,
+        /// The last row that the chat had when the user began, unless the user knows that it has more now.
+        last: Option<i64>,
+    },
+    /// One of the queue. See `waiting.rs`.
+    Waiting {
+        /// What the gateway calls it.
+        id: String,
+        /// Its text, as Hermes has it.
+        before: String,
+        /// Since when it doesn't wait any more.
+        over: Option<Instant>,
+    },
 }
 
 impl Editing {
     pub(super) fn into_draft(self) -> SharedString {
         self.draft
+    }
+
+    /// The message of the queue that it is for.
+    pub(super) fn waiting(&self) -> Option<&str> {
+        match &self.of {
+            Target::Waiting { id, .. } => Some(id),
+            Target::Last { .. } => None,
+        }
+    }
+
+    fn row(&self) -> Option<i64> {
+        match self.of {
+            Target::Last { row, .. } => Some(row),
+            Target::Waiting { .. } => None,
+        }
     }
 }
 
@@ -147,6 +180,9 @@ impl ChatView {
         self.editing.as_ref()?;
         let cancel = Button::new("cancel-edit").ghost().xsmall().label("Cancel").disabled(self.is_preparing);
         let cancel = cancel.on_click(cx.listener(|this, _, window, cx| this.cancel_edit(window, cx)));
+        if self.is_changing_queued() {
+            return Some(self.queued_edit_lines(theme, cancel, cx));
+        }
         let line = div().flex().items_center().justify_between().gap_2().px_2().text_xs();
         Some(line.text_color(theme.muted).child("Editing your last message").child(cancel))
     }
@@ -168,7 +204,8 @@ impl ChatView {
                 match stored {
                     Ok(stored) => {
                         let last = transcript::last_row(&stored.rows);
-                        this.start_editing(stored.row, last, stored.files, stored.words, window, cx);
+                        let of = Target::Last { row: stored.row, last };
+                        this.start_editing(of, stored.files, stored.words, window, cx);
                     }
                     Err(error) => this.rewrite_error = Some(reason(&error).into()),
                 }
@@ -179,10 +216,9 @@ impl ChatView {
         .detach();
     }
 
-    fn start_editing(
+    pub(super) fn start_editing(
         &mut self,
-        row: i64,
-        last: Option<i64>,
+        of: Target,
         files: Vec<Kept>,
         words: String,
         window: &mut Window,
@@ -192,8 +228,8 @@ impl ChatView {
         self.leave_answer(window, cx);
         let draft = self.composer.read(cx).value();
         let attachments = std::mem::take(&mut self.attachments);
-        self.editing = Some(Editing { row, last, draft, attachments });
-        self.kept = files;
+        let kept = std::mem::replace(&mut self.kept, files);
+        self.editing = Some(Editing { of, draft, attachments, kept });
         self.set_draft(words.into(), window, cx);
         self.focus(window, cx);
         window.dispatch_action(Box::new(MoveToEnd), cx);
@@ -203,21 +239,29 @@ impl ChatView {
         if self.is_preparing {
             return;
         }
-        let Some(Editing { row, draft, attachments, .. }) = self.editing.take() else { return };
-        let copy = Resends::of(&self.key, cx).filter(|it| it.is_edited && it.row == row);
+        let Some(row) = self.editing.as_ref().map(Editing::row) else { return };
+        let copy = Resends::of(&self.key, cx).filter(|it| it.is_edited && Some(it.row) == row);
         let (id, revision) = (copy.map(|it| it.id().to_owned()), self.model.revision);
         Resends::settle(&self.key, id, cx, |copy| copy.cancel(revision));
-        self.kept.clear();
-        self.attachments = attachments;
         self.rewrite_error = None;
-        self.set_draft(draft, window, cx);
+        self.close_edit(window, cx);
+        self.forget_change(cx);
         self.focus(window, cx);
         self.redraw(cx);
     }
 
+    /// Puts what was in the composer before in the place of the edit.
+    pub(super) fn close_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Editing { draft, attachments, kept, .. }) = self.editing.take() else { return };
+        (self.attachments, self.kept) = (attachments, kept);
+        self.attach_error = None;
+        self.answer_box.edit_ended();
+        self.set_draft(draft, window, cx);
+    }
+
     /// Sends the changed message instead of the old one.
     pub(super) fn finish_edit(&mut self, words: String, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Editing { row, last, .. }) = self.editing {
+        if let Some(Editing { of: Target::Last { row, last }, .. }) = self.editing {
             let edited = Edited { words, kept: self.kept.clone(), attachments: self.attachments.clone() };
             self.replace_last(Expected::Row { row, last }, Some(edited), window, cx);
         }
@@ -282,9 +326,9 @@ impl ChatView {
                         this.is_preparing = false;
                         let what = if is_edited { "The message is still the old one." } else { NOT_AGAIN };
                         this.rewrite_error = Some(format!("{what} {}", reason(&error)).into());
-                        if let Some(editing) = &mut this.editing {
+                        if let Some(Editing { of: Target::Last { last, .. }, .. }) = &mut this.editing {
                             // The user sees now what is new, and can still send it.
-                            editing.last = None;
+                            *last = None;
                         }
                         this.redraw(cx);
                         // Somebody else may have written, so look at what is true now.
@@ -316,11 +360,7 @@ impl ChatView {
                     this.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
                     this.show_sending(&id, shown, cx);
                 }
-                if let Some(Editing { draft, attachments, .. }) = this.editing.take() {
-                    this.kept.clear();
-                    this.attachments = attachments;
-                    this.set_draft(draft, window, cx);
-                }
+                this.close_edit(window, cx);
                 this.redraw(cx);
             })
             .ok();
@@ -356,6 +396,11 @@ impl ChatView {
     pub(super) fn look_after(&mut self, snapshot: &Value, cx: &mut Context<Self>) {
         let copy = Resends::of(&self.key, cx).filter(|it| it.stage != Stage::Going).cloned();
         let (Some(copy), Some(gateway)) = (copy, self.gateway.clone()) else { return };
+        if copy.replaces().is_some() {
+            return self.look_after_change(&copy, snapshot, cx);
+        }
+        // Hermes was only asked to change another message to this one, and didn't.
+        let is_only_here = copy.waiting.is_some() && copy.sent_at.is_none();
         let pending = snapshot["pending"].as_array().into_iter().flatten();
         let is_waiting = pending.into_iter().any(|row| row["input_id"] == copy.id());
         let (revision, asked_at) = (self.model.revision, now());
@@ -364,6 +409,9 @@ impl ChatView {
             let found = loop {
                 if is_waiting {
                     break Found::New;
+                }
+                if is_only_here {
+                    break Found::Neither;
                 }
                 // Without an answer, the next connection asks again.
                 let Ok(page) = read_page(&gateway, params.clone()).await else { return };
@@ -436,6 +484,7 @@ impl ChatView {
         if is_unclear && self.is_live() {
             self.open(cx);
         }
+        self.forget_change(cx);
         self.redraw(cx);
     }
 
@@ -459,11 +508,12 @@ impl ChatView {
         if copy.stage != Stage::Old {
             // Hermes has forgotten the old message after all, so there is nothing to change any more.
             let is_gone = |it: &mut Editing| {
-                it.row == copy.row && matches!(copy.stage, Stage::Missing { .. } | Stage::Gone)
+                it.row() == Some(copy.row) && matches!(copy.stage, Stage::Missing { .. } | Stage::Gone)
             };
-            let Some(Editing { draft, attachments, .. }) = self.editing.take_if(is_gone) else { return };
-            self.kept.clear();
-            self.attachments = attachments;
+            let Some(Editing { draft, attachments, kept, .. }) = self.editing.take_if(is_gone) else {
+                return;
+            };
+            (self.attachments, self.kept) = (attachments, kept);
             let text = self.composer.read(cx).value();
             let new = if text.trim() == words { String::new() } else { text.to_string() };
             let both = [new, draft.to_string()].join("\n\n");
@@ -490,8 +540,14 @@ impl ChatView {
             }
             this.update_in(cx, |this, window, cx| {
                 let (kept, words) = copy.parts();
-                if copy.stage == Stage::Old {
-                    this.start_editing(copy.row, None, kept, words, window, cx);
+                if copy.stage == Stage::Old
+                    && let Some(id) = copy.replaces()
+                {
+                    this.resume_edit(id, (kept, words), window, cx);
+                    this.queue_error =
+                        copy.why.clone().map(|why| format!("The change isn't saved. {why}").into());
+                } else if copy.stage == Stage::Old {
+                    this.start_editing(Target::Last { row: copy.row, last: None }, kept, words, window, cx);
                     this.attachments = files;
                 } else {
                     this.draft_files().splice(0..0, files);
@@ -511,7 +567,7 @@ impl ChatView {
     }
 
     /// Sends a message once more that may not have arrived. Hermes takes it only once.
-    fn send_copy(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn send_copy(&mut self, cx: &mut Context<Self>) {
         let copy = Resends::of(&self.key, cx).filter(|it| it.is_whole && it.mark().is_some());
         let (Some(copy), Some(gateway)) = (copy.cloned(), self.gateway.clone()) else { return };
         let (chat, id) = (self.key.clone(), copy.id().to_owned());
@@ -534,10 +590,14 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let copy = Resends::of(&self.key, cx)?;
+        let copy = &Resends::of(&self.key, cx)?.clone();
         let (is_settled, is_gone) = match copy.stage {
             Stage::Missing { is_settled } => (is_settled, false),
             Stage::Gone => (true, true),
+            // The words of a change are nowhere else meanwhile.
+            Stage::Unclear | Stage::Going if copy.replaces().is_some() && !self.is_changing_queued() => {
+                (false, false)
+            }
             _ => return None,
         };
         let title = match is_settled {
@@ -554,12 +614,19 @@ impl ChatView {
                  which takes about a minute."
             }
         };
-        let is_taken = self.taken_back.as_deref() == Some(copy.id());
+        let change = copy.waiting.is_some() && !is_gone;
+        let change = change.then(|| self.unsent_change(copy, cx));
+        let (title, about, own) = match change {
+            Some((title, about, button)) => (title, about, Some(button)),
+            None => (title, about, None),
+        };
+        let is_taken = self.taken_back.as_deref() == Some(copy.id()) || copy.stage == Stage::Going;
         let again = (copy.is_whole && !is_gone).then(|| {
-            card_button("send-again", "Try again")
-                .primary()
-                .disabled(!self.is_ready() || is_taken)
-                .on_click(cx.listener(|this, _, _, cx| this.send_copy(cx)))
+            let again = own.unwrap_or_else(|| {
+                let again = card_button("send-again", "Try again");
+                again.on_click(cx.listener(|this, _, _, cx| this.send_copy(cx)))
+            });
+            again.primary().disabled(!self.is_ready() || is_taken)
         });
         let dismiss = card_button("take-back", "Dismiss")
             .outline()
@@ -769,6 +836,7 @@ impl Ready {
                 chat,
                 title,
                 row,
+                waiting: None,
                 revision: None,
                 message,
                 files: Vec::new(),
@@ -840,7 +908,7 @@ impl Ready {
 
 impl Resend {
     /// How the chat shows it, if the app started since.
-    fn shown(&self) -> String {
+    pub(super) fn shown(&self) -> String {
         let (kept, words) = self.parts();
         let images = self.message["attachments"].as_array().into_iter().flatten();
         let images = images.filter_map(|it| Some(refs::image_reference(it["path"].as_str()?)));
