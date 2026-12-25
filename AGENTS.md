@@ -191,6 +191,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - Never block the UI thread. Requests, files and images go to `cx.background_spawn`.
 - Don't use GPUI Kit's `Spinner` or `ShimmerText`, which draw their view again for every frame. Use `loader()`.
+- On Linux, the fonts come from the index of fontconfig, in the changed copy of `cosmic-text`. Never read all font files: there can be thousands, and after a boot that takes seconds. So take them from `cosmic_text::FontSystem`, and not from `load_system_fonts`.
 - Lists draw only the rows that can be seen (`uniform_list`, `MessageScroller`).
 - The list and the messages are cached views. Call `cx.notify` on the view that changed, and only when something did change.
 
