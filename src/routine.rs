@@ -560,8 +560,8 @@ impl RoutineView {
     }
 }
 
-fn heading(text: &'static str) -> Div {
-    div().font_weight(FontWeight::SEMIBOLD).child(text)
+pub fn heading(text: impl Into<SharedString>) -> Div {
+    div().font_weight(FontWeight::SEMIBOLD).child(text.into())
 }
 
 impl Render for RoutineView {

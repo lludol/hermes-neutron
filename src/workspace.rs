@@ -1,11 +1,12 @@
-//! The window's content: the rail, the list of chats or another page, what is open or the settings, and a live
-//! connection to each machine.
+//! The window's content: the rail, the list of chats or of something else, what is open or the settings, and a live
+//! connection to each machine. The page of the usage has all beside the rail.
 
 mod announce;
 mod closing;
 mod rail;
 mod rooms;
 mod routines;
+mod usage;
 
 use self::{
     announce::Announcer,
@@ -21,6 +22,7 @@ use crate::{
     groups::{Groups, rooms::RoomRef},
     inbox::{Inbox, InboxEvent},
     layout::Layout,
+    limits::{Limits, Why},
     preferences::Preferences,
     routine::RoutineView,
     routines::{RoutineRef, Routines},
@@ -33,14 +35,15 @@ use crate::{
     theme::{self, Theme},
     tiles::{Tab, TabRef, Tiles, TilesEvent},
     transcript::{Event, REQUEST},
+    usage::Usage,
     work::{self, Counts, Overviews},
 };
 use anyhow::Result;
 use async_channel::{Receiver, Sender};
 use futures::{FutureExt, future::join_all, select_biased};
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Context, Entity, KeyBinding, MouseButton, SharedString, StyleRefinement,
-    SystemNotification, Task, WeakEntity, Window, div, prelude::*,
+    AnyWindowHandle, App, AsyncApp, Context, Div, Entity, KeyBinding, MouseButton, SharedString,
+    StyleRefinement, SystemNotification, Task, WeakEntity, Window, div, prelude::*,
 };
 use gpui_kit::component::WindowExt;
 use serde_json::{Value, json};
@@ -110,6 +113,7 @@ pub struct Workspace {
     inbox: Entity<Inbox>,
     groups: Entity<Groups>,
     routines: Entity<Routines>,
+    usage: Entity<Usage>,
     /// Which of these is shown.
     section: Section,
     unread: Unread,
@@ -118,6 +122,8 @@ pub struct Workspace {
     drawn: Vec<Tab>,
     /// It is shown instead of the tiles.
     settings: Option<Entity<SettingsView>>,
+    /// The page of the usage is shown instead of the list and the tiles.
+    is_in_usage: bool,
     /// The default models in the settings, where a change goes on if they are closed.
     defaults: Entity<Defaults>,
     /// Why the machines can't be saved or read.
@@ -186,11 +192,14 @@ impl Workspace {
         cx.subscribe_in(&groups, window, Self::groups_event).detach();
         let routines = cx.new(|cx| Routines::new(sidebar.clone(), inbox.clone(), cx));
         cx.subscribe_in(&routines, window, Self::routines_event).detach();
+        let usage = cx.new(Usage::new);
+        cx.subscribe(&usage, Self::usage_event).detach();
         cx.observe(&sidebar, |this, sidebar, cx| {
             let shown = sidebar.read(cx).choices();
             this.groups.update(cx, |groups, cx| groups.set_profiles(shown.clone(), cx));
             this.routines.update(cx, |routines, cx| routines.set_profiles(shown.clone(), cx));
             this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
+            this.update_usage(cx);
             this.count(cx);
             if this.settings.is_some() {
                 this.update_defaults(cx);
@@ -204,9 +213,14 @@ impl Workspace {
         cx.observe(&inbox, |this, _, cx| this.count(cx)).detach();
         cx.observe(&groups, |this, _, cx| this.count(cx)).detach();
         cx.observe(&routines, |this, _, cx| this.count(cx)).detach();
+        cx.observe(&usage, |this, _, cx| this.count(cx)).detach();
 
+        // This comes each minute while there are limits.
+        let limits = Limits::of(cx);
+        cx.observe_in(&limits, window, |this, _, window, cx| this.ask_limits(window, cx)).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             this.look(window, cx);
+            this.ask_limits(window, cx);
             if window.is_window_active() {
                 // The user is here, so nothing has to be announced any more.
                 for tag in this.notified.drain() {
@@ -237,10 +251,12 @@ impl Workspace {
             inbox,
             groups,
             routines,
+            usage,
             section: Section::Chats,
             unread: Unread::default(),
             drawn: Vec::new(),
             settings: None,
+            is_in_usage: false,
             defaults,
             problem: None,
             is_file_broken: false,
@@ -297,7 +313,7 @@ impl Workspace {
             return;
         }
         let active = self.tiles.read(cx).active().cloned();
-        let is_in_settings = self.settings.is_some();
+        let was_covered = self.is_covered();
         self.close_settings(cx);
         match (shortcut, active) {
             (Shortcut::NewChat, active) => {
@@ -316,8 +332,8 @@ impl Workspace {
             (Shortcut::Find, Some(Tab::Chat(chat))) => {
                 chat.update(cx, |chat, cx| chat.open_finder(window, cx));
             }
-            // The settings were in front of the chat.
-            (_, Some(tab)) if is_in_settings => {
+            // Another page was in front of the chat.
+            (_, Some(tab)) if was_covered => {
                 self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
             }
             (Shortcut::CloseTab, Some(tab)) => {
@@ -592,6 +608,7 @@ impl Workspace {
                 self.inbox.update(cx, |inbox, cx| inbox.remove_machine(id, cx));
                 self.groups.update(cx, |groups, cx| groups.remove_machine(id, cx));
                 self.routines.update(cx, |routines, cx| routines.remove_machine(id, cx));
+                self.update_usage(cx);
             }
             SettingsEvent::ComputerSwitched => self.switch_computer(cx),
             SettingsEvent::Closed => self.close_settings(cx),
@@ -625,13 +642,16 @@ impl Workspace {
         defaults.update(cx, |defaults, _| defaults.reset());
         let settings = cx.new(|cx| SettingsView::new(self.hosts.is_empty(), defaults, window, cx));
         cx.subscribe_in(&settings, window, Self::settings_event).detach();
+        self.show_usage(false, cx);
         self.settings = Some(settings);
         self.update_settings(cx);
         cx.notify();
     }
 
+    /// Shows the tiles again, in place of the settings or the usage.
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = None;
+        self.show_usage(false, cx);
         cx.notify();
     }
 
@@ -724,7 +744,7 @@ impl Workspace {
     /// dialog, another window, a lost connection, or that it isn't loaded yet.
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut drawn = Vec::new();
-        if window.is_window_active() && self.settings.is_none() && !window.has_active_dialog(cx) {
+        if window.is_window_active() && !self.is_covered() && !window.has_active_dialog(cx) {
             drawn = self.tiles.read(cx).in_view();
             drawn.retain(|tab| match tab {
                 Tab::Chat(chat) => chat.read(cx).shows_newest(cx),
@@ -736,6 +756,22 @@ impl Workspace {
         if self.drawn != drawn {
             self.drawn = drawn;
             cx.defer_in(window, |this, _, cx| this.mark_active(cx));
+        }
+    }
+
+    /// Keeps the limits of the plans right that the user sees, while the window is in use.
+    fn ask_limits(&self, window: &Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        if self.is_in_usage {
+            self.usage.update(cx, |usage, cx| usage.ask_limits(Why::Time, cx));
+        }
+        if !self.is_covered() {
+            let in_view = self.tiles.read(cx).in_view();
+            for chat in in_view.iter().filter_map(Tab::chat) {
+                chat.update(cx, |chat, cx| chat.ask_limits(Why::Time, cx));
+            }
         }
     }
 
@@ -1161,6 +1197,7 @@ impl Workspace {
         self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, Some(gateway.clone()), cx));
         self.groups.update(cx, |groups, cx| groups.set_gateway(id, Some(gateway.clone()), cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, Some(session), cx));
+        self.update_usage(cx);
         self.ask_statuses(id, gateway.clone(), cx);
         self.ask_work(id, gateway, cx);
         self.read_recent_ahead(cx);
@@ -1184,6 +1221,7 @@ impl Workspace {
         self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, None, cx));
         self.groups.update(cx, |groups, cx| groups.set_gateway(id, None, cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, None, cx));
+        self.update_usage(cx);
         for room in self.rooms_of(id, cx) {
             room.update(cx, |room, cx| room.disconnected(problem.clone(), cx));
         }
@@ -1395,26 +1433,23 @@ impl Connection {
     }
 }
 
-impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.look(window, cx);
-        let theme = Theme::of(cx);
-        let sidebar = self.sidebar.read(cx);
-        let is_resizing = sidebar.is_resizing();
-        let width = sidebar.width(window);
+impl Workspace {
+    /// The list of a section, and its edge for resizing.
+    fn list(&self, section: Section, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let width = self.sidebar.read(cx).width(window);
         // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
         let list_style = StyleRefinement::default().flex_none().h_full().w(width);
         let edge = self.sidebar.update(cx, |sidebar, cx| sidebar.edge(theme, cx));
-        let page = match self.section {
+        let page = match section {
             Section::Chats => self.sidebar.clone().cached(list_style).into_any_element(),
             Section::Groups => self.groups.clone().cached(list_style).into_any_element(),
             Section::Routines => self.routines.clone().cached(list_style).into_any_element(),
             Section::Inbox => self.inbox.clone().cached(list_style).into_any_element(),
         };
         // A chat or a group can also be changed while its list isn't there to say what didn't work.
-        let of_chats = (self.section != Section::Chats)
+        let of_chats = (section != Section::Chats)
             .then(|| self.sidebar.update(cx, |sidebar, cx| sidebar.notice(theme, cx)));
-        let of_groups = (self.section != Section::Groups)
+        let of_groups = (section != Section::Groups)
             .then(|| self.groups.update(cx, |groups, cx| groups.change_notice(theme, cx)));
         let list = div()
             .w(width)
@@ -1425,6 +1460,16 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().child(page))
             .children(of_chats.flatten())
             .children(of_groups.flatten());
+        div().relative().flex_none().h_full().child(list).child(edge)
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.look(window, cx);
+        let theme = Theme::of(cx);
+        let is_resizing = self.sidebar.read(cx).is_resizing();
+        let list = self.listed().map(|section| self.list(section, theme, window, cx));
         div()
             .size_full()
             .flex()
@@ -1445,9 +1490,10 @@ impl Render for Workspace {
                 cx.listener(|this, _, _, cx| this.sidebar.update(cx, |it, cx| it.stop_resizing(cx))),
             )
             .child(self.rail(theme, cx))
-            .child(div().relative().flex_none().h_full().child(list).child(edge))
+            .children(list)
             .child(div().flex_1().min_w_0().h_full().map(|side| match &self.settings {
                 Some(settings) => side.child(settings.clone()),
+                None if self.is_in_usage => side.child(self.usage.clone()),
                 None => side.child(self.tiles.clone()),
             }))
     }

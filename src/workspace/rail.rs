@@ -3,12 +3,12 @@
 use super::Workspace;
 use crate::{
     sidebar::ROW_HEIGHT,
-    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon},
+    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon, usage_icon},
 };
 use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
 
-/// What can be in the place of the list. A new one needs an icon here, its view in `Workspace::render`, and a
+/// What can be in the place of the list. A new one needs an icon here, its view in `Workspace::list`, and a
 /// place in `Workspace::sections`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Section {
@@ -38,6 +38,11 @@ impl Section {
     }
 }
 
+/// The section whose list is there. The page of the usage has its place too.
+fn listed(section: Section, is_in_usage: bool) -> Option<Section> {
+    (!is_in_usage).then_some(section)
+}
+
 /// How much is unread in each section.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Unread {
@@ -48,6 +53,8 @@ pub(super) struct Unread {
     inbox: Option<usize>,
     /// Whether any Hermes has routines. What they bring is counted in the inbox.
     has_routines: bool,
+    /// Whether any Hermes counts its usage. Nothing in it is unread.
+    has_usage: bool,
 }
 
 impl Workspace {
@@ -70,6 +77,7 @@ impl Workspace {
             groups: has_groups.then(|| groups.unread()),
             inbox: has_inbox.then(|| inbox.unread()),
             has_routines: self.routines.read(cx).is_available(self.section == Section::Routines),
+            has_usage: self.usage.read(cx).is_available(self.is_in_usage),
         };
         if let Some(settings) = &self.settings {
             // The switch for notifications is only there with an inbox.
@@ -80,11 +88,19 @@ impl Workspace {
             self.unread = unread;
             cx.notify();
         }
+        if self.is_in_usage && !unread.has_usage {
+            self.show_usage(false, cx);
+        }
         if !self.sections().iter().any(|(section, _)| *section == self.section) {
             self.section = Section::Chats;
-            self.routines.update(cx, |routines, cx| routines.set_in_view(false, cx));
+            self.update_list(cx);
             cx.notify();
         }
+    }
+
+    /// Whether another page is in front of the tiles.
+    pub(super) fn is_covered(&self) -> bool {
+        self.settings.is_some() || self.is_in_usage
     }
 
     pub(super) fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -95,19 +111,34 @@ impl Workspace {
         }
         // The section that the user left may be gone.
         self.count(cx);
-        let is_in_view = self.section == Section::Routines;
-        self.routines.update(cx, |routines, cx| routines.set_in_view(is_in_view, cx));
+        self.update_list(cx);
         cx.notify();
     }
 
+    pub(super) fn listed(&self) -> Option<Section> {
+        listed(self.section, self.is_in_usage)
+    }
+
+    /// Tells the routines whether their list is there, since they only ask for what the user can see.
+    pub(super) fn update_list(&self, cx: &mut Context<Self>) {
+        let is_in_view = self.listed() == Some(Section::Routines);
+        self.routines.update(cx, |routines, cx| routines.set_in_view(is_in_view, cx));
+    }
+
     pub(super) fn rail(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let is_in_settings = self.settings.is_some();
+        let (is_in_settings, is_covered) = (self.settings.is_some(), self.is_covered());
         let sections = self.sections().into_iter().map(|(section, count)| {
-            let is_active = self.section == section && !is_in_settings;
+            let is_active = self.section == section && !is_covered;
             item(section.label(), section.icon(), count, is_active, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)))
         });
         let sections: Vec<_> = sections.collect();
+        // It is a page of its own, without a list.
+        let usage = self.unread.has_usage.then(|| {
+            let is_open = self.is_in_usage;
+            item("Usage", usage_icon(), 0, is_open, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_usage(!is_open, cx)))
+        });
         let settings = Icon::new(IconName::Settings);
         let settings = item("Settings", settings, 0, is_in_settings, theme).on_click(cx.listener(
             |this, _, window, cx| match this.settings {
@@ -129,6 +160,7 @@ impl Workspace {
             .border_color(theme.border)
             .bg(theme.panel)
             .children(sections)
+            .children(usage)
             .child(div().flex_1())
             .child(settings)
     }
@@ -181,7 +213,13 @@ fn short(count: usize) -> Option<SharedString> {
 
 #[cfg(test)]
 mod tests {
-    use super::short;
+    use super::{Section, listed, short};
+
+    #[test]
+    fn the_page_of_the_usage_has_no_list() {
+        assert_eq!(listed(Section::Inbox, false), Some(Section::Inbox));
+        assert_eq!(listed(Section::Inbox, true), None);
+    }
 
     #[test]
     fn counts_stay_short() {

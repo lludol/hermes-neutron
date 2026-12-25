@@ -208,7 +208,7 @@ impl Sidebar {
             }),
         );
         let above = div().flex().flex_none().flex_col().pb_2().mb_2().border_b_1().border_color(theme.border);
-        Some(above.child(lines.h(height)))
+        Some(above.child(lines.track_scroll(&self.above_scroll).h(height)))
     }
 
     fn pins_line(&self, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {

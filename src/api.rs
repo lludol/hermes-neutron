@@ -1,6 +1,7 @@
 //! The Hermes gateway's HTTP API. Every call blocks, so run it off the UI thread.
 
 use crate::{
+    aside::{About, Aside},
     config::{Config, is_local},
     files::Transfer,
     joined,
@@ -10,6 +11,7 @@ use crate::{
     tags::Tag,
 };
 use anyhow::{Result, anyhow};
+use futures::channel::oneshot;
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -661,7 +663,7 @@ impl Client {
 
 /// The login of one machine, which clones share. It signs in when it has to.
 #[derive(Clone)]
-pub struct Session(Arc<Mutex<State>>);
+pub struct Session(Arc<Mutex<State>>, [Aside; 2]);
 
 struct State {
     config: Config,
@@ -683,7 +685,7 @@ impl PartialEq for Session {
 impl Session {
     /// `client` is there if the app signed in with this config already.
     pub fn new(config: Config, client: Option<Client>) -> Self {
-        Self(Arc::new(Mutex::new(State { config, client, count: 0, refusal: None })))
+        Self(Arc::new(Mutex::new(State { config, client, count: 0, refusal: None })), Default::default())
     }
 
     /// Runs `call`, and once more after a new login if the session has ended.
@@ -694,6 +696,16 @@ impl Session {
             other => other,
         };
         result.map_err(|error| anyhow!("Can't reach Hermes: {error}"))
+    }
+
+    /// Does `work` in the threads that this machine has for questions that can take long.
+    pub fn aside<T: Send + 'static>(
+        &self,
+        about: About,
+        work: impl FnOnce(&Self) -> T + Send + 'static,
+    ) -> oneshot::Receiver<T> {
+        let session = self.clone();
+        self.1[about as usize].run(move || work(&session))
     }
 
     /// Like `run`, for a request that the gateway may refuse because of the file.

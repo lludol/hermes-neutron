@@ -25,7 +25,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
-| **Usage** | | Statistics, and how much of your plan is left |
+| **Usage** | A page of its own, across the window beside the icons, with the tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
 | **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends |
 
 ## Roadmap
@@ -56,28 +56,15 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 - A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
 - Reply to one message (`reply_to` of `prompt.submit`). First find out what Hermes does with it.
 
-#### 3. Usage of the plan
-
-- Show how much of the plan is used and when it resets (`session.account_usage`). It should always be visible. Ideas: a status bar at the bottom, or the sidebar at the left with details on hover. Not decided yet.
-
-#### 4. Groups: change members
+#### 3. Groups: change members
 
 - Today this works only in the official app.
 
-#### 5. Undo for a routine
+#### 4. Undo for a routine
 
 - Hermes 1.1.0 saves a routine that was clearly asked for without a question. Show that in the chat, with an Undo.
 
-#### 6. Usage page
-
-A page with good statistics about the use of Hermes over time.
-
-- See first what `/api/analytics/usage`, `/api/analytics/models`, `/api/sessions/stats` and `usage.bars` give, for all profiles and machines.
-- Use for each day, week and month, by model, profile and machine: tokens, chats, and cost where it is known. A subscription has no cost for each message, so don't show a made-up one.
-- Clear charts in all sets of colors, light and dark, that can also be read in a narrow window.
-- Fits together with the usage of the plan (3).
-
-#### 7. What is missing in the pages we have
+#### 5. What is missing in the pages we have
 
 Found by comparing the API of Hermes 1.1.0 with the app, by name only. Check first whether a part is there already.
 
@@ -105,6 +92,8 @@ Groups:
 #### Later
 
 - Delete the copies in `vendor/` when a release of GPUI uses the first Wayland seat ([zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205)) and doesn't read all fonts at the start ([zed-industries/gpui#92](https://github.com/zed-industries/gpui/issues/92)), see [`vendor/README.md`](vendor/README.md).
+- After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
+- After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
 
 </details>
 
@@ -126,7 +115,8 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, and whether a new result failed, for its notification |
-| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile |
+| `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
+| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, and how much of its plans is used (`usage`, `plan_usage`). The page of the usage takes the names of the providers from it too |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 
@@ -138,6 +128,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `complete.path` | Suggesting the files and folders of the chat's folder after `@`, on the machine of Hermes. A new chat has none before its first message |
 | `subagent.roster`, `subagent.list`, `process.list` | Showing where subagents and background commands go on |
 | `subagent.interrupt`, `process.kill` | Stopping one of them |
+| `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh” |
 | `projects.list` | The projects, and where a new chat in one starts |
 | `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, and following them |
