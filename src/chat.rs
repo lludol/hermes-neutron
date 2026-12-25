@@ -43,7 +43,7 @@ use crate::{
     },
     work,
 };
-pub use access::{is_hidden, visible};
+pub use access::{MOVED, is_hidden, visible};
 pub use answer::Unsent;
 use answer::{AnswerBox, Receipt};
 use anyhow::{Result, anyhow, bail};
@@ -618,7 +618,7 @@ impl ChatView {
     }
 
     pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
-        self.lose_access(cx);
+        self.resume_access(&gateway, cx);
         self.files_at.reset();
         self.gateway = Some(gateway);
         self.session = Some(session.clone());
@@ -659,7 +659,7 @@ impl ChatView {
     }
 
     pub fn disconnected(&mut self, problem: Option<SharedString>, cx: &mut Context<Self>) {
-        self.lose_access(cx);
+        self.pause_access(cx);
         self.gateway = None;
         self.subscription = None;
         self.background.clear();
@@ -733,6 +733,9 @@ impl ChatView {
             let Ok(opened) = opened.await else { return };
             this.update(cx, |this, cx| {
                 this.is_reading = false;
+                if let Err(error) = &opened {
+                    this.failed_to_open(error, cx);
+                }
                 match opened {
                     Ok(opened) => this.show(opened, cx),
                     Err(error) if error.downcast_ref::<Refusal>().is_some_and(Refusal::is_not_found) => {

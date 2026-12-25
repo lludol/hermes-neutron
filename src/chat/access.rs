@@ -4,16 +4,16 @@
 //! says so until it ends.
 
 use super::{
-    ChatEvent, ChatView, Loading, Status,
+    ChatEvent, ChatView, Loading,
     cards::{Asking, card_button, card_buttons, card_id, card_title},
     code,
 };
 use crate::{
     ask,
     device::{self, Access, Candidate, Decision},
-    gateway::Offer,
+    gateway::{Gateway, Offer, Refusal},
     preferences::Preferences,
-    theme::{Theme, icon_slot, monitor_icon},
+    theme::{Theme, icon_slot, monitor_icon, title_tooltip},
     transcript::{Event, Phase, Prompt, PromptKind},
 };
 use gpui::{AnyElement, Context, Div, SharedString, Window, div, prelude::*, rems};
@@ -21,7 +21,7 @@ use gpui_kit::component::{
     Disableable, Sizable,
     button::{Button, ButtonVariants},
 };
-use std::thread;
+use std::{sync::Arc, thread};
 
 const TITLE: &str = "Let this chat use your computer?";
 
@@ -29,10 +29,14 @@ const TITLE: &str = "Let this chat use your computer?";
 const WARNING: &str = "Hermes can then run commands here with all your rights, see your windows, and click and \
     type in them. This app doesn't ask you again. Hermes itself only asks about commands that it finds \
     dangerous, and about none if its approvals are off. What it sees goes to the machine that it runs on, and \
-    to the provider of its model, so only do this if you trust them.\n\nThis is only for this chat. It ends \
-    when you turn it off, close this tab or the app, or lose the connection.";
+    to the provider of its model, so only do this if you trust them.\n\nOnly this chat gets this, and keeps it after a \
+    lost connection without asking again. It ends when you click “End access”, close this tab or the app, turn \
+    it off in the settings, archive or delete the chat, or remove its machine.";
 
-const LOST: &str = "This chat can't use your computer any more, since the connection was lost.";
+const CLOSED: &str = "This chat can't use your computer any more, since Hermes can't open it.";
+/// The machine of the chat has another address or login now, and so may be another one.
+pub const MOVED: &str =
+    "This chat can't use your computer any more, since you changed the address or the login of its machine.";
 const TOO_OLD: &str = "This chat can't use your computer. Your Hermes is too old for it.";
 const UNKNOWN: &str = "This chat can't use your computer, since Hermes didn't get to know it. Turn “Let Hermes \
     ask for this computer” off and on again in the settings.";
@@ -49,7 +53,7 @@ impl ChatView {
     /// Whether something would be lost if the chat lost the access to this computer now.
     pub fn is_using_computer(&self) -> bool {
         let is_turn_on = self.transcript.lost.is_none() && self.transcript.phase != Phase::Idle;
-        let is_busy = is_turn_on || self.background.status() != Status::Idle;
+        let is_busy = is_turn_on || self.background.may_work();
         // It looks at the processes last, since that takes longest.
         self.access.as_ref().is_some_and(|access| is_busy || access.is_running())
     }
@@ -120,12 +124,44 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The connection is gone, and with it what the chat was allowed to do.
-    pub(super) fn lose_access(&mut self, cx: &mut Context<Self>) {
+    /// Ends the access without the user, who gets to know why.
+    pub fn lose_access(&mut self, why: &'static str, cx: &mut Context<Self>) {
         if self.has_computer() {
-            self.access_error = Some(LOST.into());
+            self.access_error = Some(why.into());
         }
         self.end_access(device::NOT_LET, cx);
+    }
+
+    /// The connection is gone. The access stays, and so does what runs, but Hermes never asks again what it asked
+    /// over that connection. So its cards go, or a late click on one would give the access for nothing.
+    pub(super) fn pause_access(&mut self, cx: &mut Context<Self>) {
+        if let Some(access) = &self.access {
+            access.forget_grants();
+        }
+        if self.transcript.forget_commands() {
+            self.changed(Vec::new(), cx);
+            cx.emit(ChatEvent::Changed);
+        }
+    }
+
+    /// There is a new connection, which may lead to a Hermes that can't use the computer. If it only doesn't know
+    /// it, that can still come.
+    pub(super) fn resume_access(&mut self, gateway: &Gateway, cx: &mut Context<Self>) {
+        if gateway.offer() == Offer::TooOld {
+            self.lose_access(TOO_OLD, cx);
+        }
+    }
+
+    /// Hermes couldn't open the chat. The access stays if that can still work later.
+    pub(super) fn failed_to_open(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) {
+        if error.downcast_ref::<Refusal>().is_some_and(Refusal::is_final) {
+            self.lose_access(CLOSED, cx);
+        }
+    }
+
+    /// Whether what the chat wants from the computer can come here now.
+    fn is_reachable(&self) -> bool {
+        self.is_connected() && (self.subscription.is_some() || self.loading == Loading::Done)
     }
 
     /// Handles what Hermes wants from this computer for this chat.
@@ -136,7 +172,13 @@ impl ChatView {
             Decision::Ask => self.receive(&[event], cx),
             Decision::Run(command) => {
                 let (Some(access), id) = (self.access.clone(), id.to_owned()) else { return };
-                thread::spawn(move || gateway.settle(&id, access.run(&command)));
+                // The command can go on for longer than the connection. The answer is only for this one, and must
+                // not keep it open.
+                let gateway = Arc::downgrade(&gateway);
+                thread::spawn(move || {
+                    let answer = access.run(&command);
+                    gateway.upgrade().inspect(|gateway| gateway.settle(&id, answer));
+                });
             }
         }
     }
@@ -215,7 +257,7 @@ impl ChatView {
         )
     }
 
-    /// Says that the chat can use the computer, for as long as it can, and ends it.
+    /// Says that the chat can use the computer, for as long as it has the access, and ends it.
     pub(super) fn access_line(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         if !self.has_computer() {
             return None;
@@ -226,6 +268,24 @@ impl ChatView {
             .label("End access")
             .tooltip("Take your computer away from this chat, and end what it runs there")
             .on_click(cx.listener(|this, _, _, cx| this.end_access(device::NOT_LET, cx)));
+        let (text, more) = match self.is_reachable() {
+            true => ("Can control your computer", ""),
+            false => {
+                ("Connection lost. The access goes on when it is back.", "\nWhat runs here goes on too.")
+            }
+        };
+        let whole = SharedString::from(format!("{text}{more}"));
+        // In a narrow tile, only the icon may have space.
+        let text = div()
+            .id("access")
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_2()
+            .tooltip(title_tooltip(whole))
+            .child(icon_slot().child(monitor_icon().xsmall()))
+            .child(div().flex_1().min_w_0().truncate().child(text));
         Some(
             div()
                 .flex()
@@ -234,8 +294,7 @@ impl ChatView {
                 .px_2()
                 .text_xs()
                 .text_color(theme.warning)
-                .child(icon_slot().child(monitor_icon().xsmall()))
-                .child(div().flex_1().min_w_0().truncate().child("Can control your computer"))
+                .child(text)
                 .child(end),
         )
     }

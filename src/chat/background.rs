@@ -46,6 +46,8 @@ pub(super) struct Background {
     asks_again: bool,
     /// What Hermes' overview said when the lists were last read because of it.
     compared: Option<Counts>,
+    /// Something ran when the connection was lost, and Hermes didn't say since then what does.
+    had_work: bool,
 }
 
 impl Background {
@@ -55,6 +57,11 @@ impl Background {
             (0, _) => Status::Running,
             _ => Status::Working,
         }
+    }
+
+    /// Whether something goes on, or did when that was last known.
+    pub(super) fn may_work(&self) -> bool {
+        self.had_work || self.status() != Status::Idle
     }
 
     /// Whether running times are shown.
@@ -69,7 +76,7 @@ impl Background {
 
     /// The connection is gone, and nobody says when something ends.
     pub(super) fn clear(&mut self) {
-        *self = Self { is_open: self.is_open, ..Self::default() };
+        *self = Self { is_open: self.is_open, had_work: self.may_work(), ..Self::default() };
     }
 }
 
@@ -141,6 +148,7 @@ impl ChatView {
                     let before = this.background.status();
                     let background = &mut this.background;
                     background.is_asking = false;
+                    background.had_work &= has_failed;
                     let (subagents, processes) = (subagents.ok(), processes.ok());
                     let has_changed =
                         background.work.read(subagents.as_ref(), processes.as_ref(), moment, now());
@@ -370,5 +378,25 @@ impl ChatView {
     pub(super) fn turn_changed(&self, before: Phase) -> bool {
         let is_working = |phase| phase == Phase::Working;
         is_working(before) != is_working(self.transcript.phase)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The window asks before it closes as long as something may run.
+    #[test]
+    fn remembers_that_something_ran_when_the_connection_was_lost() {
+        let mut background = Background::default();
+        background.clear();
+        assert!(!background.may_work());
+        background.work.set_overview(Counts { subagents: 1, ..Counts::default() });
+        assert!(background.may_work());
+        // Each try to connect again that fails clears it once more.
+        for _ in 0..3 {
+            background.clear();
+            assert!(background.may_work() && background.status() == Status::Idle);
+        }
     }
 }

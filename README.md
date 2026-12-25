@@ -176,10 +176,11 @@ In a group, you talk with two to six agents, and they see what the others say. T
 Hermes can run commands on the computer that the app runs on, and use its screen. This is off, and you turn it on for one chat with the screen button below the message. Hermes can also ask for it in a chat when it needs your computer, and you allow or refuse that there. Then:
 
 - The app asks once for the chat. After that, commands and the screen work there without another question from the app. Hermes itself still asks about commands that it finds dangerous, unless you turned its approvals off (`/yolo`).
-- A line above the message says that the chat can control your computer, for as long as it can. “End access” in it ends that at once.
+- A line above the message says that the chat can control your computer, for as long as it has the access. “End access” in it ends that at once, also while the connection is lost.
 - It is only for that chat. Another one has to ask you first.
 - Its other tools, such as those that write files, are refused.
-- It ends, with everything that still runs, when you turn it off, close the tab or the app, or lose the connection. It is never saved.
+- It ends, with everything that still runs, when you click “End access”, turn it off in the settings, close the tab or the app, archive or delete the chat, or remove its machine or change its address or login. It also ends if Hermes can't open the chat any more. It is never saved.
+- A lost connection doesn't end it, such as when Hermes starts again after an upgrade. What runs on your computer goes on, and once the connection is back, the chat can use your computer again without asking. There is no time limit.
 
 So that Hermes can ask, the app tells each of your machines about your computer when it connects: its name, system and processor, your user name, your home folder and the one for temporary files, your shell, the version of the app, and an id that stays the same. All chats of the machine know this, also those that you never let use the computer, and so may the provider of their model. If you don't want that, turn off "Let Hermes ask for this computer" in the settings. No chat can use it then, and new chats don't learn of it. Chats that knew it already may keep what they were told, and their model may still see it. The app still sends the id, to say that this is off.
 

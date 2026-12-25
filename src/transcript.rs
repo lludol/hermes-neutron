@@ -1360,6 +1360,11 @@ impl Transcript {
         self.prompts.retain(|it| it.id != prompt);
     }
 
+    /// Hermes doesn't wait for the answers about this computer any more. Says whether it did for any.
+    pub fn forget_commands(&mut self) -> bool {
+        self.prompts.extract_if(.., |it| it.is_command()).count() > 0
+    }
+
     /// What Hermes does now, or nothing if it is idle. It names the tools only if the user wants to see them.
     pub fn activity(&self, names_tools: bool) -> Option<String> {
         if self.phase == Phase::Idle && (self.lost.is_none() || self.queued.is_empty()) {
@@ -3799,6 +3804,21 @@ mod tests {
             json!([{"id": "srq-4", "method": "secret", "params": {"env_var": "KEY", "prompt": "The key"}}]);
         chat.join(&json!({"running": true, "open_requests": open}), &[], None);
         assert_eq!(chat.prompts[0].id, "srq-4");
+    }
+
+    /// Hermes asks again for a password after a lost connection, but never for this computer.
+    #[test]
+    fn a_lost_connection_ends_only_the_questions_for_the_computer() {
+        let mut chat = working();
+        assert!(!chat.forget_commands());
+        for (id, method) in [("srq-1", "sudo"), ("srq-2", "device.authorize"), ("srq-3", "device.authorize")]
+        {
+            let payload = json!({"id": id, "method": method, "params": {"tool": "terminal", "detail": "ls"}});
+            chat.apply(&Event { kind: REQUEST.into(), payload, ..Event::default() });
+        }
+        assert!(chat.forget_commands() && !chat.forget_commands());
+        let left = chat.prompts.iter().map(|it| it.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(left, ["srq-1"]);
     }
 
     #[test]
