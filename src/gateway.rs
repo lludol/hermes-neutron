@@ -52,6 +52,12 @@ impl Refusal {
         matches!(self.code, 0 | 4000..5000 | -32602 | UNKNOWN_METHOD) && self.message != "storage_unavailable"
     }
 
+    /// Whether a chat can't be opened later either. While Hermes starts or ends, it gives other reasons.
+    pub fn is_final(&self) -> bool {
+        self.is_unknown_method()
+            || matches!(self.message.as_str(), "not_found" | "permission_denied" | "profile_mismatch")
+    }
+
     /// Whether Hermes doesn't have what the call names.
     pub fn is_not_found(&self) -> bool {
         self.message == "not_found"
@@ -367,6 +373,13 @@ mod tests {
             !refusal(5001, "storage_unavailable").is_sure() && !refusal(-32603, "internal error").is_sure()
         );
         assert!(!refusal(4001, "storage_unavailable").is_sure());
+        // A chat that Hermes can't open while it starts or ends can be opened later.
+        for reason in ["runtime_draining", "runtime_retired", "storage_unavailable", "session_busy"] {
+            assert!(!refusal(4001, reason).is_final(), "{reason}");
+        }
+        for reason in ["not_found", "permission_denied", "profile_mismatch"] {
+            assert!(refusal(4001, reason).is_final(), "{reason}");
+        }
     }
 
     fn gateway() -> (Arc<Gateway>, Receiver<String>) {
