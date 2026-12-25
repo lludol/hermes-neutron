@@ -499,6 +499,9 @@ pub struct Transcript {
     sending: Option<(Queued, u64)>,
     /// What the gateway calls the message that the last turn answers.
     turn: Option<String>,
+    /// What the app that sent the last message calls it, as far as that is known, with the key of its entry. Hermes can
+    /// say after the rows have it that its turn starts, or say so twice.
+    asked: Option<(String, u64)>,
     /// The last turn answers a message of the user that is shown.
     is_question: bool,
     /// It answers news of Hermes too.
@@ -554,7 +557,11 @@ impl Transcript {
     /// Shows stored rows instead of the current entries.
     pub fn replace(&mut self, rows: &[Value]) {
         let words = |chat: &Self| Some(refs::split_message(chat.last_question()?.1).1);
-        let asked = words(self);
+        // The one of another app can be here, and only its row says that it can be sent again.
+        let asked = self.entries.iter().rev().find_map(|entry| match &entry.item {
+            Item::User(text) | Item::Said(text) => Some(refs::split_message(text).1),
+            _ => None,
+        });
         self.read_stored(rows);
         let failed = self.entries.drain(..).rev().find_map(|entry| match entry.item {
             Item::Failure(failure) => Some(failure),
@@ -577,6 +584,11 @@ impl Transcript {
             reader.place = self.entries.len();
             for item in reader.read(row) {
                 self.push(item);
+            }
+            let submission = string(&row["display_metadata"], "submission_id");
+            let is_start = string(row, "role") == "user" && string(row, "display_kind") != "steer";
+            if is_start && !submission.is_empty() {
+                self.asked = Some((submission.to_owned(), self.next_key));
             }
             if reader.knows(row) {
                 end = Some(self.entries.len());
@@ -1164,6 +1176,10 @@ impl Transcript {
         };
         let is_waiting = |row: &&Value| string(row, "status") == "queued" || is_pushed(row) || is_early(row);
         for row in rows.iter().filter(is_waiting) {
+            // This can be from before the start of the turn that answers it.
+            if self.phase == Phase::Working && self.has_asked(string(row, "input_id")) {
+                continue;
+            }
             let mut queued = Queued::parse(row);
             if self.taken.iter().any(|it| it.message.id == queued.id) {
                 continue;
@@ -1238,7 +1254,7 @@ impl Transcript {
             self.generation = Some(generation);
         }
         match event.kind.as_str() {
-            "message.start" => self.start(event.message.as_deref(), string(payload, "display_text")),
+            "message.start" => self.start(event.message.as_deref(), payload),
             "message.delta" => self.reply_delta(payload),
             "message.interim" => self.reply_part_ends(payload),
             // A message that never had a turn, such as a cancelled one. The current turn goes on.
@@ -1376,11 +1392,22 @@ impl Transcript {
         })
     }
 
+    /// Whether the last message is the one that an app sent under this name.
+    fn has_asked(&self, submission: &str) -> bool {
+        let asked = self.asked.as_ref().filter(|it| it.0 == submission);
+        asked.is_some_and(|(_, key)| self.entries.iter().any(|entry| entry.key == *key))
+    }
+
     /// A turn starts, which answers the message that the gateway calls `id`. If that is one of Hermes itself,
-    /// `card` can say in a few words what it is about.
-    fn start(&mut self, id: Option<&str>, card: &str) -> Vec<Change> {
+    /// `payload` can say in a few words what it is about. If a person wrote it, it can have the message.
+    fn start(&mut self, id: Option<&str>, payload: &Value) -> Vec<Change> {
         let mut changes = Vec::new();
-        self.edited_starts(id);
+        let card = string(payload, "display_text");
+        let live = live_message(payload);
+        // What the app that sent it calls it. An older gateway doesn't say that.
+        let submission =
+            live.as_ref().map(|_| string(payload, "user_submission_id")).filter(|it| !it.is_empty());
+        self.edited_starts(id, submission);
         if let Some(message) = id.and_then(|id| self.give_back(id, &mut changes)) {
             self.queued.push_front(message);
         }
@@ -1388,20 +1415,21 @@ impl Transcript {
         self.stored.clear();
         // What the user sent has no card. If the gateway told its queue, it also told its name for a message.
         let is_user = card.is_empty();
-        let is_named = |own: Option<&str>| match (own, id) {
-            (Some(own), Some(id)) => own == id,
-            (None, Some(_)) => is_user && !self.has_queue,
-            (_, None) => is_user,
+        let is_named = |own: &Queued| match (own.id.as_deref(), id, submission) {
+            (_, _, Some(submission)) if own.submission == submission => true,
+            (Some(own), Some(id), _) => own == id,
+            (_, _, Some(_)) => false,
+            (None, Some(_), _) => is_user && !self.has_queue,
+            (_, None, _) => is_user,
         };
         let sending = self.sending.as_ref().filter(|_| self.phase == Phase::Sending);
-        let is_sending = sending.is_some_and(|it| is_named(it.0.id.as_deref()));
+        let is_sending = sending.is_some_and(|it| is_named(&it.0));
+        // It may have started before the gateway told what it calls it.
+        let named =
+            |has_id: bool| self.queued.iter().position(|it| it.id.is_some() == has_id && is_named(it));
         let index = match id {
-            Some(_) => {
-                let find = |id: Option<&str>| self.queued.iter().position(|it| it.id.as_deref() == id);
-                // It may have started before the gateway told what it calls it.
-                find(id).or_else(|| find(None).filter(|_| is_named(None)))
-            }
-            None => is_user.then_some(0),
+            Some(_) => named(true).or_else(|| named(false)),
+            None => self.queued.iter().position(is_named),
         };
         let queued = index.filter(|_| !is_sending).and_then(|index| self.queued.remove(index));
         let was_sending = self.phase == Phase::Sending;
@@ -1416,6 +1444,7 @@ impl Transcript {
         self.misses_question = false;
         if is_sending {
             let last = self.sending.take().map(|(_, key)| key);
+            self.asked = submission.map(str::to_owned).zip(last);
             self.begun = Some(Begun::new(last, true));
             return changes;
         }
@@ -1424,24 +1453,41 @@ impl Transcript {
         }
         self.sending = None;
         self.started_at = Some(now());
-        self.is_question = queued.as_ref().is_some_and(|it| matches!(it.item, Item::User(_)));
-        let item = match queued {
+        let is_there = submission.is_some_and(|it| self.has_asked(it));
+        self.is_question = !is_there && queued.as_ref().is_some_and(|it| matches!(it.item, Item::User(_)));
+        // Without its name, it could be one that this app has just sent.
+        let is_foreign = submission.is_some() || self.queued.iter().all(|it| it.id.is_some());
+        let items = match queued {
+            _ if is_there => {
+                self.is_stale = true;
+                Vec::new()
+            }
             Some(Queued { item: item @ (Item::Notice(_) | Item::News { .. }), .. }) => {
                 // The stored rows say how Hermes shows it.
                 self.is_stale = true;
-                Some(if is_user { item } else { notice(card) })
+                vec![if is_user { item } else { notice(card) }]
             }
-            Some(queued) => Some(queued.item),
+            // The queue has only the words of what another app sent.
+            Some(Queued { item: Item::User(text), raw, is_listed: true, .. })
+                if live.is_some() && text == raw =>
+            {
+                vec![Item::User(with_files(&text, payload))]
+            }
+            Some(queued) => vec![queued.item],
             None => {
-                // The turn came from somewhere else, and its message is only in the stored rows.
+                // The turn came from somewhere else, and only the stored rows say all about its message.
                 self.is_stale = true;
-                self.misses_question = is_user;
-                (!is_user).then(|| notice(card))
+                let live = live.filter(|_| is_foreign).unwrap_or_default();
+                self.misses_question = is_user && live.is_empty();
+                if is_user { live } else { vec![notice(card)] }
             }
         };
-        let is_shown = item.is_some();
-        changes.extend(item.map(|item| self.push(item)));
+        let is_shown = is_there || !items.is_empty();
+        changes.extend(items.into_iter().map(|item| self.push(item)).collect::<Vec<_>>());
         let last = self.entries.last().map(|entry| entry.key);
+        if !is_there && is_shown {
+            self.asked = submission.map(str::to_owned).zip(last);
+        }
         self.begun = is_user.then(|| Begun::new(last, is_shown));
         changes
     }
@@ -1862,6 +1908,28 @@ fn wait(text: &str) -> Option<String> {
 /// Whether Hermes would read files for a message, which it only does at the start of a turn.
 fn has_files(text: &str) -> bool {
     !refs::split_message(text).0.is_empty() || refs::names_files(text)
+}
+
+/// The message that a turn answers, if the start of the turn has it. It is what its stored row will show. But nobody
+/// knows that row yet, so it can't be sent again.
+fn live_message(start: &Value) -> Option<Vec<Item>> {
+    let is_late = ["user_prompt_deferred", "user_prompt_batch"].iter().any(|key| start[key] == true);
+    if is_late || !string(start, "display_text").is_empty() {
+        return None;
+    }
+    let known = json!({"submission_id": start["user_submission_id"]});
+    let row = json!({"role": "user", "text": with_files(string(start, "user_text"), start), "display_metadata": known});
+    Some(items_of(&row).into_iter().map(said).collect()).filter(|items: &Vec<_>| !items.is_empty())
+}
+
+/// The words of a message and its files, in the order of the stored rows. `start` names the files, which can be in the
+/// words already.
+fn with_files(words: &str, start: &Value) -> String {
+    let known = refs::split_message(words).0;
+    let is_new = |file: &&str| refs::split_message(file).0.iter().any(|path| !known.contains(path));
+    let files = list(&start["user_attachment_refs"]).filter_map(Value::as_str).filter(is_new);
+    let files = files.collect::<Vec<_>>().join("\n");
+    [words, &files].into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 fn text_of(row: &Value) -> String {
@@ -3215,6 +3283,256 @@ mod tests {
         assert_eq!(items(&chat), [Item::User("one\n\ntwo".into()), assistant("Hi")]);
         // Only the stored rows say whether it can be sent again.
         assert!(!chat.is_question && chat.is_stale);
+    }
+
+    /// The start of a turn as Hermes says it since 1.1.1, with the message that it answers.
+    fn starts_with(name: &str, text: &str, files: &[&str]) -> Event {
+        let mut payload = json!({"turn_id": "t", "user_submission_id": name});
+        if !text.is_empty() {
+            payload["user_text"] = text.into();
+        }
+        if !files.is_empty() {
+            payload["user_attachment_refs"] = files.into();
+        }
+        Event { message: Some(format!("id-{name}")), ..event("message.start", payload) }
+    }
+
+    /// How often these words of the user are in the chat and in the queue.
+    fn count(chat: &Transcript, words: &str) -> usize {
+        let shown = chat.entries().iter().map(|it| &it.item).chain(chat.queued.iter().map(|it| &it.item));
+        let is_it = |item: &&Item| match item {
+            Item::User(text) | Item::Said(text) => refs::split_message(text).1 == words,
+            _ => false,
+        };
+        shown.filter(is_it).count()
+    }
+
+    fn orders<T: Clone>(all: &[T]) -> Vec<Vec<T>> {
+        if all.is_empty() {
+            return vec![Vec::new()];
+        }
+        let with = |index: usize| {
+            let mut rest = all.to_vec();
+            let first = rest.remove(index);
+            orders(&rest).into_iter().map(move |rest| [vec![first.clone()], rest].concat())
+        };
+        (0..all.len()).flat_map(with).collect()
+    }
+
+    fn idle() -> Transcript {
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": false, "pending": []}), &[], None);
+        chat
+    }
+
+    #[test]
+    fn a_message_of_another_app_is_shown_when_its_turn_starts() {
+        let files = ["@image:/srv/cat.png", "@file:`/srv/a b.pdf`"];
+        let start = starts_with("one", "Look at\nthis", &files);
+        let mut chat = idle();
+        assert_eq!(chat.apply(&start), [Change::Added]);
+        let live = Item::Said(format!("Look at\nthis\n\n{}\n{}", files[0], files[1]));
+        assert_eq!(items(&chat), std::slice::from_ref(&live));
+        // A question of Hermes has it above, so nothing has to be read for that. Its row isn't known yet.
+        assert!(!chat.misses_question && chat.is_stale && !chat.is_question);
+        assert_eq!(chat.last_question(), None);
+        let started = running(json!([waiting("one", "started")]));
+        follow(&mut chat, &[delta(0, 0, "Hi"), started.clone(), started, turn_ends()]);
+        assert_eq!((items(&chat)[0].clone(), items(&chat).len()), (live.clone(), 2));
+        assert_eq!((chat.last_question(), chat.is_stale), (None, true));
+        // The row looks the same, and can be sent again.
+        let text = "Look at\nthis\n\n@image:/srv/cat.png\n@file:`/srv/a b.pdf`\n[screenshot]";
+        let row =
+            json!({"role": "user", "row_id": 1, "text": text, "display_metadata": {"submission_id": "one"}});
+        chat.replace(&[row, json!({"role": "assistant", "text": "Done"})]);
+        let Item::Said(live) = live else { panic!() };
+        let (_, stored) = chat.last_question().unwrap();
+        assert_eq!(refs::split_message(stored), refs::split_message(&live));
+        assert_eq!(items(&chat).len(), 2);
+        // A message can have only files, and names some of them itself.
+        let mut chat = idle();
+        chat.apply(&starts_with("one", "", &files[..1]));
+        assert_eq!(items(&chat), [Item::Said(files[0].into())]);
+        let mut chat = idle();
+        chat.apply(&starts_with("one", "@image:`/srv/cat.png`\n\nThis", &files[..1]));
+        assert_eq!(items(&chat), [Item::Said("@image:`/srv/cat.png`\n\nThis".into())]);
+    }
+
+    /// An older Hermes sends nothing of the message, and the new one says if only the stored row has it.
+    #[test]
+    fn a_message_that_does_not_come_with_the_start_is_read_later() {
+        let known = json!({"user_submission_id": "one"});
+        let late = json!({"user_submission_id": "one", "user_prompt_deferred": true});
+        let mut batch = late.clone();
+        batch["user_prompt_batch"] = true.into();
+        // Hermes doesn't send these together. If it did, the words would not be all of it.
+        let mut odd = batch.clone();
+        odd["user_text"] = "one".into();
+        for payload in [json!({}), json!({"user_text": null}), known, late, batch, odd] {
+            let start = Event { message: Some("id-one".into()), ..event("message.start", payload) };
+            let mut chat = idle();
+            assert_eq!(chat.apply(&start), []);
+            assert!(chat.misses_question && chat.is_stale && !chat.is_question);
+            follow(&mut chat, &[delta(0, 0, "Hi"), running(json!([waiting("one", "started")]))]);
+            assert_eq!(items(&chat), [Item::User("one".into()), assistant("Hi")]);
+            // One that is sent here waits until Hermes says that the turn is its own.
+            let mut chat = sending();
+            assert_eq!(chat.apply(&start), [Change::Removed(0)]);
+            assert_eq!((items(&chat).len(), queue(&chat)), (0, vec![("one", None)]));
+            assert_eq!(chat.accepted("one", "id-one"), [Change::Added]);
+            assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("one".into())], 0));
+        }
+    }
+
+    /// Hermes says the same with its queue, with the start of the turn and with the answer to the app.
+    #[test]
+    fn a_sent_message_is_there_once_in_every_order() {
+        #[derive(Clone, Debug)]
+        enum Step {
+            Event(Event),
+            Answer,
+        }
+        let steps = [
+            Step::Event(running(json!([waiting("one", "queued")]))),
+            Step::Event(starts_with("one", "one", &["@image:/srv/cat.png"])),
+            Step::Event(running(json!([waiting("one", "started")]))),
+            Step::Answer,
+        ];
+        for order in orders(&steps) {
+            // It is the only one, or waits for the turn before it.
+            for is_queued in [false, true] {
+                let mut chat = if is_queued { working() } else { idle() };
+                if is_queued {
+                    chat.entries.clear();
+                }
+                let own = "@image:`key/cat.png`\n\none";
+                chat.send("one", own.into(), 1.);
+                if is_queued {
+                    chat.apply(&turn_ends());
+                }
+                for step in &order {
+                    match step {
+                        Step::Event(event) => follow(&mut chat, std::slice::from_ref(event)),
+                        Step::Answer => _ = chat.accepted("one", "id-one"),
+                    }
+                    assert_eq!(count(&chat, "one"), 1, "{step:?} of {order:?}");
+                }
+                let is_own = |item: &Item| *item == Item::User(own.into());
+                assert_eq!(items(&chat).iter().filter(|it| is_own(it)).count(), 1, "{order:?}");
+                assert!(chat.queued.is_empty() && chat.is_question, "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_words_from_two_apps_are_two_messages() {
+        let queued = |name: &str, status: &str| {
+            let mut row = waiting(name, status);
+            row["text"] = "Go on".into();
+            row
+        };
+        let steps = [
+            running(json!([queued("other", "queued")])),
+            starts_with("other", "Go on", &[]),
+            running(json!([queued("other", "started"), queued("own", "queued")])),
+        ];
+        // Hermes never sends an older queue after a newer one.
+        let is_sent = |order: &Vec<Event>| {
+            let mut queues = order.iter().filter(|it| it.kind == "session.info");
+            queues.next().is_some_and(|it| it.payload == steps[0].payload)
+        };
+        for order in orders(&steps).into_iter().filter(is_sent) {
+            for place in 0..=steps.len() {
+                let mut chat = idle();
+                chat.send("own", "Go on".into(), 1.);
+                let mut has_other = false;
+                for (index, event) in order.iter().enumerate() {
+                    if index == place {
+                        chat.accepted("own", "id-own");
+                    }
+                    follow(&mut chat, std::slice::from_ref(event));
+                    // Before its turn starts, only the queue can say that there is another one.
+                    has_other |=
+                        event.kind == "message.start" || event.payload["pending"][0]["status"] == "queued";
+                    assert_eq!(
+                        count(&chat, "Go on"),
+                        1 + usize::from(has_other),
+                        "{place} {index} {order:?}"
+                    );
+                }
+                chat.accepted("own", "id-own");
+                assert_eq!((items(&chat).len(), chat.queued.len()), (1, 1));
+                // The own one is next.
+                follow(&mut chat, &[turn_ends(), starts_with("own", "Go on", &[])]);
+                assert_eq!((count(&chat, "Go on"), chat.queued.len()), (2, 0));
+            }
+        }
+    }
+
+    /// The queue of Hermes has only the words of a message that waits.
+    #[test]
+    fn a_message_of_another_app_gets_its_files_when_it_leaves_the_queue() {
+        let mut chat = idle();
+        chat.apply(&event("session.info", json!({"running": false, "pending": [waiting("one", "queued")]})));
+        chat.apply(&starts_with("one", "one", &["@image:/srv/cat.png"]));
+        assert_eq!(items(&chat), [Item::User("one\n\n@image:/srv/cat.png".into())]);
+        assert!(chat.queued.is_empty() && chat.is_question && !chat.is_stale);
+    }
+
+    #[test]
+    fn a_start_that_comes_twice_shows_nothing_twice() {
+        let start = starts_with("one", "one", &[]);
+        // It is of another app, or was sent here.
+        for mut chat in [idle(), sending()] {
+            follow(&mut chat, &[start.clone(), delta(0, 0, "Hi"), start.clone()]);
+            assert_eq!((count(&chat, "one"), chat.is_stale, chat.misses_question), (1, true, false));
+        }
+        // The turn starts while the chat is read, and the rows have the message already.
+        let row =
+            json!({"role": "user", "row_id": 1, "text": "one", "display_metadata": {"submission_id": "one"}});
+        for is_own in [false, true] {
+            let mut chat = if is_own { sending() } else { idle() };
+            chat.replace(std::slice::from_ref(&row));
+            chat.join(&json!({"running": false, "pending": []}), &[], None);
+            follow(&mut chat, &[start.clone(), running(json!([waiting("one", "started")]))]);
+            assert_eq!((count(&chat, "one"), items(&chat).len()), (1, 1), "{is_own}");
+        }
+        // The start is among the events that Hermes repeats.
+        let mut chat = idle();
+        chat.replace(&[row]);
+        chat.join(&json!({"running": true, "pending": []}), &[start, delta(0, 0, "Hi")], None);
+        assert_eq!(items(&chat), [Item::User("one".into()), assistant("Hi")]);
+    }
+
+    /// Without its name, nobody can tell whose message it is.
+    #[test]
+    fn a_message_without_a_name_is_not_taken_for_one_of_another_app() {
+        let mut start = starts_with("one", "one", &[]);
+        start.payload["user_submission_id"] = Value::Null;
+        let mut chat = sending();
+        chat.apply(&start);
+        assert_eq!((count(&chat, "one"), chat.misses_question), (1, true));
+        chat.accepted("one", "id-one");
+        assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("one".into())], 0));
+        let mut chat = idle();
+        chat.apply(&start);
+        assert_eq!(items(&chat), [Item::Said("one".into())]);
+    }
+
+    #[test]
+    fn a_failed_turn_of_another_app_can_be_tried_again_once_it_is_stored() {
+        let mut end = stops_at_limit(1);
+        end.payload["persisted_turn"] = Value::Null;
+        let mut chat = idle();
+        follow(&mut chat, &[starts_with("one", "one", &[]), end]);
+        assert!(!open(&chat).unwrap().can_retry() && chat.last_question().is_none());
+        let failed = open(&chat).unwrap();
+        let mut marker = stored_failure(2, limit());
+        marker["display_metadata"] = Value::Null;
+        chat.replace(&[question(1, "one"), marker]);
+        let stored = open(&chat).unwrap();
+        assert!(stored.can_retry() && chat.last_question().is_some());
+        assert_eq!((stored.kind, stored.resets_at), (failed.kind, failed.resets_at));
     }
 
     /// Another app can make Hermes tell its queue after it took the messages, and before the turn starts.

@@ -116,7 +116,12 @@ impl Transcript {
         new.map(|new| self.swap(id, &new)).is_some()
     }
 
-    pub(super) fn edited_starts(&mut self, id: Option<&str>) {
+    /// A turn starts, which answers the message that the gateway calls `id`, and the app that sent it `submission`.
+    pub(super) fn edited_starts(&mut self, id: Option<&str>, submission: Option<&str>) {
+        let new = self.edited.as_ref().filter(|it| !it.is_told).and_then(|it| it.new.as_ref());
+        if new.is_some_and(|new| Some(new.submission.as_str()) == submission) {
+            self.new_is_told();
+        }
         if let Some(edited) = self.edited.as_mut().filter(|it| Some(it.id.as_str()) == id) {
             edited.end = Some(Fate::Sent);
         }
@@ -139,8 +144,13 @@ impl Transcript {
         if edited.is_told || !rows.iter().any(is_new) {
             return;
         }
+        self.new_is_told();
+    }
+
+    /// Hermes has the new message. Its turn may start right now, and finds it in the place of the old one.
+    fn new_is_told(&mut self) {
+        let Some(edited) = &mut self.edited else { return };
         edited.is_told = true;
-        // Its turn may start right now, and finds it in the place of the old one.
         if let (old, Some(new)) = (edited.id.clone(), edited.new.clone()) {
             self.swap(&old, &new);
         }
@@ -278,13 +288,14 @@ mod tests {
     /// The turn before it ends right then.
     #[test]
     fn the_new_one_can_start_before_anything_else_is_said() {
-        let steps = [
-            Step::Event(starts("new")),
-            Step::Event(info(&[row("new", "new", "started")])),
-            Step::Event(cancelled("old")),
-            Step::Answer,
-        ];
-        for order in orders(&steps) {
+        let steps = |start| {
+            let info = info(&[row("new", "new", "started")]);
+            [Step::Event(start), Step::Event(info), Step::Event(cancelled("old")), Step::Answer]
+        };
+        // Since 1.1.1, the start has the message too.
+        let mut live = starts("new");
+        live.payload = json!({"user_submission_id": "app-new", "user_text": "new"});
+        for order in [starts("new"), live].map(|start| orders(&steps(start))).into_iter().flatten() {
             let mut chat = waiting(false);
             chat.start_replacing("old", "app-new", "new".into());
             chat.apply(&turn_ends());
