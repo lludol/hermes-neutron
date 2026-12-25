@@ -53,10 +53,9 @@ impl SearchableListItem for Font {
     }
 }
 
-/// Reads which fonts there are. This looks into all of their files, so it belongs into the background.
+/// Reads which fonts there are. This looks into a file of each, so it belongs into the background.
 pub fn installed() -> Vec<Font> {
-    let mut fonts = fontdb::Database::new();
-    fonts.load_system_fonts();
+    let fonts = all_faces();
     let mut seen = HashSet::new();
     let faces = fonts.faces().filter_map(|face| {
         let name = &face.families.first()?.0;
@@ -67,6 +66,19 @@ pub fn installed() -> Vec<Font> {
         Some((name.clone(), kind))
     });
     sorted(faces)
+}
+
+/// All styles of all fonts, from where GPUI has them too. That opens no file if fontconfig knows them.
+#[cfg(target_os = "linux")]
+fn all_faces() -> fontdb::Database {
+    cosmic_text::FontSystem::new().into_locale_and_db().1
+}
+
+#[cfg(not(target_os = "linux"))]
+fn all_faces() -> fontdb::Database {
+    let mut fonts = fontdb::Database::new();
+    fonts.load_system_fonts();
+    fonts
 }
 
 /// It is none for a font without letters, such as one of icons.

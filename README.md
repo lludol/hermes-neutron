@@ -99,7 +99,7 @@ Groups:
 
 #### Later
 
-- Delete `vendor/` when a release of GPUI uses the first Wayland seat, see [`vendor/README.md`](vendor/README.md) and [zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205).
+- Delete the copies in `vendor/` when a release of GPUI uses the first Wayland seat ([zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205)) and doesn't read all fonts at the start ([zed-industries/gpui#92](https://github.com/zed-industries/gpui/issues/92)), see [`vendor/README.md`](vendor/README.md).
 
 </details>
 

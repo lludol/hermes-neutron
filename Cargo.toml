@@ -32,6 +32,9 @@ unicode-normalization = "0.1.24"
 ureq = { version = "3.6.0", features = ["json", "cookies"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+cosmic-text = "0.19.0"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["process", "system"] }
 
@@ -45,7 +48,9 @@ debug = false
 lto = "thin"
 codegen-units = 1
 
-# GPUI uses the last seat of Wayland instead of the first, so the plugin of cua-driver for Hyprland, which adds
-# seats, takes the mouse and the keyboard away. Only src/linux/wayland/client.rs differs from the release.
+# Changed copies, see vendor/README.md. GPUI uses the last seat of Wayland instead of the first, so the plugin of
+# cua-driver for Hyprland, which adds seats, takes the mouse and the keyboard away. And cosmic-text reads all fonts
+# before the window comes, instead of the index of fontconfig.
 [patch.crates-io]
+cosmic-text = { path = "vendor/cosmic-text" }
 gpui_platform_linux = { path = "vendor/gpui_platform_linux" }
