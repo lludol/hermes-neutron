@@ -47,7 +47,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 ### Text
 
-- `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog, and for the two sums of the usage.
+- `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog, and for the large sums of the usage.
 - The user chooses the fonts and the size. So code has the font `cx.theme().mono_font_family`, and all sizes are in `rems` or in steps like `gap_2`, never in pixels, or they don't grow with the text.
 - Markdown has the style `theme.markdown(..)`.
 - Titles are `SEMIBOLD`. The name of a profile before a title is too. The name in a tool row is `MEDIUM`. Nothing else is bold.
@@ -123,6 +123,11 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The limits of the plans are at the top, above the period, since they don't go by it: `src/usage/plans.rs`. A sentence there says that they count all use of a plan, and the tokens only what ran in Hermes. If there are none, nothing of it is there.
 - A plan is there once. Profiles with the same provider, limits, numbers and times have the same account (`Usage::is_same_plan` in `src/limits.rs`). The block names them, unless they are all, and nothing is added up. Several accounts of a provider are listed on their own.
 - Limits that come after the page was drawn would move it. So they wait for a click on “Show limits” in the bar, or until the page is opened again. Only new numbers for the same limits take the place of the old ones at once: `Plans::take`.
+- The provider is chosen from a menu beside the period, since there can be many. The choice stays until the page closes, also where the provider has no numbers. Then all numbers and the limits are only of it. What Hermes doesn't split by provider, such as the days and the number of chats, isn't there: a sentence says so. Never add up the chats of the models, since a chat can count twice.
+- What was spent at OpenRouter is real money, and stays apart from the price, which is an estimate and can differ a lot: `src/usage/spent.rs`. With OpenRouter chosen, the estimate has its own heading and is smaller. It comes from the command `usage` of Hermes, whose texts are read strictly. What can't be read is left out. An amount that is missing is 0 only if the total is there and all else was understood.
+- It is for a whole key, and for the calendar month of OpenRouter. Hermes doesn't name the key, so equal numbers are one key, and nothing is ever added up.
+- The command starts a program on the machine. So it runs only while the page is open, for profiles that have OpenRouter, one at a time for each machine, and for a profile again only after 5 minutes when the page is opened, or after “Refresh”. Its `argv` is fixed but for the name of the profile, which `question` checks. Neither its output nor its errors get into a log or on the page.
+- It comes late, so it waits for a click as the limits do (`Late` in `src/usage/plans.rs`). With OpenRouter chosen, one key has its place from the start.
 
 ### Groups
 

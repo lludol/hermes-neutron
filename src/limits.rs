@@ -103,6 +103,8 @@ pub struct Account {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Usage {
     pub provider: SharedString,
+    /// What Hermes calls the provider.
+    pub slug: SharedString,
     pub limits: Vec<Limit>,
     /// If there are several, each has its own limits. Hermes doesn't say which one a chat uses.
     pub accounts: Vec<Account>,
@@ -219,6 +221,7 @@ fn provider(row: &Value, now: Timestamp) -> Said {
     };
     let mut read = Usage {
         provider: row["name"].as_str().or(row["slug"].as_str()).unwrap_or_default().to_owned().into(),
+        slug: row["slug"].as_str().unwrap_or_default().to_owned().into(),
         limits: gauges(plan),
         accounts: accounts(&usage["accounts"]),
         is_at_limit: false,
@@ -256,6 +259,24 @@ fn provider(row: &Value, now: Timestamp) -> Said {
 fn read(answer: &Value, now: Timestamp) -> Option<Answers> {
     let rows = answer["providers"].as_array()?.iter().filter(|row| row["authenticated"] != false);
     Some(rows.filter_map(|row| Some((row["slug"].as_str()?.to_owned().into(), provider(row, now)))).collect())
+}
+
+/// A provider that Hermes knows, whether it has limits or not.
+#[derive(Clone, Debug, PartialEq)]
+struct Provider {
+    name: SharedString,
+    is_signed_in: bool,
+}
+
+type Providers = HashMap<SharedString, Provider>;
+
+fn providers(answer: &Value) -> Providers {
+    let provider = |row: &Value| {
+        let slug = row["slug"].as_str().filter(|slug| !slug.is_empty())?;
+        let name = row["name"].as_str().filter(|name| !name.is_empty()).unwrap_or(slug).to_owned().into();
+        Some((slug.to_owned().into(), Provider { name, is_signed_in: row["authenticated"] != false }))
+    };
+    answer["providers"].as_array().into_iter().flatten().filter_map(provider).collect()
 }
 
 /// The words of a name, without signs.
@@ -635,6 +656,8 @@ struct Profile {
     /// A question went out, and the last one of its round isn't answered yet.
     is_reading: bool,
     usages: HashMap<SharedString, Usage>,
+    /// All providers of the last answer.
+    providers: Providers,
     /// The limits of Anthropic by account and name. It stays if Hermes knows nothing for a while.
     seen: HashMap<(SharedString, SharedString), Seen>,
     /// How many times a provider was asked about in vain. `ANY` counts how many times there was none at all.
@@ -736,6 +759,16 @@ impl Limits {
         usages
     }
 
+    /// The name of a provider for people, if any Hermes has said it.
+    pub fn provider_name(&self, slug: &str) -> Option<SharedString> {
+        self.profiles.values().find_map(|profile| Some(profile.providers.get(slug)?.name.clone()))
+    }
+
+    pub fn is_signed_in(&self, key: &Key, slug: &str) -> bool {
+        let provider = self.profiles.get(key).and_then(|profile| profile.providers.get(slug));
+        provider.is_some_and(|provider| provider.is_signed_in)
+    }
+
     /// Whether a round of questions about it goes on.
     pub fn is_reading(&self, key: &Key) -> bool {
         self.profiles.get(key).is_some_and(|profile| profile.is_reading)
@@ -791,7 +824,9 @@ impl Limits {
         let Some(answers) = read(answer, now) else { return };
         let profile = self.profiles.entry(key.clone()).or_default();
         profile.session = Some(session);
-        let has_changed = profile.take(answers, false);
+        let providers = providers(answer);
+        let has_changed = profile.take(answers, false) | (profile.providers != providers);
+        profile.providers = providers;
         let is_due = profile.pause(&ANY, Why::Chosen, now) == Some(0);
         if is_due {
             profile.asked_at = Some(now);
@@ -821,14 +856,16 @@ impl Limits {
                 let path = format!("/api/model/options?profile={}", escape(&key.1));
                 let request = Request { method: Method::GET, path, body: None, patience: Some(PATIENCE) };
                 let answers = session.aside(About::Limits, move |session| match send(session, &request) {
-                    Answer::Said(200, answer) => read(&answer, Timestamp::now()),
+                    Answer::Said(200, answer) => Some((read(&answer, Timestamp::now())?, providers(&answer))),
                     _ => None,
                 });
                 // Without an answer, what was known is still as true as before, and gets older.
-                let Ok(Some(answers)) = answers.await else { break };
+                let Ok(Some((answers, providers))) = answers.await else { break };
                 let taken = this.update(cx, |this, cx| {
                     let Some(profile) = this.profiles.get_mut(&key) else { return };
-                    if profile.take(answers, index + 1 == count) {
+                    let has_changed = profile.take(answers, index + 1 == count);
+                    if has_changed | (profile.providers != providers) {
+                        profile.providers = providers;
                         cx.notify();
                     }
                 });
@@ -922,6 +959,27 @@ pub mod tests {
 
     fn whole(usage: &Usage, model: &str) -> String {
         says(usage, model, now()).map(|[all, ..]| all).unwrap_or_default()
+    }
+
+    #[test]
+    fn knows_the_names_of_the_providers() {
+        let row = |slug: &str, more: Value| {
+            let mut row = json!({"slug": slug});
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            row
+        };
+        let rows = [
+            row("openrouter", json!({"name": "OpenRouter", "authenticated": true})),
+            row("xai-oauth", json!({"name": "xAI", "authenticated": false})),
+            row("custom", json!({})),
+            row("", json!({"name": "Nothing"})),
+        ];
+        let read = providers(&json!({"providers": rows}));
+        let of = |slug: &str| read.get(slug).map(|it| (it.name.as_ref(), it.is_signed_in));
+        assert_eq!(of("openrouter"), Some(("OpenRouter", true)));
+        assert_eq!(of("xai-oauth"), Some(("xAI", false)), "it can have been used before");
+        assert_eq!((of("custom"), read.len()), (Some(("custom", true)), 3));
+        assert!(providers(&Value::Null).is_empty());
     }
 
     #[test]
@@ -1126,7 +1184,8 @@ pub mod tests {
         let asked_at = asked_ago.map(|it| Timestamp::from_second(now().as_second() - it).unwrap());
         let mut profile = Profile { asked_at, ..Profile::default() };
         if is_known {
-            profile.usages.insert("a".into(), usage(json!({"usage": {"windows": windows()}})));
+            let more = json!({"slug": "a", "usage": {"windows": windows()}});
+            profile.usages.insert("a".into(), usage(more));
         }
         profile.misses.insert("a".into(), misses);
         profile

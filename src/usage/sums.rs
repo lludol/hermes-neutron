@@ -162,6 +162,24 @@ pub fn by_model<'a>(models: impl Iterator<Item = &'a Model>) -> Vec<Model> {
     all
 }
 
+/// The providers of the models, and what each was used for. The largest comes first.
+pub fn by_provider<'a>(models: impl Iterator<Item = &'a Model>) -> Vec<(SharedString, Use)> {
+    let mut all: Vec<(SharedString, Use)> = Vec::new();
+    for model in models {
+        match all.iter_mut().find(|(provider, _)| *provider == model.provider) {
+            Some((_, used)) => used.add(&model.used),
+            None => all.push((model.provider.clone(), model.used)),
+        }
+    }
+    // What has no provider is the last.
+    let order = |(provider, _): &(SharedString, Use)| provider.is_empty();
+    all.sort_by(|one, other| {
+        let by_use = one.1.compare(&other.1).then_with(|| one.0.cmp(&other.0));
+        order(one).cmp(&order(other)).then(by_use)
+    });
+    all
+}
+
 /// What the chats that began on a day used, without the helper work.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Day {
@@ -292,6 +310,9 @@ mod tests {
         // Another provider can have another price, and one without a name could be any.
         assert_eq!(names, [("opus", "anthropic"), ("opus", ""), ("gpt", "openai-codex"), ("grok", "xai")]);
         assert_eq!((all[0].used.tokens(), all[0].used.cost), (15, 5.));
+        let providers = by_provider(models.iter());
+        let names: Vec<_> = providers.iter().map(|(name, used)| (name.as_ref(), used.tokens())).collect();
+        assert_eq!(names, [("anthropic", 15), ("openai-codex", 1000), ("xai", 900), ("", 10)]);
         assert_eq!(sum(all.iter().map(|it| &it.used)), sum(models.iter().map(|it| &it.used)));
     }
 

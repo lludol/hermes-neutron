@@ -72,6 +72,13 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// Two are equal if they are the same connection.
+impl PartialEq for Gateway {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
 type Answer = oneshot::Sender<Result<Value>>;
 
 /// Whether the chats of a connection can use this computer.

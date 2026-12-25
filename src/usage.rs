@@ -5,22 +5,28 @@
 mod calls;
 mod page;
 mod plans;
+mod spent;
 mod sums;
 mod words;
 
 use self::{
     calls::Models,
-    plans::{Plan, Plans},
+    plans::{Late, Plans},
+    spent::{Bill, Bills},
     sums::{Day, Period, Span},
 };
 use crate::{
     api::Session,
+    gateway::Gateway,
     limits::{Key, Limits, Why},
     settings::defaults::sentence,
 };
 use gpui::{Context, EventEmitter, ScrollHandle, SharedString, Task, point, px};
 use jiff::{Timestamp, ZonedDateTime};
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 /// What was read longer ago is read again when the user comes back to the page.
 const FRESH: Duration = Duration::from_secs(5 * 60);
@@ -46,6 +52,7 @@ pub struct Source {
     pub name: SharedString,
     /// Missing while the machine isn't connected.
     pub session: Option<Session>,
+    pub gateway: Option<Arc<Gateway>>,
     pub profiles: Vec<SharedString>,
     /// Whether Hermes said which profiles there are, also hidden ones. Before it answers, some can be missing.
     pub is_listed: Option<bool>,
@@ -85,6 +92,8 @@ struct Machine {
     counts: Option<bool>,
     probing: Task<()>,
     parts: Vec<Part>,
+    /// What its profiles spent at OpenRouter.
+    bills: Bills,
 }
 
 impl Machine {
@@ -113,12 +122,15 @@ pub struct Usage {
     hides_profiles: bool,
     is_in_view: bool,
     period: Period,
+    /// The provider that the user chose, as Hermes calls it, or none for all. It is empty for what has none.
+    provider: Option<SharedString>,
     /// What all numbers are for.
     span: Span,
     read_at: Option<Instant>,
     /// Every profile answered or failed, so that nothing moves any more.
     is_settled: bool,
     plans: Plans,
+    bills: Late<Bill>,
     scroll: ScrollHandle,
 }
 
@@ -134,10 +146,12 @@ impl Usage {
             hides_profiles: false,
             is_in_view: false,
             period,
+            provider: None,
             span: Span::new(period, &ZonedDateTime::now()),
             read_at: None,
             is_settled: false,
             plans: Plans::default(),
+            bills: Late::default(),
             scroll: ScrollHandle::new(),
         }
     }
@@ -160,11 +174,12 @@ impl Usage {
         for source in sources {
             let index = old.iter().position(|it| it.source.id == source.id);
             let mut machine = index.map(|index| old.remove(index)).unwrap_or_else(|| Machine {
-                source: Source { session: None, ..source.clone() },
+                source: Source { session: None, gateway: None, ..source.clone() },
                 login: None,
                 counts: None,
                 probing: Task::ready(()),
                 parts: Vec::new(),
+                bills: Bills::default(),
             });
             let mut has_to_probe = !machine.is_connected();
             machine.source = source;
@@ -178,6 +193,7 @@ impl Usage {
                     if machine.login.as_ref() != Some(&session) {
                         // It can lead to another Hermes.
                         machine.parts.iter_mut().for_each(Part::clear);
+                        machine.bills = Bills::default();
                         machine.login = Some(session.clone());
                         machine.counts = None;
                         has_to_probe = true;
@@ -233,11 +249,13 @@ impl Usage {
             return;
         }
         if !is_in_view {
+            self.provider = None;
             return self.stop();
         }
         let is_old = self.read_at.is_none_or(|read_at| read_at.elapsed() > FRESH);
         self.load(is_old, cx);
         self.ask_limits(Why::Opened, cx);
+        self.ask_bills(spent::Why::Opened, cx);
         self.show_limits(cx);
     }
 
@@ -264,6 +282,8 @@ impl Usage {
     fn limits_changed(&mut self, cx: &mut Context<Self>) {
         if self.is_in_view {
             self.read_limits(false, cx);
+            // It can be news that a profile has OpenRouter.
+            self.ask_bills(spent::Why::Heard, cx);
         }
     }
 
@@ -289,18 +309,18 @@ impl Usage {
             }));
         }
         self.plans.take(readings, is_opened);
-        cx.notify();
+        self.read_bills(is_opened, cx);
     }
 
-    /// The profiles that use a plan, or none if these are all.
-    fn users(&self, plan: &Plan) -> Option<String> {
+    /// The profiles that use a plan or a key, or none if these are all.
+    fn users(&self, users: &[Key]) -> Option<String> {
         let is_listed = self.machines.iter().all(|machine| machine.source.is_listed == Some(true));
         let count: usize = self.machines.iter().map(|machine| machine.parts.len()).sum();
-        if is_listed && plan.users.len() == count {
+        if is_listed && users.len() == count {
             return None;
         }
         let of = |machine: &Machine| {
-            let users = plan.users.iter().filter(|(id, _)| *id == machine.source.id);
+            let users = users.iter().filter(|(id, _)| *id == machine.source.id);
             let users: Vec<_> = users.map(|(_, profile)| profile.as_ref()).collect();
             let users = (!users.is_empty()).then(|| users.join(", "))?;
             Some(match self.machines.len() {
@@ -318,10 +338,19 @@ impl Usage {
         }
     }
 
+    /// The limits are at the top, so the page moves, but after a click.
+    fn choose_provider(&mut self, provider: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.provider != provider {
+            self.provider = provider;
+            self.read_limits(true, cx);
+        }
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         cx.emit(UsageEvent::Refresh);
         self.load(true, cx);
         self.ask_limits(Why::Refreshed, cx);
+        self.ask_bills(spent::Why::Refreshed, cx);
     }
 
     /// Asks all machines for all profiles at once, or only for what nobody asked for yet.
@@ -414,6 +443,7 @@ impl Usage {
         if let Some(part) = machine.and_then(|machine| machine.part(profile)) {
             change(part);
         }
+        self.ask_bills(spent::Why::Heard, cx);
         self.settle();
         cx.notify();
     }
@@ -448,11 +478,13 @@ mod tests {
             id: "home".into(),
             name: "Home".into(),
             session: Some(Session::new(config, None)),
+            gateway: None,
             profiles: vec!["default".into()],
             is_listed,
         };
         let part = Part { is_asking: asking, ..Part::new("default".into()) };
-        Machine { source, login: None, counts: None, probing: Task::ready(()), parts: vec![part] }
+        let (probing, bills) = (Task::ready(()), Bills::default());
+        Machine { source, login: None, counts: None, probing, parts: vec![part], bills }
     }
 
     #[test]

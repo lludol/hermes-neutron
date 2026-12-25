@@ -35,6 +35,7 @@ impl Workspace {
             Source {
                 id: id.clone(),
                 name: host.machine.name.clone(),
+                gateway: host.connection.as_ref().map(|(gateway, _)| gateway.clone()),
                 session: host.connection.as_ref().map(|(_, session)| session.clone()),
                 profiles: profiles.unwrap_or_default(),
                 is_listed: sidebar.is_listed(id),

@@ -47,7 +47,12 @@ pub fn dollars(amount: f64) -> String {
 /// The same with its cents.
 pub fn cents(amount: f64) -> String {
     let cents = (amount * 100.).round() as u64;
-    if cents == 0 { dollars(amount) } else { format!("${}.{:02}", grouped(cents / 100), cents % 100) }
+    if cents == 0 { dollars(amount) } else { money(cents) }
+}
+
+/// An amount in cents that is exact, so that 0 is nothing.
+pub fn money(cents: u64) -> String {
+    format!("${}.{:02}", grouped(cents / 100), cents % 100)
 }
 
 /// What part of the whole something is.
@@ -80,6 +85,7 @@ mod tests {
         let amounts = [0.0004, 0.005, 1.5, 99.99, 99.996, 1795.23];
         assert_eq!(amounts.map(dollars), ["<$0.01", "$0.01", "$1.50", "$99.99", "$100", "$1,795"]);
         assert_eq!([0.0004, 1.5, 1795.234].map(cents), ["<$0.01", "$1.50", "$1,795.23"]);
+        assert_eq!([0, 7, 164, 123_456].map(money), ["$0.00", "$0.07", "$1.64", "$1,234.56"]);
         assert_eq!(
             [0.1, 0.5, 33.4, 99.9, 100.].map(|part| share(part, 100.)),
             ["<1%", "1%", "33%", ">99%", "100%"]

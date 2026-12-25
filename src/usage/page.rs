@@ -2,22 +2,24 @@
 
 use super::{
     Usage, UsageEvent,
-    sums::{Day, Model, Period, Price, Use, by_day, by_model, sum},
+    sums::{Day, Model, Period, Price, Use, by_day, by_model, by_provider, sum},
     words::{cents, count, dollars, grouped, share, short},
 };
 use crate::{
     ago,
     chat::column,
+    limits::Limits,
     routine::heading,
     theme::{BAR_HEIGHT, Theme, beside_text, icon_slot, loader, profile_dot, profile_hue, title_tooltip},
 };
 use gpui::{
-    AnyElement, Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*,
-    relative, rems,
+    AnyElement, App, Context, Div, ElementId, FontWeight, SharedString, Stateful, Window, div, prelude::*,
+    px, relative, rems,
 };
 use gpui_kit::component::{
     Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
 };
 use jiff::civil::Date;
 
@@ -31,6 +33,9 @@ const COUNTED: &str = "Only what ran in Hermes is counted, without chats that we
 const TOO_LOW: &str = "The price can be too low, since Hermes counts a price that it doesn't know as 0.";
 const DAYS: &str =
     "A chat counts in whole on the day it began, and the days leave out helper work, such as titles.";
+
+/// Hermes has only the models by provider.
+const ONLY_FOR_ALL: &str = "Hermes counts days and chats only for all providers together.";
 
 /// A profile and what it used, if that is known.
 struct Place<'a> {
@@ -68,30 +73,74 @@ fn progress(parts: impl Iterator<Item = (bool, bool)>) -> String {
     if count == all { "Loading…".into() } else { format!("Loading… {count} of {all} profiles") }
 }
 
-/// Says that the numbers have chats from before the month.
-fn early_note(chats: u64, days: &[Date], first: Date) -> String {
-    let chats = if chats == 1 { "1 chat".into() } else { format!("{} chats", grouped(chats)) };
+/// What stands over the estimate, where the real number of OpenRouter is above it.
+fn estimate_heading(period: Period) -> String {
+    match period {
+        Period::ThisMonth => "Estimate of Hermes for this month".into(),
+        Period::Days(days) => format!("Estimate of Hermes for the last {days} days"),
+    }
+}
+
+/// What the page says in place of the numbers, if there are none. The provider is its id and its name.
+fn nothing_text(is_failed: bool, provider: Option<(&str, &str)>) -> String {
+    match provider {
+        _ if is_failed => "There are no numbers".into(),
+        None => "Nothing was used in this time".into(),
+        Some(("", _)) => "Nothing without a known provider was used in this time".into(),
+        Some((_, name)) => format!("Hermes has no numbers for {name} in this time"),
+    }
+}
+
+/// A line about what the numbers leave out, or what they have too many.
+pub(super) fn note(is_missing: bool, text: String, theme: Theme) -> Div {
+    let icon = if is_missing { IconName::TriangleAlert } else { IconName::Info };
+    let color = if is_missing { theme.warning } else { theme.muted };
+    div()
+        .flex()
+        .gap_2()
+        .text_xs()
+        .child(icon_slot().h(rems(1.)).child(Icon::new(icon).xsmall().text_color(color)))
+        .child(div().flex_1().min_w_0().text_color(theme.text).child(text))
+}
+
+/// Says that the numbers have chats from before the month, or can have some if their count isn't known.
+fn early_note(chats: Option<u64>, days: &[Date], first: Date) -> String {
+    let chats = match chats {
+        None => "Can include chats".into(),
+        Some(1) => "Includes 1 chat".into(),
+        Some(chats) => format!("Includes {} chats", grouped(chats)),
+    };
     let when = match days {
         [day] => format!("late on {}", ago::day_and_month(*day)),
         _ => format!("before {}", ago::day_and_month(first)),
     };
-    format!("Includes {chats} that began {when}, because Hermes counts whole days back from now.")
+    format!("{chats} that began {when}, because Hermes counts whole days back from now.")
 }
 
 impl Usage {
+    fn is_chosen(&self, model: &Model) -> bool {
+        self.provider.as_ref().is_none_or(|provider| *provider == model.provider)
+    }
+
     fn report(&self) -> Report<'_> {
         let has_machines = self.machines.len() > 1;
         let parts = || self.machines.iter().flat_map(|machine| &machine.parts);
-        let models = by_model(parts().filter_map(|part| part.models.as_ref()).flat_map(|it| &it.models));
+        let models = parts().filter_map(|part| part.models.as_ref()).flat_map(|it| &it.models);
+        let models = by_model(models.filter(|model| self.is_chosen(model)));
         let places = self.machines.iter().flat_map(|machine| {
             machine.parts.iter().map(move |part| Place {
                 machine: has_machines.then_some(&machine.source.name),
                 profile: &part.profile,
-                used: part.models.as_ref().map(|it| sum(it.models.iter().map(|model| &model.used))),
+                used: part.models.as_ref().map(|it| {
+                    sum(it.models.iter().filter(|model| self.is_chosen(model)).map(|model| &model.used))
+                }),
                 is_asking: part.is_asking,
             })
         });
         let mut places: Vec<_> = places.collect();
+        if self.provider.is_some() {
+            places.retain(|place| place.used != Some(Use::default()));
+        }
         places.sort_by(|one, other| match (&one.used, &other.used) {
             (Some(one), Some(other)) => one.compare(other),
             (one, other) => other.is_some().cmp(&one.is_some()),
@@ -155,6 +204,8 @@ impl Usage {
         let parts = || self.machines.iter().flat_map(|machine| &machine.parts);
         let status =
             self.is_loading().then(|| progress(parts().map(|part| (part.models.is_some(), part.is_asking))));
+        let is_asking = self.is_openrouter() && self.is_asking_openrouter();
+        let status = status.or_else(|| is_asking.then(|| "Asking OpenRouter…".into()));
         let refresh = Button::new("refresh").ghost().small().icon(IconName::RefreshCw).tooltip("Refresh");
         let close = Button::new("close").ghost().small().icon(IconName::Close).tooltip("Close the usage");
         div()
@@ -189,6 +240,32 @@ impl Usage {
         div().flex().flex_wrap().gap_1().children(Period::ALL.into_iter().enumerate().map(button))
     }
 
+    /// A list of the providers that have numbers. There can be too many for buttons beside each other.
+    fn providers(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let parts = self.machines.iter().flat_map(|machine| &machine.parts);
+        let models = parts.filter_map(|part| part.models.as_ref()).flat_map(|it| &it.models);
+        let mut providers: Vec<_> = by_provider(models).into_iter().map(|(provider, _)| provider).collect();
+        // It stays, also where it has no numbers.
+        providers.extend(self.provider.clone().filter(|chosen| !providers.contains(chosen)));
+        let chosen = self.provider.clone();
+        let choices = std::iter::once(None).chain(providers.into_iter().map(Some));
+        let choices: Vec<_> = choices.map(|it| (provider_name(it.as_ref(), cx), it)).collect();
+        let label = provider_name(chosen.as_ref(), cx);
+        let this = cx.weak_entity();
+        let label = div().min_w_0().truncate().child(label);
+        let button =
+            Button::new("provider").outline().small().max_w(rems(14.)).child(label).dropdown_caret(true);
+        button.tooltip("Choose a provider").dropdown_menu(move |menu, _, _| {
+            choices.iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (name, provider)| {
+                let (this, choice) = (this.clone(), provider.clone());
+                let item = PopupMenuItem::new(name.clone()).checked(*provider == chosen);
+                menu.item(item.on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.choose_provider(choice.clone(), cx)).ok();
+                }))
+            })
+        })
+    }
+
     /// The price and the tokens of everything. They have the same height from the start.
     fn figures(&self, report: &Report, theme: Theme) -> Div {
         let total = &report.total;
@@ -203,13 +280,18 @@ impl Usage {
         // Why it isn't complete is at the end of the page too.
         let about = std::iter::once(exact(total)).chain(report.missing.iter().cloned());
         let about = about.collect::<Vec<_>>().join("\n");
-        let price = figure("price", price(total), "At API prices, and not a bill", leaves_out, about);
+        let caption = match self.is_openrouter() {
+            true => "It can differ a lot from what OpenRouter counts",
+            false => "At API prices, and not a bill",
+        };
+        let price = figure("price", price(total), caption, leaves_out, about);
         let written = "Without those written to the cache";
-        let about =
-            "Hermes doesn't say how many tokens were written to the cache. Their price is in the price.";
+        let about = "Hermes doesn't say how many tokens were written to the cache. These tokens are counted in the price.";
         let about = format!("{} tokens\n{about}", grouped(total.tokens()));
         let tokens = format!("{} tokens", short(total.tokens()));
         let tokens = figure("tokens", tokens, "Read and written by the models", Some(written.into()), about);
+        // Under what OpenRouter counted, the estimate is smaller.
+        let is_estimate = self.is_openrouter();
         let draw = |(id, value, caption, note, about): (
             &'static str,
             String,
@@ -218,7 +300,10 @@ impl Usage {
             String,
         )| {
             let value = match has_any {
-                true => div().min_w_0().truncate().text_xl().child(value).into_any_element(),
+                true => {
+                    let value = div().min_w_0().truncate().child(value);
+                    value.when(!is_estimate, |it| it.text_xl()).into_any_element()
+                }
                 false => loader(16., theme.muted).into_any_element(),
             };
             let state = state.filter(|_| has_any);
@@ -238,7 +323,9 @@ impl Usage {
                 .child(line().child(caption))
                 .child(line().children(note))
         };
-        div().flex().flex_wrap().gap_x_5().gap_y_3().child(draw(price)).child(draw(tokens))
+        let figures = div().flex().flex_wrap().gap_x_5().gap_y_3().child(draw(price)).child(draw(tokens));
+        let title = is_estimate.then(|| heading(estimate_heading(self.period)));
+        div().flex().flex_col().gap_3().children(title).child(figures)
     }
 
     fn details(&self, report: &Report, theme: Theme) -> Div {
@@ -254,18 +341,12 @@ impl Usage {
             ("Chats", (count(report.chats), format!("{} chats\n{chats}", grouped(report.chats)))),
             ("Calls", (count(total.calls), format!("The models were asked {} times.", grouped(total.calls)))),
         ];
-        let detail = |(label, (value, about)): (&'static str, (String, String))| {
-            div()
-                .id(label)
-                .flex_none()
-                .min_w(rems(5.))
-                .flex()
-                .flex_col()
-                .when(has_any, |it| it.tooltip(title_tooltip(about.into())))
-                .child(div().text_xs().text_color(theme.muted).child(label))
-                .child(if has_any { value } else { "…".into() })
-        };
-        div().flex().flex_wrap().gap_x_5().gap_y_2().children(details.map(detail))
+        let details = details.into_iter().filter(|(label, _)| *label != "Chats" || self.provider.is_none());
+        let details = details.map(|(label, (value, about))| match has_any {
+            true => detail(label, label, value, Some(about), theme),
+            false => detail(label, label, "…".into(), None, theme),
+        });
+        div().flex().flex_wrap().gap_x_5().gap_y_2().children(details)
     }
 
     /// A bar for the tokens of each day. The widget of GPUI Kit has its own fonts, sizes and tooltips.
@@ -359,39 +440,29 @@ impl Usage {
     /// What the numbers leave out, and what they have too many.
     fn notes(&self, report: &Report, theme: Theme) -> Div {
         let mut notes: Vec<(bool, String)> = Vec::new();
-        notes.extend(report.missing.iter().chain(&report.missing_days).map(|text| (true, text.clone())));
+        let is_all = self.provider.is_none();
+        let missing_days = report.missing_days.iter().filter(|_| is_all);
+        notes.extend(report.missing.iter().chain(missing_days).map(|text| (true, text.clone())));
         let has_numbers = !report.models.is_empty();
         notes.push((false, COUNTED.into()));
         notes.extend(matches!(report.total.price(), Price::Known(_)).then(|| (false, TOO_LOW.into())));
-        notes.extend(has_numbers.then(|| (false, DAYS.into())));
+        notes.extend((has_numbers && is_all).then(|| (false, DAYS.into())));
         let early: Vec<_> = self.span.early(&report.days).filter(|day| day.chats > 0).collect();
-        if !early.is_empty() {
-            let chats = early.iter().map(|day| day.chats).sum();
+        if !early.is_empty() && (is_all || has_numbers) {
+            let chats = is_all.then(|| early.iter().map(|day| day.chats).sum());
             let days: Vec<_> = early.iter().map(|day| day.date).collect();
             notes.push((false, early_note(chats, &days, self.span.first)));
         }
         if self.hides_profiles {
             notes.push((false, "Profiles that you hide in the list of chats aren't counted.".into()));
         }
-        let note = |(is_missing, text): (bool, String)| {
-            let icon = if is_missing { IconName::TriangleAlert } else { IconName::Info };
-            let color = if is_missing { theme.warning } else { theme.muted };
-            div()
-                .flex()
-                .gap_2()
-                .text_xs()
-                .child(icon_slot().h(rems(1.)).child(Icon::new(icon).xsmall().text_color(color)))
-                .child(div().flex_1().min_w_0().text_color(theme.text).child(text))
-        };
-        div().flex().flex_col().gap_2().children(notes.into_iter().map(note))
+        let notes = notes.into_iter().map(|(is_missing, text)| note(is_missing, text, theme));
+        div().flex().flex_col().gap_2().children(notes)
     }
 
-    fn models(&self, report: &Report, theme: Theme) -> Div {
+    fn models(&self, report: &Report, theme: Theme, cx: &mut App) -> Div {
         let rows = report.models.iter().enumerate().map(|(index, model)| {
-            let provider = match model.provider.is_empty() {
-                true => "Provider not known".into(),
-                false => model.provider.clone(),
-            };
+            let provider = provider_name(Some(&model.provider), cx);
             let name = div()
                 .flex()
                 .flex_col()
@@ -430,10 +501,17 @@ impl Usage {
     fn content(&self, report: &Report, theme: Theme, cx: &mut Context<Self>) -> Div {
         let page = column().flex().flex_col().gap_4();
         // They don't go by the period.
-        let page = page.children(self.limits(theme)).child(self.periods(cx));
+        let page = page.children(self.limits(theme));
+        let page = page.children(self.provider.is_none().then(|| self.spent(theme)).flatten());
+        let choices = div().flex().flex_wrap().items_center().gap_x_3().gap_y_2();
+        let page = page.child(choices.child(self.periods(cx)).child(self.providers(cx)));
+        let spent = self.is_openrouter().then(|| self.spent_first(theme, cx));
+        let page = page.children(spent);
         if report.is_settled && report.models.is_empty() {
             let is_failed = !report.missing.is_empty();
-            let text = if is_failed { "There are no numbers" } else { "Nothing was used in this time" };
+            let provider = self.provider.as_ref().map(|slug| (slug, provider_name(Some(slug), cx)));
+            let provider = provider.as_ref().map(|(slug, name)| (slug.as_ref(), name.as_ref()));
+            let text = nothing_text(is_failed, provider);
             let retry = is_failed.then(|| {
                 let retry = Button::new("retry").small().outline().label("Try again");
                 div().flex().child(retry.on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
@@ -441,20 +519,52 @@ impl Usage {
             let text = div().text_color(theme.muted).child(text);
             return page.child(text).children(retry).child(self.notes(report, theme));
         }
-        let has_places = report.places.len() > 1;
+        let has_places = self.machines.iter().map(|it| it.parts.len()).sum::<usize>() > 1;
+        let has_places = has_places && !report.places.is_empty();
         page.child(self.figures(report, theme))
             .child(self.details(report, theme))
-            .child(self.chart(report, theme))
+            .child(match self.provider.is_none() {
+                true => self.chart(report, theme),
+                false => div().text_xs().text_color(theme.muted).child(ONLY_FOR_ALL),
+            })
             .map(|page| match report.is_settled {
                 // The notes are the last, since they come and go.
                 true => page
-                    .child(self.models(report, theme))
+                    .child(self.models(report, theme, cx))
                     .children(has_places.then(|| self.profiles(report, theme)))
                     .child(self.notes(report, theme)),
                 // These come together, or each answer would move what is below it.
                 false => page.child(div().flex().justify_center().child(loader(16., theme.muted))),
             })
     }
+}
+
+/// The name of a chosen provider for people.
+fn provider_name(provider: Option<&SharedString>, cx: &mut App) -> SharedString {
+    match provider {
+        None => "All providers".into(),
+        Some(slug) if slug.is_empty() => "Provider not known".into(),
+        Some(slug) => Limits::of(cx).read(cx).provider_name(slug).unwrap_or_else(|| slug.clone()),
+    }
+}
+
+/// A small number below what it is.
+pub fn detail(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    value: String,
+    about: Option<String>,
+    theme: Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id.into())
+        .flex_none()
+        .min_w(rems(5.))
+        .flex()
+        .flex_col()
+        .when_some(about, |it, about| it.tooltip(title_tooltip(about.into())))
+        .child(div().text_xs().text_color(theme.muted).child(label.into()))
+        .child(value)
 }
 
 /// The parts of a large number: its id, what it is, two lines about it, and its tooltip.
@@ -590,16 +700,34 @@ mod tests {
     }
 
     #[test]
+    fn names_the_estimate_by_its_time() {
+        assert_eq!(estimate_heading(Period::ThisMonth), "Estimate of Hermes for this month");
+        assert_eq!(estimate_heading(Period::Days(7)), "Estimate of Hermes for the last 7 days");
+    }
+
+    #[test]
+    fn no_numbers_of_hermes_say_nothing_about_the_money() {
+        let openrouter = Some(("openrouter", "OpenRouter"));
+        assert_eq!(nothing_text(false, openrouter), "Hermes has no numbers for OpenRouter in this time");
+        assert_eq!(nothing_text(true, openrouter), "There are no numbers");
+        assert_eq!(nothing_text(false, None), "Nothing was used in this time");
+    }
+
+    #[test]
     fn says_which_chats_are_from_before() {
         let first = date(2026, 12, 1);
         let why = "because Hermes counts whole days back from now.";
         assert_eq!(
-            early_note(25, &[date(2026, 11, 30)], first),
+            early_note(Some(25), &[date(2026, 11, 30)], first),
             format!("Includes 25 chats that began late on 30 Nov, {why}")
         );
         assert_eq!(
-            early_note(1, &[date(2026, 11, 29), date(2026, 11, 30)], first),
+            early_note(Some(1), &[date(2026, 11, 29), date(2026, 11, 30)], first),
             format!("Includes 1 chat that began before 1 Dec, {why}")
+        );
+        assert_eq!(
+            early_note(None, &[date(2026, 11, 30)], first),
+            format!("Can include chats that began late on 30 Nov, {why}")
         );
     }
 }

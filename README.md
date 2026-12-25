@@ -25,7 +25,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
-| **Usage** | A page with the tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines. How much of your plans is used and when that resets, on this page and below the message box | |
+| **Usage** | A page with the tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
 | **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends |
 
 ## Roadmap
@@ -116,7 +116,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `POST /api/chat/image-upload` | Sending images |
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, and whether a new result failed, for its notification |
 | `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
-| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, and how much of its plans is used (`usage`, `plan_usage`) |
+| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, and how much of its plans is used (`usage`, `plan_usage`). The page of the usage takes the names of the providers from it too |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 
@@ -128,6 +128,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `complete.path` | Suggesting the files and folders of the chat's folder after `@`, on the machine of Hermes. A new chat has none before its first message |
 | `subagent.roster`, `subagent.list`, `process.list` | Showing where subagents and background commands go on |
 | `subagent.interrupt`, `process.kill` | Stopping one of them |
+| `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh” |
 | `projects.list` | The projects, and where a new chat in one starts |
 | `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, and following them |

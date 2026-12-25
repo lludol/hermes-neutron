@@ -49,6 +49,10 @@ fn by_plan(readings: &Readings) -> Vec<Plan> {
 }
 
 impl Plan {
+    fn is_of(&self, provider: Option<&SharedString>) -> bool {
+        provider.is_none_or(|provider| self.usage.slug == *provider)
+    }
+
     /// What its height comes from: how many limits it has, and those of each account.
     fn sizes(&self) -> Vec<usize> {
         let accounts = self.usage.accounts.iter().map(|account| account.limits.len());
@@ -56,42 +60,71 @@ impl Plan {
     }
 }
 
-/// The plans of the page.
-#[derive(Default)]
-pub struct Plans {
-    pub readings: Readings,
-    shown: Vec<Plan>,
+/// A part at the top of the page, which can come after the rest.
+pub struct Late<T> {
+    pub shown: Vec<T>,
     /// They need another height than those that are shown, so they wait for the user.
-    waiting: Option<Vec<Plan>>,
+    pub waiting: Option<Vec<T>>,
 }
 
-impl Plans {
+impl<T> Default for Late<T> {
+    fn default() -> Self {
+        Self { shown: Vec::new(), waiting: None }
+    }
+}
+
+impl<T> Late<T> {
     /// Takes over what is known now. The page is only moved if it `can_move`.
-    pub fn take(&mut self, readings: Readings, can_move: bool) {
-        let plans = by_plan(&readings);
-        self.readings = readings;
-        let sizes = |plans: &[Plan]| plans.iter().map(Plan::sizes).collect::<Vec<_>>();
+    pub fn take<S: PartialEq>(&mut self, new: Vec<T>, can_move: bool, size: impl Fn(&T) -> S) {
         // What isn't known any more isn't shown for longer.
-        if can_move || plans.is_empty() || sizes(&plans) == sizes(&self.shown) {
-            (self.shown, self.waiting) = (plans, None);
+        if can_move || new.is_empty() || new.iter().map(&size).eq(self.shown.iter().map(&size)) {
+            (self.shown, self.waiting) = (new, None);
         } else {
-            self.waiting = Some(plans);
+            self.waiting = Some(new);
         }
     }
 }
 
+/// The plans of the page.
+#[derive(Default)]
+pub struct Plans {
+    pub readings: Readings,
+    list: Late<Plan>,
+}
+
+impl Plans {
+    pub fn take(&mut self, readings: Readings, can_move: bool) {
+        self.list.take(by_plan(&readings), can_move, Plan::sizes);
+        self.readings = readings;
+    }
+
+    /// Whether some wait that the user would see with this provider chosen.
+    fn is_waiting(&self, provider: Option<&SharedString>) -> bool {
+        let sizes = |plans: &[Plan]| {
+            plans.iter().filter(|plan| plan.is_of(provider)).map(Plan::sizes).collect::<Vec<_>>()
+        };
+        self.list.waiting.as_ref().is_some_and(|waiting| sizes(waiting) != sizes(&self.list.shown))
+    }
+}
+
 impl Usage {
-    /// The button for limits that came after the page.
+    /// The button for limits and money that came after the page.
     pub(super) fn limits_button(&self, cx: &mut Context<Self>) -> Option<Button> {
-        self.plans.waiting.as_ref()?;
-        let button = Button::new("show-limits").ghost().small().label("Show limits");
-        let button = button.tooltip("Show the new limits of your plans at the top of the page");
+        let has_bills = self.bills.waiting.is_some() && (self.provider.is_none() || self.is_openrouter());
+        let (label, about) = match (self.plans.is_waiting(self.provider.as_ref()), has_bills) {
+            (true, false) => ("Show limits", "Show the new limits of your plans at the top of the page"),
+            (false, true) => ("Show spending", "Show what you spent at OpenRouter at the top of the page"),
+            (true, true) => ("Show more", "Show your limits, and what you spent, at the top of the page"),
+            (false, false) => return None,
+        };
+        let button = Button::new("show-limits").ghost().small().label(label).tooltip(about);
         Some(button.on_click(cx.listener(|this, _, _, cx| this.show_limits(cx))))
     }
 
     pub(super) fn limits(&self, theme: Theme) -> Option<Div> {
         let (now, zone) = (Timestamp::now(), ago::user_zone());
-        let plans = self.plans.shown.iter().enumerate();
+        let plans =
+            self.plans.list.shown.iter().filter(|plan| plan.is_of(self.provider.as_ref())).enumerate();
         let plans: Vec<_> = plans.map(|(index, plan)| self.plan(index, plan, theme, now, &zone)).collect();
         let about = div().text_xs().text_color(theme.muted).child(ABOUT);
         let page = div().flex().flex_col().gap_3().child(heading("Limits of your plans"));
@@ -122,7 +155,7 @@ impl Usage {
             div().flex().flex_col().gap_1().child(title).children(limits)
         });
         let title =
-            line(format!("plan-{index}").into(), usage.provider.clone(), self.users(plan), age, theme);
+            line(format!("plan-{index}").into(), usage.provider.clone(), self.users(&plan.users), age, theme);
         let has_limits = !usage.limits.is_empty();
         div()
             .flex()
@@ -135,7 +168,7 @@ impl Usage {
 }
 
 /// A name, what goes with it, and how old the numbers are, in one line, so that none of them needs more height.
-fn line(
+pub fn line(
     id: SharedString,
     name: SharedString,
     more: Option<String>,
@@ -267,8 +300,8 @@ mod tests {
         let readings = |usages: Vec<limits::Usage>| vec![(key("default"), usages)];
         let shows = |plans: &Plans| {
             (
-                plans.shown.iter().map(|it| it.usage.limits[0].used()).collect::<Vec<_>>(),
-                plans.waiting.is_some(),
+                plans.list.shown.iter().map(|it| it.usage.limits[0].used()).collect::<Vec<_>>(),
+                plans.is_waiting(None),
             )
         };
         let mut plans = Plans::default();
@@ -282,6 +315,7 @@ mod tests {
         assert_eq!(shows(&plans), (vec!["48%".into()], false), "a new number has the place of the old one");
         plans.take(readings(vec![plan("Anthropic", 49., 17.), plan("Codex", 1., 2.)]), false);
         assert_eq!(shows(&plans), (vec!["48%".into()], true));
+        assert!(!plans.is_waiting(Some(&"other".into())), "they are of another provider");
         plans.take(readings(Vec::new()), false);
         assert_eq!(shows(&plans), (vec![], false), "what isn't known isn't shown");
     }
