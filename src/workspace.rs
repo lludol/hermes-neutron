@@ -1,5 +1,5 @@
-//! The window's content: the rail, the list of chats or another page, what is open or the settings, and a live
-//! connection to each machine.
+//! The window's content: the rail, the list of chats or of something else, what is open or the settings, and a live
+//! connection to each machine. The page of the usage has all beside the rail.
 
 mod announce;
 mod closing;
@@ -42,8 +42,8 @@ use anyhow::Result;
 use async_channel::{Receiver, Sender};
 use futures::{FutureExt, future::join_all, select_biased};
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Context, Entity, KeyBinding, MouseButton, SharedString, StyleRefinement,
-    SystemNotification, Task, WeakEntity, Window, div, prelude::*,
+    AnyWindowHandle, App, AsyncApp, Context, Div, Entity, KeyBinding, MouseButton, SharedString,
+    StyleRefinement, SystemNotification, Task, WeakEntity, Window, div, prelude::*,
 };
 use gpui_kit::component::WindowExt;
 use serde_json::{Value, json};
@@ -122,7 +122,7 @@ pub struct Workspace {
     drawn: Vec<Tab>,
     /// It is shown instead of the tiles.
     settings: Option<Entity<SettingsView>>,
-    /// The page of the usage is shown instead of the tiles.
+    /// The page of the usage is shown instead of the list and the tiles.
     is_in_usage: bool,
     /// The default models in the settings, where a change goes on if they are closed.
     defaults: Entity<Defaults>,
@@ -1433,26 +1433,23 @@ impl Connection {
     }
 }
 
-impl Render for Workspace {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.look(window, cx);
-        let theme = Theme::of(cx);
-        let sidebar = self.sidebar.read(cx);
-        let is_resizing = sidebar.is_resizing();
-        let width = sidebar.width(window);
+impl Workspace {
+    /// The list of a section, and its edge for resizing.
+    fn list(&self, section: Section, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let width = self.sidebar.read(cx).width(window);
         // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
         let list_style = StyleRefinement::default().flex_none().h_full().w(width);
         let edge = self.sidebar.update(cx, |sidebar, cx| sidebar.edge(theme, cx));
-        let page = match self.section {
+        let page = match section {
             Section::Chats => self.sidebar.clone().cached(list_style).into_any_element(),
             Section::Groups => self.groups.clone().cached(list_style).into_any_element(),
             Section::Routines => self.routines.clone().cached(list_style).into_any_element(),
             Section::Inbox => self.inbox.clone().cached(list_style).into_any_element(),
         };
         // A chat or a group can also be changed while its list isn't there to say what didn't work.
-        let of_chats = (self.section != Section::Chats)
+        let of_chats = (section != Section::Chats)
             .then(|| self.sidebar.update(cx, |sidebar, cx| sidebar.notice(theme, cx)));
-        let of_groups = (self.section != Section::Groups)
+        let of_groups = (section != Section::Groups)
             .then(|| self.groups.update(cx, |groups, cx| groups.change_notice(theme, cx)));
         let list = div()
             .w(width)
@@ -1463,6 +1460,16 @@ impl Render for Workspace {
             .child(div().flex_1().min_h_0().child(page))
             .children(of_chats.flatten())
             .children(of_groups.flatten());
+        div().relative().flex_none().h_full().child(list).child(edge)
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.look(window, cx);
+        let theme = Theme::of(cx);
+        let is_resizing = self.sidebar.read(cx).is_resizing();
+        let list = self.listed().map(|section| self.list(section, theme, window, cx));
         div()
             .size_full()
             .flex()
@@ -1483,7 +1490,7 @@ impl Render for Workspace {
                 cx.listener(|this, _, _, cx| this.sidebar.update(cx, |it, cx| it.stop_resizing(cx))),
             )
             .child(self.rail(theme, cx))
-            .child(div().relative().flex_none().h_full().child(list).child(edge))
+            .children(list)
             .child(div().flex_1().min_w_0().h_full().map(|side| match &self.settings {
                 Some(settings) => side.child(settings.clone()),
                 None if self.is_in_usage => side.child(self.usage.clone()),

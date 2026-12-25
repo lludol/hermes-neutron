@@ -25,7 +25,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
-| **Usage** | A page with the tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
+| **Usage** | A page of its own, across the window beside the icons, with the tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
 | **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends |
 
 ## Roadmap

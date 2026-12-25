@@ -1,4 +1,4 @@
-//! The page of the usage, which is in the place of the tiles, and which machines and profiles it asks.
+//! The page of the usage, which is in the place of the list and the tiles, and which machines and profiles it asks.
 
 use super::Workspace;
 use crate::usage::{Source, Usage, UsageEvent};
@@ -21,6 +21,7 @@ impl Workspace {
             self.settings = None;
         }
         self.usage.update(cx, |usage, cx| usage.set_in_view(is_shown, cx));
+        self.update_list(cx);
         cx.notify();
     }
 

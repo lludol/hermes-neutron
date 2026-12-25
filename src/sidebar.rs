@@ -268,6 +268,8 @@ pub struct Sidebar {
     /// Hermes searches in the messages, or why it can't.
     searching: Option<Result<Task<()>, SharedString>>,
     scroll: UniformListScrollHandle,
+    /// That of the pinned chats and projects, which stays while the list isn't drawn.
+    above_scroll: UniformListScrollHandle,
     selected: Option<ChatKey>,
     /// The chats that the user sees now.
     in_view: Vec<ChatKey>,
@@ -338,6 +340,7 @@ impl Sidebar {
             hits: Vec::new(),
             searching: None,
             scroll: UniformListScrollHandle::new(),
+            above_scroll: UniformListScrollHandle::new(),
             selected: None,
             in_view: Vec::new(),
             on_screen: Vec::new(),

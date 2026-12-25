@@ -8,7 +8,7 @@ use crate::{
 use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
 
-/// What can be in the place of the list. A new one needs an icon here, its view in `Workspace::render`, and a
+/// What can be in the place of the list. A new one needs an icon here, its view in `Workspace::list`, and a
 /// place in `Workspace::sections`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Section {
@@ -36,6 +36,11 @@ impl Section {
             Self::Routines => routines_icon(),
         }
     }
+}
+
+/// The section whose list is there. The page of the usage has its place too.
+fn listed(section: Section, is_in_usage: bool) -> Option<Section> {
+    (!is_in_usage).then_some(section)
 }
 
 /// How much is unread in each section.
@@ -88,7 +93,7 @@ impl Workspace {
         }
         if !self.sections().iter().any(|(section, _)| *section == self.section) {
             self.section = Section::Chats;
-            self.routines.update(cx, |routines, cx| routines.set_in_view(false, cx));
+            self.update_list(cx);
             cx.notify();
         }
     }
@@ -106,9 +111,18 @@ impl Workspace {
         }
         // The section that the user left may be gone.
         self.count(cx);
-        let is_in_view = self.section == Section::Routines;
-        self.routines.update(cx, |routines, cx| routines.set_in_view(is_in_view, cx));
+        self.update_list(cx);
         cx.notify();
+    }
+
+    pub(super) fn listed(&self) -> Option<Section> {
+        listed(self.section, self.is_in_usage)
+    }
+
+    /// Tells the routines whether their list is there, since they only ask for what the user can see.
+    pub(super) fn update_list(&self, cx: &mut Context<Self>) {
+        let is_in_view = self.listed() == Some(Section::Routines);
+        self.routines.update(cx, |routines, cx| routines.set_in_view(is_in_view, cx));
     }
 
     pub(super) fn rail(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -119,7 +133,7 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)))
         });
         let sections: Vec<_> = sections.collect();
-        // It needs more space than a list, so it is in the place of the tiles.
+        // It is a page of its own, without a list.
         let usage = self.unread.has_usage.then(|| {
             let is_open = self.is_in_usage;
             item("Usage", usage_icon(), 0, is_open, theme)
@@ -199,7 +213,13 @@ fn short(count: usize) -> Option<SharedString> {
 
 #[cfg(test)]
 mod tests {
-    use super::short;
+    use super::{Section, listed, short};
+
+    #[test]
+    fn the_page_of_the_usage_has_no_list() {
+        assert_eq!(listed(Section::Inbox, false), Some(Section::Inbox));
+        assert_eq!(listed(Section::Inbox, true), None);
+    }
 
     #[test]
     fn counts_stay_short() {

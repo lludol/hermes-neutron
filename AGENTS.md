@@ -87,7 +87,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 ### The rail and the inbox
 
-- The rail chooses what is in the place of the list, and the open chats stay. A page of it is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
+- The rail chooses what is in the place of the list, and the open chats stay. Only the usage takes the place of both. A list of the rail is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
 - A count on an icon is the number of round dots in its list, and never something else. The routines have none, since what they bring is counted in the inbox.
 - A notification is only for a result that came while the app runs and that the user doesn't see: `src/inbox/announce.rs` decides what is new, and those that come together are one. Nothing that was there at the start, or when a machine or profile was added, is told, and nothing that is read. It has plain text without markup or addresses, and can leave out what Hermes wrote. Nothing of it gets into a log.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
@@ -111,7 +111,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 ### Usage
 
-- The page is in the place of the tiles, since it needs more space than a list. While it or the settings are there, no chat is in view: `Workspace::is_covered`.
+- The page is a page of its own, in the place of the list and the tiles, since it needs space: only the rail is beside it. The list comes back as it was, also how far it was scrolled, so a list that can scroll keeps its scroll handle in its view. While the page or the settings are there, no chat is in view: `Workspace::is_covered`. Under the page, no list is in view either: `Workspace::listed`. The content keeps to `column()`, as the chat does.
 - Hermes reads all its chats for these numbers. So it is asked only while the page is open: when it opens, if the numbers are older than 5 minutes, and after a click. What wasn't asked yet when the page closes isn't asked. Only whether it counts its usage is asked after connecting, with a question that reads no chats (`calls::probe`), and after no answer again and again, each time after a longer pause.
 - A number is true or it isn't there. What Hermes didn't send is missing and never 0, and the page names whose numbers are missing. A sum is “so far” as long as anything is loading, also a machine or profile that came later or the list of its profiles (`Machine::is_loading`), and “not complete” if one didn't answer. Until then, nothing says that there was no use. A profile without a session store has used nothing, so its 0 is true.
 - Tokens with a price of 0 have an unknown price, since Hermes says 0 for that too. They count as tokens, the price leaves them out, and the page says so. Hermes also adds a price that it doesn't know as 0 to others, and the app can't see that. So a note always says that the price can be too low. Never call a model free.
