@@ -515,7 +515,7 @@ fn is_about_profile(answer: &serde_json::Value) -> bool {
     answer["detail"].as_str().is_some_and(|detail| detail.contains("rofile"))
 }
 
-fn sentence(mut text: String) -> String {
+pub fn sentence(mut text: String) -> String {
     if !text.ends_with(['.', '!', '?']) {
         text.push('.');
     }

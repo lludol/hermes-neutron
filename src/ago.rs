@@ -75,8 +75,23 @@ pub fn when(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
     if time.year() != now.year() {
         return date_and_time(time);
     }
-    let weekday = &WEEKDAYS[time.weekday().to_sunday_zero_offset() as usize][..3];
-    format!("{weekday} {} {} at {clock}", time.day(), &MONTHS[time.month() as usize - 1][..3])
+    format!("{} at {clock}", weekday_and_day(time.date()))
+}
+
+/// A day for a person, such as `Today` or `Mon 3 Feb`.
+pub fn day(date: Date, today: Date) -> String {
+    if date == today {
+        return "Today".into();
+    }
+    if today.yesterday().is_ok_and(|yesterday| date == yesterday) {
+        return "Yesterday".into();
+    }
+    weekday_and_day(date)
+}
+
+fn weekday_and_day(date: Date) -> String {
+    let weekday = &WEEKDAYS[date.weekday().to_sunday_zero_offset() as usize][..3];
+    format!("{weekday} {} {}", date.day(), &MONTHS[date.month() as usize - 1][..3])
 }
 
 /// How long it still takes, in a few characters, such as `in 5m` or `in 3d`.
@@ -117,6 +132,10 @@ mod tests {
         is("2026-02-02T08:05:00Z", "Yesterday at 09:05");
         is("2026-02-09T08:00:00Z", "Mon 9 Feb at 09:00");
         is("2027-02-09T08:00:00Z", "9 Feb 2027 at 09:00");
+
+        let today = Date::constant(2026, 3, 1);
+        let days = [today, Date::constant(2026, 2, 28), Date::constant(2026, 2, 27)];
+        assert_eq!(days.map(|date| day(date, today)), ["Today", "Yesterday", "Fri 27 Feb"]);
 
         let second = |second: i64| Timestamp::from_second(second).unwrap();
         let until = |seconds: i64| until(second(1000 + seconds), second(1000));

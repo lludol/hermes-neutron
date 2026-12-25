@@ -47,7 +47,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 ### Text
 
-- `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog.
+- `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog, and for the two sums of the usage.
 - The user chooses the fonts and the size. So code has the font `cx.theme().mono_font_family`, and all sizes are in `rems` or in steps like `gap_2`, never in pixels, or they don't grow with the text.
 - Markdown has the style `theme.markdown(..)`.
 - Titles are `SEMIBOLD`. The name of a profile before a title is too. The name in a tool row is `MEDIUM`. Nothing else is bold.
@@ -107,6 +107,17 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A new routine that follows the clock gets the time zone of the user, and one that is there keeps its own. If Hermes can't be told the zone, the form says whose clock it is before it is saved, and shows no next run. If that isn't the zone of the user, the app says so. Times of runs are always for the clock of the user.
 - A schedule that `src/routines/schedule.rs` can't read is shown as Hermes wrote it, without a guess. The same goes for expressions that Hermes reads in its own way, such as a range from a value to itself.
 - What was written in a form stays when its tab is closed, until it is saved or cancelled or the app ends.
+
+### Usage
+
+- The page is in the place of the tiles, since it needs more space than a list. While it or the settings are there, no chat is in view: `Workspace::is_covered`.
+- Hermes reads all its chats for these numbers. So it is asked only while the page is open: when it opens, if the numbers are older than 5 minutes, and after a click. Only whether it counts its usage is asked after connecting, with a question that reads no chats (`calls::probe`).
+- A number is true or it isn't there. What Hermes didn't send is missing and never 0, and the page names whose numbers are missing. A sum is “so far” until all have answered, and “not complete” if one didn't.
+- Tokens with a price of 0 have an unknown price, since Hermes says 0 for that too. They count as tokens, the price leaves them out, and the page says so. Never call a model free.
+- The price is what the tokens would have cost, and no bill. The page says that, and there is no price of a message, no budget and no forecast.
+- All numbers are for the same time (`Span` in `src/usage/sums.rs`), and an answer for another one is dropped. Hermes counts back in whole days from now, so the month can have chats of the evening before it. They can't be taken out of the models, so a note says how many there are.
+- The days and the models don't add up, since only the models have the helper work. So the chart never shows a sum, and says what it leaves out. It shows tokens, since a price can be unknown.
+- Numbers are short on the page and exact in the tooltip: `src/usage/words.rs`. The notes and the tables come together once all have answered, so that nothing moves.
 
 ### Groups
 

@@ -560,7 +560,7 @@ impl RoutineView {
     }
 }
 
-fn heading(text: &'static str) -> Div {
+pub fn heading(text: &'static str) -> Div {
     div().font_weight(FontWeight::SEMIBOLD).child(text)
 }
 

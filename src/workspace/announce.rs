@@ -99,7 +99,7 @@ impl Workspace {
 
     /// Whether the window is in use, with the inbox or the result in view.
     fn is_result_seen(&self, key: &ChatKey, window: &Window, cx: &Context<Self>) -> bool {
-        let is_in_front = window.is_window_active() && self.settings.is_none();
+        let is_in_front = window.is_window_active() && !self.is_covered();
         is_in_front
             && (self.section == Section::Inbox
                 || self

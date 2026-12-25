@@ -25,7 +25,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
-| **Usage** | | Statistics, and how much of your plan is left |
+| **Usage** | The tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines | How much of your plan is left |
 | **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends |
 
 ## Roadmap
@@ -59,6 +59,7 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 #### 3. Usage of the plan
 
 - Show how much of the plan is used and when it resets (`session.account_usage`). It should always be visible. Ideas: a status bar at the bottom, or the sidebar at the left with details on hover. Not decided yet.
+- The page of the usage has a place for it too, above the period.
 
 #### 4. Groups: change members
 
@@ -68,16 +69,7 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 
 - Hermes 1.1.0 saves a routine that was clearly asked for without a question. Show that in the chat, with an Undo.
 
-#### 6. Usage page
-
-A page with good statistics about the use of Hermes over time.
-
-- See first what `/api/analytics/usage`, `/api/analytics/models`, `/api/sessions/stats` and `usage.bars` give, for all profiles and machines.
-- Use for each day, week and month, by model, profile and machine: tokens, chats, and cost where it is known. A subscription has no cost for each message, so don't show a made-up one.
-- Clear charts in all sets of colors, light and dark, that can also be read in a narrow window.
-- Fits together with the usage of the plan (3).
-
-#### 7. What is missing in the pages we have
+#### 6. What is missing in the pages we have
 
 Found by comparing the API of Hermes 1.1.0 with the app, by name only. Check first whether a part is there already.
 
@@ -126,6 +118,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `POST /api/chat/image-upload` | Sending images |
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, and whether a new result failed, for its notification |
+| `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
 | `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |

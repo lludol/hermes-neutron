@@ -3,7 +3,7 @@
 use super::Workspace;
 use crate::{
     sidebar::ROW_HEIGHT,
-    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon},
+    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon, usage_icon},
 };
 use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
@@ -48,6 +48,8 @@ pub(super) struct Unread {
     inbox: Option<usize>,
     /// Whether any Hermes has routines. What they bring is counted in the inbox.
     has_routines: bool,
+    /// Whether any Hermes counts its usage. Nothing in it is unread.
+    has_usage: bool,
 }
 
 impl Workspace {
@@ -70,6 +72,7 @@ impl Workspace {
             groups: has_groups.then(|| groups.unread()),
             inbox: has_inbox.then(|| inbox.unread()),
             has_routines: self.routines.read(cx).is_available(self.section == Section::Routines),
+            has_usage: self.usage.read(cx).is_available(self.is_in_usage),
         };
         if let Some(settings) = &self.settings {
             // The switch for notifications is only there with an inbox.
@@ -80,11 +83,19 @@ impl Workspace {
             self.unread = unread;
             cx.notify();
         }
+        if self.is_in_usage && !unread.has_usage {
+            self.show_usage(false, cx);
+        }
         if !self.sections().iter().any(|(section, _)| *section == self.section) {
             self.section = Section::Chats;
             self.routines.update(cx, |routines, cx| routines.set_in_view(false, cx));
             cx.notify();
         }
+    }
+
+    /// Whether another page is in front of the tiles.
+    pub(super) fn is_covered(&self) -> bool {
+        self.settings.is_some() || self.is_in_usage
     }
 
     pub(super) fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -101,13 +112,19 @@ impl Workspace {
     }
 
     pub(super) fn rail(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let is_in_settings = self.settings.is_some();
+        let (is_in_settings, is_covered) = (self.settings.is_some(), self.is_covered());
         let sections = self.sections().into_iter().map(|(section, count)| {
-            let is_active = self.section == section && !is_in_settings;
+            let is_active = self.section == section && !is_covered;
             item(section.label(), section.icon(), count, is_active, theme)
                 .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)))
         });
         let sections: Vec<_> = sections.collect();
+        // It needs more space than a list, so it is in the place of the tiles.
+        let usage = self.unread.has_usage.then(|| {
+            let is_open = self.is_in_usage;
+            item("Usage", usage_icon(), 0, is_open, theme)
+                .on_click(cx.listener(move |this, _, _, cx| this.show_usage(!is_open, cx)))
+        });
         let settings = Icon::new(IconName::Settings);
         let settings = item("Settings", settings, 0, is_in_settings, theme).on_click(cx.listener(
             |this, _, window, cx| match this.settings {
@@ -129,6 +146,7 @@ impl Workspace {
             .border_color(theme.border)
             .bg(theme.panel)
             .children(sections)
+            .children(usage)
             .child(div().flex_1())
             .child(settings)
     }
