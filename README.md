@@ -21,7 +21,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | | Works | Planned |
 |---|---|---|
 | **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, see at once what you write in another app, send and get files, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
-| **Inbox** | The results of routines from all machines, with a desktop notification for new ones | |
+| **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read | |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
@@ -113,6 +113,8 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/sessions/{id}` | Whether an older chat was read in another app, whether a chat has news before it is marked as read, and whether it is a run of a routine |
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
+| `GET /api/sessions` | Whether you replied to results of routines, before the app asks to delete them |
+| `POST /api/sessions/bulk-delete` | Deleting results in the inbox. One call without any chats asks after connecting whether Hermes has it, and deletes nothing |
 | `POST /api/chat/image-upload` | Sending images |
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, and whether a new result failed, for its notification |
 | `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
@@ -130,7 +132,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `subagent.interrupt`, `process.kill` | Stopping one of them |
 | `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh” |
 | `projects.list` | The projects, and where a new chat in one starts |
-| `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read |
+| `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, and following them |
 | `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails |
 | `groups.rename`, `groups.disband` | Renaming and deleting a group |

@@ -987,6 +987,9 @@ impl Sidebar {
     /// Hermes has changed a chat.
     fn done(&mut self, chat: ChatRef, action: Action, tag: Option<Tag>, cx: &mut Context<Self>) {
         let is_restored = action == Action::Restore;
+        if action == Action::Delete {
+            return self.deleted(&[chat.key], cx);
+        }
         if let Action::Rename(name) = action {
             return self.renamed(&chat.key, &tags::join(&name, tag), cx);
         }
@@ -1013,10 +1016,19 @@ impl Sidebar {
         }
         self.gone.insert(chat.key.clone(), Instant::now());
         self.load_archived(cx);
-        if action == Action::Delete {
-            Resends::retain(cx, |copy| copy.chat != chat.key);
-        }
         cx.emit(SidebarEvent::Removed(chat.key));
+    }
+
+    /// Hermes has deleted these chats, so nothing of them stays here.
+    pub fn deleted(&mut self, keys: &[ChatKey], cx: &mut Context<Self>) {
+        self.retain(|row| !keys.contains(&row.key));
+        self.find(cx);
+        self.gone.extend(keys.iter().map(|key| (key.clone(), Instant::now())));
+        self.load_archived(cx);
+        Resends::retain(cx, |copy| !keys.contains(&copy.chat));
+        for key in keys {
+            cx.emit(SidebarEvent::Removed(key.clone()));
+        }
     }
 
     fn renamed(&mut self, key: &ChatKey, title: &str, cx: &mut Context<Self>) {

@@ -345,6 +345,15 @@ impl ChatView {
         Unsent { text, answers: answers.kept }
     }
 
+    /// Whether the user wrote or added something here that Hermes doesn't have for sure.
+    pub fn has_unsent(&self, cx: &gpui::App) -> bool {
+        let answers = &self.answer_box;
+        let has_files = !self.attachments.is_empty() || !self.kept.is_empty();
+        let has_answer = answers.draft.is_some() || answers.sent.is_some() || answers.returned.is_some();
+        let has_text = !self.composer.read(cx).value().trim().is_empty() || !answers.kept.is_empty();
+        has_text || has_files || has_answer || self.editing.is_some()
+    }
+
     /// Takes back what wasn't sent the last time.
     pub fn set_unsent(&mut self, unsent: Unsent, window: &mut Window, cx: &mut Context<Self>) {
         self.set_draft(unsent.text, window, cx);

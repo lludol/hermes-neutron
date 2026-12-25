@@ -1,14 +1,17 @@
 //! The inbox: the results of routines, which Hermes calls cron jobs.
 
 pub mod announce;
+pub mod clean;
 pub mod mail;
 
 use self::{
     announce::Heard,
+    clean::{MOMENT, Question, What, Work},
     mail::{Changed, Item, Pace, Reads},
 };
 use crate::{
     ago::{ago, now},
+    api::Session,
     chat::{ChatKey, ChatRef},
     gateway::{Gateway, Refusal},
     origin::{self, OriginWidths},
@@ -18,12 +21,13 @@ use crate::{
 };
 use anyhow::Error;
 use gpui::{
-    Context, Div, ElementId, Entity, EventEmitter, FontWeight, Rems, SharedString, Task,
-    UniformListScrollHandle, Window, div, prelude::*, rems, uniform_list,
+    Anchor, Context, DismissEvent, Div, ElementId, Entity, EventEmitter, FontWeight, MouseButton, Rems,
+    SharedString, Task, UniformListScrollHandle, WeakEntity, Window, div, prelude::*, rems, uniform_list,
 };
 use gpui_kit::component::{
-    IconName, Sizable,
+    Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
 };
 use serde_json::{Value, json};
 use std::{
@@ -51,6 +55,10 @@ pub enum InboxEvent {
     Refresh,
     /// Results that weren't there before.
     Arrived(Vec<Item>),
+    /// The user wants to delete results, and has to agree first.
+    Ask(Question),
+    /// Hermes has deleted these results.
+    Deleted(Vec<ChatKey>),
 }
 
 /// What a profile has.
@@ -67,6 +75,8 @@ struct Mailbox {
     is_outdated: bool,
     pace: Pace,
     heard: Heard,
+    /// When the oldest result was delivered before some were deleted from a full list. Older ones can come up now.
+    oldest: Option<f64>,
     asking: Task<()>,
 }
 
@@ -81,6 +91,7 @@ impl Mailbox {
             is_outdated: false,
             pace: Pace::default(),
             heard: Heard::default(),
+            oldest: None,
             asking: Task::ready(()),
         }
     }
@@ -91,8 +102,14 @@ struct Machine {
     name: SharedString,
     /// There is none while the machine isn't connected.
     gateway: Option<Arc<Gateway>>,
+    session: Option<Session>,
     /// Whether its Hermes has an inbox, once that is known.
     has_inbox: Option<bool>,
+    /// Whether it can delete results, once that is known.
+    can_delete: Option<bool>,
+    /// Whether this connection was asked for that.
+    is_probed: bool,
+    probing: Task<()>,
     /// Those of the profiles that are shown.
     boxes: Vec<Mailbox>,
 }
@@ -107,8 +124,14 @@ pub struct Inbox {
     selected: Option<ChatKey>,
     /// Items that the user opened or that ended in view, until the user sees them.
     unseen: HashSet<ChatKey>,
-    /// What didn't work, which is said below the list.
-    notice: Option<SharedString>,
+    /// The item whose menu was opened last. Its tooltip would cover the menu.
+    menu: Option<ChatKey>,
+    /// The item whose menu is open, and that menu. Its row is marked.
+    open_menu: Option<(ChatKey, WeakEntity<PopupMenu>)>,
+    /// What the app does with several results now, and since when.
+    work: Option<(Work, Instant)>,
+    /// What didn't work, or what to know, which is said below the list. The first ones are errors.
+    notices: Vec<(SharedString, bool)>,
     scroll: UniformListScrollHandle,
 }
 
@@ -130,7 +153,10 @@ impl Inbox {
             reads: Reads::default(),
             selected: None,
             unseen: HashSet::new(),
-            notice: None,
+            menu: None,
+            open_menu: None,
+            work: None,
+            notices: Vec::new(),
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -172,7 +198,17 @@ impl Inbox {
     fn known_machine(&mut self, id: &SharedString) -> &mut Machine {
         let index = self.machines.iter().position(|machine| machine.id == *id).unwrap_or_else(|| {
             let (id, name) = (id.clone(), SharedString::default());
-            self.machines.push(Machine { id, name, gateway: None, has_inbox: None, boxes: Vec::new() });
+            self.machines.push(Machine {
+                id,
+                name,
+                gateway: None,
+                session: None,
+                has_inbox: None,
+                can_delete: None,
+                is_probed: false,
+                probing: Task::ready(()),
+                boxes: Vec::new(),
+            });
             self.machines.len() - 1
         });
         &mut self.machines[index]
@@ -211,9 +247,16 @@ impl Inbox {
     }
 
     /// Takes over the connection to a machine, or that there is none.
-    pub fn set_gateway(&mut self, id: &SharedString, gateway: Option<Arc<Gateway>>, cx: &mut Context<Self>) {
+    pub fn set_connection(
+        &mut self,
+        id: &SharedString,
+        connection: Option<(Arc<Gateway>, Session)>,
+        cx: &mut Context<Self>,
+    ) {
         let machine = self.known_machine(id);
-        machine.gateway = gateway;
+        (machine.gateway, machine.session) = connection.unzip();
+        // It can be another Hermes by now.
+        (machine.is_probed, machine.probing) = (false, Task::ready(()));
         for mailbox in &mut machine.boxes {
             mailbox.asking = Task::ready(());
             (mailbox.is_asking, mailbox.is_loading) = (false, false);
@@ -236,7 +279,7 @@ impl Inbox {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.notice = None;
+        self.notices.clear();
         let ids: Vec<_> = self.machines.iter().map(|machine| machine.id.clone()).collect();
         ids.iter().for_each(|id| self.load_machine(id, cx));
         cx.emit(InboxEvent::Refresh);
@@ -353,6 +396,7 @@ impl Inbox {
         mailbox.error = None;
         let mut watched = Vec::new();
         let mut new = Vec::new();
+        let mut older = 0;
         match answer {
             Ok(answer) => {
                 machine.has_inbox = Some(true);
@@ -361,6 +405,8 @@ impl Inbox {
                 mailbox.pace.answered(mailbox.items != items);
                 watched = mail::just_finished(&mailbox.items, &items);
                 new = mailbox.heard.take(&items);
+                let oldest = mailbox.oldest.take().unwrap_or(f64::NEG_INFINITY);
+                older = items.iter().filter(|item| item.delivered_at < oldest).count();
                 mailbox.items = items;
             }
             Err(error) => {
@@ -383,6 +429,14 @@ impl Inbox {
         }
         let pause = mailbox.pace.pause;
         self.arrange(cx);
+        self.probe(id, cx);
+        if older > 0 {
+            let results = if older == 1 { "result" } else { "results" };
+            let place = self.place(id, profile, cx);
+            let text =
+                format!("{older} older {results} of {place} came up. Hermes lists only the newest {LIMIT}.");
+            self.say(text, false);
+        }
         self.unseen.extend(watched);
         self.read_seen(cx);
         if !new.is_empty() {
@@ -398,21 +452,23 @@ impl Inbox {
         cx.notify();
     }
 
-    fn set_unread(&mut self, key: &ChatKey, is_unread: bool, cx: &mut Context<Self>) {
-        if let Some(mailbox) = self.mailbox(&key.machine, &key.profile) {
-            mailbox.items.iter_mut().filter(|it| it.key == *key).for_each(|it| it.is_unread = is_unread);
-            self.arrange(cx);
-        }
+    fn set_unread(&mut self, keys: &[ChatKey], is_unread: bool, cx: &mut Context<Self>) {
+        let items = self.machines.iter_mut().flat_map(|it| &mut it.boxes).flat_map(|it| &mut it.items);
+        items.filter(|item| keys.contains(&item.key)).for_each(|item| item.is_unread = is_unread);
+        self.arrange(cx);
+    }
+
+    /// Says something below the list.
+    fn say(&mut self, text: String, is_error: bool) {
+        self.notices.push((text.into(), is_error));
+        self.notices.sort_by_key(|(_, is_error)| !is_error);
     }
 
     /// The list of chats told Hermes that one of them is read, or unread. It can be a run that the user went on with.
     pub fn marked(&mut self, key: &ChatKey, is_unread: bool, cx: &mut Context<Self>) {
         if self.rows.iter().any(|item| item.key == *key) {
-            match is_unread {
-                true => self.reads.unread(key),
-                false => self.reads.known(key, Instant::now()),
-            }
-            self.set_unread(key, is_unread, cx);
+            self.reads.known(key, is_unread, Instant::now());
+            self.set_unread(std::slice::from_ref(key), is_unread, cx);
         }
     }
 
@@ -425,34 +481,54 @@ impl Inbox {
     pub fn read_seen(&mut self, cx: &mut Context<Self>) {
         let sidebar = self.sidebar.read(cx);
         self.unseen.retain(|key| sidebar.is_in_view(key));
-        let seen: Vec<_> = self.unseen.extract_if(|key| sidebar.is_on_screen(key)).collect();
+        // While Hermes is told that one is unread, it waits for the answer.
+        let is_seen = |key: &ChatKey| sidebar.is_on_screen(key) && !self.reads.is_pending(key);
+        let seen: Vec<_> = self.unseen.extract_if(|key| is_seen(key)).collect();
         // Hermes learns it from the list of chats if the item is there too.
         let (listed, others) = seen.into_iter().partition::<Vec<_>, _>(|key| sidebar.is_telling(key));
-        listed.iter().for_each(|key| self.set_unread(key, false, cx));
-        others.iter().for_each(|key| self.tell_read(key, cx));
+        if !listed.is_empty() {
+            self.set_unread(&listed, false, cx);
+        }
+        others.iter().for_each(|key| self.tell(key, false, cx));
     }
 
-    /// Tells Hermes that an item is read.
-    fn tell_read(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
-        let Some(item) = self.rows.iter().find(|item| item.key == *key && item.is_unread) else { return };
+    /// The user marks a result.
+    fn mark(&mut self, chat: ChatRef, is_unread: bool, cx: &mut Context<Self>) {
+        // It would be read again at once if the user had just opened it.
+        self.unseen.remove(&chat.key);
+        // If the user went on with a run, the list of chats can have it too, and tells Hermes.
+        match self.sidebar.read(cx).can_mark(&chat.key) {
+            Some(_) => self.sidebar.update(cx, |sidebar, cx| sidebar.mark_chat(chat, is_unread, cx)),
+            None => self.tell(&chat.key, is_unread, cx),
+        }
+    }
+
+    /// Tells Hermes that an item is read, or unread.
+    fn tell(&mut self, key: &ChatKey, is_unread: bool, cx: &mut Context<Self>) {
+        let is_it = |item: &&Item| item.key == *key && item.is_unread != is_unread;
+        let Some(item) = self.rows.iter().find(is_it) else { return };
         let name = item.name.clone();
         let Some(gateway) = self.machine(&key.machine).and_then(|machine| machine.gateway.clone()) else {
             return;
         };
-        if !self.reads.start(key) {
+        if !self.reads.start(key, is_unread) {
             return;
         }
-        self.notice = None;
-        self.set_unread(key, false, cx);
+        self.notices.clear();
+        self.set_unread(std::slice::from_ref(key), is_unread, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
-            let params = json!({"profile": key.profile, "session_id": key.id, "read": true});
+            let params = json!({"profile": key.profile, "session_id": key.id, "read": !is_unread});
             let answer = gateway.call("inbox.read", params).await;
             this.update(cx, |this, cx| {
-                let Err(error) = answer else { return this.reads.known(&key, Instant::now()) };
-                this.reads.unread(&key);
-                this.set_unread(&key, true, cx);
-                this.notice = Some(format!("Couldn't mark “{name}” as read. {}", reason(&error)).into());
+                let Err(error) = answer else {
+                    this.reads.known(&key, is_unread, Instant::now());
+                    return this.read_seen(cx);
+                };
+                this.reads.forget(&key);
+                this.set_unread(std::slice::from_ref(&key), !is_unread, cx);
+                let mark = if is_unread { "unread" } else { "read" };
+                this.say(format!("Couldn't mark “{name}” as {mark}. {}", reason(&error)), true);
                 // It may have changed meanwhile, or be gone.
                 this.ask(&key.machine, &key.profile, UPDATE_DELAY, cx);
             })
@@ -491,11 +567,17 @@ impl Inbox {
 
     fn header(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let mut boxes = self.machines.iter().flat_map(|machine| &machine.boxes);
+        let work = self.work.filter(|(_, since)| since.elapsed() >= MOMENT).map(|(work, _)| work.words());
+        // It may not fit into a narrow list.
+        let about = work.clone().map(SharedString::from);
         let status = match (boxes.any(|mailbox| mailbox.is_loading), self.rows.len()) {
+            _ if work.is_some() => work.unwrap_or_default(),
             (true, _) => "Loading…".to_owned(),
             (false, 0) => String::new(),
             (false, count) => count.to_string(),
         };
+        let status = div().id("status").flex_1().min_w_0().truncate().pl_1().child(status);
+        let status = status.when_some(about, |it, about| it.tooltip(title_tooltip(about)));
         let refresh = Button::new("refresh").ghost().small().icon(IconName::RefreshCw).tooltip("Refresh");
         div()
             .flex()
@@ -506,13 +588,95 @@ impl Inbox {
             .pr_2()
             .h(BAR_HEIGHT)
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Inbox"))
-            .child(div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).child(status))
+            .child(status.text_xs().text_color(theme.muted))
+            .children((!self.rows.is_empty()).then(|| self.clean_button(cx)))
             .child(refresh.on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
+    }
+
+    /// The button with what can be done with all results.
+    fn clean_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.weak_entity();
+        let button = Button::new("clean-inbox").ghost().small().icon(IconName::Ellipsis);
+        let button = button.tooltip("Mark all as read, and delete").disabled(self.work.is_some());
+        button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+            let Some(this) = this.upgrade() else { return menu };
+            let inbox = this.read(cx);
+            let (can_mark, can_delete) = (inbox.markable().next().is_some(), inbox.can_delete_any());
+            let has_deleter = inbox.rows.iter().any(|item| inbox.can_delete(&item.key.machine));
+            let is_connected = inbox.rows.iter().any(|item| inbox.is_connected(&item.key.machine));
+            let mark = PopupMenuItem::new("Mark all as read").disabled(!can_mark);
+            let entity = this.clone();
+            let menu = menu.item(mark.on_click(move |_, _, cx| entity.update(cx, |it, cx| it.mark_all(cx))));
+            let menu = match has_deleter {
+                true => {
+                    let delete = PopupMenuItem::new("Delete read results…").danger().disabled(!can_delete);
+                    menu.item(delete.on_click(move |_, _, cx| {
+                        this.update(cx, |this, cx| this.look(What::Read, cx));
+                    }))
+                }
+                false => menu,
+            };
+            let why = match (can_mark, can_delete) {
+                _ if !is_connected => Some("Not connected"),
+                (false, _) => Some("Nothing is unread"),
+                (true, false) if has_deleter => Some("Nothing is read yet"),
+                (true, _) => None,
+            };
+            why.into_iter().fold(menu, |menu, why| menu.separator().label(why))
+        })
+    }
+
+    /// Whether there is a read result that can be deleted now.
+    fn can_delete_any(&self) -> bool {
+        self.read_items()
+            .any(|item| self.is_connected(&item.key.machine) && self.can_delete(&item.key.machine))
+    }
+
+    /// Marks the row of an item until its menu closes, so that it is clear which one the menu is for.
+    fn mark_while_open(this: &Entity<Self>, key: &ChatKey, cx: &mut Context<PopupMenu>) {
+        let (menu, id) = (cx.weak_entity(), cx.entity_id());
+        this.update(cx, |this, cx| {
+            this.open_menu = Some((key.clone(), menu));
+            cx.notify();
+        });
+        let this = this.downgrade();
+        cx.subscribe_self(move |_, _: &DismissEvent, cx| {
+            this.update(cx, |this, cx| {
+                // Another one can be open by now.
+                if this.open_menu.take_if(|(_, menu)| menu.entity_id() == id).is_some() {
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Adds what the user can do with one result.
+    fn add_menu(&self, menu: PopupMenu, this: Entity<Self>, key: &ChatKey) -> PopupMenu {
+        let Some(item) = self.rows.iter().find(|item| item.key == *key) else { return menu };
+        let is_fixed = item.is_running || !self.is_connected(&key.machine);
+        let (label, is_unread) = match item.is_unread {
+            true => ("Mark as read", false),
+            false => ("Mark as unread", true),
+        };
+        let (inbox, chat) = (this.clone(), item.chat());
+        let mark = PopupMenuItem::new(label).disabled(is_fixed || self.reads.is_pending(key));
+        let menu = menu.item(mark.on_click(move |_, _, cx| {
+            inbox.update(cx, |inbox, cx| inbox.mark(chat.clone(), is_unread, cx));
+        }));
+        if !self.can_delete(&key.machine) {
+            return menu;
+        }
+        let key = key.clone();
+        let delete = PopupMenuItem::new("Delete…").danger().disabled(is_fixed || self.work.is_some());
+        menu.item(delete.on_click(move |_, _, cx| {
+            this.update(cx, |inbox, cx| inbox.look(What::One(key.clone()), cx));
+        }))
     }
 
     fn row(
         &self,
-        index: usize,
         item: &Item,
         widths: OriginWidths,
         is_narrow: bool,
@@ -546,7 +710,7 @@ impl Inbox {
         let content = div()
             // The tooltip belongs to the item, and must go when another one moves here.
             .id(ElementId::Name(item.key.id.clone()))
-            .tooltip(title_tooltip(tooltip))
+            .when(self.menu.as_ref() != Some(&item.key), |it| it.tooltip(title_tooltip(tooltip)))
             .size_full()
             .flex()
             .items_center()
@@ -556,8 +720,12 @@ impl Inbox {
             .child(texts)
             .child(time);
         let is_selected = self.selected.as_ref() == Some(&item.key);
+        let open_menu = self.open_menu.as_ref().filter(|(key, _)| *key == item.key);
+        let has_menu = open_menu.is_some_and(|(_, menu)| menu.upgrade().is_some());
+        let (this, key, pressed) = (cx.weak_entity(), item.key.clone(), item.key.clone());
         div()
-            .id(index)
+            // An open menu stays with its id, and must not go to the item that moves here.
+            .id(SharedString::from(format!("{}/{}/{}", key.machine, key.profile, key.id)))
             .h(ROW_HEIGHT)
             .w_full()
             .px_2()
@@ -570,6 +738,18 @@ impl Inbox {
                 this.read_item(&chat.key);
                 cx.emit(InboxEvent::Open(chat.clone()));
             }))
+            .on_hover(cx.listener(|this, is_hovered: &bool, _, cx| {
+                if *is_hovered && this.menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, _, cx| {
+                    this.menu = Some(pressed.clone());
+                    cx.notify();
+                }),
+            )
             .child(
                 div()
                     // Without an id, GPUI doesn't draw again when the pointer enters or leaves.
@@ -579,23 +759,38 @@ impl Inbox {
                     .rounded_md()
                     .map(|row| match is_selected {
                         true => row.bg(theme.accent.opacity(0.14)),
+                        false if has_menu => row.bg(theme.hover),
                         false => row.hover(|style| style.bg(theme.hover)),
                     })
                     .child(content),
             )
+            .context_menu(move |menu, _, cx| {
+                let Some(this) = this.upgrade() else { return menu };
+                Self::mark_while_open(&this, &key, cx);
+                this.read(cx).add_menu(menu, this.clone(), &key)
+            })
     }
 
-    /// The message below the list.
+    /// The messages below the list.
     fn notice(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let text = self.notice.clone()?;
+        if self.notices.is_empty() {
+            return None;
+        }
         let close = Button::new("close-notice").small().outline().label("OK");
         let close = close.on_click(cx.listener(|this, _, _, cx| {
-            this.notice = None;
+            this.notices.clear();
             cx.notify();
         }));
         let notice = div().flex().flex_none().flex_col().gap_2().px_4().py_3().border_t_1();
-        let text = div().line_clamp(4).text_ellipsis().text_color(theme.error).child(text);
-        let notice = notice.border_color(theme.border).text_xs().child(text);
+        let lines = self.notices.iter().enumerate().map(|(index, (text, is_error))| {
+            let color = if *is_error { theme.error } else { theme.text };
+            let line = div().id(("notice", index)).line_clamp(6).text_ellipsis().text_color(color);
+            line.tooltip(title_tooltip(text.clone())).child(text.clone())
+        });
+        // Several machines can fail at once, and the list needs its space.
+        let texts = div().id("notices").flex().flex_col().gap_1().max_h(rems(14.)).overflow_y_scroll();
+        let texts = texts.children(lines);
+        let notice = notice.border_color(theme.border).text_xs().child(texts);
         Some(notice.child(div().flex().justify_end().child(close)))
     }
 }
@@ -632,9 +827,8 @@ impl Render for Inbox {
             "inbox",
             self.rows.len(),
             cx.processor(move |this, range: Range<usize>, _, cx| {
-                let rows = range.filter_map(|index| Some((index, this.rows.get(index)?)));
-                rows.map(|(index, item)| this.row(index, item, widths, is_narrow, theme, cx))
-                    .collect::<Vec<_>>()
+                let rows = range.filter_map(|index| this.rows.get(index));
+                rows.map(|item| this.row(item, widths, is_narrow, theme, cx)).collect::<Vec<_>>()
             }),
         );
         div()

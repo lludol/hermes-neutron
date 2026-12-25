@@ -181,7 +181,7 @@ impl Sidebar {
     }
 
     /// The user marks a chat, which shows at once.
-    pub(super) fn mark_chat(&mut self, chat: ChatRef, is_unread: bool, cx: &mut Context<Self>) {
+    pub fn mark_chat(&mut self, chat: ChatRef, is_unread: bool, cx: &mut Context<Self>) {
         self.notice = None;
         cx.notify();
         let has_session = self.source(&chat.key.machine).is_some_and(|source| source.session.is_some());

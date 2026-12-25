@@ -74,36 +74,57 @@ pub fn just_finished(old: &[Item], new: &[Item]) -> Vec<ChatKey> {
     finished.map(|item| item.key.clone()).collect()
 }
 
-/// What the user has read here, and when Hermes knew it, if it does already. A list that was asked for
-/// before that may still have it as unread.
+/// Whether something was marked as unread here or as read, and when Hermes knew it, if it does already.
+struct Mark {
+    is_unread: bool,
+    known_at: Option<Instant>,
+}
+
+/// What the user has read here, or marked as unread. A list that was asked for before Hermes knew it may still have it
+/// the other way.
 #[derive(Default)]
-pub struct Reads(HashMap<ChatKey, Option<Instant>>);
+pub struct Reads(HashMap<ChatKey, Mark>);
 
 impl Reads {
-    /// Hermes is being told. Returns whether that is new.
-    pub fn start(&mut self, key: &ChatKey) -> bool {
-        let is_new = !matches!(self.0.get(key), Some(None));
-        self.0.insert(key.clone(), None);
+    /// Hermes is being told, unless it still is about the same item. Then this does nothing, since the two calls could
+    /// overtake each other, and returns false.
+    pub fn start(&mut self, key: &ChatKey, is_unread: bool) -> bool {
+        let is_new = !self.is_pending(key);
+        if is_new {
+            self.0.insert(key.clone(), Mark { is_unread, known_at: None });
+        }
         is_new
     }
 
-    pub fn known(&mut self, key: &ChatKey, now: Instant) {
-        self.0.insert(key.clone(), Some(now));
+    /// Whether Hermes is being told about an item.
+    pub fn is_pending(&self, key: &ChatKey) -> bool {
+        self.0.get(key).is_some_and(|mark| mark.known_at.is_none())
     }
 
-    /// Hermes refused it, or the user marked it as unread.
-    pub fn unread(&mut self, key: &ChatKey) {
+    pub fn known(&mut self, key: &ChatKey, is_unread: bool, now: Instant) {
+        self.0.insert(key.clone(), Mark { is_unread, known_at: Some(now) });
+    }
+
+    /// Hermes refused it.
+    pub fn forget(&mut self, key: &ChatKey) {
         self.0.remove(key);
     }
 
     /// Corrects the list of a profile, which was asked for at `asked_at`.
     pub fn correct(&mut self, machine: &str, profile: &str, items: &mut [Item], asked_at: Instant) {
-        self.0.retain(|key, known_at| {
+        self.0.retain(|key, mark| {
             let is_other = *key.machine != *machine || *key.profile != *profile;
-            is_other || known_at.is_none_or(|known_at| known_at > asked_at)
+            is_other || mark.known_at.is_none_or(|known_at| known_at > asked_at)
         });
-        for item in items.iter_mut().filter(|item| self.0.contains_key(&item.key)) {
-            item.is_unread = false;
+        self.apply(items, asked_at);
+    }
+
+    /// Corrects items without forgetting anything, since an earlier list may still come.
+    pub fn apply(&self, items: &mut [Item], asked_at: Instant) {
+        for item in items {
+            let mark = self.0.get(&item.key);
+            let mark = mark.filter(|mark| mark.known_at.is_none_or(|known_at| known_at > asked_at));
+            item.is_unread = mark.map_or(item.is_unread, |mark| mark.is_unread);
         }
     }
 }
@@ -247,20 +268,41 @@ mod tests {
         };
         let key = item("work", "a", 1.).key;
         assert!(is_unread(&mut reads, "work", at(0)));
-        assert!(reads.start(&key));
-        assert!(!reads.start(&key));
+        assert!(reads.start(&key, false));
+        assert!(!reads.start(&key, false) && !reads.start(&key, true) && reads.is_pending(&key));
         // Hermes hasn't answered yet, and another profile can have the same id.
         assert!(!is_unread(&mut reads, "work", at(1)));
         assert!(is_unread(&mut reads, "home", at(1)));
-        reads.known(&key, at(5));
+        reads.known(&key, false, at(5));
+        assert!(!reads.is_pending(&key));
         assert!(!is_unread(&mut reads, "work", at(4)));
         // From here on, Hermes knows better.
         assert!(is_unread(&mut reads, "work", at(6)));
         assert!(is_unread(&mut reads, "work", at(4)));
 
-        reads.start(&key);
-        reads.unread(&key);
+        reads.start(&key, false);
+        reads.forget(&key);
         assert!(is_unread(&mut reads, "work", at(1)));
+    }
+
+    #[test]
+    fn an_old_list_does_not_undo_a_mark() {
+        let (mut reads, start) = (Reads::default(), Instant::now());
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut read = item("work", "a", 1.);
+        read.is_unread = false;
+        let is_unread = |reads: &Reads, asked_at| {
+            let mut items = [read.clone()];
+            reads.apply(&mut items, asked_at);
+            items[0].is_unread
+        };
+        assert!(reads.start(&read.key, true));
+        assert!(is_unread(&reads, at(1)));
+        reads.known(&read.key, true, at(5));
+        assert!(is_unread(&reads, at(4)));
+        // It was read elsewhere since then.
+        assert!(!is_unread(&reads, at(6)));
+        assert!(is_unread(&reads, at(4)), "nothing is forgotten");
     }
 
     #[test]

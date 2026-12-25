@@ -199,6 +199,9 @@ mod tests {
         // A newer one that was deleted doesn't make an older one new.
         assert_eq!(heard.take(&old[1..]), []);
         assert_eq!(heard.take(&old), []);
+        // All were deleted, and older ones come into the list that was full before.
+        assert_eq!(heard.take(&[]), []);
+        assert_eq!(heard.take(&[item("m", "older", 5.), item("m", "oldest", 1.)]), []);
     }
 
     #[test]
