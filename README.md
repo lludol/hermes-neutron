@@ -45,7 +45,12 @@ A message sent while Hermes works waits until the turn is over, or until you pus
 
 Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app for the small things that the API doesn't show, such as shortcuts.
 
-- Commands: typing `/` suggests them (`commands.catalog`, `complete.slash`).
+- Commands: typing `/` suggests them (`commands.catalog`, `complete.slash`). Not now, but this is decided:
+  - It is the same list as for `@`, with the commands first and then the skills. The Enter that chooses only writes the command, and a second one runs it.
+  - What the app can do already, such as a new chat, stop, the model and the title, uses that. The others go through `slash.exec` or `command.dispatch`, and `/compress` through its own method, since it takes long.
+  - A skill starts a turn, and the chat shows its short text (`display`), not what it expands to.
+  - Commands that change the machine, such as an update or a restart, and those for a terminal or a messenger are left out.
+  - A text that only begins with `/`, such as a path, is still a normal message.
 - The next message, suggested in gray in the empty box, never sent by itself (event `prompt.suggestion`).
 - A quick question on the side, without disturbing the running work (`prompt.btw`, event `btw.complete`).
 - A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
