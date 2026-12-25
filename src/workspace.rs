@@ -484,6 +484,8 @@ impl Workspace {
             InboxEvent::Open(chat) => self.open(chat, window, cx),
             InboxEvent::Refresh => self.wake_all(),
             InboxEvent::Arrived(items) => self.announce(items.clone(), window, cx),
+            InboxEvent::Ask(question) => self.ask_to_clean(question, window, cx),
+            InboxEvent::Deleted(keys) => self.sidebar.update(cx, |sidebar, cx| sidebar.deleted(keys, cx)),
         }
     }
 
@@ -1194,7 +1196,8 @@ impl Workspace {
             room.update(cx, |room, cx| room.connected(gateway.clone(), cx));
         }
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
-        self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, Some(gateway.clone()), cx));
+        self.inbox
+            .update(cx, |inbox, cx| inbox.set_connection(id, Some((gateway.clone(), session.clone())), cx));
         self.groups.update(cx, |groups, cx| groups.set_gateway(id, Some(gateway.clone()), cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, Some(session), cx));
         self.update_usage(cx);
@@ -1218,7 +1221,7 @@ impl Workspace {
             sidebar.clear_statuses(id, cx);
             sidebar.set_gateway(id, None, cx);
         });
-        self.inbox.update(cx, |inbox, cx| inbox.set_gateway(id, None, cx));
+        self.inbox.update(cx, |inbox, cx| inbox.set_connection(id, None, cx));
         self.groups.update(cx, |groups, cx| groups.set_gateway(id, None, cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, None, cx));
         self.update_usage(cx);

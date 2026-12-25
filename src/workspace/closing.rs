@@ -1,16 +1,19 @@
 //! What the app asks before chats lose the access to the computer while they aren't done. To close the window,
 //! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
+//! It also asks before results are deleted from the inbox.
 
-use super::Workspace;
+use super::{Section, Workspace};
 use crate::{
     ask,
     chat::{
-        ChatRef,
+        ChatKey, ChatRef,
         resend::{Resends, Stage},
     },
     config::Machine,
+    inbox::clean::Question as Cleaning,
 };
 use gpui::{App, Context, Window};
+use gpui_kit::component::WindowExt;
 use std::rc::{Rc, Weak};
 
 /// Whether the dialog is open that asks whether to close the window.
@@ -91,6 +94,41 @@ impl Workspace {
         } else {
             remove(cx);
         }
+    }
+
+    /// Whether the user wrote something in a chat that Hermes doesn't have.
+    fn has_draft(&self, key: &ChatKey, cx: &App) -> bool {
+        let open = self.tiles.read(cx).chats();
+        let mut views = open.iter().chain(&self.kept).map(|chat| chat.read(cx)).filter(|it| it.key == *key);
+        views.any(|chat| chat.has_unsent(cx))
+            || self.drafts.contains_key(key)
+            || Resends::of(key, cx).is_some()
+    }
+
+    /// Asks before results of routines are deleted. The app looked first what there is to say, and the user can have
+    /// gone on to something else since then.
+    pub(super) fn ask_to_clean(&mut self, question: &Cleaning, window: &mut Window, cx: &mut Context<Self>) {
+        if self.section != Section::Inbox || self.is_covered() || window.has_active_dialog(cx) {
+            return;
+        }
+        let open = question.one().and_then(|item| self.find(&item.key, cx));
+        let ends = open.map(|chat| chat.read(cx)).filter(|chat| chat.is_using_computer());
+        let ends = ends.map(|chat| ask::what_ends(std::slice::from_ref(chat.title())));
+        let (title, mut text, plan) = match question.ask(|key| self.has_draft(key, cx)) {
+            Ok(question) => question,
+            Err(why) => return self.inbox.update(cx, |inbox, cx| inbox.tell_user(why, cx)),
+        };
+        if let Some(ends) = ends {
+            text += &format!("\n\n{ends}");
+        }
+        let (inbox, this) = (self.inbox.clone(), cx.weak_entity());
+        ask::confirm(title, text, "Delete", window, cx, move |cx| {
+            let this = this.clone();
+            // Without an answer, nothing is known, and so the result stays.
+            let has_draft =
+                move |key: &ChatKey, cx: &App| this.upgrade().is_none_or(|it| it.read(cx).has_draft(key, cx));
+            inbox.update(cx, |inbox, cx| inbox.delete(plan.clone(), has_draft, cx));
+        });
     }
 
     /// Removes a machine from the app, if the user agrees.
