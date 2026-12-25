@@ -78,7 +78,7 @@ impl Reply {
     /// that was compressed too. Its `model_config` would be the one of the oldest part.
     fn of(row: &Value) -> Self {
         match row["end_reason"].as_str() {
-            Some("cron_complete" | "cron_incomplete_no_output") => Self::No,
+            Some("cron_complete" | "cron_incomplete_no_output" | "cron_suppressed") => Self::No,
             Some(_) => Self::Unknown,
             None => Self::Yes,
         }
@@ -882,6 +882,17 @@ mod tests {
 
     fn lost(may_have_arrived: bool) -> Answer {
         Answer::Lost { may_have_arrived, why: "No way.".into() }
+    }
+
+    #[test]
+    fn only_the_scheduler_says_that_nobody_replied() {
+        let of = |reason: Value| Reply::of(&json!({"end_reason": reason}));
+        for reason in ["cron_complete", "cron_incomplete_no_output", "cron_suppressed"] {
+            assert_eq!(of(reason.into()), Reply::No, "{reason}");
+        }
+        // The user went on with it, and Hermes closed the chat later.
+        assert_eq!(of("ws_orphan_reap".into()), Reply::Unknown);
+        assert_eq!(of(Value::Null), Reply::Yes);
     }
 
     #[test]
