@@ -167,7 +167,14 @@ fn draw(id: SharedString, limit: &Limit, theme: Theme, now: Timestamp, zone: &Ti
         false => "Was reset".into(),
     });
     let when = limit.resets.map(|resets| format!("Resets: {}", ago::when(resets, now, zone)));
-    let about = [Some(limit.name.to_string()), is_current.then(|| format!("{used} used")), when];
+    let about = [
+        Some(limit.name.to_string()),
+        is_current.then(|| match limit.is_known() {
+            true => format!("{used} used"),
+            false => used.clone(),
+        }),
+        when,
+    ];
     let about = about.into_iter().flatten().collect::<Vec<_>>().join("\n");
     let color = limit.color(theme).filter(|_| is_current);
     let fill = div().h_full().rounded_sm().w(relative(f32::from(percent) / 100.));

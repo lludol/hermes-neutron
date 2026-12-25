@@ -154,6 +154,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 - The line below the message box says how much of the plan is used, for the model of the chat. It is in the space that is empty otherwise, so nothing moves when it comes or goes: `src/chat/limits.rs`. In a narrow tile the times go first, then all but the fullest limit. A limit that is all used is tried alone with its time before the times go. “1 of 3 accounts” becomes “1 of 3”, and is left out if even that doesn't fit whole. In a low one it goes before all else (`Drawn::has_limits`).
 - What isn't known isn't shown, and never as 0. A limit whose reset has passed is gone. A number that is older than 15 minutes, or that Hermes couldn't read again, says how old it is, and is dropped after 6 hours.
+- Hermes sends 1 % of Anthropic as 100. So a 100 of Anthropic counts only if what came before proves it, and is “Not known” otherwise: never in the line, never red. `trusted` in `src/limits.rs` is the only place for this.
 - Several accounts never have an average. The line has the numbers of the one with the most left, and says “1 of 3 accounts”.
 - A limit for some models, such as “Opus week”, is in the line only if the words of its name say that the model of the chat belongs to it. There is no list of families. All others are in the tooltip.
 - From 75 % a number has the color `warning`, and from 90 % `error`. The number that is shown decides.

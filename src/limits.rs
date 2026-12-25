@@ -75,7 +75,8 @@ pub enum Why {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Limit {
     pub name: SharedString,
-    percent: f64,
+    /// It isn't there if it can't be trusted: see `trusted`.
+    percent: Option<f64>,
     pub resets: Option<Timestamp>,
     /// It counts only for some models, and its name says which.
     is_for_some: bool,
@@ -105,6 +106,8 @@ pub struct Usage {
     pub limits: Vec<Limit>,
     /// If there are several, each has its own limits. Hermes doesn't say which one a chat uses.
     pub accounts: Vec<Account>,
+    /// Hermes says that its only account is at its limit.
+    is_at_limit: bool,
     /// All models of the provider, by which the name of a limit is understood.
     models: Vec<String>,
     /// Models that use nothing of the plan.
@@ -153,7 +156,7 @@ fn limits(windows: &Value) -> Vec<Limit> {
         let is_for_some = it["scope"] == "model";
         Some(Limit {
             name,
-            percent: it["used_percent"].as_f64()?,
+            percent: Some(it["used_percent"].as_f64()?),
             resets: time(&it["resets_at"]),
             is_for_some,
         })
@@ -173,7 +176,7 @@ fn gauges(plan: &Value) -> Vec<Limit> {
         };
         Some(Limit {
             name: short_name(name),
-            percent: (1. - it["left_fraction"].as_f64()?) * 100.,
+            percent: Some((1. - it["left_fraction"].as_f64()?) * 100.),
             resets: it["resets_at_ms"].as_i64().and_then(|it| Timestamp::from_millisecond(it).ok()),
             is_for_some: it["scope"].as_str().is_some_and(|scope| scope != "all"),
         })
@@ -218,6 +221,7 @@ fn provider(row: &Value, now: Timestamp) -> Said {
         provider: row["name"].as_str().or(row["slug"].as_str()).unwrap_or_default().to_owned().into(),
         limits: gauges(plan),
         accounts: accounts(&usage["accounts"]),
+        is_at_limit: false,
         models: strings(&row["models"]),
         free: strings(&row["usage_free_models"]),
         read_at: now,
@@ -236,6 +240,7 @@ fn provider(row: &Value, now: Timestamp) -> Said {
     }
     if let [account] = &mut read.accounts[..] {
         // One is as good as none, and its limits are those of the provider.
+        read.is_at_limit = account.is_surely_at_limit();
         read.limits = std::mem::take(&mut account.limits);
         read.accounts.clear();
     }
@@ -285,12 +290,54 @@ fn is_same_time(one: Option<Timestamp>, other: Option<Timestamp>) -> bool {
 
 fn are_same(one: &[Limit], other: &[Limit]) -> bool {
     let is_same = |(one, other): (&Limit, &Limit)| {
-        one.name == other.name && one.used() == other.used() && is_same_time(one.resets, other.resets)
+        // One profile can know a number that another one doesn't.
+        let has_same_use = one.used() == other.used() || !one.is_known() || !other.is_known();
+        one.name == other.name && has_same_use && is_same_time(one.resets, other.resets)
     };
     one.len() == other.len() && one.iter().zip(other).all(is_same)
 }
 
+/// What was known about a limit the last time.
+struct Seen {
+    resets: Option<Timestamp>,
+    read_at: Timestamp,
+    /// The last number of this window that could be trusted.
+    percent: Option<f64>,
+    /// When this number was read.
+    known_at: Timestamp,
+}
+
+/// How much of a limit of Anthropic is used, or nothing if that isn't known. Hermes takes a value up to 1 for a fraction,
+/// but Anthropic sends whole percents, so 1 % arrives as 100 (`_usage_windows` in `agent/account_usage.py` of Hermes
+/// 1.1.0). Until a window resets, its use never goes down, so what came before tells the two apart. But from little, a
+/// real 100 can be reached while nobody looks. This, `Seen` and `Usage::check` can go once Hermes no longer does this.
+fn trusted(limit: &Limit, is_at_limit: bool, before: Option<&Seen>, now: Timestamp) -> Option<f64> {
+    if limit.percent != Some(100.) || is_at_limit {
+        return limit.percent;
+    }
+    let before = before?;
+    if is_same_time(before.resets, limit.resets) {
+        return match before.percent? {
+            used if used >= 90. => Some(100.),
+            used if used <= 1. && now.as_second() - before.known_at.as_second() <= FRESH => Some(1.),
+            _ => None,
+        };
+    }
+    // Nobody uses all of a new window between two looks. If the old one hasn't ended, this is another account.
+    let has_ended = before.resets.is_none_or(|resets| resets <= now);
+    let was_watched = now.as_second() - before.read_at.as_second() <= FRESH;
+    (has_ended && was_watched).then_some(1.)
+}
+
 impl Account {
+    /// Hermes also says “limited” if a window has 100, which can be the 1 % of `trusted`. Then it names the reset of
+    /// this window, and that proves nothing.
+    fn is_surely_at_limit(&self) -> bool {
+        let is_reason =
+            |it: &Limit| !it.is_for_some && it.percent() == 100 && is_same_time(it.resets, self.resets);
+        self.state == State::AtLimit && !self.limits.iter().any(is_reason)
+    }
+
     /// What has to be known besides its limits.
     pub fn note(&self, now: Timestamp, zone: &TimeZone) -> Option<String> {
         match self.state {
@@ -310,9 +357,17 @@ impl Limit {
         self.resets.is_none_or(|resets| resets > now)
     }
 
-    /// Only what is all used is 100, and only what isn't used is 0.
+    pub fn is_known(&self) -> bool {
+        self.percent.is_some()
+    }
+
+    fn exact(&self) -> f64 {
+        self.percent.unwrap_or_default()
+    }
+
+    /// Only what is all used is 100, and only what isn't used is 0, or not known.
     pub fn percent(&self) -> u8 {
-        match self.percent.clamp(0., 100.) {
+        match self.exact().clamp(0., 100.) {
             it if it > 99. && it < 100. => 99,
             it => it.round() as u8,
         }
@@ -320,7 +375,8 @@ impl Limit {
 
     pub fn used(&self) -> String {
         match self.percent() {
-            0 if self.percent > 0. => "<1%".into(),
+            _ if !self.is_known() => "Not known".into(),
+            0 if self.exact() > 0. => "<1%".into(),
             percent => format!("{percent}%"),
         }
     }
@@ -369,7 +425,7 @@ impl Line {
         let all = |has_time| self.limits.iter().map(|it| part(it, has_time)).collect();
         let note = self.note.as_ref();
         // The first one of those that are as full.
-        let fullest = self.limits.iter().rev().max_by(|a, b| a.percent.total_cmp(&b.percent));
+        let fullest = self.limits.iter().rev().max_by(|a, b| a.exact().total_cmp(&b.exact()));
         let notes = match &self.shorter {
             Some(shorter) => vec![note, Some(shorter), None],
             None => vec![note],
@@ -405,6 +461,32 @@ fn fitting(
 }
 
 impl Usage {
+    /// Leaves out each 100 that can't be trusted, and remembers the rest for the next time.
+    fn check(&mut self, seen: &mut HashMap<(SharedString, SharedString), Seen>) {
+        let now = self.read_at;
+        let mut check = |account: &SharedString, limits: &mut [Limit], is_at_limit: bool| {
+            for limit in limits {
+                let id = (account.clone(), limit.name.clone());
+                let before = seen.get(&id);
+                limit.percent = trusted(limit, is_at_limit, before, now);
+                let before = before.filter(|it| is_same_time(it.resets, limit.resets));
+                let percent = limit.percent.or(before.and_then(|it| it.percent));
+                let known_at = before.filter(|_| limit.percent.is_none()).map_or(now, |it| it.known_at);
+                seen.insert(id, Seen { resets: limit.resets, read_at: now, percent, known_at });
+            }
+        };
+        check(&"".into(), &mut self.limits, self.is_at_limit);
+        for account in &mut self.accounts {
+            let is_sure = account.is_surely_at_limit();
+            check(&account.name, &mut account.limits, is_sure);
+            let is_full = account.limits.iter().any(|it| !it.is_for_some && it.percent() == 100);
+            if account.state == State::AtLimit && !is_sure && !is_full {
+                let is_known = account.limits.iter().all(Limit::is_known);
+                account.state = if is_known { State::Ready } else { State::Unknown };
+            }
+        }
+    }
+
     /// Whether two profiles have the same account, as far as their numbers say.
     pub fn is_same_plan(&self, other: &Self) -> bool {
         let is_same = |(one, other): (&Account, &Account)| {
@@ -416,9 +498,10 @@ impl Usage {
             && self.accounts.iter().zip(&other.accounts).all(is_same)
     }
 
-    /// Whether Hermes read this after another one, or could read it when it couldn't read that.
+    /// Whether it says more than another one, or else Hermes read it later, or could read it when it couldn't read that.
     pub fn is_newer(&self, other: &Self) -> bool {
-        (!self.has_failed, self.read_at) > (!other.has_failed, other.read_at)
+        let order = |it: &Self| (it.limits.iter().all(Limit::is_known), !it.has_failed, it.read_at);
+        order(self) > order(other)
     }
 
     /// How old it is, if that has to be said.
@@ -432,8 +515,10 @@ impl Usage {
 
     /// The limits that count for a model now.
     fn that_count(&self, limits: &[Limit], model: &str, now: Timestamp) -> Vec<Limit> {
-        let counts =
-            |it: &&Limit| it.is_current(now) && (!it.is_for_some || is_for(&it.name, model, &self.models));
+        let counts = |it: &&Limit| {
+            let is_ours = !it.is_for_some || is_for(&it.name, model, &self.models);
+            it.is_known() && it.is_current(now) && is_ours
+        };
         limits.iter().filter(counts).cloned().collect()
     }
 
@@ -448,7 +533,7 @@ impl Usage {
         if !self.accounts.is_empty() {
             // The one with the most space left, since Hermes goes on with another one if one is full.
             let known = self.accounts.iter().map(|it| (it.state, self.that_count(&it.limits, model, now)));
-            let fullest = |limits: &[Limit]| limits.iter().map(|it| it.percent).fold(0., f64::max);
+            let fullest = |limits: &[Limit]| limits.iter().map(Limit::exact).fold(0., f64::max);
             let best = known.filter(|(_, limits)| !limits.is_empty()).min_by(|(a, first), (b, second)| {
                 let order = (*a != State::Ready).cmp(&(*b != State::Ready));
                 order.then(fullest(first).total_cmp(&fullest(second)))
@@ -468,7 +553,7 @@ impl Usage {
     /// Everything that is known, as a table.
     fn table(&self, theme: Theme, now: Timestamp, zone: &TimeZone) -> AnyElement {
         let row = |name: SharedString, used: SharedString, color: Option<Hsla>, resets: SharedString| {
-            let used = div().w(rems(2.75)).flex_none().flex().justify_end().child(used);
+            let used = div().min_w(rems(2.75)).flex_none().flex().justify_end().child(used);
             let used = used.when_some(color, |used, color| used.text_color(color));
             let resets = div().w(rems(9.5)).flex_none().text_color(theme.muted).child(resets);
             div()
@@ -550,6 +635,8 @@ struct Profile {
     /// A question went out, and the last one of its round isn't answered yet.
     is_reading: bool,
     usages: HashMap<SharedString, Usage>,
+    /// The limits of Anthropic by account and name. It stays if Hermes knows nothing for a while.
+    seen: HashMap<(SharedString, SharedString), Seen>,
     /// How many times a provider was asked about in vain. `ANY` counts how many times there was none at all.
     misses: HashMap<SharedString, u8>,
 }
@@ -588,7 +675,10 @@ impl Profile {
             Some(_) => false,
         });
         for (provider, said) in answers {
-            if let Said::Usage(usage) = said {
+            if let Said::Usage(mut usage) = said {
+                if provider == "anthropic" {
+                    usage.check(&mut self.seen);
+                }
                 self.misses.remove(&provider);
                 self.misses.remove(&ANY);
                 self.usages.insert(provider, usage);
@@ -919,7 +1009,8 @@ pub mod tests {
     #[test]
     fn no_number_turns_into_nothing_or_all() {
         let used = |percent: f64| {
-            let limit = Limit { name: "Week".into(), percent, resets: None, is_for_some: false };
+            let limit =
+                Limit { name: "Week".into(), percent: Some(percent), resets: None, is_for_some: false };
             (limit.used(), limit.percent())
         };
         let is = |percent: f64, text: &str, number: u8| assert_eq!(used(percent), (text.into(), number));
@@ -1119,5 +1210,140 @@ pub mod tests {
         assert!(profile.usages.is_empty());
         assert!(profile.take(answer(json!({"usage": {"windows": windows()}})), false));
         assert!(profile.take(answer(json!({})), true) && profile.usages.is_empty());
+    }
+
+    /// What a profile knows after an answer of a provider at this time.
+    fn hear(profile: &mut Profile, slug: &str, time: &str, more: Value) -> Usage {
+        let mut row = row(more);
+        row["slug"] = slug.into();
+        profile.take(read(&json!({"providers": [row]}), at(time)).unwrap(), true);
+        profile.usages[slug].clone()
+    }
+
+    const FIRST: &str = "03T12:40:00";
+    const NEXT: &str = "03T17:40:00";
+
+    /// The last of these readings of a session: when it was, how much is used, and when it resets.
+    fn session(readings: &[(&str, f64, &str)]) -> String {
+        let mut profile = Profile::default();
+        let hear = |(time, used, resets): &(&str, f64, &str)| {
+            let windows = [window("Current session", *used, Some(resets), "account")];
+            hear(&mut profile, "anthropic", time, json!({"usage": {"windows": windows}})).limits[0].used()
+        };
+        readings.iter().map(hear).last().unwrap()
+    }
+
+    #[test]
+    fn a_hundred_of_anthropic_needs_a_reason() {
+        let (ten, later) = ("03T10:00:00", "03T10:05:00");
+        assert_eq!(session(&[(ten, 100., FIRST)]), "Not known", "right after the start");
+        assert_eq!(session(&[(ten, 100., FIRST), (later, 100., FIRST)]), "Not known");
+        assert_eq!(session(&[(ten, 100., FIRST), (later, 2., FIRST)]), "2%");
+        assert_eq!(session(&[(ten, 50., FIRST), (later, 100., FIRST)]), "Not known");
+        assert_eq!(session(&[(ten, 89., FIRST), (later, 100., FIRST)]), "Not known");
+        assert_eq!(session(&[(ten, 90., FIRST), (later, 100., "03T12:40:01")]), "100%");
+        let again = [(ten, 95., FIRST), (later, 100., FIRST), ("03T10:10:00", 100., FIRST)];
+        assert_eq!(session(&again), "100%", "it stays when it is read again");
+        assert_eq!(session(&[(ten, 0., FIRST), (later, 100., FIRST)]), "1%");
+        assert_eq!(session(&[(ten, 0., FIRST), (later, 100., FIRST), ("03T10:10:00", 100., FIRST)]), "1%");
+        assert_eq!(session(&[(ten, 99., FIRST)]), "99%");
+    }
+
+    #[test]
+    fn little_proves_a_hundred_wrong_only_for_a_while() {
+        let none = ("03T08:00:00", 0., FIRST);
+        let (first, again) = (("03T11:00:00", 100., FIRST), ("03T11:05:00", 100., FIRST));
+        assert_eq!(session(&[none, first]), "Not known");
+        assert_eq!(session(&[none, first, again]), "Not known");
+
+        let times: Vec<String> =
+            (1..=12).map(|it| format!("03T{}:{:02}:00", 10 + it / 12, it * 5 % 60)).collect();
+        let mut readings = vec![("03T10:00:00", 0., FIRST)];
+        readings.extend(times.iter().map(|time| (time.as_str(), 100., FIRST)));
+        assert_eq!(session(&readings), "1%");
+    }
+
+    #[test]
+    fn a_new_window_begins_with_little() {
+        let (before, after) = ("03T12:38:00", "03T12:43:00");
+        assert_eq!(session(&[(before, 95., FIRST), (after, 100., NEXT)]), "1%");
+        assert_eq!(session(&[(before, 100., FIRST), (after, 100., NEXT)]), "1%", "not known before");
+        assert_eq!(
+            session(&[(before, 95., FIRST), ("03T15:00:00", 100., NEXT)]),
+            "Not known",
+            "nobody looked"
+        );
+        assert_eq!(
+            session(&[("03T10:00:00", 95., FIRST), ("03T10:05:00", 100., NEXT)]),
+            "Not known",
+            "another account"
+        );
+    }
+
+    #[test]
+    fn a_real_hundred_stays_while_hermes_knows_nothing() {
+        let mut profile = Profile::default();
+        let used =
+            |used: f64| json!({"usage": {"windows": [window("Week", used, Some("06T09:00:00"), "account")]}});
+        hear(&mut profile, "anthropic", "03T10:00:00", used(95.));
+        assert_eq!(hear(&mut profile, "anthropic", "03T10:05:00", used(100.)).limits[0].used(), "100%");
+        let row = row(json!({"usage_pending": true}));
+        profile.take(read(&json!({"providers": [row]}), at("03T10:10:00")).unwrap(), true);
+        assert!(profile.usages.is_empty());
+        assert_eq!(hear(&mut profile, "anthropic", "03T10:15:00", used(100.)).limits[0].used(), "100%");
+        assert_eq!(hear(&mut profile, "other", "03T10:15:00", used(100.)).limits[0].used(), "100%");
+    }
+
+    #[test]
+    fn what_is_not_known_is_never_the_fullest() {
+        let windows = [
+            window("Current session", 100., Some(FIRST), "account"),
+            window("Current week", 17., Some("06T09:00:00"), "account"),
+        ];
+        let more = json!({"usage": {"windows": windows}});
+        let usage = hear(&mut Profile::default(), "anthropic", "03T10:00:00", more);
+        assert_eq!(whole(&usage, OPUS), "Week 17%, resets Friday");
+        assert_eq!(usage.limits[0].percent(), 0, "so it has no color");
+        // Another profile with the same account knows it.
+        let mut known = usage.clone();
+        known.limits[0].percent = Some(1.);
+        assert!(usage.is_same_plan(&known) && known.is_newer(&usage) && !usage.is_newer(&known));
+    }
+
+    #[test]
+    fn limited_counts_only_if_the_hundred_is_not_the_reason() {
+        let limited = |resets: &str| {
+            let mut full = account("a", "limited", Some(100.));
+            full["resets_at"] = format!("2026-02-{resets}+00:00").into();
+            full
+        };
+        let hear = |first: Value| {
+            let more = json!({"usage": {"accounts": [first, account("b", "ready", Some(80.))]}});
+            hear(&mut Profile::default(), "anthropic", "03T10:00:00", more).accounts[0].clone()
+        };
+        let real = hear(limited("07T09:00:00"));
+        assert_eq!((real.limits[0].used(), real.state), ("100%".into(), State::AtLimit));
+        let unsure = hear(limited("06T09:00:00"));
+        assert_eq!((unsure.limits[0].used(), unsure.state), ("Not known".into(), State::Unknown));
+        let alone = json!({"usage": {"accounts": [limited("07T09:00:00")]}});
+        let alone = self::hear(&mut Profile::default(), "anthropic", "03T10:00:00", alone);
+        assert_eq!(alone.limits[0].used(), "100%");
+    }
+
+    #[test]
+    fn each_profile_of_each_machine_has_its_own_numbers() {
+        let mut limits = Limits { profiles: HashMap::new(), _clock: Task::ready(()) };
+        let keys = [("home", "work"), ("home", "personal"), ("server", "personal")];
+        let key =
+            |(machine, profile): (&'static str, &'static str)| -> Key { (machine.into(), profile.into()) };
+        for (index, it) in keys.into_iter().enumerate() {
+            let windows = [window("Week", 10. + index as f64, None, "account")];
+            let answer = json!({"providers": [row(json!({"usage": {"windows": windows}}))]});
+            let profile = limits.profiles.entry(key(it)).or_default();
+            profile.take(read(&answer, now()).unwrap(), true);
+        }
+        let used = |it| limits.usage(&key(it), &"anthropic".into()).map(|it| it.limits[0].used());
+        assert_eq!(keys.map(used), ["10%", "11%", "12%"].map(|it| Some(it.to_owned())));
+        assert_eq!(used(("server", "work")), None);
     }
 }
