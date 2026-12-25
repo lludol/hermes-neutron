@@ -35,6 +35,11 @@ impl Machine {
         Config { url: self.url.clone(), username: self.username.clone(), password }
     }
 
+    /// Whether both lead to the same Hermes with the same login. The name is only for the user.
+    pub fn is_same_login(&self, other: &Self) -> bool {
+        (&self.id, &self.url, &self.username) == (&other.id, &other.url, &other.username)
+    }
+
     fn keyring_url(id: &str) -> String {
         format!("hermes-neutron://{id}")
     }
@@ -115,6 +120,20 @@ mod tests {
         assert_eq!(address("https://h:8443").unwrap(), "https://h:8443");
         assert_eq!(address("http://127.0.0.1:9119").unwrap(), "http://127.0.0.1:9119");
         assert_eq!(host("https://hermes.example:8443"), "hermes.example");
+    }
+
+    #[test]
+    fn another_name_is_the_same_login() {
+        let machine = |name: &'static str, url: &str, username: &str| Machine {
+            id: "1".into(),
+            name: name.into(),
+            url: url.into(),
+            username: username.into(),
+        };
+        let home = machine("Home", "https://h", "demo");
+        assert!(home.is_same_login(&machine("Server", "https://h", "demo")));
+        assert!(!home.is_same_login(&machine("Home", "https://h:8443", "demo")));
+        assert!(!home.is_same_login(&machine("Home", "https://h", "admin")));
     }
 
     #[test]

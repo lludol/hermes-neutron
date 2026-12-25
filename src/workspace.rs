@@ -15,7 +15,7 @@ use self::{
 };
 use crate::{
     api::Session,
-    chat::{ChatEvent, ChatKey, ChatRef, ChatView, Page, Status, Unsent, resend::Resends},
+    chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Status, Unsent, resend::Resends},
     config::{self, Machine},
     device::{self, Route},
     gateway::{self, Gateway, Offer},
@@ -394,6 +394,11 @@ impl Workspace {
     /// comes from the keyring.
     fn connect(&mut self, machine: Machine, session: Option<Session>, cx: &mut Context<Self>) {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_machine(&machine, cx));
+        if self.host(&machine.id).is_some_and(|host| !host.machine.is_same_login(&machine)) {
+            for chat in self.chats_of(&machine.id, cx) {
+                chat.update(cx, |chat, cx| chat.lose_access(MOVED, cx));
+            }
+        }
         self.disconnected(&machine.id, None, cx);
         let (wake, woken) = async_channel::bounded(1);
         let connection = Connection { machine: machine.clone(), woken };

@@ -207,17 +207,18 @@ pub fn route(request: &Value, id: &str, chats: &[Candidate]) -> Route {
     // Two profiles can have a chat with the same id. An older Hermes doesn't say which one it means.
     let (session, profile) = (text(params, "session_id"), text(params, "profile"));
     let is_in_profile = |chat: &Candidate| profile.is_empty() || chat.profile == profile;
-    let mut meant = chats
+    let meant = chats
         .iter()
         .enumerate()
         .filter(|(_, chat)| !session.is_empty() && chat.session == session && is_in_profile(chat));
-    let Some((index, chat)) = meant.next() else {
+    // The name that a chat had before a lost connection may be that of another one now, which was read already.
+    let Some((index, chat)) = meant.clone().min_by_key(|(_, chat)| (!chat.is_open, chat.is_loading)) else {
         return match chats.iter().any(|chat| chat.is_loading && is_in_profile(chat)) {
             true => Route::Wait,
             false => Route::Answer(decline(request, NOT_OPEN)),
         };
     };
-    if !chat.is_open || meant.any(|(_, other)| other.profile != chat.profile) {
+    if !chat.is_open || meant.clone().any(|(_, other)| other.profile != chat.profile) {
         return Route::Answer(decline(request, NOT_OPEN));
     }
     // What the chat is asked comes after what happened before, which it doesn't know yet.
@@ -329,6 +330,12 @@ impl Access {
         let id = uuid::Uuid::new_v4().to_string();
         state.grants.insert(id.clone(), Grant { end: Instant::now() + GRANT_TIME, is_screen });
         json!({"grant": id, "scope": "once", "expires_in_s": GRANT_TIME.as_secs()})
+    }
+
+    /// Takes back what Hermes could start over a connection that is gone. If it still wants to, it asks again. What
+    /// runs goes on.
+    pub fn forget_grants(&self) {
+        self.state().grants.clear();
     }
 
     /// Runs a command that `decide` let through, and waits for its end.
@@ -477,6 +484,31 @@ mod tests {
         assert!(access.state().grants.is_empty());
     }
 
+    /// What the chat may do and what it runs stay, but Hermes has to ask again for each grant.
+    #[test]
+    fn a_lost_connection_ends_only_the_grants() {
+        let access = Access::new();
+        let (old, runner) = (grant(&access), run_long(&access, "a"));
+        // Many in a row are the same as one.
+        for _ in 0..3 {
+            access.forget_grants();
+        }
+        assert_eq!(exec(Some(&access), &old, "b", "true"), REFUSED);
+        assert!(access.is_running() && !runner.is_finished());
+        assert!(matches!(exec(Some(&access), &grant(&access), "b", "true"), Decision::Run(_)));
+        // A grant for the screen is still only for that.
+        let Decision::Answer(Ok(answer)) = ask(Some(&access), SCREEN) else { panic!() };
+        let refused = output(screen::REFUSED.to_owned(), NOT_RUN, false);
+        let screen = exec(Some(&access), answer["grant"].as_str().unwrap(), "c", "true");
+        assert_eq!(screen, Decision::Answer(Ok(refused)));
+
+        // The user ends it while there is no connection, and nothing brings it back.
+        access.close();
+        access.forget_grants();
+        assert_eq!(runner.join().unwrap().unwrap()["exit_code"], 130);
+        assert_eq!(ask(Some(&access), TERMINAL), Decision::Answer(Ok(denied(NOT_LET))));
+    }
+
     #[test]
     fn close_ends_the_commands_of_one_chat() {
         let (access, other) = (Access::new(), Access::new());
@@ -573,6 +605,25 @@ mod tests {
         // What was allowed already doesn't have to wait.
         let cancel = request("device.cancel", json!({"exec_id": "a"}));
         assert_eq!(route(&cancel, ID, &[chat(CHAT, true)]), Route::Chat(0));
+    }
+
+    /// After a lost connection, a chat still has its old name until it is read again.
+    #[test]
+    fn a_chat_that_was_read_comes_before_an_old_name() {
+        let chat = |profile, is_open, is_loading| Candidate { session: CHAT, profile, is_open, is_loading };
+        let find = |method: &str, chats: &[Candidate]| {
+            route(&request(method, json!({"tool": "terminal", "profile": "home"})), ID, chats)
+        };
+        let (old, read, closed) =
+            (chat("home", true, true), chat("home", true, false), chat("home", false, false));
+        for method in ["device.authorize", "device.exec", "device.cancel"] {
+            assert_eq!(find(method, &[old, read]), Route::Chat(1), "{method}");
+            assert_eq!(find(method, &[closed, read]), Route::Chat(1), "{method}");
+            // The same chat in another profile is another one.
+            assert_eq!(find(method, &[chat("work", true, false), read]), Route::Chat(1), "{method}");
+        }
+        // Until it is known whose name it is, nobody is asked.
+        assert_eq!(find("device.authorize", &[old]), Route::Wait);
     }
 
     #[test]
