@@ -21,6 +21,7 @@ use crate::{
     groups::{Groups, rooms::RoomRef},
     inbox::{Inbox, InboxEvent},
     layout::Layout,
+    limits::{Limits, Why},
     preferences::Preferences,
     routine::RoutineView,
     routines::{RoutineRef, Routines},
@@ -205,8 +206,12 @@ impl Workspace {
         cx.observe(&groups, |this, _, cx| this.count(cx)).detach();
         cx.observe(&routines, |this, _, cx| this.count(cx)).detach();
 
+        // This comes each minute while there are limits.
+        let limits = Limits::of(cx);
+        cx.observe_in(&limits, window, |this, _, window, cx| this.ask_limits(window, cx)).detach();
         cx.observe_window_activation(window, |this, window, cx| {
             this.look(window, cx);
+            this.ask_limits(window, cx);
             if window.is_window_active() {
                 // The user is here, so nothing has to be announced any more.
                 for tag in this.notified.drain() {
@@ -731,6 +736,16 @@ impl Workspace {
         if self.drawn != drawn {
             self.drawn = drawn;
             cx.defer_in(window, |this, _, cx| this.mark_active(cx));
+        }
+    }
+
+    /// Keeps the limits of the plans right that the user sees, while the window is in use.
+    fn ask_limits(&self, window: &Window, cx: &mut Context<Self>) {
+        if window.is_window_active() && self.settings.is_none() {
+            let in_view = self.tiles.read(cx).in_view();
+            for chat in in_view.iter().filter_map(Tab::chat) {
+                chat.update(cx, |chat, cx| chat.ask_limits(Why::Time, cx));
+            }
         }
     }
 

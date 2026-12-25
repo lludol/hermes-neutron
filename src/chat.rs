@@ -7,6 +7,7 @@ pub mod cards;
 mod files_at;
 mod find;
 pub mod guard;
+mod limits;
 mod recall;
 pub mod resend;
 mod retry;
@@ -27,6 +28,7 @@ use crate::{
     highlight::{self, Colors},
     history::History,
     lazy::{Heights, LazyColumn},
+    limits::{Limits, Why},
     models::{Catalog, Choice, ModelPicker, Picked, Selection},
     preferences::Preferences,
     projects::Home,
@@ -452,6 +454,8 @@ impl ChatView {
         cx.observe_global_in::<History>(window, |this, window, cx| this.recall_arrived(window, cx)).detach();
         cx.observe_self(|this, cx| this.update_card(cx)).detach();
         cx.observe_global::<Resends>(|this, cx| this.copy_changed(cx)).detach();
+        let limits = Limits::of(cx);
+        cx.observe(&limits, |_, _, cx| cx.notify()).detach();
         // What the user made of a waiting message is only here until it is saved.
         cx.on_release(|this, cx| this.keep_edit(cx)).detach();
         cx.on_app_quit(|this, cx| {
@@ -802,6 +806,7 @@ impl ChatView {
         self.last_phase = (self.transcript.phase, self.transcript.lost.is_some());
         self.find_origin(cx);
         self.tick(cx);
+        self.ask_limits(Why::Chosen, cx);
     }
 
     fn replace_rows(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -1023,6 +1028,7 @@ impl ChatView {
         let was_idle = phase == Phase::Idle;
         let was_stopping = self.is_stopping;
         let mut has_failed = false;
+        let provider = self.model.current.as_ref().map(|it| it.provider.clone());
         let id = self.session_id.clone();
         for event in events.iter().filter(|event| event.session_id == id) {
             if event.kind == "session.replay_gap" {
@@ -1066,6 +1072,11 @@ impl ChatView {
         }
         if self.turn_changed(phase) {
             self.read_work(cx);
+        }
+        if !was_idle && self.transcript.phase == Phase::Idle {
+            self.ask_limits(Why::Turn, cx);
+        } else if self.model.current.as_ref().map(|it| &it.provider) != provider.as_ref() {
+            self.ask_limits(Why::Chosen, cx);
         }
         match (before, self.turn_status()) {
             (Status::Idle | Status::Working, Status::Waiting) => cx.emit(ChatEvent::Asks),
@@ -1676,6 +1687,11 @@ impl ChatView {
         cx.spawn(async move |this, cx| {
             let answer = gateway.call("model.options", params).await;
             this.update(cx, |this, cx| {
+                if let Ok(answer) = &answer
+                    && this.key.is_new()
+                {
+                    this.limits_arrived(answer, cx);
+                }
                 let catalog = match answer {
                     Ok(answer) => Ok(Arc::new(Catalog::parse(&answer))),
                     Err(error) => Err(format!("Can't read the models: {error}").into()),
@@ -1734,6 +1750,7 @@ impl ChatView {
             return;
         }
         self.model.wanted = Some(choice.clone());
+        self.ask_limits(Why::Chosen, cx);
         if self.key.is_new() {
             return;
         }
@@ -2778,11 +2795,9 @@ impl Render for ChatView {
             self.rows = share.rows;
             self.composer.update(cx, |composer, cx| composer.set_auto_grow(1, share.rows, cx));
         }
-        let below = [
-            self.activity(theme, cx),
-            self.todo_line(wants, self.queue_height(window, cx), theme, window, cx),
-            queue,
-        ];
+        let queue_height = self.queue_height(window, cx);
+        let limits = (!share.is_tight).then(|| self.limits_line(wants, queue_height, theme, window, cx));
+        let below = [self.activity(theme, cx), self.todo_line(wants, queue_height, theme, window, cx), queue];
         let extras = self.extras(share, theme, window, cx);
         let has_extras = extras.is_some();
         let (above, extras) = match share.is_tight {
@@ -2819,7 +2834,7 @@ impl Render for ChatView {
                     .flex()
                     .flex_col()
                     .px_5()
-                    .pb(rems(if share.is_tight { 0.25 } else { 1. }))
+                    .when(share.is_tight, |it| it.pb_1())
                     .pt_1()
                     .child(
                         column().min_h_0().flex().flex_col().gap_2().children(cards).child(
@@ -2832,7 +2847,8 @@ impl Render for ChatView {
                                 .children(problems)
                                 .child(self.composer(extras, share.is_tight, theme, window, cx)),
                         ),
-                    ),
+                    )
+                    .children(limits.map(|limits| column().flex_none().child(limits))),
             )
     }
 }

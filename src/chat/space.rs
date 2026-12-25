@@ -63,6 +63,8 @@ pub(super) struct Drawn {
     pub items: Pixels,
     /// How wide the place for the name of the model is.
     pub model: Option<Pixels>,
+    /// How wide the place for the limits of the plan is.
+    pub limits: Option<Pixels>,
 }
 
 /// What else the tile has now.
@@ -130,6 +132,12 @@ impl Drawn {
         tile - LEAST.to_pixels(rem).max(ABOVE.to_pixels(rem) + queue + below + card)
     }
 
+    /// Whether the limits of the plan are shown. They take no height, but in a low tile there is enough to look at. So
+    /// they go first, before the line of the to-do list does.
+    pub fn has_limits(&self, wants: Wants, queue: Pixels, rem: Pixels) -> bool {
+        self.space(wants, queue, rem) >= LINE.to_pixels(rem)
+    }
+
     /// Below this, the to-do list is cut off without a bar that says so. How high its items are is only known once they
     /// were there.
     pub fn least_list(&self, count: usize, rem: Pixels) -> Pixels {
@@ -191,6 +199,14 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> impl Fn(Parts, &mut Window, &mut App) + 'static {
         self.follow_heights(cx, |drawn, parts| drawn.model = parts.first().map(|it| it.size.width))
+    }
+
+    /// Remembers how wide the place for the limits of the plan is.
+    pub(super) fn follow_limits(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(Parts, &mut Window, &mut App) + 'static {
+        self.follow_heights(cx, |drawn, parts| drawn.limits = parts.first().map(|it| it.size.width))
     }
 
     fn follow_heights(
@@ -261,6 +277,21 @@ mod tests {
             |tile, has_cards| drawn(tile, 1).space(wants(has_cards), height(6.), REM) >= Pixels::ZERO;
         assert!(has_line(17., false) && !has_line(16.8, false));
         assert!(has_line(29., true) && !has_line(28.8, true), "a card needs its space besides");
+    }
+
+    #[test]
+    fn the_limits_go_first() {
+        let has_limits = |tile, rows, cards| drawn(tile, rows).has_limits(wants(cards), Pixels::ZERO, REM);
+        assert!(has_limits(14.25, 1, false) && !has_limits(14.2, 1, false));
+        assert!(has_limits(24.5, 1, true) && !has_limits(23.5, 1, true), "a card needs its space");
+        for tile in (80..700).map(|it| it as f32 / 16.) {
+            for (rows, cards) in [(1, false), (10, false), (1, true), (10, true)] {
+                let has_all =
+                    has_line(tile, rows, cards) && !drawn(tile, rows).share(wants(cards), REM).is_tight;
+                assert!(has_all || !has_limits(tile, rows, cards), "{tile} {rows} {cards}");
+            }
+        }
+        assert!(!Drawn::default().has_limits(wants(false), Pixels::ZERO, REM), "before it was drawn");
     }
 
     #[test]

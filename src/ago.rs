@@ -89,6 +89,24 @@ pub fn until(time: Timestamp, now: Timestamp) -> String {
     }
 }
 
+/// When something is over that takes up to a month, in the middle of a sentence: `in 2h 40m`, `tomorrow`, `Tuesday` or
+/// `3 Feb`.
+pub fn until_reset(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
+    let minutes = ((time.as_second() - now.as_second()) / 60).max(1);
+    match (minutes / 60, minutes % 60) {
+        (0, minutes) => return format!("in {minutes}m"),
+        (hours @ 1..24, 0) => return format!("in {hours}h"),
+        (hours @ 1..24, minutes) => return format!("in {hours}h {minutes}m"),
+        _ => {}
+    }
+    let [day, today] = [time, now].map(|it| it.to_zoned_datetime(user.clone()).date());
+    match (day - today).get_days() {
+        1 => "tomorrow".into(),
+        2..7 => WEEKDAYS[day.weekday().to_sunday_zero_offset() as usize].into(),
+        _ => format!("{} {}", day.day(), &MONTHS[day.month() as usize - 1][..3]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +135,16 @@ mod tests {
         is("2026-02-02T08:05:00Z", "Yesterday at 09:05");
         is("2026-02-09T08:00:00Z", "Mon 9 Feb at 09:00");
         is("2027-02-09T08:00:00Z", "9 Feb 2027 at 09:00");
+
+        // It is 10:00 on a Tuesday there.
+        let resets = |time: &str| until_reset(at(time), now, &berlin);
+        let times =
+            ["03T09:00:20Z", "03T09:40:00Z", "03T11:40:59Z", "04T08:00:00Z", "04T09:00:00Z", "04T23:30:00Z"];
+        let texts = times.map(|time| resets(&format!("2026-02-{time}")));
+        assert_eq!(texts, ["in 1m", "in 40m", "in 2h 40m", "in 23h", "tomorrow", "Thursday"]);
+        assert_eq!(resets("2026-02-09T09:00:00Z"), "Monday");
+        assert_eq!(resets("2026-02-10T09:00:00Z"), "10 Feb", "today is a Tuesday too");
+        assert_eq!(resets("2026-03-01T09:00:00Z"), "1 Mar");
 
         let second = |second: i64| Timestamp::from_second(second).unwrap();
         let until = |seconds: i64| until(second(1000 + seconds), second(1000));
