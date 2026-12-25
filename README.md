@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, send and get files, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
+| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, see at once what you write in another app, send and get files, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones | |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
@@ -126,7 +126,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | WebSocket | For |
 |---|---|
 | `session.create`, `prompt.submit` | Starting a chat and sending messages |
-| `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live, with the to-do list of Hermes (`todo_state`, events `todo.updated` and `tool.complete`) |
+| `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live, with the to-do list of Hermes (`todo_state`, events `todo.updated` and `tool.complete`) and the messages of other apps (`user_text` and `user_attachment_refs` of the event `message.start`, since Hermes 1.1.1) |
 | `session.active_list` | Showing where Hermes works or waits for you |
 | `complete.path` | Suggesting the files and folders of the chat's folder after `@`, on the machine of Hermes. A new chat has none before its first message |
 | `subagent.roster`, `subagent.list`, `process.list` | Showing where subagents and background commands go on |
