@@ -2,8 +2,9 @@
 
 use super::sums::{Day, Model, Use};
 use crate::{
-    api::{Request, escape},
-    routines::calls::{Answer, refusal},
+    api::{Request, Session, escape},
+    aside::About,
+    routines::calls::{Answer, refusal, send},
 };
 use gpui::SharedString;
 use serde_json::Value;
@@ -18,6 +19,15 @@ const PATIENCE: Duration = Duration::from_secs(60);
 pub struct Models {
     pub models: Vec<Model>,
     pub chats: u64,
+}
+
+/// Asks in the threads for what can take long. If nobody waits for the answer any more, the question doesn't go out.
+pub async fn ask(session: &Session, request: Request) -> Answer {
+    let answer = session.aside(About::Usage, move |session| send(session, &request)).await;
+    answer.unwrap_or_else(|_| Answer::Lost {
+        may_have_arrived: true,
+        why: "The app couldn't wait for Hermes.".into(),
+    })
 }
 
 fn request(path: String) -> Request {
@@ -51,6 +61,9 @@ pub fn is_offered(answer: &Answer) -> Option<bool> {
 }
 
 pub fn read_models(answer: Answer) -> Result<Models, SharedString> {
+    if is_unused(&answer) {
+        return Ok(Models { models: Vec::new(), chats: 0 });
+    }
     let answer = read(answer)?;
     let rows = answer["models"].as_array().ok_or(UNREADABLE)?;
     let model = |row: &Value| {
@@ -65,6 +78,9 @@ pub fn read_models(answer: Answer) -> Result<Models, SharedString> {
 }
 
 pub fn read_days(answer: Answer) -> Result<Vec<Day>, SharedString> {
+    if is_unused(&answer) {
+        return Ok(Vec::new());
+    }
     let answer = read(answer)?;
     let rows = answer["daily"].as_array().ok_or(UNREADABLE)?;
     let day = |row: &Value| {
@@ -88,6 +104,12 @@ fn read(answer: Answer) -> Result<Value, SharedString> {
         Answer::Said(status, answer) => Err(refusal(status, &answer).into()),
         Answer::Lost { why, .. } => Err(why.into()),
     }
+}
+
+/// A profile that never had a chat has no file for them, so it has used nothing.
+fn is_unused(answer: &Answer) -> bool {
+    let Answer::Said(503, answer) = answer else { return false };
+    answer["detail"].as_str().is_some_and(|why| why.starts_with("Session store is not initialized"))
 }
 
 /// A login can be bound to one profile.
@@ -177,6 +199,16 @@ mod tests {
         assert_eq!(why(404, "Profile 'x' does not exist."), "Hermes says: Profile 'x' does not exist.");
         let lost = Answer::Lost { may_have_arrived: true, why: "Oh.".into() };
         assert_eq!(read_days(lost), Err("Oh.".into()));
+    }
+
+    #[test]
+    fn a_profile_without_chats_has_used_nothing() {
+        let said = |detail: &str| said(503, json!({"detail": detail}));
+        let new = "Session store is not initialized. Start this profile's gateway to initialize it.";
+        assert_eq!(read_models(said(new)), Ok(Models { models: Vec::new(), chats: 0 }));
+        assert_eq!(read_days(said(new)), Ok(Vec::new()));
+        assert!(read_models(said("state.db is damaged.")).is_err(), "its numbers are missing");
+        assert!(read_days(said("state.db is damaged.")).is_err());
     }
 
     #[test]

@@ -4,23 +4,34 @@
 
 mod calls;
 mod page;
+mod plans;
 mod sums;
 mod words;
 
 use self::{
     calls::Models,
+    plans::{Plan, Plans},
     sums::{Day, Period, Span},
 };
-use crate::{api::Session, routines::calls::send, settings::defaults::sentence};
-use gpui::{AppContext, Context, EventEmitter, SharedString, Task};
-use jiff::ZonedDateTime;
+use crate::{
+    api::Session,
+    limits::{Key, Limits, Why},
+    settings::defaults::sentence,
+};
+use gpui::{Context, EventEmitter, ScrollHandle, SharedString, Task, point, px};
+use jiff::{Timestamp, ZonedDateTime};
 use std::time::{Duration, Instant};
 
 /// What was read longer ago is read again when the user comes back to the page.
 const FRESH: Duration = Duration::from_secs(5 * 60);
 
-/// The pause before a machine that didn't answer is asked again whether it counts its usage.
-const PROBE_PAUSE: Duration = Duration::from_secs(10);
+/// The first and the longest pause before a machine that didn't answer is asked again whether it counts its usage.
+const PROBE_PAUSES: [Duration; 2] = [Duration::from_secs(10), Duration::from_secs(60 * 60)];
+
+/// Each pause is twice as long as the one before.
+fn next_pause(pause: Duration) -> Duration {
+    (pause * 2).min(PROBE_PAUSES[1])
+}
 
 pub enum UsageEvent {
     /// The user wants everything to be tried again now.
@@ -36,8 +47,8 @@ pub struct Source {
     /// Missing while the machine isn't connected.
     pub session: Option<Session>,
     pub profiles: Vec<SharedString>,
-    /// Whether it is known which profiles there are, also hidden ones.
-    pub is_listed: bool,
+    /// Whether Hermes said which profiles there are, also hidden ones. Before it answers, some can be missing.
+    pub is_listed: Option<bool>,
 }
 
 /// What a profile used. It is only there for the time that the page shows.
@@ -81,6 +92,16 @@ impl Machine {
         self.source.session.is_some()
     }
 
+    /// Whether more of its numbers can still come.
+    fn is_loading(&self) -> bool {
+        let is_listing = self.is_connected() && self.counts != Some(false) && self.source.is_listed.is_none();
+        is_listing || self.parts.iter().any(|part| part.is_asking)
+    }
+
+    fn key(&self, part: &Part) -> Key {
+        (self.source.id.clone(), part.profile.clone())
+    }
+
     fn part(&mut self, profile: &SharedString) -> Option<&mut Part> {
         self.parts.iter_mut().find(|part| part.profile == *profile)
     }
@@ -97,13 +118,17 @@ pub struct Usage {
     read_at: Option<Instant>,
     /// Every profile answered or failed, so that nothing moves any more.
     is_settled: bool,
+    plans: Plans,
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<UsageEvent> for Usage {}
 
 impl Usage {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         let period = Period::default();
+        let limits = Limits::of(cx);
+        cx.observe(&limits, |this, _, cx| this.limits_changed(cx)).detach();
         Self {
             machines: Vec::new(),
             hides_profiles: false,
@@ -112,6 +137,8 @@ impl Usage {
             span: Span::new(period, &ZonedDateTime::now()),
             read_at: None,
             is_settled: false,
+            plans: Plans::default(),
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -170,6 +197,8 @@ impl Usage {
         }
         if self.is_in_view {
             self.load(false, cx);
+            self.ask_limits(Why::Opened, cx);
+            self.limits_changed(cx);
         }
         self.settle();
         cx.notify();
@@ -178,9 +207,9 @@ impl Usage {
     /// Asks a Hermes until it says whether it counts its usage.
     fn probe(id: SharedString, session: Session, cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |this, cx| {
+            let mut pause = PROBE_PAUSES[0];
             loop {
-                let session = session.clone();
-                let answer = cx.background_spawn(async move { send(&session, &calls::probe()) }).await;
+                let answer = calls::ask(&session, calls::probe()).await;
                 if let Some(counts) = calls::is_offered(&answer) {
                     let take = |this: &mut Self, cx: &mut Context<Self>| {
                         let machine = this.machines.iter_mut().find(|it| it.source.id == id);
@@ -192,18 +221,94 @@ impl Usage {
                     this.update(cx, take).ok();
                     return;
                 }
-                cx.background_executor().timer(PROBE_PAUSE).await;
+                cx.background_executor().timer(pause).await;
+                pause = next_pause(pause);
             }
         })
     }
 
     /// Takes over whether the user sees the page.
     pub fn set_in_view(&mut self, is_in_view: bool, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.is_in_view, is_in_view) || !is_in_view {
+        if std::mem::replace(&mut self.is_in_view, is_in_view) == is_in_view {
             return;
+        }
+        if !is_in_view {
+            return self.stop();
         }
         let is_old = self.read_at.is_none_or(|read_at| read_at.elapsed() > FRESH);
         self.load(is_old, cx);
+        self.ask_limits(Why::Opened, cx);
+        self.show_limits(cx);
+    }
+
+    /// Nobody waits for the answers any more, so what wasn't asked yet isn't.
+    fn stop(&mut self) {
+        let asking = self.machines.iter_mut().flat_map(|machine| &mut machine.parts);
+        for part in asking.filter(|part| part.is_asking) {
+            part.clear();
+            // The others could be older than what is read next.
+            self.read_at = None;
+        }
+    }
+
+    /// Asks about the plans of all profiles that the page shows, unless what is known is as good.
+    pub fn ask_limits(&self, why: Why, cx: &mut Context<Self>) {
+        let of = |machine: &Machine| {
+            let session = machine.source.session.clone()?;
+            Some(machine.parts.iter().map(|part| (machine.key(part), session.clone())).collect::<Vec<_>>())
+        };
+        let profiles = self.machines.iter().filter_map(of).flatten().collect();
+        Limits::of(cx).update(cx, |limits, cx| limits.want_all(profiles, why, cx));
+    }
+
+    fn limits_changed(&mut self, cx: &mut Context<Self>) {
+        if self.is_in_view {
+            self.read_limits(false, cx);
+        }
+    }
+
+    /// Puts all that is known to the top of the page, which moves the rest.
+    fn show_limits(&mut self, cx: &mut Context<Self>) {
+        self.read_limits(true, cx);
+        self.scroll.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// Takes over what is known about the plans. Unless the page `is_opened` now, a machine is left out while it answers,
+    /// since the same account can be in several of its profiles, and would have other numbers in each until all are read.
+    fn read_limits(&mut self, is_opened: bool, cx: &mut Context<Self>) {
+        let (now, limits) = (Timestamp::now(), Limits::of(cx));
+        let limits = limits.read(cx);
+        let mut readings = Vec::new();
+        for machine in &self.machines {
+            let keys: Vec<_> = machine.parts.iter().map(|part| machine.key(part)).collect();
+            let is_reading = !is_opened && keys.iter().any(|key| limits.is_reading(key));
+            readings.extend(keys.into_iter().map(|key| {
+                let old = self.plans.readings.iter().find(|(it, _)| is_reading && *it == key);
+                let usages = old.map_or_else(|| limits.usages(&key, now), |(_, usages)| usages.clone());
+                (key, usages)
+            }));
+        }
+        self.plans.take(readings, is_opened);
+        cx.notify();
+    }
+
+    /// The profiles that use a plan, or none if these are all.
+    fn users(&self, plan: &Plan) -> Option<String> {
+        let is_listed = self.machines.iter().all(|machine| machine.source.is_listed == Some(true));
+        let count: usize = self.machines.iter().map(|machine| machine.parts.len()).sum();
+        if is_listed && plan.users.len() == count {
+            return None;
+        }
+        let of = |machine: &Machine| {
+            let users = plan.users.iter().filter(|(id, _)| *id == machine.source.id);
+            let users: Vec<_> = users.map(|(_, profile)| profile.as_ref()).collect();
+            let users = (!users.is_empty()).then(|| users.join(", "))?;
+            Some(match self.machines.len() {
+                1 => users,
+                _ => format!("{}: {users}", machine.source.name),
+            })
+        };
+        Some(self.machines.iter().filter_map(of).collect::<Vec<_>>().join(" · "))
     }
 
     fn choose(&mut self, period: Period, cx: &mut Context<Self>) {
@@ -216,6 +321,7 @@ impl Usage {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         cx.emit(UsageEvent::Refresh);
         self.load(true, cx);
+        self.ask_limits(Why::Refreshed, cx);
     }
 
     /// Asks all machines for all profiles at once, or only for what nobody asked for yet.
@@ -269,12 +375,7 @@ impl Usage {
         cx: &mut Context<Self>,
     ) -> Task<()> {
         cx.spawn(async move |this, cx| {
-            let executor = cx.background_executor().clone();
-            let ask = |request| {
-                let session = session.clone();
-                executor.spawn(async move { send(&session, &request) })
-            };
-            let models = calls::read_models(ask(calls::models(&profile, days)).await);
+            let models = calls::read_models(calls::ask(&session, calls::models(&profile, days)).await);
             let has_models = models.is_ok();
             let take = |this: &mut Self, cx: &mut Context<Self>| {
                 this.take(&id, &profile, cx, |part| match models {
@@ -288,7 +389,7 @@ impl Usage {
             if this.update(cx, take).is_err() || !has_models {
                 return;
             }
-            let days = calls::read_days(ask(calls::days(&profile, days)).await);
+            let days = calls::read_days(calls::ask(&session, calls::days(&profile, days)).await);
             let take = |this: &mut Self, cx: &mut Context<Self>| {
                 this.take(&id, &profile, cx, |part| match days {
                     Ok(days) => (part.days, part.is_asking) = (Some(days), false),
@@ -322,7 +423,7 @@ impl Usage {
     }
 
     fn is_loading(&self) -> bool {
-        self.machines.iter().flat_map(|machine| &machine.parts).any(|part| part.is_asking)
+        self.machines.iter().any(Machine::is_loading)
     }
 }
 
@@ -330,5 +431,47 @@ impl Part {
     fn fail(&mut self, why: SharedString) {
         self.is_asking = false;
         self.error = Some(sentence(why.to_string()).into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn machine(is_listed: Option<bool>, asking: bool) -> Machine {
+        let config = crate::config::Config {
+            url: "https://hermes.test".into(),
+            username: "demo".into(),
+            password: "demo".into(),
+        };
+        let source = Source {
+            id: "home".into(),
+            name: "Home".into(),
+            session: Some(Session::new(config, None)),
+            profiles: vec!["default".into()],
+            is_listed,
+        };
+        let part = Part { is_asking: asking, ..Part::new("default".into()) };
+        Machine { source, login: None, counts: None, probing: Task::ready(()), parts: vec![part] }
+    }
+
+    #[test]
+    fn more_can_come_until_all_profiles_are_known() {
+        assert!(machine(Some(true), true).is_loading() && !machine(Some(true), false).is_loading());
+        // What the chats say about the profiles isn't all of them.
+        assert!(machine(None, false).is_loading());
+        assert!(!machine(Some(false), false).is_loading(), "Hermes doesn't say it, so nothing more comes");
+        let lost = Machine { counts: Some(false), ..machine(None, false) };
+        assert!(!lost.is_loading(), "it has no numbers");
+        let mut lost = machine(None, false);
+        lost.source.session = None;
+        assert!(!lost.is_loading(), "its numbers are missing");
+    }
+
+    #[test]
+    fn asks_less_and_less_often() {
+        let pauses = std::iter::successors(Some(PROBE_PAUSES[0]), |pause| Some(next_pause(*pause)));
+        let pauses: Vec<_> = pauses.take(11).map(|pause| pause.as_secs()).collect();
+        assert_eq!(pauses, [10, 20, 40, 80, 160, 320, 640, 1280, 2560, 3600, 3600]);
     }
 }

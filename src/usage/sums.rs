@@ -33,7 +33,7 @@ pub struct Span {
     /// How many of them it is asked for.
     pub days: i64,
     /// The first day that the user wants to see.
-    first: Date,
+    pub first: Date,
     /// The day on which Hermes begins to count, somewhere in the middle of it.
     pub cutoff: Date,
     pub today: Date,

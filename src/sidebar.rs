@@ -136,6 +136,8 @@ struct Source {
     name: SharedString,
     session: Option<Session>,
     profiles: Vec<SharedString>,
+    /// Whether Hermes said which profiles it has, once it answered.
+    is_listed: Option<bool>,
     /// What went wrong with the last load.
     error: Option<SharedString>,
     is_loading: bool,
@@ -362,6 +364,7 @@ impl Sidebar {
                 name: machine.name.clone(),
                 session: None,
                 profiles: Vec::new(),
+                is_listed: None,
                 error: None,
                 is_loading: false,
                 is_updating: false,
@@ -393,6 +396,7 @@ impl Sidebar {
         if let Some(source) = self.source(id) {
             source.session = Some(session);
             source.is_loading = false;
+            source.is_listed = None;
             self.load(id, cx);
         }
     }
@@ -590,11 +594,15 @@ impl Sidebar {
             .ok();
             let profiles = profiles.await;
             this.update(cx, |this, cx| {
-                // After a failure, the profiles that have chats can still be chosen.
-                if let Ok(profiles) = profiles
-                    && let Some(source) = this.source(&id)
-                {
-                    source.profiles = profiles.into_iter().map(SharedString::from).collect();
+                if let Some(source) = this.source(&id) {
+                    match profiles {
+                        Ok(profiles) => {
+                            source.profiles = profiles.into_iter().map(SharedString::from).collect();
+                            source.is_listed = Some(true);
+                        }
+                        // The profiles that have chats can still be chosen.
+                        Err(_) => _ = source.is_listed.get_or_insert(false),
+                    }
                     cx.notify();
                 }
                 this.read_tags(&id, true, cx).detach();
@@ -766,6 +774,11 @@ impl Sidebar {
     /// The profiles whose chats Hermes can be asked about.
     pub fn profiles(&self, machine: &SharedString) -> Vec<SharedString> {
         self.sources.iter().find(|it| it.id == *machine).map_or(Vec::new(), |it| self.profiles_of(it))
+    }
+
+    /// Whether these are all profiles of a machine, or only those that have chats. It isn't known before Hermes answered.
+    pub fn is_listed(&self, machine: &SharedString) -> Option<bool> {
+        self.sources.iter().find(|it| it.id == *machine)?.is_listed
     }
 
     fn profiles_of(&self, source: &Source) -> Vec<SharedString> {

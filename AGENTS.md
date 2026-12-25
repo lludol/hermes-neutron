@@ -112,13 +112,17 @@ Before you draw something new, find the thing in the app that is most like it, a
 ### Usage
 
 - The page is in the place of the tiles, since it needs more space than a list. While it or the settings are there, no chat is in view: `Workspace::is_covered`.
-- Hermes reads all its chats for these numbers. So it is asked only while the page is open: when it opens, if the numbers are older than 5 minutes, and after a click. Only whether it counts its usage is asked after connecting, with a question that reads no chats (`calls::probe`).
-- A number is true or it isn't there. What Hermes didn't send is missing and never 0, and the page names whose numbers are missing. A sum is “so far” until all have answered, and “not complete” if one didn't.
-- Tokens with a price of 0 have an unknown price, since Hermes says 0 for that too. They count as tokens, the price leaves them out, and the page says so. Never call a model free.
+- Hermes reads all its chats for these numbers. So it is asked only while the page is open: when it opens, if the numbers are older than 5 minutes, and after a click. What wasn't asked yet when the page closes isn't asked. Only whether it counts its usage is asked after connecting, with a question that reads no chats (`calls::probe`), and after no answer again and again, each time after a longer pause.
+- A number is true or it isn't there. What Hermes didn't send is missing and never 0, and the page names whose numbers are missing. A sum is “so far” as long as anything is loading, also a machine or profile that came later or the list of its profiles (`Machine::is_loading`), and “not complete” if one didn't answer. Until then, nothing says that there was no use. A profile without a session store has used nothing, so its 0 is true.
+- Tokens with a price of 0 have an unknown price, since Hermes says 0 for that too. They count as tokens, the price leaves them out, and the page says so. Hermes also adds a price that it doesn't know as 0 to others, and the app can't see that. So a note always says that the price can be too low. Never call a model free.
 - The price is what the tokens would have cost, and no bill. The page says that, and there is no price of a message, no budget and no forecast.
-- All numbers are for the same time (`Span` in `src/usage/sums.rs`), and an answer for another one is dropped. Hermes counts back in whole days from now, so the month can have chats of the evening before it. They can't be taken out of the models, so a note says how many there are.
-- The days and the models don't add up, since only the models have the helper work. So the chart never shows a sum, and says what it leaves out. It shows tokens, since a price can be unknown.
-- Numbers are short on the page and exact in the tooltip: `src/usage/words.rs`. The notes and the tables come together once all have answered, so that nothing moves.
+- All numbers are for the same time (`Span` in `src/usage/sums.rs`), and an answer for another one is dropped. Hermes counts back in whole days from now, so the month can have chats of the evening before it. They can't be taken out of the models, so a note says how many there are. Deleted chats are in no number, and a note says that too.
+- The days and the models don't add up, since only the models have the helper work. So the chart never shows a sum, and a note says what the days leave out. It shows tokens, since a price can be unknown.
+- Numbers are short on the page and exact in the tooltip: `src/usage/words.rs`. The tables and the notes come together once all have answered, so that nothing moves. The notes are the end of the page, since they come and go: what is missing first, and then five short sentences at most.
+- Each row of a table has a line above it, since its numbers go below its name where it is narrow.
+- The limits of the plans are at the top, above the period, since they don't go by it: `src/usage/plans.rs`. A sentence there says that they count all use of a plan, and the tokens only what ran in Hermes. If there are none, nothing of it is there.
+- A plan is there once. Profiles with the same provider, limits, numbers and times have the same account (`Usage::is_same_plan` in `src/limits.rs`). The block names them, unless they are all, and nothing is added up. Several accounts of a provider are listed on their own.
+- Limits that come after the page was drawn would move it. So they wait for a click on “Show limits” in the bar, or until the page is opened again. Only new numbers for the same limits take the place of the old ones at once: `Plans::take`.
 
 ### Groups
 
@@ -145,6 +149,15 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Enter takes what is in the list and never sends. Right after typing, it waits a moment for the answer of Hermes: `FileList` in `src/chat/files_at.rs`.
 - The list never covers a card above the message box. A card closes it at once, and there is none while one is there. For the moment that a card takes no click, Enter and Tab do nothing, since they were meant for the list.
 - Hermes stores what it read behind the words of the user. `refs::authored` cuts it off, so that a message is always shown, changed and sent again as it was written.
+
+### Limits of a plan
+
+- The line below the message box says how much of the plan is used, for the model of the chat. It is in the space that is empty otherwise, so nothing moves when it comes or goes: `src/chat/limits.rs`. In a narrow tile the times go first, then all but the fullest limit. A limit that is all used is tried alone with its time before the times go. “1 of 3 accounts” becomes “1 of 3”, and is left out if even that doesn't fit whole. In a low one it goes before all else (`Drawn::has_limits`).
+- What isn't known isn't shown, and never as 0. A limit whose reset has passed is gone. A number that is older than 15 minutes, or that Hermes couldn't read again, says how old it is, and is dropped after 6 hours.
+- Several accounts never have an average. The line has the numbers of the one with the most left, and says “1 of 3 accounts”.
+- A limit for some models, such as “Opus week”, is in the line only if the words of its name say that the model of the chat belongs to it. There is no list of families. All others are in the tooltip.
+- From 75 % a number has the color `warning`, and from 90 % `error`. The number that is shown decides.
+- Only `src/limits.rs` asks Hermes, once for each profile and for all chats and the page of the usage together, and never more often than every two minutes, since Hermes asks the providers no sooner: when a chat opens or gets another model, after a turn, and every five minutes while the window is in use. Hermes answers with what it has and reads in the background, so a second question follows after five seconds. While the page of the usage covers the chats, only the page asks from time to time, for all its profiles together (`Limits::want_all`). It asks a profile that never had any limits three times at most, and then only after a click on “Refresh”.
 
 ### Signs
 
@@ -202,6 +215,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ## How it stays fast
 
 - Never block the UI thread. Requests, files and images go to `cx.background_spawn`.
+- A request that can take Hermes long, such as those for the usage and the limits, goes to `Session::aside` instead: two threads for each machine and kind (`src/aside.rs`). `cx.background_spawn` has only as many places as there are processors, and the chats need them. What nobody waits for any more isn't started.
 - Don't use GPUI Kit's `Spinner` or `ShimmerText`, which draw their view again for every frame. Use `loader()`.
 - On Linux, the fonts come from the index of fontconfig, in the changed copy of `cosmic-text`. Never read all font files: there can be thousands, and after a boot that takes seconds. So take them from `cosmic_text::FontSystem`, and not from `load_system_fonts`.
 - Lists draw only the rows that can be seen (`uniform_list`, `MessageScroller`).

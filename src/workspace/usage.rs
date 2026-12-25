@@ -37,7 +37,7 @@ impl Workspace {
                 name: host.machine.name.clone(),
                 session: host.connection.as_ref().map(|(_, session)| session.clone()),
                 profiles: profiles.unwrap_or_default(),
-                is_listed: !sidebar.profiles(id).is_empty(),
+                is_listed: sidebar.is_listed(id),
             }
         });
         let (sources, hides_profiles) = (sources.collect(), sidebar.hides_profiles());

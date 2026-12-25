@@ -19,27 +19,25 @@ use gpui_kit::component::{
     Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
 };
+use jiff::civil::Date;
 
 /// What a row of a table needs for its name, in rems, before its numbers go on a line of their own.
 const NAME_WIDTH: f32 = 10.;
 /// The columns of the tokens, the price and the share, with the spaces between them.
-const COLUMNS: [f32; 3] = [4., 5., 3.];
-const NUMBERS_WIDTH: f32 = 13.;
+const COLUMNS: [f32; 3] = [4., 4.5, 5.];
+const NUMBERS_WIDTH: f32 = 14.5;
 
-/// How many models a note names.
-const MAX_NAMED: usize = 3;
-
-const NO_BILL: &str = "This is not a bill, but what the tokens would have cost at the prices of the API. Only what ran \
-    in Hermes is counted, and not other apps on the same plan, such as Claude Code.";
-const WHOLE_CHATS: &str = "A chat counts in whole on the day it began, so work in one that began before this time \
-    isn't counted.";
-const NO_HELPERS: &str = "The days leave out helper work, such as titles and summaries.";
+const COUNTED: &str = "Only what ran in Hermes is counted, without chats that were deleted.";
+const TOO_LOW: &str = "The price can be too low, since Hermes counts a price that it doesn't know as 0.";
+const DAYS: &str =
+    "A chat counts in whole on the day it began, and the days leave out helper work, such as titles.";
 
 /// A profile and what it used, if that is known.
 struct Place<'a> {
     machine: Option<&'a SharedString>,
     profile: &'a SharedString,
     used: Option<Use>,
+    is_asking: bool,
 }
 
 /// All that the page says.
@@ -53,6 +51,31 @@ struct Report<'a> {
     missing: Vec<String>,
     /// The same for the days alone.
     missing_days: Vec<String>,
+    /// More numbers can still come, so nothing here is final.
+    is_loading: bool,
+    /// The numbers and tables are there. Before that, their places say that they come.
+    is_settled: bool,
+}
+
+/// How many profiles are in the numbers, of all that answered or still will.
+fn progress(parts: impl Iterator<Item = (bool, bool)>) -> String {
+    let (mut count, mut all) = (0, 0);
+    for (has_numbers, is_asking) in parts {
+        count += usize::from(has_numbers);
+        all += usize::from(has_numbers || is_asking);
+    }
+    // With all of them there, the days or newer numbers are still to come.
+    if count == all { "Loading…".into() } else { format!("Loading… {count} of {all} profiles") }
+}
+
+/// Says that the numbers have chats from before the month.
+fn early_note(chats: u64, days: &[Date], first: Date) -> String {
+    let chats = if chats == 1 { "1 chat".into() } else { format!("{} chats", grouped(chats)) };
+    let when = match days {
+        [day] => format!("late on {}", ago::day_and_month(*day)),
+        _ => format!("before {}", ago::day_and_month(first)),
+    };
+    format!("Includes {chats} that began {when}, because Hermes counts whole days back from now.")
 }
 
 impl Usage {
@@ -65,6 +88,7 @@ impl Usage {
                 machine: has_machines.then_some(&machine.source.name),
                 profile: &part.profile,
                 used: part.models.as_ref().map(|it| sum(it.models.iter().map(|model| &model.used))),
+                is_asking: part.is_asking,
             })
         });
         let mut places: Vec<_> = places.collect();
@@ -80,16 +104,21 @@ impl Usage {
                 (_, Some(false)) => {
                     Some("Its Hermes doesn't tell its usage to this login, or is too old for that.")
                 }
-                _ if !source.is_listed => Some("Its profiles aren't known yet."),
                 _ => None,
             };
-            let has_all = source.is_listed && machine.parts.iter().all(|part| part.models.is_some());
+            let has_all =
+                source.is_listed == Some(true) && machine.parts.iter().all(|part| part.models.is_some());
             if let Some(why) = why {
                 // What was read before the connection was lost is still right, and all that is hidden isn't missed.
                 if !has_all {
                     missing.push(format!("The numbers of {name} are missing. {why}"));
                 }
                 continue;
+            }
+            if source.is_listed == Some(false) {
+                missing.push(format!(
+                    "Numbers of {name} can be missing. Hermes didn't say which profiles it has."
+                ));
             }
             let of = if has_machines { format!(" on {name}") } else { String::new() };
             for (has_models, notes) in [(false, &mut missing), (true, &mut missing_days)] {
@@ -107,7 +136,11 @@ impl Usage {
                 }));
             }
         }
+        let is_loading = self.is_loading();
         Report {
+            is_loading,
+            // What was empty so far says nothing yet.
+            is_settled: self.is_settled && !(is_loading && models.is_empty()),
             total: sum(models.iter().map(|model| &model.used)),
             models,
             chats: parts().filter_map(|part| part.models.as_ref()).map(|it| it.chats).sum(),
@@ -120,10 +153,8 @@ impl Usage {
 
     fn header(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
         let parts = || self.machines.iter().flat_map(|machine| &machine.parts);
-        let status = self.is_loading().then(|| {
-            let count = parts().filter(|part| !part.is_asking).count();
-            format!("Loading… {count} of {} profiles", parts().count())
-        });
+        let status =
+            self.is_loading().then(|| progress(parts().map(|part| (part.models.is_some(), part.is_asking))));
         let refresh = Button::new("refresh").ghost().small().icon(IconName::RefreshCw).tooltip("Refresh");
         let close = Button::new("close").ghost().small().icon(IconName::Close).tooltip("Close the usage");
         div()
@@ -141,6 +172,7 @@ impl Usage {
             .child(
                 div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).children(status),
             )
+            .children(self.limits_button(cx))
             .child(refresh.on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
             .child(close.on_click(cx.listener(|_, _, _, cx| cx.emit(UsageEvent::Closed))))
     }
@@ -160,15 +192,18 @@ impl Usage {
     /// The price and the tokens of everything. They have the same height from the start.
     fn figures(&self, report: &Report, theme: Theme) -> Div {
         let total = &report.total;
-        let has_any = !report.models.is_empty() || self.is_settled;
-        let state = match (self.is_loading() && !self.is_settled, report.missing.is_empty()) {
+        let has_any = !report.models.is_empty() || report.is_settled;
+        let state = match (report.is_loading, report.missing.is_empty()) {
             (true, _) => Some("so far"),
             (false, false) => Some("not complete"),
             (false, true) => None,
         };
         let leaves_out = (total.unpriced > 0 && total.price() != Price::Unknown)
-            .then(|| format!("Without {} tokens of unknown price", short(total.unpriced)));
-        let price = figure("price", price(total), "At API prices, and not a bill", leaves_out, exact(total));
+            .then(|| format!("Without {} unpriced tokens", short(total.unpriced)));
+        // Why it isn't complete is at the end of the page too.
+        let about = std::iter::once(exact(total)).chain(report.missing.iter().cloned());
+        let about = about.collect::<Vec<_>>().join("\n");
+        let price = figure("price", price(total), "At API prices, and not a bill", leaves_out, about);
         let written = "Without those written to the cache";
         let about =
             "Hermes doesn't say how many tokens were written to the cache. Their price is in the price.";
@@ -188,8 +223,8 @@ impl Usage {
             };
             let state = state.filter(|_| has_any);
             let state = state.map(|it| div().flex_none().text_xs().text_color(theme.warning).child(it));
-            let line =
-                || div().h(rems(1.)).truncate().text_xs().line_height(rems(1.)).text_color(theme.muted);
+            // One line, and more where it is very narrow.
+            let line = || div().min_h(rems(1.)).text_xs().line_height(rems(1.)).text_color(theme.muted);
             div()
                 .id(id)
                 .flex_1()
@@ -208,7 +243,7 @@ impl Usage {
 
     fn details(&self, report: &Report, theme: Theme) -> Div {
         let total = &report.total;
-        let has_any = !report.models.is_empty() || self.is_settled;
+        let has_any = !report.models.is_empty() || report.is_settled;
         let tokens =
             |number: u64, about: &str| (short(number), format!("{} tokens\n{about}", grouped(number)));
         let chats = "Runs of routines and subagents count too, and a long chat can count more than once.";
@@ -255,7 +290,7 @@ impl Usage {
                 .items_center()
                 .justify_end()
                 .hover(|style| style.bg(theme.hover))
-                .tooltip(title_tooltip(self.about_day(day, has_unpriced).into()))
+                .tooltip(title_tooltip(self.about_day(day, has_unpriced, report).into()))
                 .children(bar)
         };
         let frame = div().relative().h(rems(9.)).w_full().flex();
@@ -264,14 +299,17 @@ impl Usage {
         };
         let frame = match has_days {
             true => frame.children(days.iter().enumerate().map(bar)),
-            false if self.is_loading() => frame.child(nothing(loader(16., theme.muted).into_any_element())),
+            false if report.is_loading => frame.child(nothing(loader(16., theme.muted).into_any_element())),
             false => frame.child(nothing("The days are missing".into_any_element())),
         };
         let line = div().absolute().bottom_0().left_0().right_0().h_px().bg(theme.border);
         let small = || div().text_xs().text_color(theme.muted);
         let day = |day: Option<&Day>| day.map(|day| ago::day(day.date, self.span.today));
         let ends = small().flex().justify_between().children(day(days.first())).children(day(days.last()));
-        let most = has_days.then(|| format!("Most in a day: {}", short(most)));
+        let so_far = if report.is_loading { " so far" } else { "" };
+        // Nothing so far says nothing yet.
+        let has_most = has_days && (most > 0 || !report.is_loading);
+        let most = has_most.then(|| format!("Most in a day{so_far}: {}", short(most)));
         let title = div().flex().flex_wrap().items_center().justify_between().gap_x_2();
         div()
             .flex()
@@ -280,13 +318,19 @@ impl Usage {
             .child(title.child(heading("Tokens by day")).child(small().h(rems(1.)).children(most)))
             .child(frame.child(line))
             .child(ends)
-            .child(small().pt_1().child(format!("{WHOLE_CHATS} {NO_HELPERS}")))
     }
 
-    fn about_day(&self, day: &Day, has_unpriced: bool) -> String {
+    fn about_day(&self, day: &Day, has_unpriced: bool, report: &Report) -> String {
         let mut lines = vec![ago::day(day.date, self.span.today)];
         match day.used.tokens() {
-            0 if day.chats == 0 => lines.push("No chat began".into()),
+            0 if day.chats == 0 && report.is_loading => {}
+            0 if day.chats == 0 => lines.push(
+                match report.missing.is_empty() && report.missing_days.is_empty() {
+                    true => "No chat began",
+                    false => "No chat is known",
+                }
+                .into(),
+            ),
             tokens => {
                 lines.push(format!("{} tokens", grouped(tokens)));
                 lines.push(match day.used.price() {
@@ -305,37 +349,26 @@ impl Usage {
         if day.date == self.span.cutoff {
             lines.push("Only the end of this day is counted.".into());
         }
+        if report.is_loading {
+            lines.push("Still loading".into());
+        }
         lines.retain(|line| !line.is_empty());
         lines.join("\n")
     }
 
     /// What the numbers leave out, and what they have too many.
-    fn notes(&self, report: &Report, theme: Theme) -> Option<Div> {
+    fn notes(&self, report: &Report, theme: Theme) -> Div {
         let mut notes: Vec<(bool, String)> = Vec::new();
         notes.extend(report.missing.iter().chain(&report.missing_days).map(|text| (true, text.clone())));
-        let unpriced: Vec<_> = report.models.iter().filter(|model| model.used.unpriced > 0).collect();
-        if !unpriced.is_empty() {
-            let mut names: Vec<_> = unpriced.iter().take(MAX_NAMED).map(|it| it.name.to_string()).collect();
-            if unpriced.len() > MAX_NAMED {
-                names.push(format!("{} more", unpriced.len() - MAX_NAMED));
-            }
-            let end = names.pop().unwrap_or_default();
-            let names = if names.is_empty() { end } else { format!("{} and {end}", names.join(", ")) };
-            let tokens = short(report.total.unpriced);
-            // Without any price, there is nothing that could leave them out.
-            let end = if report.total.price() == Price::Unknown { "" } else { " The price leaves them out." };
-            notes.push((false, format!("Hermes knows no price for {tokens} tokens of {names}.{end}")));
-        }
+        let has_numbers = !report.models.is_empty();
+        notes.push((false, COUNTED.into()));
+        notes.extend(matches!(report.total.price(), Price::Known(_)).then(|| (false, TOO_LOW.into())));
+        notes.extend(has_numbers.then(|| (false, DAYS.into())));
         let early: Vec<_> = self.span.early(&report.days).filter(|day| day.chats > 0).collect();
-        if let Some(day) = early.iter().map(|day| day.date).min() {
-            let chats: u64 = early.iter().map(|day| day.chats).sum();
-            let tokens = short(early.iter().map(|day| day.used.tokens()).sum());
-            let chats = if chats == 1 { "1 chat".into() } else { format!("{} chats", grouped(chats)) };
-            let day = ago::day(day, self.span.today);
-            notes.push((
-                false,
-                format!("The numbers have {chats} too many, from the end of {day}, with at least {tokens} tokens. Hermes counts back in whole days."),
-            ));
+        if !early.is_empty() {
+            let chats = early.iter().map(|day| day.chats).sum();
+            let days: Vec<_> = early.iter().map(|day| day.date).collect();
+            notes.push((false, early_note(chats, &days, self.span.first)));
         }
         if self.hides_profiles {
             notes.push((false, "Profiles that you hide in the list of chats aren't counted.".into()));
@@ -350,7 +383,7 @@ impl Usage {
                 .child(icon_slot().h(rems(1.)).child(Icon::new(icon).xsmall().text_color(color)))
                 .child(div().flex_1().min_w_0().text_color(theme.text).child(text))
         };
-        (!notes.is_empty()).then(|| div().flex().flex_col().gap_2().children(notes.into_iter().map(note)))
+        div().flex().flex_col().gap_2().children(notes.into_iter().map(note))
     }
 
     fn models(&self, report: &Report, theme: Theme) -> Div {
@@ -365,7 +398,7 @@ impl Usage {
                 .child(div().truncate().child(model.name.clone()))
                 .child(div().truncate().text_xs().text_color(theme.muted).child(provider.clone()));
             let about = format!("{}\n{provider}\n{}", model.name, exact(&model.used));
-            row(("model", index), name, Some(&model.used), &report.total, about, theme)
+            row(("model", index), name, Ok(&model.used), &report.total, about, theme)
         });
         table("By model", "Model", rows.collect(), theme)
     }
@@ -375,7 +408,9 @@ impl Usage {
             let color = theme.tag(profile_hue(place.profile));
             let machine = place.machine.cloned();
             let about = [Some(place.profile.to_string()), machine.as_ref().map(SharedString::to_string)];
-            let used = place.used.as_ref().map_or("Its numbers are missing.".into(), exact);
+            let without =
+                if place.is_asking { "Its numbers are still loading." } else { "Its numbers are missing." };
+            let used = place.used.as_ref().map_or(without.into(), exact);
             let about = about.into_iter().flatten().chain([used]).collect::<Vec<_>>().join("\n");
             let name = div()
                 .flex()
@@ -386,16 +421,17 @@ impl Usage {
                 .children(
                     machine.map(|it| div().min_w_0().truncate().text_xs().text_color(theme.faint).child(it)),
                 );
-            row(("profile", index), name, place.used.as_ref(), &report.total, about, theme)
+            let used = place.used.as_ref().ok_or(if place.is_asking { "Loading" } else { "Missing" });
+            row(("profile", index), name, used, &report.total, about, theme)
         });
         table("By profile", "Profile", rows.collect(), theme)
     }
 
     fn content(&self, report: &Report, theme: Theme, cx: &mut Context<Self>) -> Div {
         let page = column().flex().flex_col().gap_4();
-        // The limits of the plans will come here, above the period, since they don't go by it.
-        let page = page.child(self.periods(cx));
-        if self.is_settled && report.models.is_empty() {
+        // They don't go by the period.
+        let page = page.children(self.limits(theme)).child(self.periods(cx));
+        if report.is_settled && report.models.is_empty() {
             let is_failed = !report.missing.is_empty();
             let text = if is_failed { "There are no numbers" } else { "Nothing was used in this time" };
             let retry = is_failed.then(|| {
@@ -403,18 +439,18 @@ impl Usage {
                 div().flex().child(retry.on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
             });
             let text = div().text_color(theme.muted).child(text);
-            return page.child(text).children(self.notes(report, theme)).children(retry);
+            return page.child(text).children(retry).child(self.notes(report, theme));
         }
         let has_places = report.places.len() > 1;
         page.child(self.figures(report, theme))
             .child(self.details(report, theme))
-            .child(div().text_xs().text_color(theme.muted).child(NO_BILL))
             .child(self.chart(report, theme))
-            .map(|page| match self.is_settled {
+            .map(|page| match report.is_settled {
+                // The notes are the last, since they come and go.
                 true => page
-                    .children(self.notes(report, theme))
                     .child(self.models(report, theme))
-                    .children(has_places.then(|| self.profiles(report, theme))),
+                    .children(has_places.then(|| self.profiles(report, theme)))
+                    .child(self.notes(report, theme)),
                 // These come together, or each answer would move what is below it.
                 false => page.child(div().flex().justify_center().child(loader(16., theme.muted))),
             })
@@ -486,7 +522,7 @@ fn columns(name: Div, numbers: [Div; 3]) -> Div {
 fn row(
     id: impl Into<ElementId>,
     name: Div,
-    used: Option<&Use>,
+    used: Result<&Use, &'static str>,
     total: &Use,
     about: String,
     theme: Theme,
@@ -494,8 +530,8 @@ fn row(
     let text = |text: String| div().child(text);
     let muted = |text: &'static str| div().text_color(theme.muted).child(text);
     let numbers = match used {
-        None => [div(), muted("Missing"), div()],
-        Some(used) => {
+        Err(why) => [div(), muted(why), div()],
+        Ok(used) => {
             let (price, share) = match used.price() {
                 Price::Nothing => (muted("–"), muted("–")),
                 Price::Unknown => (muted("Unknown"), muted("–")),
@@ -504,7 +540,11 @@ fn row(
             [text(short(used.tokens())), price, share]
         }
     };
+    // Without the line, numbers that are below their name could belong to the next one.
+    let line = div().absolute().top_0().left_2().right_2().h_px().bg(theme.border);
     columns(name, numbers)
+        .relative()
+        .child(line)
         .px_2()
         .py_1()
         .rounded_md()
@@ -514,7 +554,8 @@ fn row(
 }
 
 fn table(title: &'static str, name: &'static str, rows: Vec<Stateful<Div>>, theme: Theme) -> Div {
-    let names = columns(div().child(name), ["Tokens", "Price", "Share"].map(|name| div().child(name)));
+    let names =
+        columns(div().child(name), ["Tokens", "API price", "Share of price"].map(|name| div().child(name)));
     let names = names.px_2().text_xs().text_color(theme.muted);
     // The rows have a space around them for the pointer.
     let rows = div().flex().flex_col().mx(rems(-0.5)).child(names).children(rows);
@@ -525,8 +566,40 @@ impl Render for Usage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         let report = self.report();
-        let content = div().px_5().py_4().child(self.content(&report, theme, cx));
-        let content = div().id("usage").flex_1().min_h_0().overflow_y_scroll().child(content);
+        let page = div().px_5().py_4().child(self.content(&report, theme, cx));
+        let content = div().id("usage").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll);
+        let content = content.child(page);
         div().size_full().flex().flex_col().bg(theme.background).child(self.header(theme, cx)).child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::civil::date;
+
+    #[test]
+    fn counts_only_what_is_in_the_numbers() {
+        let (there, coming, failed) = ((true, false), (false, true), (false, false));
+        let progress = |parts: &[(bool, bool)]| progress(parts.iter().copied());
+        assert_eq!(progress(&[there, coming, coming]), "Loading… 1 of 3 profiles");
+        assert_eq!(progress(&[there, failed, coming]), "Loading… 1 of 2 profiles", "nothing comes from it");
+        // Its days are still on their way, or newer numbers are.
+        assert_eq!(progress(&[there, (true, true)]), "Loading…");
+        assert_eq!(progress(&[]), "Loading…");
+    }
+
+    #[test]
+    fn says_which_chats_are_from_before() {
+        let first = date(2026, 12, 1);
+        let why = "because Hermes counts whole days back from now.";
+        assert_eq!(
+            early_note(25, &[date(2026, 11, 30)], first),
+            format!("Includes 25 chats that began late on 30 Nov, {why}")
+        );
+        assert_eq!(
+            early_note(1, &[date(2026, 11, 29), date(2026, 11, 30)], first),
+            format!("Includes 1 chat that began before 1 Dec, {why}")
+        );
     }
 }

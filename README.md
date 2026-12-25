@@ -25,7 +25,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
-| **Usage** | The tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines | How much of your plan is left |
+| **Usage** | A page with the tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines. How much of your plans is used and when that resets, on this page and below the message box | |
 | **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends |
 
 ## Roadmap
@@ -56,20 +56,15 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 - A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
 - Reply to one message (`reply_to` of `prompt.submit`). First find out what Hermes does with it.
 
-#### 3. Usage of the plan
-
-- Show how much of the plan is used and when it resets (`session.account_usage`). It should always be visible. Ideas: a status bar at the bottom, or the sidebar at the left with details on hover. Not decided yet.
-- The page of the usage has a place for it too, above the period.
-
-#### 4. Groups: change members
+#### 3. Groups: change members
 
 - Today this works only in the official app.
 
-#### 5. Undo for a routine
+#### 4. Undo for a routine
 
 - Hermes 1.1.0 saves a routine that was clearly asked for without a question. Show that in the chat, with an Undo.
 
-#### 6. What is missing in the pages we have
+#### 5. What is missing in the pages we have
 
 Found by comparing the API of Hermes 1.1.0 with the app, by name only. Check first whether a part is there already.
 
@@ -119,7 +114,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `POST /api/chat/image-upload` | Sending images |
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, and whether a new result failed, for its notification |
 | `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
-| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile |
+| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, and how much of its plans is used (`usage`, `plan_usage`) |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 
