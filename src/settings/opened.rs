@@ -5,7 +5,7 @@ use crate::{
     ago::now,
     ask,
     attachment::readable_size,
-    files::{Copies, Overview, Rule},
+    files::{Clearing, Copies, Overview, folder_name, saved_folder},
     preferences::{Keep, Preferences},
     store,
     theme::{Theme, loader},
@@ -14,6 +14,10 @@ use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     Disableable, Sizable, button::Button, searchable_list::SearchableListItem, select::Select,
 };
+
+/// How many files a question names, and how many letters of a name it shows.
+const MAX_NAMED: usize = 3;
+const MAX_NAME: usize = 48;
 
 impl SearchableListItem for Keep {
     type Value = Self;
@@ -32,6 +36,7 @@ impl SearchableListItem for Keep {
 
 pub struct Opened {
     keeps: Entity<Choices<Keep>>,
+    about: String,
     /// What is there, once it is known.
     overview: Option<Overview>,
     problem: Option<SharedString>,
@@ -46,8 +51,10 @@ impl Opened {
         let keeps = Preferences::of(cx).keeps_opened;
         let keeps = choices(Keep::ALL.into(), &keeps, window, cx, |it, keeps| it.keeps_opened = keeps);
         Copies::observe(cx, Self::read);
+        let place = saved_folder().map(|folder| format!(" in {}", folder_name(&folder))).unwrap_or_default();
         let mut this = Self {
             keeps,
+            about: format!("Copies on this computer. Files that you saved{place} are never deleted."),
             overview: None,
             problem: None,
             is_clearing: false,
@@ -71,17 +78,17 @@ impl Opened {
         });
     }
 
-    /// Looks once more what is there, and asks only if something could be lost.
+    /// Looks once more what is there, and says what goes before it does.
     fn ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let copies = Copies::of(cx);
-        let looking = cx.background_spawn(async move { copies.overview().0 });
+        let looking = cx.background_spawn(async move { copies.clearing(now() as u64) });
         cx.spawn_in(window, async move |this, cx| {
-            let overview = looking.await;
-            this.update_in(cx, |this, window, cx| {
-                let Some((text, more)) = question(&overview) else { return this.clear(false, cx) };
+            let clearing = looking.await;
+            this.update_in(cx, |_, window, cx| {
+                let (text, more) = question(&clearing);
                 let this = cx.weak_entity();
                 let clear = move |with_edited, cx: &mut gpui::App| {
-                    this.update(cx, |this, cx| this.clear(with_edited, cx)).ok();
+                    this.update(cx, |this, cx| this.clear(clearing.clone(), with_edited, cx)).ok();
                 };
                 ask::confirm_with("Clear opened files?", text, more, "Clear", window, cx, clear);
             })
@@ -90,12 +97,11 @@ impl Opened {
         .detach();
     }
 
-    fn clear(&mut self, with_edited: bool, cx: &mut Context<Self>) {
+    fn clear(&mut self, asked: Clearing, with_edited: bool, cx: &mut Context<Self>) {
         self.is_clearing = true;
         cx.notify();
         let copies = Copies::of(cx);
-        let clearing =
-            cx.background_spawn(async move { copies.clean(Rule::All { with_edited }, now() as u64) });
+        let clearing = cx.background_spawn(async move { copies.clear(&asked, with_edited, now() as u64) });
         cx.spawn(async move |this, cx| {
             clearing.await;
             this.update(cx, |this, _| (this.is_clearing, this.was_cleared) = (false, true)).ok();
@@ -109,25 +115,63 @@ fn files(count: usize, kind: &str) -> String {
     format!("{count} {kind}{}", if count == 1 { "file" } else { "files" })
 }
 
-/// What the user has to know before all copies are deleted, and what he can choose then.
-fn question(overview: &Overview) -> Option<(String, Option<SharedString>)> {
-    let mut lines = Vec::new();
-    let (is_one, edited) = (overview.edited == 1, files(overview.edited, ""));
-    if overview.edited > 0 {
-        let (was, stays) = if is_one { ("was", "It stays") } else { ("were", "They stay") };
-        lines.push(format!("{edited} {was} edited here. {stays}, unless you tick the box."));
+/// Names the files for a question. Their endings stay, also if they are long.
+fn named(names: &[String]) -> String {
+    let short = |name: &String| {
+        let letters = name.chars().map(|it| if it.is_control() { '_' } else { it }).collect::<Vec<_>>();
+        if letters.len() <= MAX_NAME {
+            return format!("“{}”", letters.iter().collect::<String>());
+        }
+        let (start, end) = (&letters[..MAX_NAME * 2 / 3], &letters[letters.len() - MAX_NAME / 3..]);
+        format!("“{}…{}”", start.iter().collect::<String>(), end.iter().collect::<String>())
+    };
+    let mut parts = names.iter().take(MAX_NAMED).map(short).collect::<Vec<_>>();
+    if names.len() > MAX_NAMED {
+        parts.push(format!("{} more", names.len() - MAX_NAMED));
     }
-    if overview.unknown > 0 {
-        let (is, it, was) = if overview.unknown == 1 { ("is", "it", "was") } else { ("are", "they", "were") };
-        let old = files(overview.unknown, "older ");
-        lines.push(format!("{old} {is} deleted too. The app can't tell whether {it} {was} edited."));
+    match parts.split_last() {
+        Some((last, others)) if !others.is_empty() => format!("{} and {last}", others.join(", ")),
+        _ => parts.concat(),
     }
-    let more = match overview.edited {
+}
+
+/// What the user has to know before the copies are deleted, and what he can choose then.
+fn question(clearing: &Clearing) -> (String, Option<SharedString>) {
+    let size = readable_size(clearing.size as usize);
+    let what = match clearing.files {
+        // Only the rest of downloads that ended with the app.
+        0 if clearing.size > 0 => format!("Unfinished downloads, {size}, are deleted. "),
+        0 if clearing.edited.is_empty() => {
+            "Nothing is deleted yet, since you opened these files in the last 10 minutes. ".into()
+        }
+        0 => String::new(),
+        1 => format!("1 opened file, {size}, is deleted. "),
+        count => format!("{count} opened files, {size}, are deleted. "),
+    };
+    let mut lines = vec![format!("{what}Files that you saved stay.")];
+    if clearing.unknown > 0 {
+        lines.push(match clearing.unknown {
+            // All of them. “They” would be the saved ones here.
+            1 if clearing.files == 1 => "The app can't tell whether the opened file was edited.".into(),
+            count if count == clearing.files => {
+                format!("The app can't tell whether the {count} opened files were edited.")
+            }
+            1 => "1 of them is older. The app can't tell whether it was edited.".into(),
+            count => format!("{count} of them are older. The app can't tell whether they were edited."),
+        });
+    }
+    let more = match clearing.edited.len() {
         0 => None,
         1 => Some("Also delete the edited file".into()),
         count => Some(format!("Also delete the {count} edited files").into()),
     };
-    (!lines.is_empty()).then(|| (lines.join("\n\n"), more))
+    if more.is_some() {
+        let is_one = clearing.edited.len() == 1;
+        let (was, stays) = if is_one { ("was", "It stays") } else { ("were", "They stay") };
+        let names = named(&clearing.edited);
+        lines.push(format!("{names} {was} edited here. {stays}, unless you tick the box."));
+    }
+    (lines.join("\n\n"), more)
 }
 
 /// How much is there, and why it is still there after it was cleared.
@@ -180,8 +224,7 @@ impl Render for Opened {
             ))
             .child(div().border_b_1().border_color(theme.border))
             .child(choice("Space used", div().child(size).children(problem), buttons, theme));
-        let title =
-            section("Opened files", Some("Copies on this computer. Files that you save stay."), theme);
+        let title = section("Opened files", Some(&self.about), theme);
         div().pt_4().flex().flex_col().gap_4().child(title).child(rows)
     }
 }
@@ -194,17 +237,48 @@ mod tests {
         Overview { size: 2048, files, edited, unknown }
     }
 
+    fn clearing(files: usize, unknown: usize, edited: &[&str]) -> Clearing {
+        let edited = edited.iter().map(|name| (*name).to_owned()).collect();
+        let mut clearing = Clearing::default();
+        (clearing.files, clearing.size) = (files, files as u64 * 2048);
+        (clearing.unknown, clearing.edited) = (unknown, edited);
+        clearing
+    }
+
     #[test]
-    fn asks_only_if_something_could_be_lost() {
-        assert_eq!(question(&overview(3, 0, 0)), None);
-        let (text, more) = question(&overview(3, 1, 0)).unwrap();
-        assert_eq!(text, "1 file was edited here. It stays, unless you tick the box.");
+    fn says_what_goes_and_what_stays() {
+        let ask = |files, unknown| question(&clearing(files, unknown, &[]));
+        assert_eq!(
+            ask(42, 0),
+            ("42 opened files, 84 KB, are deleted. Files that you saved stay.".into(), None)
+        );
+        assert_eq!(ask(1, 0).0, "1 opened file, 2 KB, is deleted. Files that you saved stay.");
+        assert!(ask(0, 0).0.starts_with("Nothing is deleted yet"));
+        assert!(
+            ask(3, 2).0.ends_with("\n\n2 of them are older. The app can't tell whether they were edited.")
+        );
+        assert!(ask(3, 1).0.ends_with("\n\n1 of them is older. The app can't tell whether it was edited."));
+        assert!(ask(2, 2).0.ends_with("The app can't tell whether the 2 opened files were edited."));
+        assert!(ask(1, 1).0.ends_with("The app can't tell whether the opened file was edited."));
+        let mut parts = Clearing::default();
+        parts.size = 2048;
+        assert_eq!(question(&parts).0, "Unfinished downloads, 2 KB, are deleted. Files that you saved stay.");
+    }
+
+    #[test]
+    fn names_the_edited_files() {
+        let ask = |names: &[&str]| question(&clearing(0, 0, names));
+        let (text, more) = ask(&["a.txt"]);
+        let stays = "It stays, unless you tick the box.";
+        assert_eq!(text, format!("Files that you saved stay.\n\n“a.txt” was edited here. {stays}"));
         assert_eq!(more.as_deref(), Some("Also delete the edited file"));
-        let (text, more) = question(&overview(3, 0, 2)).unwrap();
-        assert_eq!(text, "2 older files are deleted too. The app can't tell whether they were edited.");
-        assert_eq!(more, None);
-        let (text, _) = question(&overview(3, 2, 1)).unwrap();
-        assert!(text.starts_with("2 files were edited") && text.contains("\n\n1 older file is deleted too."));
+        let text = |names: &[&str]| ask(names).0.split_once("\n\n").unwrap().1.to_owned();
+        assert!(text(&["a", "b"]).starts_with("“a” and “b” were edited here. They stay,"));
+        assert!(text(&["a", "b", "c"]).starts_with("“a”, “b” and “c” were"));
+        assert!(text(&["a", "b", "c", "d", "e"]).starts_with("“a”, “b”, “c” and 2 more were"));
+        assert_eq!(ask(&["a", "b"]).1.as_deref(), Some("Also delete the 2 edited files"));
+        let long = text(&[&format!("{}\n.pdf", "é".repeat(300))]);
+        assert!(long.contains("é…é") && long.contains("é_.pdf” was") && long.chars().count() < 120, "{long}");
     }
 
     #[test]

@@ -63,7 +63,7 @@ enum Kind {
 }
 
 /// What of a folder goes. The folder itself goes too if nothing is left in it.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct Goes {
     id: String,
     files: Vec<(String, Stamp)>,
@@ -78,11 +78,33 @@ pub struct Overview {
     pub unknown: usize,
 }
 
+/// What “Clear now” would delete, for the question before it. Nothing else goes then.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Clearing {
+    /// What goes in any case, and what goes if the user wants that also the edited files do.
+    unedited: Vec<Goes>,
+    all: Vec<Goes>,
+    /// How many files go in any case, and the size of all that does.
+    pub files: usize,
+    pub size: u64,
+    /// How many of these files the app has no record of.
+    pub unknown: usize,
+    /// The names of the edited files that can go, the last changed first.
+    pub edited: Vec<String>,
+}
+
+/// Whether a file of a folder is as Hermes sent it. What a program put beside the copy is none of the app.
+fn is_same((name, stamp): &(String, Stamp), entry: &Entry) -> bool {
+    *name == entry.name() && entry.copy == Some(*stamp)
+}
+
 fn kind(found: &Found, entry: Option<&Entry>) -> Kind {
     let Some(entry) = entry.filter(|it| it.copy.is_some() || it.is_moved) else { return Kind::Unknown };
-    // Also what a program put beside the copy is none of the app.
-    let is_same = |(name, stamp): &(String, Stamp)| *name == entry.name() && entry.copy == Some(*stamp);
-    if found.has_more || !found.files.iter().all(is_same) { Kind::Edited } else { Kind::Same }
+    if found.has_more || !found.files.iter().all(|file| is_same(file, entry)) {
+        Kind::Edited
+    } else {
+        Kind::Same
+    }
 }
 
 /// Decides what is deleted, and is the only place that does. `entries` is the record, by the names of the folders.
@@ -121,6 +143,30 @@ pub(super) fn what_goes(
         (is_chosen || !files.is_empty()).then(|| Goes { id: folder.id.clone(), files })
     });
     goes.collect()
+}
+
+fn clearing(found: &[Found], entries: &HashMap<String, Entry>, now: u64) -> Clearing {
+    let goes = |with_edited| what_goes(found, entries, Rule::All { with_edited }, now);
+    let mut clearing = Clearing { unedited: goes(false), all: goes(true), ..Default::default() };
+    let folders = found.iter().map(|folder| (folder.id.as_str(), folder)).collect::<HashMap<_, _>>();
+    let kind_of = |goes: &Goes| kind(folders[goes.id.as_str()], entries.get(&goes.id));
+    for goes in &clearing.unedited {
+        let files = goes.files.iter().filter(|(name, _)| !is_part(name)).count();
+        clearing.files += files;
+        clearing.size += goes.files.iter().map(|(_, stamp)| stamp.size).sum::<u64>();
+        clearing.unknown += if kind_of(goes) == Kind::Unknown { files } else { 0 };
+    }
+    let mut edited = Vec::new();
+    for goes in clearing.all.iter().filter(|goes| kind_of(goes) == Kind::Edited) {
+        let files = goes.files.iter().filter(|(name, _)| !is_part(name)).collect::<Vec<_>>();
+        let is_changed = |file: &(String, Stamp)| entries.get(&goes.id).is_none_or(|it| !is_same(file, it));
+        // If only something else is beside the copy, the copy stands for it.
+        let has_changed = files.iter().any(|file| is_changed(file));
+        edited.extend(files.into_iter().filter(|file| !has_changed || is_changed(file)));
+    }
+    edited.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.changed));
+    clearing.edited = edited.into_iter().map(|(name, _)| name.clone()).collect();
+    clearing
 }
 
 fn overview(found: &[Found], entries: &HashMap<String, Entry>) -> Overview {
@@ -202,6 +248,22 @@ fn problem(errors: &[io::Error]) -> Option<String> {
 impl Copies {
     /// Deletes what this rule says. A file that is just being opened, saved or downloaded is left out.
     pub fn clean(&self, rule: Rule, now: u64) {
+        self.clean_only(rule, None, now);
+    }
+
+    /// What [`Self::clear`] would delete now.
+    pub fn clearing(&self, now: u64) -> Clearing {
+        let found = self.folder.as_deref().map(scan).unwrap_or_default();
+        clearing(&found, &self.book().entries, now)
+    }
+
+    /// Deletes what the user was asked about. What changed or came since then stays.
+    pub fn clear(&self, asked: &Clearing, with_edited: bool, now: u64) {
+        let asked = if with_edited { &asked.all } else { &asked.unedited };
+        self.clean_only(Rule::All { with_edited }, Some(asked), now);
+    }
+
+    fn clean_only(&self, rule: Rule, asked: Option<&[Goes]>, now: u64) {
         let Some(folder) = &self.folder else { return };
         let found = scan(folder);
         let goes = what_goes(&found, &self.book().entries, rule, now);
@@ -212,6 +274,9 @@ impl Copies {
             let Some(found) = read_folder(folder, &id) else { continue };
             let goes = what_goes(&[found], &self.book().entries, rule, now);
             let Some(goes) = goes.first() else { continue };
+            if asked.is_some_and(|asked| !asked.contains(goes)) {
+                continue;
+            }
             let (gone, failed) = delete(folder, goes);
             errors.extend(failed);
             if let Some(entry) = self.book().entries.get_mut(&id).filter(|it| gone.contains(&it.name())) {
@@ -389,6 +454,62 @@ mod tests {
         assert!(kit.cached(&edited).exists() && kit.cached(&beside).exists());
         kit.copies.clean(ALL, in_days(400));
         assert_eq!(kit.copies.overview().0, Overview::default());
+    }
+
+    #[test]
+    fn the_question_counts_what_goes() {
+        let kit = Kit::new();
+        assert_eq!(kit.copies.clearing(today()), Clearing::default());
+        for path in ["/a.txt", "/b.txt"] {
+            open(&kit, path, &["1"]);
+        }
+        let saved = kit.save(&open(&kit, "/saved.txt", &["1"])).unwrap();
+        let edited = open(&kit, "/edited.txt", &["1"]);
+        edit(&kit.cached(&edited), "mine");
+        let beside = open(&kit, "/c.txt", &["1"]);
+        let export = kit.cached(&beside).with_file_name("c.csv");
+        std::fs::write(&export, "mine").unwrap();
+        age(&export, 1);
+        kit.put("00000000000000aa/old.txt", 3);
+        assert_eq!(kit.copies.clearing(today()).files, 1, "the others were opened just now");
+        let later = in_days(1);
+        let asked = kit.copies.clearing(later);
+        assert_eq!((asked.files, asked.unknown), (3, 1));
+        assert_eq!(asked.size as usize, 2 * SENT.len() + "old".len());
+        assert_eq!(asked.edited, ["edited.txt", "c.csv"], "what was changed, and not what is beside it");
+        kit.copies.clear(&asked, false, later);
+        let left = kit.copies.clearing(later);
+        assert_eq!((left.files, left.size, left.edited.len()), (0, 0, 2));
+        kit.copies.clear(&left, true, later);
+        assert_eq!(kit.copies.overview().0, Overview::default());
+        assert!(saved.exists());
+    }
+
+    #[test]
+    fn what_the_question_did_not_count_stays() {
+        let kit = Kit::new();
+        let (same, edited) = (open(&kit, "/a.txt", &["1"]), open(&kit, "/b.txt", &["1"]));
+        let asked = kit.copies.clearing(in_days(1));
+        // Both happens while the question is there.
+        edit(&kit.cached(&edited), "mine");
+        let new = open(&kit, "/c.txt", &["1"]);
+        kit.copies.clear(&asked, true, in_days(2));
+        assert!(!kit.cached(&same).exists());
+        assert!(kit.cached(&edited).exists() && kit.cached(&new).exists());
+    }
+
+    /// Their folders had the id that Hermes gave the file, in any form. So nobody can tell them from something else.
+    #[test]
+    fn earlier_copies_of_groups_stay() {
+        let kit = Kit::new();
+        let ids = ["file-1", "att_0123456789abcdef", "0123456789abcdef0123456789abcdef"];
+        let ids = ids.into_iter().chain(["5f0c1a52-7d3e-4b7a-9c55-0a1b2c3d4e5f"]);
+        let copies = ids.map(|id| kit.put(&format!("{id}/notes.txt"), 400)).collect::<Vec<_>>();
+        assert_eq!(kit.copies.clearing(today()), Clearing::default());
+        for rule in [Rule::Left, Rule::Due(7), ALL] {
+            kit.copies.clean(rule, today());
+        }
+        assert!(copies.iter().all(|path| path.exists()));
     }
 
     #[test]

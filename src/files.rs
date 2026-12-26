@@ -6,8 +6,8 @@ mod copies;
 mod kit;
 mod transfer;
 
-pub use clean::{Overview, Rule};
-pub use copies::{Copies, Source, save_new, saved_folder, saved_note};
+pub use clean::{Clearing, Overview};
+pub use copies::{Copies, Source, folder_name, save_new, saved_folder, saved_note};
 pub use transfer::{Transfer, end_all};
 
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     chat::ChatKey,
     picture::Picture,
     refs,
-    theme::{Theme, image_icon, loader, title_tooltip},
+    theme::{Theme, file_name, image_icon, loader, title_tooltip},
 };
 use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
@@ -520,23 +520,19 @@ pub fn file_box(
                         .small()
                         .text_color(theme.muted),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().line_height(rems(1.375)).child(name))
-                        .children(note.map(|(note, color)| {
-                            let line = div().text_xs().line_height(rems(1.125)).text_color(color);
-                            // An error has to be read whole. Anything else must not take another line.
-                            match is_error {
-                                true => line.whitespace_normal().child(note).into_any_element(),
-                                false => {
-                                    let line = line.id("note").truncate().child(note.clone());
-                                    line.tooltip(title_tooltip(note)).into_any_element()
-                                }
+                .child(div().flex_1().min_w_0().child(file_name(name).line_height(rems(1.375))).children(
+                    note.map(|(note, color)| {
+                        let line = div().text_xs().line_height(rems(1.125)).text_color(color);
+                        // An error has to be read whole. Anything else must not take another line.
+                        match is_error {
+                            true => line.whitespace_normal().child(note).into_any_element(),
+                            false => {
+                                let line = line.id("note").truncate().child(note.clone());
+                                line.tooltip(title_tooltip(note)).into_any_element()
                             }
-                        })),
-                ),
+                        }
+                    }),
+                )),
         )
         .child(buttons.ml_auto())
 }

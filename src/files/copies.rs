@@ -457,11 +457,15 @@ pub fn saved_folder() -> Result<PathBuf> {
     Ok(downloads.context("There is no home folder.")?.join(SAVED))
 }
 
-/// Says where a file was saved, with the last two folders.
+/// The last two names of a folder.
+pub fn folder_name(folder: &Path) -> String {
+    let names = folder.components().map(|it| it.as_os_str().to_string_lossy()).collect::<Vec<_>>();
+    names[names.len().saturating_sub(2)..].join("/")
+}
+
+/// Says where a file was saved.
 pub fn saved_note(path: &Path) -> SharedString {
-    let folders = path.parent().into_iter().flat_map(Path::components);
-    let names = folders.map(|it| it.as_os_str().to_string_lossy()).collect::<Vec<_>>();
-    format!("Saved in {}", names[names.len().saturating_sub(2)..].join("/")).into()
+    format!("Saved in {}", path.parent().map(folder_name).unwrap_or_default()).into()
 }
 
 /// Lets `load` write a new file, which gets its name in the folder only when it is whole. No other file is replaced.

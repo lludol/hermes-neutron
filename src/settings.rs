@@ -513,9 +513,9 @@ impl Render for SettingsView {
 }
 
 /// The start of a part of the page.
-fn section(title: &'static str, about: Option<&'static str>, theme: Theme) -> Div {
+fn section(title: &'static str, about: Option<&str>, theme: Theme) -> Div {
     let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
-    let about = about.map(|about| div().text_color(theme.muted).child(about));
+    let about = about.map(|about| div().text_color(theme.muted).child(about.to_owned()));
     div().flex().flex_col().gap_1().child(title).children(about)
 }
 

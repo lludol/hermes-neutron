@@ -10,8 +10,9 @@
 use crate::preferences::Preferences;
 use gpui::{
     AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, FontWeight, Global, Hsla, Pixels, Rems,
-    Rgba, ShapedLine, SharedString, StyleRefinement, Svg, TextAlign, TextStyle, TimedTransformation,
-    Transformation, Window, WindowAppearance, canvas, div, font, hsla, point, prelude::*, px, rems, rgb, svg,
+    Rgba, ShapedLine, SharedString, Stateful, StyleRefinement, Svg, TextAlign, TextStyle,
+    TimedTransformation, Transformation, Window, WindowAppearance, canvas, div, font, hsla, point,
+    prelude::*, px, rems, rgb, svg,
 };
 use gpui_kit::{
     base::{SelectableText, TextViewStyle},
@@ -245,6 +246,11 @@ pub fn title_tooltip(title: SharedString) -> impl Fn(&mut Window, &mut App) -> A
         })
         .build(window, cx)
     }
+}
+
+/// The name of a file on one line. Its ending says what it is, so it is cut in its middle, and shown whole in a tooltip.
+pub fn file_name(name: SharedString) -> Stateful<Div> {
+    div().id("file-name").truncate().text_ellipsis_middle().child(name.clone()).tooltip(title_tooltip(name))
 }
 
 /// A round dot for a status.
