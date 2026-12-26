@@ -504,7 +504,7 @@ impl Groups {
         if let Some(at) = renamed_at(before.0, answer) {
             self.unfinished.renamed.insert(key.id.to_string(), (at, before.1));
             forget_first(&mut self.unfinished.renamed);
-            self.save_unfinished();
+            drop(self.save_unfinished());
         }
         if let Some(machine) = self.machine(&key.machine)
             && let Some(old) = machine.rooms.iter_mut().find(|old| old.key.id == key.id)
@@ -582,7 +582,7 @@ impl Groups {
         self.renewals.retain(|seat, _| !seat.starts_with(&start));
         self.unfinished.seated.retain(|seat, _| !seat.starts_with(&start));
         self.unfinished.renamed.remove(&**id);
-        self.save_unfinished();
+        drop(self.save_unfinished());
         self.room_gone(key, cx);
         // The page may have said that it is still there.
         self.statuses.remove(id);

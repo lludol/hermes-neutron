@@ -11,8 +11,7 @@ use crate::{
     attachment::{self, Attachment, Read, from_paths, readable_size},
     chat::Status,
     gateway::{self, Gateway, Refusal},
-    groups::reason,
-    store,
+    groups::{Saving, reason, setup::Calls},
 };
 use anyhow::{Context as _, Error, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -96,8 +95,8 @@ impl RoomView {
         let payload = json!({"text": text, "thread_id": thread});
         let (after, files) = (self.log.cursor(), std::mem::take(&mut self.attachments));
         let start = |outbox: &mut Outbox| outbox.start(self.to_ref(), &event, payload, after, files.clone());
-        self.groups.update(cx, |groups, cx| groups.change_outbox(&self.key.id, start, cx));
-        self.send(event, files, cx);
+        let ((), saving) = self.groups.update(cx, |groups, cx| groups.keep_outbox(&self.key.id, start, cx));
+        self.send(event, files, saving, cx);
     }
 
     /// Sends the same message once more. If Hermes has it already, nothing happens there.
@@ -108,8 +107,9 @@ impl RoomView {
         };
         let id = self.key.id.clone();
         let again = |outbox: &mut Outbox| outbox.again(&id);
-        if let Some(files) = self.groups.update(cx, |groups, cx| groups.change_outbox(&id, again, cx)) {
-            self.send(event, files, cx);
+        let (files, saving) = self.groups.update(cx, |groups, cx| groups.keep_outbox(&id, again, cx));
+        if let Some(files) = files {
+            self.send(event, files, saving, cx);
         }
     }
 
@@ -145,8 +145,8 @@ impl RoomView {
         self.composer.update(cx, |composer, cx| composer.set_value(words, window, cx));
     }
 
-    /// Sends the message that is in the outbox, once Hermes has its files.
-    fn send(&mut self, event: String, files: Vec<Attachment>, cx: &mut Context<Self>) {
+    /// Sends the message that is in the outbox, once it is on the disk and Hermes has its files.
+    fn send(&mut self, event: String, files: Vec<Attachment>, saving: Saving, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         self.act_error = None;
         self.update_items(cx);
@@ -155,28 +155,19 @@ impl RoomView {
         let (groups, room) = (self.groups.clone(), self.params(json!({})));
         let id = self.key.id.clone();
         cx.spawn(async move |this, cx| {
-            // It is sent even if the user closes the tab meanwhile. The words are on the disk before the wait.
-            store::finish().await;
-            seats.await;
-            let answer = match upload(&gateway, &room, &files, cx).await {
-                Ok(uploaded) => {
-                    let go = |outbox: &mut Outbox| outbox.go(&id, &event, uploaded, now());
-                    let payload = groups.update(cx, |groups, cx| groups.change_outbox(&id, go, cx));
-                    let Some(payload) = payload else { return };
-                    // After a crash, the app knows that it may have arrived.
-                    store::finish().await;
-                    let mut params = room.clone();
-                    params["event_id"] = event.as_str().into();
-                    params["payload"] = payload;
-                    match gateway.call("groups.send", params).await {
-                        Ok(answer) => Answer::Arrived(answer["event"]["seq"].as_u64()),
-                        Err(error) if is_refused(&error) => Answer::Refused(reason(&error).into()),
-                        Err(_) => Answer::Unknown,
-                    }
-                }
-                // Without its files, the message wasn't sent at all.
-                Err(error) => Answer::Refused(reason(&error).into()),
+            // It is sent even if the user closes the tab meanwhile.
+            let app = cx.clone();
+            let ready = async {
+                seats.await;
+                upload(&gateway, &room, &files, &app).await
             };
+            let go = |uploaded| {
+                let go = |outbox: &mut Outbox| outbox.go(&id, &event, uploaded, now());
+                let (payload, saving) = groups.update(cx, |groups, cx| groups.keep_outbox(&id, go, cx));
+                Some((payload?, saving))
+            };
+            let answer = deliver(&gateway, &room, &event, saving, ready, go).await;
+            let Some(answer) = answer else { return };
             // If it didn't arrive, it waits there until the user decides, whatever is in view now.
             groups.update(cx, |groups, cx| {
                 groups.change_outbox(&id, |outbox| outbox.answer(&id, &event, answer), cx)
@@ -274,6 +265,41 @@ impl RoomView {
     }
 }
 
+/// Sends a message, unless it couldn't be saved. `saving` is about its words, which are on the disk before the wait until
+/// it is `ready`, with the files that Hermes has then. `go` gives what to send, and saves that it may have arrived, so that
+/// the app knows it after a crash. There is no answer if it isn't to be sent any more.
+async fn deliver(
+    gateway: &impl Calls,
+    room: &Value,
+    event: &str,
+    saving: Saving,
+    ready: impl Future<Output = Result<Vec<Value>>>,
+    go: impl FnOnce(Vec<Value>) -> Option<(Value, Saving)>,
+) -> Option<Answer> {
+    let unsaved =
+        |why| Some(Answer::Refused(format!("Can't save the message on this computer: {why}.").into()));
+    if let Err(why) = saving.await {
+        return unsaved(why);
+    }
+    let uploaded = match ready.await {
+        Ok(uploaded) => uploaded,
+        // Without its files, the message wasn't sent at all.
+        Err(error) => return Some(Answer::Refused(reason(&error).into())),
+    };
+    let (payload, saving) = go(uploaded)?;
+    if let Err(why) = saving.await {
+        return unsaved(why);
+    }
+    let mut params = room.clone();
+    params["event_id"] = event.into();
+    params["payload"] = payload;
+    Some(match gateway.call("groups.send", params).await {
+        Ok(answer) => Answer::Arrived(answer["event"]["seq"].as_u64()),
+        Err(error) if is_refused(&error) => Answer::Refused(reason(&error).into()),
+        Err(_) => Answer::Unknown,
+    })
+}
+
 /// Whether a file can go with others in one message.
 fn check(name: &str, size: usize, others: &[usize]) -> Result<()> {
     if size > MAX_FILE {
@@ -319,6 +345,160 @@ async fn upload(gateway: &Gateway, room: &Value, files: &[Attachment], cx: &Asyn
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{groups::Unfinished, store};
+    use futures::executor::block_on;
+    use std::{cell::RefCell, fs, path::PathBuf};
+
+    const ROOM: &str = "room-1";
+
+    /// An outbox with a message, on a disk that can fail, and a Hermes that takes all.
+    struct Kit {
+        root: PathBuf,
+        outbox: RefCell<Outbox>,
+        /// What the disk had of the message each time that Hermes got it.
+        sent: RefCell<Vec<Value>>,
+    }
+
+    impl Calls for Kit {
+        async fn call(&self, method: &str, params: Value) -> Result<Value> {
+            assert_eq!((method, &params["event_id"]), ("groups.send", &json!("a")));
+            self.sent.borrow_mut().push(self.saved());
+            Ok(json!({"event": {"seq": 6}}))
+        }
+    }
+
+    impl Drop for Kit {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.root).ok();
+        }
+    }
+
+    impl Kit {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(root.join("state")).unwrap();
+            Self { root, outbox: RefCell::default(), sent: RefCell::default() }
+        }
+
+        /// Puts a file in the place of the folder, or the folder back.
+        async fn set_disk(&self, works: bool) {
+            // What was to be saved before that has its result already.
+            store::finish().await;
+            let (state, aside) = (self.root.join("state"), self.root.join("aside"));
+            if works {
+                fs::remove_file(&state).unwrap();
+                fs::rename(aside, state).unwrap();
+            } else {
+                fs::rename(&state, aside).unwrap();
+                fs::write(state, "").unwrap();
+            }
+        }
+
+        fn saved(&self) -> Value {
+            let text = fs::read(self.root.join("state/groups.json"));
+            let text = text.or_else(|_| fs::read(self.root.join("aside/groups.json"))).unwrap_or_default();
+            serde_json::from_slice::<Value>(&text).unwrap_or_default()["unsent"][ROOM].clone()
+        }
+
+        fn save(&self) -> Saving {
+            let all = json!({"unsent": self.outbox.borrow().saved()}).to_string();
+            let file = Some(self.root.join("state/groups.json"));
+            Box::pin(store::save_unfinished_groups(file, Unfinished::read(all.as_bytes()).0))
+        }
+
+        /// The user sends a message with a file.
+        fn start(&self) -> Saving {
+            let room = json!({"room": {"machine": "m", "profile": "p", "id": ROOM}, "title": "A group"});
+            let file = Attachment::new("a.txt".into(), vec![1], None).unwrap();
+            let (room, payload) = (serde_json::from_value(room).unwrap(), json!({"text": "Hi"}));
+            self.outbox.borrow_mut().start(room, "a", payload, 5, vec![file]);
+            self.save()
+        }
+
+        fn again(&self) -> Saving {
+            assert_eq!(self.outbox.borrow_mut().again(ROOM).unwrap().len(), 1, "the file is lost");
+            self.save()
+        }
+
+        /// The disk still works while the file goes to Hermes only if it `stays`.
+        async fn deliver(&self, saving: Saving, stays: bool) {
+            let ready = async {
+                if !stays {
+                    self.set_disk(false).await;
+                }
+                Ok(vec![json!({"attachment_id": "f"})])
+            };
+            let go = |files| {
+                let payload = self.outbox.borrow_mut().go(ROOM, "a", files, 1000.)?;
+                Some((payload, self.save()))
+            };
+            let answer = deliver(self, &json!({}), "a", saving, ready, go).await.unwrap();
+            self.outbox.borrow_mut().answer(ROOM, "a", answer);
+        }
+
+        /// The words and the file are with the user, who knows why.
+        fn assert_unsent(&self) {
+            let outbox = self.outbox.borrow();
+            let message = outbox.get(ROOM).unwrap();
+            assert_eq!((message.stage, message.text(), self.sent.borrow().len()), (Stage::Unsent, "Hi", 0));
+            assert!(message.is_whole() && message.unsent.payload["attachments"].is_null());
+            let why = message.why.clone().unwrap();
+            assert!(why.starts_with("Can't save the message on this computer: "), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_message_that_could_not_be_saved_is_not_sent() {
+        let kit = Kit::new();
+        block_on(async {
+            kit.set_disk(false).await;
+            kit.deliver(kit.start(), true).await;
+            kit.assert_unsent();
+            // In memory, nothing is new when the user tries again. That proves nothing about the disk.
+            kit.deliver(kit.again(), true).await;
+            kit.assert_unsent();
+            kit.set_disk(true).await;
+            kit.deliver(kit.again(), true).await;
+            assert_eq!(kit.sent.borrow().len(), 1);
+            assert_eq!(
+                (&kit.sent.borrow()[0]["event"], &kit.sent.borrow()[0]["is_held"]),
+                (&json!("a"), &json!(false))
+            );
+        });
+    }
+
+    #[test]
+    fn a_message_does_not_go_out_if_the_disk_fails_while_it_waits() {
+        let kit = Kit::new();
+        block_on(async {
+            kit.deliver(kit.start(), false).await;
+            kit.assert_unsent();
+            assert_eq!(kit.saved()["is_held"], true, "it can't have arrived, also after a restart");
+            kit.set_disk(true).await;
+            kit.deliver(kit.again(), true).await;
+            assert_eq!(kit.sent.borrow().len(), 1);
+        });
+    }
+
+    #[test]
+    fn only_the_save_of_the_message_itself_counts() {
+        let kit = Kit::new();
+        block_on(async {
+            kit.set_disk(false).await;
+            let failed = kit.start();
+            kit.set_disk(true).await;
+            assert_eq!(kit.save().await, Ok(()));
+            kit.deliver(failed, true).await;
+            kit.assert_unsent();
+            // The other way round, a later one that fails takes nothing off the disk.
+            let saved = kit.again();
+            kit.set_disk(false).await;
+            assert!(kit.save().await.is_err());
+            kit.set_disk(true).await;
+            kit.deliver(saved, true).await;
+            assert_eq!(kit.sent.borrow().len(), 1);
+        });
+    }
 
     #[test]
     fn knows_when_a_message_surely_did_not_arrive() {
