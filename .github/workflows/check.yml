@@ -42,3 +42,29 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
+
+  # A job of its own, since a new problem can be found without any change here, and says nothing about the tests.
+  advisories:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      VERSION: "0.22.3"
+      SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cargo-deny
+        run: |
+          name="cargo-deny-$VERSION-x86_64-unknown-linux-musl"
+          folder="$(mktemp -d)"
+          curl --proto '=https' -fsSL --retry 3 -o "$folder/$name.tar.gz" \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/$VERSION/$name.tar.gz"
+          echo "$SHA256  $folder/$name.tar.gz" | sha256sum --check
+          tar -xzf "$folder/$name.tar.gz" -C "$folder"
+          echo "$folder/$name" >> "$GITHUB_PATH"
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST" --profile minimal
+          rustup default "$RUST"
+      - run: cargo deny check advisories

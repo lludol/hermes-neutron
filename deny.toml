@@ -1,0 +1,7 @@
+# What `cargo deny check advisories` looks for in the dependencies.
+
+[advisories]
+# Nearly all of these come through GPUI, and there is nothing to install instead.
+unmaintained = "none"
+unsound = "all"
+yanked = "warn"
