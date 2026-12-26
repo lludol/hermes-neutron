@@ -1,0 +1,191 @@
+//! Sends what the user wrote, in a new chat after making that. What Hermes didn't get goes back to where the user writes.
+
+use super::{ChatEvent, ChatView, Returned, Upload, run, with_references};
+use crate::{
+    ago::now,
+    attachment::Attachment,
+    gateway::{Gateway, Refusal, Subscription},
+    history::History,
+    projects::Home,
+    refs::Kept,
+};
+use anyhow::{Result, bail};
+use gpui::{Context, Window};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+impl ChatView {
+    pub(super) fn send(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.send_message(text, true, window, cx);
+    }
+
+    /// The history gets the text once Hermes has it, if the user `is_typed` it.
+    pub(super) fn send_message(
+        &mut self,
+        text: String,
+        is_typed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
+        let attachments = std::mem::take(&mut self.attachments);
+        let kept = std::mem::take(&mut self.kept);
+        self.attach_error = None;
+        self.rewrite_error = None;
+        self.queue_error = None;
+        let submission = uuid::Uuid::new_v4().to_string();
+        let mut params = self.params(json!({"submission_id": submission}));
+        let creation = self.key.is_new().then(|| {
+            let mut creation =
+                json!({"request_id": self.creation, "source": "gui", "profile": self.key.profile.as_str()});
+            if let Some(choice) = &self.model.wanted {
+                creation["model"] = choice.model.as_str().into();
+                creation["provider"] = choice.provider.as_str().into();
+            }
+            creation
+        });
+        let home = self.home.clone();
+        self.is_preparing = creation.is_some() || !attachments.is_empty();
+        self.sending += 1;
+        self.returned = None;
+        self.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
+        let references = kept.iter().map(Kept::shown).chain(attachments.iter().map(Attachment::reference));
+        let references = references.collect::<Vec<_>>();
+        let shown = with_references(&references, &text);
+        let changes = self.transcript.send(&submission, shown, now());
+        self.changed(changes, cx);
+        self.scroller.update(cx, |scroller, cx| scroller.scroll_to_end(cx));
+        let subscription = self.subscription.clone();
+        let profile = (self.key.machine.clone(), self.key.profile.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            // The message is sent even if the user goes to another chat meanwhile.
+            let sending = async {
+                let mut unseen = None;
+                if let Some(creation) = creation {
+                    let snapshot = create(&gateway, creation, home).await?;
+                    params["session_id"] = snapshot["session_id"].clone();
+                    // It stays here, until the message is sent, if the chat is closed already.
+                    unseen = Subscription::new(&gateway, &snapshot, &params["profile"]);
+                    this.update(cx, |this, cx| this.created(&snapshot, unseen.take(), cx)).ok();
+                }
+                let upload = Upload { gateway: &gateway, session: &session, message: &mut params };
+                upload.run(&kept, &attachments, &text, cx).await?;
+                let result = gateway.call("prompt.submit", params).await;
+                drop((unseen, subscription));
+                result
+            };
+            let result = sending.await;
+            if result.is_ok() && is_typed {
+                cx.update(|_, cx| History::add(&gateway, profile, &text, cx)).ok();
+            }
+            this.update_in(cx, |this, window, cx| {
+                this.is_preparing = false;
+                this.sending -= 1;
+                cx.notify();
+                let error = match result {
+                    Ok(receipt) => {
+                        let id = receipt["admission_id"].as_str().unwrap_or_default();
+                        let changes = this.transcript.accepted(&submission, id);
+                        return this.changed(changes, cx);
+                    }
+                    Err(error) => format!("Your message may not have been sent. {error}"),
+                };
+                let changes = this.transcript.send_failed(&submission, error);
+                this.changed(changes, cx);
+                let files = attachments.iter().map(|it| it.key.clone()).collect();
+                this.returned = Some(Returned {
+                    submission,
+                    text: text.clone(),
+                    files,
+                    kept: kept.clone(),
+                    is_stored: false,
+                });
+                this.draft_files().splice(0..0, attachments);
+                this.give_back(text, kept, window, cx);
+                cx.emit(ChatEvent::NotSent);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Puts a message that wasn't sent back to where the user writes.
+    pub(super) fn give_back(
+        &mut self,
+        text: String,
+        kept: Vec<Kept>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.put_aside(&text, &kept) {
+            return;
+        }
+        self.kept.splice(0..0, kept);
+        self.composer.update(cx, |composer, cx| {
+            // The user may have written more meanwhile.
+            let both = [text, composer.value().to_string()].join("\n\n");
+            composer.set_value(both.trim().to_owned(), window, cx);
+        });
+    }
+
+    /// Hermes got a message although its receipt was lost, and the chat shows it. So it leaves the box, or Enter would
+    /// send it twice. If the user changed anything of it, it stays.
+    pub(super) fn drop_returned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is behind an answer or an edit comes back first.
+        let is_in_box = !self.answer_box.is_open() && self.editing.is_none();
+        let has_arrived = |it: &mut Returned| it.is_stored || self.transcript.has(&it.submission);
+        let Some(returned) = self.returned.take_if(|it| is_in_box && has_arrived(it)) else { return };
+        if returned.is_same(&self.composer.read(cx).value(), &self.attachments, &self.kept) {
+            self.attachments.clear();
+            self.kept.clear();
+            self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
+        }
+    }
+
+    /// Hermes has the chat now, and its events come from here on.
+    fn created(&mut self, snapshot: &Value, subscription: Option<Subscription>, cx: &mut Context<Self>) {
+        self.session_id = snapshot["session_id"].as_str().unwrap_or_default().to_owned();
+        self.files.update(cx, |files, _| files.set_chat(&self.session_id));
+        self.model.open(snapshot);
+        self.subscription = subscription.map(Arc::new);
+        let seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
+        self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), seq));
+        self.key.id = self.session_id.clone().into();
+        self.files.update(cx, |files, _| files.set_owner(self.key.clone()));
+        self.origin = run::Origin::Chat;
+        cx.emit(ChatEvent::Created);
+        cx.notify();
+    }
+}
+
+/// Makes a chat, in a project if it has one.
+async fn create(gateway: &Gateway, mut params: Value, home: Option<Home>) -> Result<Value> {
+    if let Some(home) = &home {
+        params["project_id"] = home.id.as_str().into();
+        if let Some(folder) = &home.folder {
+            params["cwd"] = folder.as_str().into();
+            params["cwd_explicit"] = true.into();
+        }
+    }
+    loop {
+        let error = match gateway.call("session.create", params.clone()).await {
+            Ok(snapshot) => return Ok(snapshot),
+            Err(error) => error,
+        };
+        let (Some(home), Some(refusal)) = (&home, error.downcast_ref::<Refusal>()) else {
+            return Err(error);
+        };
+        if refusal.data["reason"] == "invalid_project" {
+            bail!("Hermes doesn't have the project {} any more.", home.name);
+        }
+        let field = refusal.data["field"].as_str().unwrap_or_default();
+        match (field.strip_prefix("params.").unwrap_or(field), &home.folder) {
+            ("cwd", Some(folder)) => bail!("The machine doesn't have the folder {folder} of this project."),
+            // An older Hermes doesn't know these, and finds the project by the folder.
+            (field @ ("project_id" | "cwd_explicit"), Some(_)) if params.get(field).is_some() => {
+                params.as_object_mut().map(|params| params.remove(field));
+            }
+            _ => return Err(error),
+        }
+    }
+}

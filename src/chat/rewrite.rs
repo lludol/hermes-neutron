@@ -4,7 +4,8 @@
 use super::{
     ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, UnsentCard, Upload,
     cards::card_button,
-    mutate, newest_page, read_page,
+    model::mutate,
+    read::{newest_page, read_page},
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
     with_references,
 };
