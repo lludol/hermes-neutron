@@ -12,6 +12,7 @@ use crate::{
     chat::Status,
     gateway::{self, Gateway, Refusal},
     groups::{Saving, reason, setup::Calls},
+    ids::EventId,
 };
 use anyhow::{Context as _, Error, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -90,8 +91,8 @@ impl RoomView {
             return cx.notify();
         }
         self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
-        let event = uuid::Uuid::new_v4().to_string();
-        let thread = self.thread().unwrap_or(&event).to_owned();
+        let event = EventId::new(uuid::Uuid::new_v4().to_string());
+        let thread = self.thread().unwrap_or(&event);
         let payload = json!({"text": text, "thread_id": thread});
         let (after, files) = (self.log.cursor(), std::mem::take(&mut self.attachments));
         let start = |outbox: &mut Outbox| outbox.start(self.to_ref(), &event, payload, after, files.clone());
@@ -146,7 +147,7 @@ impl RoomView {
     }
 
     /// Sends the message that is in the outbox, once it is on the disk and Hermes has its files.
-    fn send(&mut self, event: String, files: Vec<Attachment>, saving: Saving, cx: &mut Context<Self>) {
+    fn send(&mut self, event: EventId, files: Vec<Attachment>, saving: Saving, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         self.act_error = None;
         self.update_items(cx);
@@ -271,7 +272,7 @@ impl RoomView {
 async fn deliver(
     gateway: &impl Calls,
     room: &Value,
-    event: &str,
+    event: &EventId,
     saving: Saving,
     ready: impl Future<Output = Result<Vec<Value>>>,
     go: impl FnOnce(Vec<Value>) -> Option<(Value, Saving)>,
@@ -291,7 +292,7 @@ async fn deliver(
         return unsaved(why);
     }
     let mut params = room.clone();
-    params["event_id"] = event.into();
+    params["event_id"] = (**event).into();
     params["payload"] = payload;
     Some(match gateway.call("groups.send", params).await {
         Ok(answer) => Answer::Arrived(answer["event"]["seq"].as_u64()),
@@ -411,12 +412,12 @@ mod tests {
             let room = json!({"room": {"machine": "m", "profile": "p", "id": ROOM}, "title": "A group"});
             let file = Attachment::new("a.txt".into(), vec![1], None).unwrap();
             let (room, payload) = (serde_json::from_value(room).unwrap(), json!({"text": "Hi"}));
-            self.outbox.borrow_mut().start(room, "a", payload, 5, vec![file]);
+            self.outbox.borrow_mut().start(room, &"a".into(), payload, 5, vec![file]);
             self.save()
         }
 
         fn again(&self) -> Saving {
-            assert_eq!(self.outbox.borrow_mut().again(ROOM).unwrap().len(), 1, "the file is lost");
+            assert_eq!(self.outbox.borrow_mut().again(&ROOM.into()).unwrap().len(), 1, "the file is lost");
             self.save()
         }
 
@@ -429,17 +430,17 @@ mod tests {
                 Ok(vec![json!({"attachment_id": "f"})])
             };
             let go = |files| {
-                let payload = self.outbox.borrow_mut().go(ROOM, "a", files, 1000.)?;
+                let payload = self.outbox.borrow_mut().go(&ROOM.into(), &"a".into(), files, 1000.)?;
                 Some((payload, self.save()))
             };
-            let answer = deliver(self, &json!({}), "a", saving, ready, go).await.unwrap();
-            self.outbox.borrow_mut().answer(ROOM, "a", answer);
+            let answer = deliver(self, &json!({}), &"a".into(), saving, ready, go).await.unwrap();
+            self.outbox.borrow_mut().answer(&ROOM.into(), &"a".into(), answer);
         }
 
         /// The words and the file are with the user, who knows why.
         fn assert_unsent(&self) {
             let outbox = self.outbox.borrow();
-            let message = outbox.get(ROOM).unwrap();
+            let message = outbox.get(&ROOM.into()).unwrap();
             assert_eq!((message.stage, message.text(), self.sent.borrow().len()), (Stage::Unsent, "Hi", 0));
             assert!(message.is_whole() && message.unsent.payload["attachments"].is_null());
             let why = message.why.clone().unwrap();

@@ -5,7 +5,8 @@
 //! doesn't have to be a member.
 
 use crate::{
-    chat::{ChatKey, Status, is_hidden},
+    chat::{ChatKey, Key, Status, is_hidden},
+    ids::{ChatId, MemberId, ProfileId, RoomId},
     theme::{profile_hue, spread},
     transcript::string,
 };
@@ -17,18 +18,20 @@ use std::collections::HashMap;
 /// More of a name says nothing.
 const MAX_NAME: usize = 80;
 
+/// The profile is the one whose store has the room.
+pub type RoomKey = Key<RoomId>;
+
 /// A room that can be opened. The field has another name than the one of a chat, so that a saved tab says what
 /// it is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoomRef {
-    /// The profile is the one whose store has the room.
-    pub room: ChatKey,
+    pub room: RoomKey,
     pub title: SharedString,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Room {
-    pub key: ChatKey,
+    pub key: RoomKey,
     pub name: SharedString,
     pub members: Vec<Member>,
     /// The installation of Hermes that has the room, and how often that changed.
@@ -41,18 +44,14 @@ pub struct Room {
 
 impl Room {
     /// Reads a room of the answer to a question about `profile`.
-    pub fn parse(machine: &SharedString, profile: &str, room: &Value) -> Option<Self> {
+    pub fn parse(machine: &SharedString, profile: &ProfileId, room: &Value) -> Option<Self> {
         let id = room["room_id"].as_str().filter(|id| !id.is_empty())?;
         if room["disbanded_at"].is_number() {
             return None;
         }
         // Only the list of all rooms says whose store has it.
-        let profile = room["profile"].as_str().unwrap_or(profile);
-        let key = ChatKey {
-            machine: machine.clone(),
-            profile: profile.to_owned().into(),
-            id: id.to_owned().into(),
-        };
+        let profile = room["profile"].as_str().map_or_else(|| profile.clone(), ProfileId::new);
+        let key = RoomKey { machine: machine.clone(), profile, id: RoomId::new(id) };
         Some(Self {
             key,
             name: clean(string(room, "name")).unwrap_or_else(|| "Group without a name".into()).into(),
@@ -67,7 +66,7 @@ impl Room {
     /// Names the room for what the app remembers of it, however it was found.
     pub fn seen_key(&self) -> ChatKey {
         let machine = self.authority.clone().into();
-        ChatKey { machine, profile: SharedString::default(), id: self.key.id.clone() }
+        ChatKey { machine, profile: ProfileId::default(), id: ChatId::new(self.key.id.text()) }
     }
 
     pub fn to_ref(&self) -> RoomRef {
@@ -98,15 +97,15 @@ impl Room {
     }
 
     pub fn member(&self, id: &str) -> Option<&Member> {
-        self.members.iter().find(|member| member.id == id)
+        self.members.iter().find(|member| *member.id == *id)
     }
 }
 
 /// Who takes part. Only the id names one: several can have the same profile, on different machines.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
-    pub id: String,
-    pub profile: SharedString,
+    pub id: MemberId,
+    pub profile: ProfileId,
     /// What a message calls it after an `@`.
     pub handle: SharedString,
     pub name: SharedString,
@@ -171,8 +170,8 @@ fn member(row: &Value) -> Option<Member> {
         digest: string(target, "capability_digest").to_owned(),
     });
     Some(Member {
-        id: id.to_owned(),
-        profile: profile.to_owned().into(),
+        id: MemberId::new(id),
+        profile: ProfileId::new(profile),
         handle: handle.into(),
         called: name.clone().into(),
         name: name.into(),
@@ -210,7 +209,7 @@ pub fn merge<'a>(
     is_connected: impl Fn(&SharedString) -> bool,
 ) -> Vec<Room> {
     let rank = |room: &Room| (room.epoch, is_connected(&room.key.machine));
-    let mut merged: HashMap<SharedString, &Room> = HashMap::new();
+    let mut merged: HashMap<RoomId, &Room> = HashMap::new();
     for room in rooms {
         merged
             .entry(room.key.id.clone())
@@ -271,7 +270,7 @@ pub mod tests {
     }
 
     pub fn room() -> Room {
-        Room::parse(&"home".into(), "default", &two_machines()).unwrap()
+        Room::parse(&"home".into(), &"default".into(), &two_machines()).unwrap()
     }
 
     fn distance(one: f32, other: f32) -> f32 {
@@ -300,7 +299,7 @@ pub mod tests {
         for member in row["members"].as_array_mut().unwrap() {
             member.as_object_mut().unwrap().remove("display_name");
         }
-        let room = Room::parse(&"home".into(), "work", &row).unwrap();
+        let room = Room::parse(&"home".into(), &"work".into(), &row).unwrap();
         let [home, server] = &room.members[..] else { panic!("{:?}", room.members) };
         assert_eq!((&*home.name, &*server.name), ("default", "default"));
         assert_eq!((&*home.called, &*server.called), ("@hermes", "@hermes-server"));
@@ -334,7 +333,7 @@ pub mod tests {
     fn shows_a_room_once() {
         let there = |machine: &'static str, epoch, updated_at| {
             let room = room();
-            let key = ChatKey { machine: machine.into(), ..room.key };
+            let key = RoomKey { machine: machine.into(), ..room.key };
             Room { key, epoch, updated_at, ..room }
         };
         let pick = |rooms: &[Room]| {
@@ -359,7 +358,7 @@ pub mod tests {
         let parse = |change: Value| {
             let mut row = two_machines();
             row.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
-            Room::parse(&"m".into(), "default", &row)
+            Room::parse(&"m".into(), &"default".into(), &row)
         };
         assert!(parse(json!({"disbanded_at": 5.})).is_none() && parse(json!({"room_id": null})).is_none());
         // An older Hermes lists the rooms of one profile, and doesn't name it.

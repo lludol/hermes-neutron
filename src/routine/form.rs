@@ -6,6 +6,7 @@ use crate::{
     ago::{WEEKDAYS, until, when},
     ask,
     chat::column,
+    ids::ProfileId,
     routines::{
         Created, Routines,
         due::Change,
@@ -79,7 +80,7 @@ impl Kind {
 }
 
 /// A machine and a profile on it.
-type Home = (SharedString, SharedString);
+type Home = (SharedString, ProfileId);
 
 pub struct Form {
     /// The fields as they are in Hermes, for a routine that is there already.
@@ -231,7 +232,7 @@ impl Form {
         let homes = routines.read(cx).homes(cx).into_iter().map(|(id, profile, machine)| {
             let title = match machine {
                 Some(machine) => format!("{machine} · {profile}").into(),
-                None => profile.clone(),
+                None => profile.text(),
             };
             Choice { value: (id, profile), title }
         });

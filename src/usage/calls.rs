@@ -4,6 +4,7 @@ use super::sums::{Day, Model, Use};
 use crate::{
     api::{Request, Session, escape},
     aside::About,
+    ids::ProfileId,
     routines::calls::{Answer, refusal, send},
 };
 use gpui::SharedString;
@@ -34,11 +35,11 @@ fn request(path: String) -> Request {
     Request { method: Method::GET, path, body: None, patience: Some(PATIENCE) }
 }
 
-pub fn models(profile: &str, days: i64) -> Request {
+pub fn models(profile: &ProfileId, days: i64) -> Request {
     request(format!("/api/analytics/models?days={days}&profile={}", escape(profile)))
 }
 
-pub fn days(profile: &str, days: i64) -> Request {
+pub fn days(profile: &ProfileId, days: i64) -> Request {
     request(format!("/api/analytics/usage?days={days}&profile={}", escape(profile)))
 }
 
@@ -150,8 +151,8 @@ mod tests {
 
     #[test]
     fn asks_for_one_profile() {
-        assert_eq!(models("my work", 25).path, "/api/analytics/models?days=25&profile=my%20work");
-        assert_eq!(days("work", 7).path, "/api/analytics/usage?days=7&profile=work");
+        assert_eq!(models(&"my work".into(), 25).path, "/api/analytics/models?days=25&profile=my%20work");
+        assert_eq!(days(&"work".into(), 7).path, "/api/analytics/usage?days=7&profile=work");
     }
 
     #[test]

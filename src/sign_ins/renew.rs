@@ -8,6 +8,7 @@ use super::{
 use crate::{
     ask,
     chat::{code, code_box},
+    ids::ProfileId,
     theme::{Theme, beside_text, icon_slot, loader, profile_hue, selectable},
 };
 use futures::future::join_all;
@@ -49,7 +50,7 @@ struct Renewal {
 pub(super) fn open(
     machine: SharedString,
     provider: SharedString,
-    profiles: Vec<SharedString>,
+    profiles: Vec<ProfileId>,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -191,9 +192,9 @@ impl Renewal {
 
     fn part(&self, index: usize, id: &Id, theme: Theme, cx: &App) -> Div {
         let known = self.known(id, cx);
-        let profile = (self.ids.len() > 1 || id.profile != DEFAULT).then(|| {
+        let profile = (self.ids.len() > 1 || &*id.profile != DEFAULT).then(|| {
             let color = theme.tag(profile_hue(&id.profile));
-            div().min_w_0().truncate().text_xs().text_color(color).child(id.profile.clone())
+            div().min_w_0().truncate().text_xs().text_color(color).child(id.profile.text())
         });
         let command = known.map(|known| known.command.clone()).filter(|command| !command.is_empty());
         let command = match command {

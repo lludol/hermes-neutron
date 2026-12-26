@@ -1,7 +1,10 @@
 //! Up in an empty message box brings back what was typed before, as in a shell. It never sends.
 
 use super::ChatView;
-use crate::history::{Entries, History};
+use crate::{
+    history::{Entries, History},
+    ids::ProfileId,
+};
 use gpui::{Context, Div, Focusable, SharedString, Window, prelude::*};
 use gpui_kit::component::input::{MoveDown, MoveToEnd, MoveUp};
 use std::time::{Duration, Instant};
@@ -76,7 +79,7 @@ impl ChatView {
         }
     }
 
-    fn history_key(&self) -> (SharedString, SharedString) {
+    fn history_key(&self) -> (SharedString, ProfileId) {
         (self.key.machine.clone(), self.key.profile.clone())
     }
 

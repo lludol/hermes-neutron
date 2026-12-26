@@ -6,7 +6,10 @@ use super::{
     stored::{news, text_of},
     string,
 };
-use crate::refs;
+use crate::{
+    ids::{AdmissionId, SubmissionId},
+    refs,
+};
 use serde_json::Value;
 use std::collections::HashSet;
 
@@ -14,9 +17,9 @@ use std::collections::HashSet;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Queued {
     /// What the app that sent the message calls it.
-    pub submission: String,
+    pub submission: SubmissionId,
     /// What the gateway calls it, once it has it.
-    pub id: Option<String>,
+    pub id: Option<AdmissionId>,
     /// What to show for it.
     pub item: Item,
     /// Its text as Hermes has it.
@@ -36,9 +39,9 @@ pub struct Queued {
 }
 
 impl Queued {
-    pub(super) fn new(submission: &str, text: String) -> Self {
+    pub(super) fn new(submission: &SubmissionId, text: String) -> Self {
         Self {
-            submission: submission.to_owned(),
+            submission: submission.clone(),
             id: None,
             raw: text.clone(),
             item: Item::User(text),
@@ -68,8 +71,8 @@ impl Queued {
         let has_pictures = || refs::split_kept(raw).0.iter().any(|it| it.is_seen);
         let can_replace = can("replace") && matches!(item, Item::User(_)) && !has_pictures();
         Self {
-            submission: string(row, "input_id").to_owned(),
-            id: row["admission_id"].as_str().map(str::to_owned),
+            submission: SubmissionId::new(string(row, "input_id")),
+            id: row["admission_id"].as_str().map(AdmissionId::new),
             item,
             raw: raw.to_owned(),
             is_listed: true,
@@ -125,7 +128,7 @@ impl Queued {
 /// A turn that Hermes may not have finished. New messages wait until the user has seen it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lost {
-    pub id: String,
+    pub id: AdmissionId,
     /// The turn's own, which can differ from the chat's current one.
     pub generation: Option<u64>,
     /// The user can't dismiss it yet, since it may still run.
@@ -138,7 +141,7 @@ impl Lost {
     fn parse(row: &Value) -> Self {
         let generation = row["execution_generation"].as_u64();
         Self {
-            id: string(row, "admission_id").to_owned(),
+            id: AdmissionId::new(string(row, "admission_id")),
             generation,
             is_held: generation.is_none() || !row["detached_hold"].is_null(),
             error: None,
@@ -148,10 +151,10 @@ impl Lost {
 
 impl Transcript {
     /// The gateway has the message, and calls it `id`.
-    pub fn accepted(&mut self, submission: &str, id: &str) -> Vec<Change> {
-        if let Some(index) = self.queued.iter().position(|it| it.submission == submission) {
-            self.queued[index].id = Some(id.to_owned());
-            if self.turn.as_deref() == Some(id)
+    pub fn accepted(&mut self, submission: &SubmissionId, id: &AdmissionId) -> Vec<Change> {
+        if let Some(index) = self.queued.iter().position(|it| it.submission == *submission) {
+            self.queued[index].id = Some(id.clone());
+            if self.turn.as_ref() == Some(id)
                 && let Some(queued) = self.queued.remove(index)
             {
                 // Its turn has started already, and nobody could tell that it was this one's.
@@ -162,26 +165,26 @@ impl Transcript {
                 }
                 return vec![change];
             }
-        } else if let Some((sending, _)) = self.sending.as_mut().filter(|it| it.0.submission == submission) {
-            sending.id = Some(id.to_owned());
+        } else if let Some((sending, _)) = self.sending.as_mut().filter(|it| it.0.submission == *submission) {
+            sending.id = Some(id.clone());
         }
         Vec::new()
     }
 
     /// Takes a message out of the queue that will never run on its own.
-    pub fn cancelled(&mut self, id: &str) -> Vec<Change> {
+    pub fn cancelled(&mut self, id: &AdmissionId) -> Vec<Change> {
         if self.edited_was_cancelled(id) {
             return Vec::new();
         }
-        let pushed = self.queued.iter().position(|it| it.is_pushed && it.id.as_deref() == Some(id));
+        let pushed = self.queued.iter().position(|it| it.is_pushed && it.id.as_ref() == Some(id));
         if let Some(message) = pushed.and_then(|index| self.queued.remove(index)) {
             // The turn read it, and has ended.
             self.is_stale = true;
             return self.take(&[message]).into_iter().collect();
         }
-        self.queued.retain(|it| it.id.as_deref() != Some(id));
+        self.queued.retain(|it| it.id.as_ref() != Some(id));
         if self.phase == Phase::Sending
-            && self.sending.as_ref().is_some_and(|it| it.0.id.as_deref() == Some(id))
+            && self.sending.as_ref().is_some_and(|it| it.0.id.as_ref() == Some(id))
         {
             self.finish(ToolState::Stopped);
             return vec![self.push(Item::Notice("Cancelled".into()))];
@@ -196,7 +199,7 @@ impl Transcript {
 
     /// The only message that can be pushed, so that none is read before an earlier one: the first that the turn doesn't
     /// have, nor gets right now, as those `pushing` do.
-    pub fn top(&self, pushing: &HashSet<String>) -> Option<&Queued> {
+    pub fn top(&self, pushing: &HashSet<AdmissionId>) -> Option<&Queued> {
         let is_pushing = |it: &Queued| it.id.as_ref().is_some_and(|id| pushing.contains(id));
         self.queued.iter().find(|it| !it.is_pushed && !is_pushing(it))
     }
@@ -282,8 +285,8 @@ impl Transcript {
     }
 
     /// Takes a message out of the chat that the turn didn't read after all, and returns it.
-    pub(super) fn give_back(&mut self, id: &str, changes: &mut Vec<Change>) -> Option<Queued> {
-        let index = self.taken.iter().position(|it| it.message.id.as_deref() == Some(id))?;
+    pub(super) fn give_back(&mut self, id: &AdmissionId, changes: &mut Vec<Change>) -> Option<Queued> {
+        let index = self.taken.iter().position(|it| it.message.id.as_ref() == Some(id))?;
         let Taken { mut message, entry } = self.taken.remove(index);
         (message.is_pushed, message.is_due) = (false, false);
         let place = entry.and_then(|key| self.entries.iter().position(|it| it.key == key));
@@ -318,7 +321,7 @@ impl Transcript {
         }
         let mut known = std::mem::take(&mut self.queued);
         for row in rows.iter().filter(|row| !is_pushed(row)) {
-            known.extend(self.give_back(string(row, "admission_id"), &mut changes));
+            known.extend(self.give_back(&AdmissionId::new(string(row, "admission_id")), &mut changes));
         }
         self.taken
             .retain(|it| rows.iter().any(|row| row["admission_id"].as_str() == it.message.id.as_deref()));
@@ -326,7 +329,7 @@ impl Transcript {
         // among the stored rows.
         let has_started = |it: &Queued| {
             rows.iter()
-                .any(|row| string(row, "input_id") == it.submission && string(row, "status") == "started")
+                .any(|row| string(row, "input_id") == &*it.submission && string(row, "status") == "started")
         };
         self.is_stale |= known.iter().any(has_started);
         // Hermes can say that it took a message right before it starts the turn. Until then, the message waits here.
@@ -334,12 +337,12 @@ impl Transcript {
             waits_for_start
                 && string(row, "status") == "started"
                 && !is_pushed(row)
-                && known.iter().any(|it| it.submission == string(row, "input_id"))
+                && known.iter().any(|it| &*it.submission == string(row, "input_id"))
         };
         let is_waiting = |row: &&Value| string(row, "status") == "queued" || is_pushed(row) || is_early(row);
         for row in rows.iter().filter(is_waiting) {
             // This can be from before the start of the turn that answers it.
-            if self.phase == Phase::Working && self.has_asked(string(row, "input_id")) {
+            if self.phase == Phase::Working && self.has_asked(&SubmissionId::new(string(row, "input_id"))) {
                 continue;
             }
             let mut queued = Queued::parse(row);
@@ -363,7 +366,7 @@ impl Transcript {
             }
             self.queued.push_back(queued);
         }
-        let is_known = |it: &Queued| rows.iter().any(|row| string(row, "input_id") == it.submission);
+        let is_known = |it: &Queued| rows.iter().any(|row| string(row, "input_id") == &*it.submission);
         let (read, others) =
             known.into_iter().filter(|it| !is_known(it)).partition::<Vec<_>, _>(|it| it.is_pushed);
         self.queued.extend(others.into_iter().filter(|it| !it.is_listed));
@@ -374,20 +377,20 @@ impl Transcript {
     }
 
     /// The user has seen that this turn is lost, so what waits can run.
-    pub fn dismissed(&mut self, id: &str) {
-        self.lost.take_if(|it| it.id == id);
+    pub fn dismissed(&mut self, id: &AdmissionId) {
+        self.lost.take_if(|it| it.id == *id);
     }
 
     /// The gateway didn't let the user dismiss this turn.
-    pub fn dismiss_failed(&mut self, id: &str, error: String) {
-        if let Some(lost) = self.lost.as_mut().filter(|it| it.id == id && !it.is_held) {
+    pub fn dismiss_failed(&mut self, id: &AdmissionId, error: String) {
+        if let Some(lost) = self.lost.as_mut().filter(|it| it.id == *id && !it.is_held) {
             lost.error = Some(error);
         }
     }
 
     /// Takes back a message that the gateway didn't accept.
-    pub fn send_failed(&mut self, submission: &str, error: String) -> Vec<Change> {
-        if let Some(index) = self.queued.iter().rposition(|it| it.submission == submission) {
+    pub fn send_failed(&mut self, submission: &SubmissionId, error: String) -> Vec<Change> {
+        if let Some(index) = self.queued.iter().rposition(|it| it.submission == *submission) {
             self.queued.remove(index);
         } else if self.phase == Phase::Sending {
             self.sending = None;
@@ -420,9 +423,9 @@ mod tests {
     #[test]
     fn queued_messages_come_after_the_turn() {
         let mut chat = Transcript::default();
-        chat.send("one", "one".into(), 1.);
+        chat.send(&"one".into(), "one".into(), 1.);
         chat.apply(&event("message.start", json!({})));
-        assert_eq!(chat.send("two", "two".into(), 2.), []);
+        assert_eq!(chat.send(&"two".into(), "two".into(), 2.), []);
         chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
         assert_eq!(items(&chat).len(), 2);
         chat.apply(&event("message.start", json!({})));
@@ -437,7 +440,7 @@ mod tests {
     #[test]
     fn follows_the_queue_of_the_gateway() {
         let mut chat = working();
-        chat.send("two", "@file:a two".into(), 2.);
+        chat.send(&"two".into(), "@file:a two".into(), 2.);
         assert_eq!(queue(&chat), [("@file:a two", None)]);
         // Another app was faster, and the gateway doesn't have ours yet.
         chat.apply(&event("session.info", json!({"running": true, "pending": [waiting("other", "queued")]})));
@@ -457,19 +460,19 @@ mod tests {
     #[test]
     fn a_cancelled_message_does_not_end_the_turn() {
         let mut chat = working();
-        chat.send("two", "two".into(), 2.);
-        chat.accepted("two", "id-two");
-        chat.send("three", "three".into(), 2.);
+        chat.send(&"two".into(), "two".into(), 2.);
+        chat.accepted(&"two".into(), &"id-two".into());
+        chat.send(&"three".into(), "three".into(), 2.);
         let end = json!({"text": "", "admission_id": "id-two", "outcome": "cancelled"});
         chat.apply(&Event { generation: None, ..event("message.complete", end) });
         assert_eq!((chat.phase, queue(&chat)), (Phase::Working, vec![("three", None)]));
         // The message that is sent right now can be cancelled too.
         let mut chat = Transcript::default();
-        chat.send("one", "one".into(), 1.);
+        chat.send(&"one".into(), "one".into(), 1.);
         chat.apply(&event("session.info", json!({"pending": [waiting("one", "queued")]})));
         assert!(chat.queued.is_empty());
-        chat.accepted("one", "id-one");
-        chat.cancelled("id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
+        chat.cancelled(&"id-one".into());
         assert_eq!((chat.phase, items(&chat).len()), (Phase::Idle, 2));
     }
 
@@ -684,7 +687,7 @@ mod tests {
         let mut chat = working();
         let rows = |rows: Vec<Value>| running([vec![waiting("one", "started")], rows].concat().into());
         let names = |chat: &Transcript, pushing: &[&str]| {
-            let pushing = pushing.iter().map(|it| format!("id-{it}")).collect();
+            let pushing = pushing.iter().map(|it| AdmissionId::new(format!("id-{it}"))).collect();
             let name = |it: Option<&Queued>| it.map(|it| it.text().to_owned()).unwrap_or_default();
             (name(chat.top(&pushing)), name(chat.last()))
         };
@@ -702,7 +705,7 @@ mod tests {
         chat.apply(&rows(vec![file, pushable("c", false)]));
         assert!(!chat.top(&HashSet::new()).unwrap().can_push);
         // One that Hermes doesn't have yet is behind, and can't be changed.
-        chat.send("app-d", "d".into(), 2.);
+        chat.send(&"app-d".into(), "d".into(), 2.);
         assert_eq!(names(&chat, &[]).1, "d");
         assert!(!chat.last().unwrap().has_controls);
         chat.apply(&rows(vec![pushable("c", true)]));
@@ -774,13 +777,13 @@ mod tests {
     fn a_message_that_waits_can_be_refused_or_cancelled() {
         let mut chat = sending();
         chat.apply(&starts("id-wake", "Finished"));
-        chat.send_failed("one", "No".into());
+        chat.send_failed(&"one".into(), "No".into());
         let failed = [Item::Notice("Finished".into()), Item::Error("No".into())];
         assert_eq!((chat.phase, items(&chat), chat.queued.len()), (Phase::Working, failed.to_vec(), 0));
         let mut chat = sending();
         chat.apply(&starts("id-wake", "Finished"));
-        chat.accepted("one", "id-one");
-        chat.cancelled("id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
+        chat.cancelled(&"id-one".into());
         assert_eq!((chat.phase, items(&chat).len(), chat.queued.len()), (Phase::Working, 1, 0));
     }
 
@@ -806,9 +809,9 @@ mod tests {
         chat.apply(&info(json!([lost("two", Some(4))])));
         assert_eq!(chat.lost.as_ref().unwrap().generation, Some(4));
         // The answer about the first one comes late.
-        chat.dismissed("id-one");
+        chat.dismissed(&"id-one".into());
         assert!(chat.lost.is_some());
-        chat.dismissed("id-two");
+        chat.dismissed(&"id-two".into());
         assert_eq!(chat.lost, None);
         chat.apply(&info(json!([lost("three", Some(5))])));
         assert!(chat.lost.is_some());
@@ -845,22 +848,22 @@ mod tests {
         let mut chat = Transcript::default();
         chat.apply(&info(json!([lost("one", Some(3))])));
         assert_eq!(chat.activity(true), None);
-        assert_eq!(chat.send("two", "two".into(), 1.), []);
+        assert_eq!(chat.send(&"two".into(), "two".into(), 1.), []);
         assert_eq!((chat.phase, chat.activity(true).unwrap().as_str()), (Phase::Idle, "Waiting for you"));
-        chat.accepted("two", "id-two");
+        chat.accepted(&"two".into(), &"id-two".into());
         chat.apply(&behind);
         assert_eq!(queue(&chat), [("two", Some("id-two"))]);
-        chat.dismissed("id-one");
+        chat.dismissed(&"id-one".into());
         chat.apply(&info(json!([waiting("two", "queued")])));
         assert_eq!(chat.apply(&start), [Change::Added]);
         assert_eq!((chat.phase, items(&chat), chat.queued.len()), (Phase::Working, two.clone(), 0));
         // It learns of it only later.
         let mut chat = Transcript::default();
-        chat.send("two", "two".into(), 1.);
-        chat.accepted("two", "id-two");
+        chat.send(&"two".into(), "two".into(), 1.);
+        chat.accepted(&"two".into(), &"id-two".into());
         chat.apply(&behind);
         assert_eq!((chat.phase, chat.activity(true).unwrap().as_str()), (Phase::Sending, "Waiting for you"));
-        chat.dismissed("id-one");
+        chat.dismissed(&"id-one".into());
         assert_eq!(chat.apply(&start), []);
         assert_eq!((chat.phase, items(&chat), chat.queued.len()), (Phase::Working, two, 0));
     }
@@ -870,15 +873,15 @@ mod tests {
         let mut chat = Transcript::default();
         chat.apply(&info(json!([lost("one", Some(3))])));
         for name in ["two", "three"] {
-            chat.send(name, name.into(), 1.);
-            chat.accepted(name, &format!("id-{name}"));
+            chat.send(&name.into(), name.into(), 1.);
+            chat.accepted(&name.into(), &AdmissionId::new(format!("id-{name}")));
         }
         chat.apply(&info(json!([
             lost("one", Some(3)),
             waiting("two", "queued"),
             waiting("three", "queued")
         ])));
-        chat.dismissed("id-one");
+        chat.dismissed(&"id-one".into());
         chat.apply(&info(json!([waiting("two", "queued"), waiting("three", "queued")])));
         chat.apply(&Event { message: Some("id-two".into()), ..event("message.start", json!({})) });
         // The first one is shown already, and is no reason to read the chat again.
@@ -900,19 +903,19 @@ mod tests {
         held[0]["detached_hold"] = json!({"remaining_s": 1.});
         let mut chat = Transcript::default();
         chat.apply(&info(one.clone()));
-        chat.dismiss_failed("id-one", "No.".into());
+        chat.dismiss_failed(&"id-one".into(), "No.".into());
         // The chat is read again after an error.
         chat.join(&json!({"pending": one}), &[], None);
         assert_eq!(error(&chat).unwrap(), "No.");
         chat.apply(&info(json!([lost("two", Some(4))])));
         assert_eq!(error(&chat), None);
-        chat.dismiss_failed("id-one", "No.".into());
+        chat.dismiss_failed(&"id-one".into(), "No.".into());
         assert_eq!(error(&chat), None);
         // It is over once the turn was held.
         chat.apply(&info(one.clone()));
-        chat.dismiss_failed("id-one", "No.".into());
+        chat.dismiss_failed(&"id-one".into(), "No.".into());
         chat.apply(&info(held));
-        chat.dismiss_failed("id-one", "No.".into());
+        chat.dismiss_failed(&"id-one".into(), "No.".into());
         assert_eq!(error(&chat), None);
         chat.apply(&info(one));
         assert_eq!(error(&chat), None);

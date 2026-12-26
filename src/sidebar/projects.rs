@@ -1,6 +1,6 @@
 //! What is above the list of all chats: the pinned ones, and the projects with their chats.
 
-use super::{Action, Origin, OriginWidths, ROW_HEIGHT, Sidebar, SidebarEvent, profile_item};
+use super::{Action, OriginWidths, ROW_HEIGHT, Sidebar, SidebarEvent, profile_item};
 use crate::{
     ago::now,
     chat::{ChatKey, ChatRef},
@@ -245,7 +245,7 @@ impl Sidebar {
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let id: Origin = (group.machine.clone(), group.key.clone());
+        let id = (group.machine.clone(), group.key.clone());
         let is_open = self.open_projects.contains(&id);
         let toggle = cx.listener(move |this, _, _, cx| {
             if !this.open_projects.remove(&id) {

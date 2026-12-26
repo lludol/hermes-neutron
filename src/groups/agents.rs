@@ -4,7 +4,10 @@ use super::{
     rooms::clean,
     setup::{Guest, Place},
 };
-use crate::words;
+use crate::{
+    ids::{MemberId, ProfileId},
+    words,
+};
 use gpui::SharedString;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -58,7 +61,7 @@ pub struct Abilities {
 const UPDATE: &str = "Hermes is too old there";
 
 impl Abilities {
-    pub fn parse(profile: &str, answer: &Value) -> Self {
+    pub fn parse(profile: &ProfileId, answer: &Value) -> Self {
         let knows =
             |method: &str| answer["methods"].as_array().is_some_and(|it| it.iter().any(|it| it == method));
         let is_running = answer["driver"] == true;
@@ -82,7 +85,7 @@ impl Abilities {
 }
 
 /// Whether a profile can work for a group of another machine.
-fn guest(profile: &str, answer: &Value, can_invite: bool) -> Result<String, &'static str> {
+fn guest(profile: &ProfileId, answer: &Value, can_invite: bool) -> Result<String, &'static str> {
     if !can_invite {
         return Err(UPDATE);
     }
@@ -103,7 +106,7 @@ fn guest(profile: &str, answer: &Value, can_invite: bool) -> Result<String, &'st
     let is_known = has("protocol_versions", PROTOCOL.into())
         && has("link_modes", "direct".into())
         && catalog["text"] == true
-        && catalog["execution_policy"]["target_profile"] == profile
+        && catalog["execution_policy"]["target_profile"] == **profile
         && catalog["installation_id"] == answer["authority_gateway_id"];
     match catalog["catalog_digest"].as_str() {
         Some(digest) if is_known && !digest.is_empty() => Ok(digest.to_owned()),
@@ -255,7 +258,12 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
             },
         }));
         let place = agent.place.clone();
-        guests.push(Guest { place, member: handle, installation: own.installation.clone(), digest });
+        guests.push(Guest {
+            place,
+            member: MemberId::new(handle),
+            installation: own.installation.clone(),
+            digest,
+        });
     }
     let labels = picked.iter().map(|agent| match has_guests {
         true => display(agent),
@@ -277,8 +285,8 @@ struct Names(HashSet<String>);
 
 impl Names {
     /// Finds a name for a profile. If it is taken, it gets an `end`.
-    fn add(&mut self, profile: &str, end: &str) -> String {
-        let base = if profile == "default" { "hermes" } else { profile };
+    fn add(&mut self, profile: &ProfileId, end: &str) -> String {
+        let base = if &**profile == "default" { "hermes" } else { profile };
         let is_free =
             |name: &str| !RESERVED.contains(&&*name.to_lowercase()) && !self.0.contains(&name.to_lowercase());
         let longer = [base.to_owned(), format!("{base}-{end}")].into_iter();
@@ -335,7 +343,7 @@ pub mod tests {
             place: Place { machine: machine.into(), profile: profile.into() },
             machine_name: machine.into(),
             is_hidden: false,
-            abilities: Some(Ok(Abilities::parse(profile, &answer))),
+            abilities: Some(Ok(Abilities::parse(&profile.into(), &answer))),
         }
     }
 
@@ -381,7 +389,7 @@ pub mod tests {
         let target = json!({"kind": "peer", "peer_id": "install:My Server",
             "installation_id": "install:My Server", "profile": "default", "capability_digest": "d-default"});
         assert_eq!(draft.members[1]["target"], target);
-        assert_eq!(draft.guests[0].member, "hermes-my-server");
+        assert_eq!(draft.guests[0].member, "hermes-my-server".into());
 
         // Most of them are on the server, so it keeps the group.
         let most = pick(&all, &[0, 2, 3]).unwrap();
@@ -445,7 +453,7 @@ pub mod tests {
             }
         });
         let draft = pick(&all, &[0, 1]).unwrap();
-        assert_eq!(draft.home.profile, "work");
+        assert_eq!(draft.home.profile, "work".into());
         // It can still be a guest, for which it needs somebody else.
         assert_eq!(pick(&agents(|_, _, answer| answer["driver"] = false.into()), &[0]), Err(Problem::TooFew));
     }
@@ -455,7 +463,7 @@ pub mod tests {
         let guest = |change: fn(&mut Value)| {
             let mut answer = answer("i", "work", &["work"]);
             change(&mut answer);
-            Abilities::parse("work", &answer).guest
+            Abilities::parse(&"work".into(), &answer).guest
         };
         assert_eq!(guest(|_| {}), Ok("d-work".into()));
         assert!(guest(|it| it["room_link"]["catalog"]["protocol_versions"] = json!([1])).is_err());
@@ -471,7 +479,7 @@ pub mod tests {
     #[test]
     fn names_are_right_for_messages() {
         let mut names = Names::default();
-        let mut add = |profile: &str, end: &str| names.add(profile, end);
+        let mut add = |profile: &str, end: &str| names.add(&profile.into(), end);
         assert_eq!(add("default", "agent"), "hermes");
         assert_eq!(add("Hermes", "server"), "Hermes-server");
         assert_eq!(add("hermes", "server"), "hermes-server-2");

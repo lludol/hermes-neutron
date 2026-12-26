@@ -14,6 +14,7 @@ use crate::{
     api::Session,
     chat::{ChatKey, ChatRef},
     gateway::{Gateway, Refusal},
+    ids::ProfileId,
     origin::{self, OriginWidths},
     sidebar::{Sidebar, notice_box},
     theme::{BAR_HEIGHT, Theme, title_tooltip},
@@ -63,7 +64,7 @@ pub enum InboxEvent {
 
 /// What a profile has.
 struct Mailbox {
-    profile: SharedString,
+    profile: ProfileId,
     items: Vec<Item>,
     /// Why the last question failed. The items are older then.
     error: Option<SharedString>,
@@ -81,7 +82,7 @@ struct Mailbox {
 }
 
 impl Mailbox {
-    fn new(profile: SharedString) -> Self {
+    fn new(profile: ProfileId) -> Self {
         Self {
             profile,
             items: Vec::new(),
@@ -191,7 +192,7 @@ impl Inbox {
         self.machines.iter_mut().find(|machine| machine.id == *id)
     }
 
-    fn mailbox(&mut self, id: &SharedString, profile: &SharedString) -> Option<&mut Mailbox> {
+    fn mailbox(&mut self, id: &SharedString, profile: &ProfileId) -> Option<&mut Mailbox> {
         self.machine(id)?.boxes.iter_mut().find(|mailbox| mailbox.profile == *profile)
     }
 
@@ -217,7 +218,7 @@ impl Inbox {
     /// Takes over the machines and their profiles that are shown, and asks for those that are new.
     pub fn set_profiles(
         &mut self,
-        shown: Vec<(SharedString, SharedString, Vec<SharedString>)>,
+        shown: Vec<(SharedString, SharedString, Vec<ProfileId>)>,
         cx: &mut Context<Self>,
     ) {
         let mut has_changed = false;
@@ -234,7 +235,7 @@ impl Inbox {
             let old = machine.boxes.len();
             machine.boxes.retain(|mailbox| profiles.contains(&mailbox.profile));
             has_changed |= machine.boxes.len() != old;
-            let is_new = |profile: &SharedString| !machine.boxes.iter().any(|it| it.profile == *profile);
+            let is_new = |profile: &ProfileId| !machine.boxes.iter().any(|it| it.profile == *profile);
             let new: Vec<_> = profiles.into_iter().filter(is_new).collect();
             machine.boxes.extend(new.iter().cloned().map(Mailbox::new));
             for profile in new {
@@ -293,7 +294,7 @@ impl Inbox {
     }
 
     /// Asks for the items of a profile now.
-    fn load(&mut self, id: &SharedString, profile: &SharedString, cx: &mut Context<Self>) {
+    fn load(&mut self, id: &SharedString, profile: &ProfileId, cx: &mut Context<Self>) {
         if self.ask(id, profile, Duration::ZERO, cx)
             && let Some(mailbox) = self.mailbox(id, profile)
         {
@@ -312,11 +313,7 @@ impl Inbox {
         let sidebar = self.sidebar.read(cx);
         // A run is never among the chats, unless the user went on with it.
         let changed = mail::changed(payload, |profile, session| {
-            let key = ChatKey {
-                machine: id.clone(),
-                profile: profile.to_owned().into(),
-                id: session.to_owned().into(),
-            };
+            let key = ChatKey { machine: id.clone(), profile: profile.clone(), id: session.clone() };
             self.rows.iter().any(|item| item.key == key) || sidebar.updated_at(&key).is_none()
         });
         let profiles = machine.boxes.iter().map(|mailbox| mailbox.profile.clone());
@@ -337,7 +334,7 @@ impl Inbox {
     fn ask(
         &mut self,
         id: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         delay: Duration,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -385,7 +382,7 @@ impl Inbox {
     fn answered(
         &mut self,
         id: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         answer: Result<Value, Error>,
         asked_at: Instant,
         cx: &mut Context<Self>,
@@ -709,7 +706,7 @@ impl Inbox {
             .child(div().truncate().text_xs().line_height(rems(1.)).text_color(theme.muted).child(preview));
         let content = div()
             // The tooltip belongs to the item, and must go when another one moves here.
-            .id(ElementId::Name(item.key.id.clone()))
+            .id(ElementId::Name(item.key.id.text()))
             .when(self.menu.as_ref() != Some(&item.key), |it| it.tooltip(title_tooltip(tooltip)))
             .size_full()
             .flex()

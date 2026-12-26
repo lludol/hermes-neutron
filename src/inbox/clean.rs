@@ -8,6 +8,7 @@ use crate::{
     api::{Request, Session, escape},
     chat::ChatKey,
     gateway::{Gateway, Refusal},
+    ids::{ChatId, ProfileId},
     routines::calls::{Answer, send},
 };
 use futures::{
@@ -298,7 +299,7 @@ impl Said {
 }
 
 /// Deletes these results of one profile, which are never more than `LIMIT`. Hermes takes 500.
-fn deletion(profile: &str, ids: &[SharedString]) -> Request {
+fn deletion(profile: &ProfileId, ids: &[ChatId]) -> Request {
     let ids = ids.iter().map(|id| &**id).collect::<Vec<_>>();
     let body = Some(json!({"ids": ids, "profile": profile}));
     let path = "/api/sessions/bulk-delete".into();
@@ -326,9 +327,9 @@ fn is_offered(answer: &Answer) -> Option<bool> {
 /// Finds out which of these runs of a profile the user replied to, which blocks. What is missing isn't known.
 fn replies(
     ask: impl Fn(&Request) -> Answer,
-    profile: &str,
-    wanted: &HashSet<SharedString>,
-) -> HashMap<SharedString, Reply> {
+    profile: &ProfileId,
+    wanted: &HashSet<ChatId>,
+) -> HashMap<ChatId, Reply> {
     let mut found = HashMap::new();
     for page in 0..MOST_PAGES {
         // Those that are in the archive are in the inbox too.
@@ -355,10 +356,10 @@ fn replies(
 
 async fn ask_replies(
     session: Session,
-    profile: SharedString,
+    profile: ProfileId,
     keys: &[ChatKey],
     cx: &AsyncApp,
-) -> HashMap<SharedString, Reply> {
+) -> HashMap<ChatId, Reply> {
     let wanted = keys.iter().map(|key| key.id.clone()).collect::<HashSet<_>>();
     let asking = cx.background_spawn(async move { replies(|it| send(&session, it), &profile, &wanted) });
     asking.await
@@ -372,7 +373,7 @@ fn is_gone(item: &Item, list: &[Item]) -> bool {
 }
 
 /// The results of each profile of a machine.
-type Places = Vec<(SharedString, Vec<ChatKey>)>;
+type Places = Vec<(ProfileId, Vec<ChatKey>)>;
 
 /// Groups keys by their machine, and there by their profile.
 fn by_place(keys: Vec<ChatKey>) -> Vec<(SharedString, Places)> {
@@ -397,7 +398,7 @@ struct Outcome {
     kept: Vec<Kept>,
     failure: Option<String>,
     /// The names of the machine and the profile, if the machine isn't connected.
-    away: Option<(SharedString, SharedString)>,
+    away: Option<(SharedString, ProfileId)>,
 }
 
 /// What to say after a deletion, and whether that is an error. Nothing if all of it is gone, since the list shows that.
@@ -701,7 +702,7 @@ impl Inbox {
     }
 
     /// “Home: work”, or only the profile if there is one machine.
-    pub(super) fn place(&self, id: &SharedString, profile: &SharedString, cx: &App) -> String {
+    pub(super) fn place(&self, id: &SharedString, profile: &ProfileId, cx: &App) -> String {
         let machine = self.machines.iter().find(|machine| machine.id == *id);
         match machine.filter(|_| self.sidebar.read(cx).has_machines()) {
             Some(machine) => format!("{}: {profile}", machine.name),
@@ -713,7 +714,7 @@ impl Inbox {
     fn deleted(
         &mut self,
         id: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         gone: Vec<ChatKey>,
         cx: &mut Context<Self>,
     ) {
@@ -739,7 +740,7 @@ impl Inbox {
 async fn delete_in(
     this: &WeakEntity<Inbox>,
     id: &SharedString,
-    profile: &SharedString,
+    profile: &ProfileId,
     keys: &[ChatKey],
     terms: Terms,
     has_draft: &HasDraft,
@@ -821,7 +822,7 @@ async fn delete_in(
 async fn look_again(
     this: &WeakEntity<Inbox>,
     id: &SharedString,
-    profile: &SharedString,
+    profile: &ProfileId,
     chosen: &[Item],
     cx: &mut AsyncApp,
 ) -> (Vec<Item>, Option<String>) {
@@ -1006,29 +1007,28 @@ mod tests {
             let row = |id: usize| json!({"id": format!("r{id}"), "end_reason": "cron_complete"});
             Answer::Said(200, json!({"sessions": ids.map(row).collect::<Vec<_>>(), "total": total}))
         };
-        let wanted =
-            |ids: &[&'static str]| ids.iter().map(|id| (*id).into()).collect::<HashSet<SharedString>>();
+        let wanted = |ids: &[&'static str]| ids.iter().map(|id| (*id).into()).collect::<HashSet<ChatId>>();
         let asked = RefCell::new(Vec::new());
         let ask = |request: &Request| {
             asked.borrow_mut().push(request.path.clone());
             let page_index = asked.borrow().len() - 1;
             page(page_index * PAGE..(page_index + 1) * PAGE, 350)
         };
-        let found = replies(ask, "a b", &wanted(&["r3", "r120"]));
+        let found = replies(ask, &"a b".into(), &wanted(&["r3", "r120"]));
         assert_eq!((found.len(), found["r120"]), (2, Reply::No));
         let first = "/api/sessions?source=cron&archived=include&limit=100&offset=0&profile=a%20b";
         assert_eq!((asked.borrow().len(), &*asked.borrow()[0]), (2, first));
 
         // One that isn't there isn't looked for without an end, and one that Hermes didn't tell of isn't known.
         asked.borrow_mut().clear();
-        assert_eq!(replies(ask, "a", &wanted(&["r3", "gone"])).len(), 1);
+        assert_eq!(replies(ask, &"a".into(), &wanted(&["r3", "gone"])).len(), 1);
         assert_eq!(asked.borrow().len(), 4);
-        assert!(replies(|_| lost(false), "a", &wanted(&["r3"])).is_empty());
+        assert!(replies(|_| lost(false), &"a".into(), &wanted(&["r3"])).is_empty());
     }
 
     #[test]
     fn deletes_with_the_name_of_the_profile() {
-        let request = deletion("work", &["a".into(), "b".into()]);
+        let request = deletion(&"work".into(), &["a".into(), "b".into()]);
         assert_eq!((request.method, &*request.path), (Method::POST, "/api/sessions/bulk-delete"));
         assert_eq!(request.body, Some(json!({"ids": ["a", "b"], "profile": "work"})));
         assert_eq!(probe().body, Some(json!({})), "without ids, Hermes refuses it");
@@ -1096,7 +1096,7 @@ mod tests {
             [("“News” wasn't deleted. There is a reply now.".to_owned(), true)]
         );
         let away = |profile: &str| {
-            let away = Some(("Home".into(), SharedString::from(profile.to_owned())));
+            let away = Some(("Home".into(), ProfileId::from(profile)));
             (format!("Home: {profile}"), Outcome { away, ..Outcome::default() })
         };
         assert_eq!(

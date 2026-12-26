@@ -2,6 +2,7 @@
 
 use crate::{
     device,
+    ids::{ChatId, ProfileId, RequestId},
     transcript::{Event, REQUEST},
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -101,7 +102,7 @@ pub struct Gateway {
     /// With the number of the last change, since an older one may end later.
     offer: Mutex<(u64, Offer)>,
     /// The chats whose events come, by profile and session.
-    followed: Mutex<HashMap<(String, String), Followed>>,
+    followed: Mutex<HashMap<(ProfileId, ChatId), Followed>>,
 }
 
 #[derive(Default)]
@@ -120,19 +121,18 @@ struct Followed {
 /// while Hermes is asked for any.
 pub struct Subscription {
     gateway: Arc<Gateway>,
-    chat: (String, String),
+    chat: (ProfileId, ChatId),
     is_asking: bool,
 }
 
 impl Subscription {
     /// Keeps what the chat has already, while Hermes is asked for it again.
-    pub fn ask(gateway: &Arc<Gateway>, session: &Value, profile: &Value) -> Self {
+    pub fn ask(gateway: &Arc<Gateway>, session: &ChatId, profile: &ProfileId) -> Self {
         Self::add(gateway, session, profile, None)
     }
 
-    fn add(gateway: &Arc<Gateway>, session: &Value, profile: &Value, id: Option<&str>) -> Self {
-        let [session, profile] = [session, profile].map(|it| it.as_str().unwrap_or_default().to_owned());
-        let (chat, is_asking) = ((profile, session), id.is_none());
+    fn add(gateway: &Arc<Gateway>, session: &ChatId, profile: &ProfileId, id: Option<&str>) -> Self {
+        let (chat, is_asking) = ((profile.clone(), session.clone()), id.is_none());
         let mut chats = gateway.followed();
         let followed = chats.entry(chat.clone()).or_default();
         followed.count += 1;
@@ -144,9 +144,10 @@ impl Subscription {
     }
 
     /// Takes the subscription that a chat's snapshot came with.
-    pub fn new(gateway: &Arc<Gateway>, snapshot: &Value, profile: &Value) -> Option<Self> {
+    pub fn new(gateway: &Arc<Gateway>, snapshot: &Value, profile: &ProfileId) -> Option<Self> {
         let id = snapshot["subscription_id"].as_str()?;
-        Some(Self::add(gateway, &snapshot["session_id"], profile, Some(id)))
+        let session = ChatId::new(snapshot["session_id"].as_str().unwrap_or_default());
+        Some(Self::add(gateway, &session, profile, Some(id)))
     }
 }
 
@@ -254,7 +255,7 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
     }
     if let (Some(id), Some(_)) = (frame["id"].as_str(), frame["method"].as_str()) {
         // Hermes asks for something itself, such as a password.
-        let session_id = frame["params"]["session_id"].as_str().unwrap_or_default().to_owned();
+        let session_id = ChatId::new(frame["params"]["session_id"].as_str().unwrap_or_default());
         let kind = REQUEST.to_owned();
         if !id.is_empty() {
             events.try_send(Event { kind, session_id, payload: frame, ..Event::default() }).ok();
@@ -279,7 +280,7 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
 }
 
 impl Gateway {
-    fn followed(&self) -> MutexGuard<'_, HashMap<(String, String), Followed>> {
+    fn followed(&self) -> MutexGuard<'_, HashMap<(ProfileId, ChatId), Followed>> {
         self.followed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -295,13 +296,13 @@ impl Gateway {
     }
 
     /// Answers a request of Hermes. The value may be a password, so it must not get into an error.
-    pub fn respond(&self, id: &str, value: &str) {
+    pub fn respond(&self, id: &RequestId, value: &str) {
         let answer = json!({"jsonrpc": "2.0", "id": id, "result": {"value": value}});
         self.outgoing.try_send(answer.to_string()).ok();
     }
 
     /// Answers a request that is about this computer.
-    pub fn settle(&self, id: &str, result: Result<Value, device::Refusal>) {
+    pub fn settle(&self, id: &RequestId, result: Result<Value, device::Refusal>) {
         let answer = match result {
             Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}),
             Err(refusal) => {
@@ -417,7 +418,7 @@ mod tests {
             assert_eq!(sent["method"], "session.detach");
             Some(sent["params"]["subscription_id"].as_str().unwrap().to_owned())
         };
-        let profile = json!("default");
+        let profile = "default".into();
         let follow = |session: &str, id: &str| {
             let snapshot = json!({"session_id": session, "subscription_id": id});
             Subscription::new(&gateway, &snapshot, &profile)
@@ -429,7 +430,7 @@ mod tests {
         drop(first);
         assert_eq!(detached(), None);
         // The last one goes while Hermes is asked again.
-        let asking = Subscription::ask(&gateway, &json!("a"), &profile);
+        let asking = Subscription::ask(&gateway, &"a".into(), &profile);
         drop(second);
         assert_eq!(detached(), None);
         // Hermes had given up on the earlier one.
@@ -441,17 +442,17 @@ mod tests {
         drop(other);
         assert_eq!(detached().as_deref(), Some("2"));
         // Hermes has refused, so there is nothing to end.
-        drop(Subscription::ask(&gateway, &json!("a"), &profile));
+        drop(Subscription::ask(&gateway, &"a".into(), &profile));
         assert_eq!(detached(), None);
         // Hermes knows an older name of the chat, and answers with the one of today.
         let first = follow("new", "4");
-        let asking = Subscription::ask(&gateway, &json!("old"), &profile);
+        let asking = Subscription::ask(&gateway, &"old".into(), &profile);
         drop(first);
         let second = follow("new", "4");
         drop(asking);
         assert_eq!(detached(), None);
         // It refuses, so what nobody needs any more ends now.
-        let asking = Subscription::ask(&gateway, &json!("old"), &profile);
+        let asking = Subscription::ask(&gateway, &"old".into(), &profile);
         drop(second);
         assert_eq!(detached(), None);
         drop(asking);
@@ -503,9 +504,9 @@ mod tests {
                 assert_eq!(gateway.call("good", json!({"a": 1})).await.unwrap(), json!({"a": 1}));
                 assert_eq!(gateway.call("bad", json!({})).await.unwrap_err().to_string(), "Nope");
                 let request = events.recv().await.unwrap();
-                assert_eq!((request.kind.as_str(), request.session_id.as_str()), (REQUEST, "s"));
+                assert_eq!((request.kind.as_str(), &*request.session_id), (REQUEST, "s"));
                 assert_eq!(request.payload["params"]["command"], "ls");
-                gateway.respond("srq-1", "pw");
+                gateway.respond(&"srq-1".into(), "pw");
                 let lost = gateway.call("good", json!({})).await.unwrap_err();
                 assert_eq!(lost.to_string(), "The connection to Hermes was lost.");
             };

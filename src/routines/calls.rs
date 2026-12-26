@@ -2,10 +2,10 @@
 
 use crate::{
     api::{Request, Session, escape},
-    chat::ChatKey,
+    ids::{ProfileId, RoutineId},
+    routines::RoutineKey,
     transcript::one_line,
 };
-use gpui::SharedString;
 use serde_json::{Value, json};
 use std::{io::ErrorKind, time::Duration};
 use ureq::{Timeout, http::Method};
@@ -56,7 +56,7 @@ pub fn send(session: &Session, request: &Request) -> Answer {
 /// and can say why not to go on. The change goes out once at most.
 pub fn change(
     session: &Session,
-    key: &ChatKey,
+    key: &RoutineKey,
     request: &Request,
     refuse: impl FnOnce(&Value) -> Option<String>,
 ) -> Answer {
@@ -85,7 +85,7 @@ fn find(answer: Answer, id: &str) -> Result<Value, Answer> {
 }
 
 /// The routine can go in the moment after it was found, and then Hermes takes another one.
-fn check_profile(answer: Answer, profile: &str) -> Answer {
+fn check_profile(answer: Answer, profile: &ProfileId) -> Answer {
     let other = match &answer {
         Answer::Said(200..300, job) => job["profile"].as_str().filter(|it| !it.eq_ignore_ascii_case(profile)),
         _ => None,
@@ -96,52 +96,52 @@ fn check_profile(answer: Answer, profile: &str) -> Answer {
     Answer::Lost { may_have_arrived: false, why }
 }
 
-fn request(method: Method, path: &str, profile: &str, body: Option<Value>) -> Request {
+fn request(method: Method, path: &str, profile: &ProfileId, body: Option<Value>) -> Request {
     let mark = if path.contains('?') { '&' } else { '?' };
     let path = format!("/api/cron{path}{mark}profile={}", escape(profile));
     Request { method, path, body, patience: None }
 }
 
-pub fn list(profile: &str) -> Request {
+pub fn list(profile: &ProfileId) -> Request {
     request(Method::GET, "/jobs", profile, None)
 }
 
-pub fn runs(key: &ChatKey, limit: usize) -> Request {
+pub fn runs(key: &RoutineKey, limit: usize) -> Request {
     request(Method::GET, &format!("/jobs/{}/runs?limit={limit}", escape(&key.id)), &key.profile, None)
 }
 
-pub fn targets(profile: &str) -> Request {
+pub fn targets(profile: &ProfileId) -> Request {
     request(Method::GET, "/delivery-targets", profile, None)
 }
 
-pub fn create(profile: &str, body: Value) -> Request {
+pub fn create(profile: &ProfileId, body: Value) -> Request {
     request(Method::POST, "/jobs", profile, Some(body))
 }
 
-pub fn update(key: &ChatKey, changes: Value) -> Request {
+pub fn update(key: &RoutineKey, changes: Value) -> Request {
     let body = json!({"updates": changes});
     request(Method::PUT, &format!("/jobs/{}", escape(&key.id)), &key.profile, Some(body))
 }
 
-pub fn delete(key: &ChatKey) -> Request {
+pub fn delete(key: &RoutineKey) -> Request {
     request(Method::DELETE, &format!("/jobs/{}", escape(&key.id)), &key.profile, None)
 }
 
-fn act(key: &ChatKey, what: &str) -> Request {
+fn act(key: &RoutineKey, what: &str) -> Request {
     request(Method::POST, &format!("/jobs/{}/{what}", escape(&key.id)), &key.profile, None)
 }
 
-pub fn switch(key: &ChatKey, is_paused: bool) -> Request {
+pub fn switch(key: &RoutineKey, is_paused: bool) -> Request {
     act(key, if is_paused { "pause" } else { "resume" })
 }
 
 /// Stops the run that goes on, and leaves the schedule as it is.
-pub fn cancel(key: &ChatKey) -> Request {
+pub fn cancel(key: &RoutineKey) -> Request {
     act(key, "cancel")
 }
 
 /// Starts a run now. Its answer can take as long as the run does.
-pub fn start(key: &ChatKey) -> Request {
+pub fn start(key: &RoutineKey) -> Request {
     Request { patience: Some(LONGEST_RUN), ..act(key, "trigger") }
 }
 
@@ -229,7 +229,7 @@ pub fn changed(answer: Answer) -> Changed {
 #[derive(Debug, PartialEq)]
 pub enum Created {
     Done {
-        id: SharedString,
+        id: RoutineId,
         /// The routine, if Hermes gave it.
         job: Value,
         /// Hermes has it, but it won't run on its own.
@@ -242,7 +242,7 @@ pub enum Created {
 }
 
 pub fn created(answer: Answer) -> Created {
-    let id = |id: &Value| id.as_str().filter(|id| !id.is_empty()).map(|id| id.to_owned().into());
+    let id = |id: &Value| id.as_str().filter(|id| !id.is_empty()).map(RoutineId::new);
     if let Answer::Said(status, answer) = &answer {
         let saved = &answer["detail"];
         if (200..300).contains(status)
@@ -315,13 +315,13 @@ mod tests {
 
     #[test]
     fn names_the_profile_in_each_call() {
-        let key = ChatKey { machine: "m".into(), profile: "my work".into(), id: "a/1".into() };
-        assert_eq!(list("work").path, "/api/cron/jobs?profile=work");
+        let key = RoutineKey { machine: "m".into(), profile: "my work".into(), id: "a/1".into() };
+        assert_eq!(list(&"work".into()).path, "/api/cron/jobs?profile=work");
         assert_eq!(runs(&key, 20).path, "/api/cron/jobs/a%2F1/runs?limit=20&profile=my%20work");
         assert_eq!(switch(&key, true).path, "/api/cron/jobs/a%2F1/pause?profile=my%20work");
         assert_eq!(start(&key).path, "/api/cron/jobs/a%2F1/trigger?profile=my%20work");
         assert_eq!(cancel(&key).path, "/api/cron/jobs/a%2F1/cancel?profile=my%20work");
-        assert!(start(&key).patience.is_some() && list("work").patience.is_none());
+        assert!(start(&key).patience.is_some() && list(&"work".into()).patience.is_none());
         assert_eq!(update(&key, json!({"name": "A"})).body, Some(json!({"updates": {"name": "A"}})));
     }
 
@@ -356,12 +356,12 @@ mod tests {
         }
 
         let of = |profile: &str| Answer::Said(200, json!({"id": "b", "profile": profile}));
-        assert_eq!(check_profile(of("work"), "work"), of("work"));
+        assert_eq!(check_profile(of("work"), &"work".into()), of("work"));
         assert_eq!(
-            check_profile(Answer::Said(200, json!({"ok": true})), "work"),
+            check_profile(Answer::Said(200, json!({"ok": true})), &"work".into()),
             Answer::Said(200, json!({"ok": true}))
         );
-        let Changed::Refused(why) = changed(check_profile(of("default"), "work")) else { panic!() };
+        let Changed::Refused(why) = changed(check_profile(of("default"), &"work".into())) else { panic!() };
         assert!(why.contains("“default”"));
     }
 

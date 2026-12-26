@@ -3,6 +3,7 @@
 
 use crate::{
     groups::rooms::{Room, clean},
+    ids::{EventId, MemberId},
     transcript::one_line,
 };
 use anyhow::{Result, bail};
@@ -27,7 +28,7 @@ const MAX_TOOLS: usize = 4;
 #[derive(Clone, Debug)]
 pub struct Event {
     seq: u64,
-    id: String,
+    id: EventId,
     kind: String,
     actor: Value,
     payload: Value,
@@ -37,7 +38,7 @@ impl Event {
     fn parse(event: &Value) -> Option<Self> {
         Some(Self {
             seq: event["seq"].as_u64()?,
-            id: event["event_id"].as_str()?.to_owned(),
+            id: EventId::new(event["event_id"].as_str()?),
             kind: event["kind"].as_str()?.to_owned(),
             actor: event["actor"].clone(),
             payload: event["payload"].clone(),
@@ -157,7 +158,8 @@ impl Log {
             };
             if event.kind == "turn.tools" {
                 let message = event.text("message_event_id");
-                let is_of = |item: &&mut Item| matches!(&item.kind, Kind::Member(it) if it.event == message);
+                let is_of =
+                    |item: &&mut Item| matches!(&item.kind, Kind::Member(it) if *it.event == *message);
                 if let Some(Kind::Member(message)) =
                     items.iter_mut().rev().find(is_of).map(|item| &mut item.kind)
                 {
@@ -219,8 +221,8 @@ pub enum Kind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Message {
-    event: String,
-    pub member: String,
+    event: EventId,
+    pub member: MemberId,
     pub text: String,
     pub files: Vec<RoomFile>,
     /// The tools that it used, on one line.
@@ -230,7 +232,7 @@ pub struct Message {
 /// A file of a message, which Hermes hands out by the message and its id.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RoomFile {
-    pub event: String,
+    pub event: EventId,
     pub id: String,
     pub name: SharedString,
     pub size: usize,
@@ -274,7 +276,7 @@ fn kind(event: &Event, room: &Room, paused: Option<&str>, is_continued: impl Fn(
             let member = Some(event.text("member_id")).filter(|id| !id.is_empty());
             Some(Kind::Member(Message {
                 event: event.id.clone(),
-                member: member.or(event.actor["id"].as_str()).unwrap_or_default().to_owned(),
+                member: MemberId::new(member.or(event.actor["id"].as_str()).unwrap_or_default()),
                 text: event.text("text").trim().to_owned(),
                 files: files(event),
                 tools: None,

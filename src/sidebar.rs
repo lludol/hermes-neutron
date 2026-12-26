@@ -22,6 +22,7 @@ use crate::{
     chat::{ChatKey, ChatRef, Status, resend::Resends},
     config::Machine,
     gateway::Gateway,
+    ids::{ChatId, ProfileId},
     origin::{self, OriginWidths},
     projects::{Home, Location, Projects},
     seen::Reading,
@@ -84,7 +85,7 @@ const MIN_SEARCH: usize = 2;
 const GONE_TIME: Duration = Duration::from_secs(30);
 
 /// What Hermes does in the chats of one profile, by their ids.
-pub type Statuses = HashMap<String, Status>;
+pub type Statuses = HashMap<ChatId, Status>;
 
 pub enum SidebarEvent {
     /// The chats of the list, or their titles, may have changed.
@@ -92,7 +93,7 @@ pub enum SidebarEvent {
     /// The user chose a chat.
     Open(ChatRef),
     /// The user wants a new chat on a machine, with a profile, and maybe in a project.
-    New(SharedString, SharedString, Option<Home>),
+    New(SharedString, ProfileId, Option<Home>),
     /// The pointer rests on a chat, which the user may open next.
     Hovered(ChatKey),
     /// The user wants to archive a chat, or to delete it.
@@ -155,7 +156,7 @@ struct Source {
     id: SharedString,
     name: SharedString,
     session: Option<Session>,
-    profiles: Vec<SharedString>,
+    profiles: Vec<ProfileId>,
     /// Whether Hermes said which profiles it has, once it answered.
     is_listed: Option<bool>,
     /// What went wrong with the last load.
@@ -166,17 +167,17 @@ struct Source {
     /// How many of these updates Hermes is being asked for.
     asking: usize,
     /// The profiles and ids of the chats that changed since the last one.
-    changed: HashSet<(SharedString, String)>,
+    changed: HashSet<(ProfileId, ChatId)>,
     /// What Hermes last said about its chats, by their profile.
-    statuses: HashMap<SharedString, Statuses>,
+    statuses: HashMap<ProfileId, Statuses>,
     /// What goes on in them besides the turns.
-    work: HashMap<SharedString, Statuses>,
+    work: HashMap<ProfileId, Statuses>,
     /// The same for the chats that this app follows, which is always up to date.
     followed: Followed,
     /// The tags of its chats, by their ids.
-    tags: HashMap<String, Tag>,
+    tags: HashMap<ChatId, Tag>,
     /// The profile that is asked for them, once one is found that has the plugin.
-    tagger: Option<Option<SharedString>>,
+    tagger: Option<Option<ProfileId>>,
     tagging: Task<()>,
     projects: Projects,
     /// There is none while the machine isn't connected.
@@ -186,7 +187,7 @@ struct Source {
 impl Source {
     /// The tag in the title is newer if both have one, since the user may have just typed it.
     fn tag(&self, row: &Row) -> Option<Tag> {
-        let mut ids = std::iter::once(row.key.id.as_str()).chain(row.other_ids.iter().map(String::as_str));
+        let mut ids = std::iter::once(&row.key.id).chain(&row.other_ids);
         row.tag.or_else(|| ids.find_map(|id| self.tags.get(id)).copied())
     }
 
@@ -195,7 +196,7 @@ impl Source {
             return *status;
         }
         let known = [&self.statuses, &self.work].into_iter().filter_map(|it| it.get(&row.key.profile));
-        let ids = std::iter::once(row.key.id.as_str()).chain(row.other_ids.iter().map(String::as_str));
+        let ids = std::iter::once(&row.key.id).chain(&row.other_ids);
         ids.flat_map(|id| known.clone().filter_map(move |it| it.get(id)))
             .copied()
             .max()
@@ -217,7 +218,7 @@ struct Row {
     hue: f32,
     updated_at: Option<f64>,
     reading: Reading,
-    other_ids: Box<[String]>,
+    other_ids: Box<[ChatId]>,
     location: Location,
     /// What a search found in its messages.
     snippet: Option<Snippet>,
@@ -225,17 +226,17 @@ struct Row {
 
 impl Row {
     fn new(machine: &SharedString, chat: &Chat) -> Self {
-        let profile = chat.profile().to_owned().into();
+        let profile = chat.profile();
         let title = chat.title();
         let (title, tag) = tags::split(&title);
         Self {
-            key: ChatKey { machine: machine.clone(), profile, id: chat.id.clone().into() },
+            key: ChatKey { machine: machine.clone(), profile, id: chat.id.clone() },
             title: title.to_owned().into(),
             is_named: chat.is_named(),
             is_pinned: chat.pinned,
             tag,
             text: simplified(&format!("{title} {}", chat.profile())),
-            hue: profile_hue(chat.profile()),
+            hue: profile_hue(&chat.profile()),
             updated_at: chat.updated_at(),
             reading: chat.reading(),
             other_ids: chat.other_ids().cloned().collect(),
@@ -273,7 +274,7 @@ pub struct Sidebar {
     are_pins_closed: bool,
     /// The projects, the one that was used last first. Their chats are in the list too.
     groups: Vec<Group>,
-    open_projects: HashSet<Origin>,
+    open_projects: HashSet<(SharedString, SharedString)>,
     shows_all_projects: bool,
     /// What is above the list.
     lines: Vec<Line>,
@@ -524,8 +525,7 @@ impl Sidebar {
         let mut requests = Vec::new();
         for source in &self.sources {
             let Some(session) = &source.session else { continue };
-            let is_shown =
-                |profile: &SharedString| !self.hidden.contains(&(source.id.clone(), profile.clone()));
+            let is_shown = |profile: &ProfileId| !self.hidden.contains(&(source.id.clone(), profile.clone()));
             for profile in self.profiles_of(source).into_iter().filter(is_shown) {
                 requests.push((source.id.clone(), session.clone(), profile));
             }
@@ -621,7 +621,7 @@ impl Sidebar {
                 if let Some(source) = this.source(&id) {
                     match profiles {
                         Ok(profiles) => {
-                            source.profiles = profiles.into_iter().map(SharedString::from).collect();
+                            source.profiles = profiles;
                             source.is_listed = Some(true);
                         }
                         // The profiles that have chats can still be chosen.
@@ -657,7 +657,7 @@ impl Sidebar {
             let reading = cx.background_spawn(async move {
                 for tagger in taggers {
                     // After a failure, the tags stay as they are.
-                    if let Some(tags) = session.run(|client| client.tags(tagger.as_deref())).ok()? {
+                    if let Some(tags) = session.run(|client| client.tags(tagger.as_ref())).ok()? {
                         return Some((Some(tagger), tags));
                     }
                 }
@@ -796,7 +796,7 @@ impl Sidebar {
     }
 
     /// The profiles whose chats Hermes can be asked about.
-    pub fn profiles(&self, machine: &SharedString) -> Vec<SharedString> {
+    pub fn profiles(&self, machine: &SharedString) -> Vec<ProfileId> {
         self.sources.iter().find(|it| it.id == *machine).map_or(Vec::new(), |it| self.profiles_of(it))
     }
 
@@ -805,7 +805,7 @@ impl Sidebar {
         self.sources.iter().find(|it| it.id == *machine)?.is_listed
     }
 
-    fn profiles_of(&self, source: &Source) -> Vec<SharedString> {
+    fn profiles_of(&self, source: &Source) -> Vec<ProfileId> {
         if !source.profiles.is_empty() {
             return source.profiles.clone();
         }
@@ -818,7 +818,7 @@ impl Sidebar {
     pub fn set_statuses(
         &mut self,
         machine: &SharedString,
-        new: Vec<(SharedString, Statuses)>,
+        new: Vec<(ProfileId, Statuses)>,
         cx: &mut Context<Self>,
     ) {
         let Some(source) = self.source(machine) else { return };
@@ -837,7 +837,7 @@ impl Sidebar {
     pub fn set_work(
         &mut self,
         machine: &SharedString,
-        work: HashMap<SharedString, Statuses>,
+        work: HashMap<ProfileId, Statuses>,
         cx: &mut Context<Self>,
     ) {
         if let Some(source) = self.source(machine).filter(|source| source.work != work) {
@@ -876,7 +876,7 @@ impl Sidebar {
     }
 
     /// The machines and their profiles that are shown, which are those that a new chat can have.
-    pub fn choices(&self) -> Vec<(SharedString, SharedString, Vec<SharedString>)> {
+    pub fn choices(&self) -> Vec<(SharedString, SharedString, Vec<ProfileId>)> {
         let choices = self.sources.iter().map(|source| {
             let mut profiles = self.profiles_of(source);
             // The chat would not be in the list.
@@ -939,7 +939,7 @@ impl Sidebar {
     }
 
     /// The machine and the profile of the chat that changed last, or else the first ones.
-    pub fn usual_profile(&self) -> Option<(SharedString, SharedString)> {
+    pub fn usual_profile(&self) -> Option<(SharedString, ProfileId)> {
         let row = self
             .rows
             .iter()
@@ -1382,7 +1382,7 @@ impl Sidebar {
                 .child(
                     div()
                         // The tooltip belongs to the chat, and must go when another one moves here.
-                        .id(gpui::ElementId::Name(row.key.id.clone()))
+                        .id(gpui::ElementId::Name(row.key.id.text()))
                         .when(self.menu.as_ref() != Some(&row.key), |it| it.tooltip(title_tooltip(tooltip)))
                         .size_full()
                         .flex()
@@ -1487,10 +1487,10 @@ impl Render for Sidebar {
 }
 
 /// A profile in a menu, which asks for its color each time, since the colors can change while it is open.
-fn profile_item(profile: SharedString) -> PopupMenuItem {
+fn profile_item(profile: ProfileId) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
         let dot = profile_dot(Theme::of(cx).tag(profile_hue(&profile)));
-        div().flex().items_center().gap_2().child(beside_text().child(dot)).child(profile.clone())
+        div().flex().items_center().gap_2().child(beside_text().child(dot)).child(profile.text())
     })
 }
 

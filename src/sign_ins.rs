@@ -11,6 +11,7 @@ use crate::{
     api::Session,
     chat::visible,
     gateway::{self, Gateway},
+    ids::ProfileId,
     limits::Limits,
     sidebar::notice_box,
     store,
@@ -41,7 +42,7 @@ const PAUSES: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(30), 
 struct Id {
     machine: SharedString,
     provider: SharedString,
-    profile: SharedString,
+    profile: ProfileId,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -103,9 +104,9 @@ struct Book {
 impl Book {
     /// Takes over what Hermes says about one sign-in. Events and answers can overtake each other, so what it checked
     /// earlier is left out.
-    fn take(&mut self, machine: &SharedString, profile: Option<&SharedString>, payload: &Value) {
+    fn take(&mut self, machine: &SharedString, profile: Option<&ProfileId>, payload: &Value) {
         let (Some(said), Some(provider)) = (said(payload), payload["provider"].as_str()) else { return };
-        let named = || payload["profile"].as_str().unwrap_or(DEFAULT).to_owned().into();
+        let named = || ProfileId::new(payload["profile"].as_str().unwrap_or(DEFAULT));
         let id = Id {
             machine: machine.clone(),
             provider: provider.to_owned().into(),
@@ -144,7 +145,7 @@ impl Book {
 
     /// Takes over all sign-ins of a profile. Hermes leaves out those that it doesn't have. What it said `since` the
     /// question is newer than its answer.
-    fn take_all(&mut self, machine: &SharedString, profile: &SharedString, answer: &Value, since: u64) {
+    fn take_all(&mut self, machine: &SharedString, profile: &ProfileId, answer: &Value, since: u64) {
         let Some(rows) = answer["providers"].as_array() else { return };
         rows.iter().for_each(|row| self.take(machine, Some(profile), row));
         let is_listed = |id: &Id| rows.iter().any(|row| row["provider"] == *id.provider);
@@ -172,12 +173,8 @@ impl Book {
     }
 
     /// The providers of a machine that need the user, with the profiles of each. Those are in the order of `shown`.
-    fn notices(
-        &self,
-        machine: &SharedString,
-        shown: &[SharedString],
-    ) -> Vec<(SharedString, Vec<SharedString>)> {
-        let mut notices = Vec::<(SharedString, Vec<SharedString>)>::new();
+    fn notices(&self, machine: &SharedString, shown: &[ProfileId]) -> Vec<(SharedString, Vec<ProfileId>)> {
+        let mut notices = Vec::<(SharedString, Vec<ProfileId>)>::new();
         for (id, known) in self.known.iter().filter(|(id, _)| id.machine == *machine) {
             if known.state != State::Stale || self.dismissed.contains(id) || !shown.contains(&id.profile) {
                 continue;
@@ -201,13 +198,13 @@ pub struct Source {
     pub gateway: Option<Arc<Gateway>>,
     /// Its login, as long as there is a connection.
     pub session: Option<Session>,
-    pub profiles: Vec<SharedString>,
+    pub profiles: Vec<ProfileId>,
 }
 
 struct Machine {
     source: Source,
     /// The profiles that this connection has asked about.
-    asked: HashSet<SharedString>,
+    asked: HashSet<ProfileId>,
     /// This Hermes doesn't watch any sign-in.
     is_old: bool,
     asking: Vec<Task<()>>,
@@ -309,7 +306,7 @@ impl SignIns {
     }
 
     /// Whether Hermes couldn't renew the sign-in that a profile has for a provider.
-    pub fn is_stale(&self, machine: &SharedString, profile: &SharedString, provider: &str) -> bool {
+    pub fn is_stale(&self, machine: &SharedString, profile: &ProfileId, provider: &str) -> bool {
         let provider = provider.to_owned().into();
         let id = Id { machine: machine.clone(), provider, profile: profile.clone() };
         self.book.state(&id) == Some(State::Stale)
@@ -332,7 +329,7 @@ fn name(provider: &SharedString, cx: &mut App) -> SharedString {
 async fn ask(
     this: WeakEntity<SignIns>,
     machine: SharedString,
-    profile: SharedString,
+    profile: ProfileId,
     gateway: Arc<Gateway>,
     cx: &mut AsyncApp,
 ) {
@@ -387,7 +384,7 @@ pub fn renew_button(
     button: Button,
     machine: SharedString,
     provider: SharedString,
-    profiles: Vec<SharedString>,
+    profiles: Vec<ProfileId>,
 ) -> Button {
     button.label("How to renew").outline().on_click(move |_, window, cx| {
         renew::open(machine.clone(), provider.clone(), profiles.clone(), window, cx);
@@ -409,7 +406,7 @@ pub fn notices(several: bool, theme: Theme, window: &mut Window, cx: &mut App) -
         let sign = Icon::new(IconName::TriangleAlert).xsmall().text_color(theme.warning);
         let names = profiles.iter().filter(|_| has_profiles).map(|profile| {
             let color = theme.tag(profile_hue(profile));
-            div().min_w_0().truncate().text_color(color).child(profile.clone())
+            div().min_w_0().truncate().text_color(color).child(profile.text())
         });
         let machine_name = name.map(|name| div().min_w_0().truncate().text_color(theme.faint).child(name));
         let has_place = has_profiles || machine_name.is_some();
@@ -473,11 +470,12 @@ mod tests {
     }
 
     fn shown(book: &Book) -> Vec<(SharedString, Vec<SharedString>)> {
-        book.notices(&HOME, &[MAIN, WORK])
+        let notices = book.notices(&HOME, &[ProfileId::new(MAIN), ProfileId::new(WORK)]);
+        notices.into_iter().map(|(name, of)| (name, of.iter().map(ProfileId::text).collect())).collect()
     }
 
     fn id(profile: SharedString) -> Id {
-        Id { machine: HOME, provider: "anthropic".into(), profile }
+        Id { machine: HOME, provider: "anthropic".into(), profile: ProfileId::new(profile) }
     }
 
     #[test]
@@ -487,7 +485,7 @@ mod tests {
         assert_eq!(shown(&book), [("anthropic".into(), vec![MAIN])]);
         // An answer that was overtaken by the event.
         book.take(&HOME, None, &payload("anthropic", "healthy", 3.));
-        book.take(&HOME, Some(&MAIN), &payload("anthropic", "stale", 2.));
+        book.take(&HOME, Some(&ProfileId::new(MAIN.clone())), &payload("anthropic", "stale", 2.));
         assert!(shown(&book).is_empty());
     }
 
@@ -498,8 +496,12 @@ mod tests {
         book.take(&HOME, None, &payload("nous", "stale", 1.));
         book.take(&HOME, None, &payload("anthropic", "stale", 1.));
         assert_eq!(shown(&book), [("anthropic".into(), vec![MAIN, WORK]), ("nous".into(), vec![MAIN])]);
-        assert_eq!(book.notices(&HOME, &[WORK]), [("anthropic".into(), vec![WORK])], "one is hidden");
-        assert!(book.notices(&"server".into(), &[MAIN, WORK]).is_empty());
+        assert_eq!(
+            book.notices(&HOME, &[ProfileId::new(WORK)]),
+            [("anthropic".into(), vec![ProfileId::new(WORK)])],
+            "one is hidden"
+        );
+        assert!(book.notices(&"server".into(), &[ProfileId::new(MAIN), ProfileId::new(WORK)]).is_empty());
     }
 
     #[test]
@@ -528,7 +530,7 @@ mod tests {
         assert_eq!(shown(&book).len(), 1);
         // The same after a start, when only the answer is there.
         let mut book = Book { dismissed: HashSet::from([id(MAIN), id(WORK)]), ..Book::default() };
-        book.take_all(&HOME, &MAIN, &json!({"providers": []}), 0);
+        book.take_all(&HOME, &ProfileId::new(MAIN.clone()), &json!({"providers": []}), 0);
         assert_eq!(book.dismissed, HashSet::from([id(WORK)]));
     }
 
@@ -539,11 +541,11 @@ mod tests {
         book.take(&HOME, None, &of_work(payload("anthropic", "stale", 1.)));
         let since = book.heard;
         book.take(&HOME, None, &payload("nous", "stale", 2.));
-        book.take_all(&HOME, &MAIN, &json!({"providers": []}), since);
+        book.take_all(&HOME, &ProfileId::new(MAIN.clone()), &json!({"providers": []}), since);
         assert_eq!(shown(&book), [("anthropic".into(), vec![WORK]), ("nous".into(), vec![MAIN])]);
         assert_eq!(book.state(&id(MAIN)), Some(State::Absent));
         // No list is no answer.
-        book.take_all(&HOME, &WORK, &json!({}), book.heard);
+        book.take_all(&HOME, &ProfileId::new(WORK.clone()), &json!({}), book.heard);
         assert_eq!(shown(&book).len(), 2);
     }
 
@@ -553,7 +555,12 @@ mod tests {
         book.take(&HOME, None, &payload("anthropic", "stale", 900.));
         book.reconnected(&HOME);
         assert_eq!(shown(&book).len(), 1, "it stays until Hermes says something else");
-        book.take_all(&HOME, &MAIN, &json!({"providers": [payload("anthropic", "healthy", 5.)]}), book.heard);
+        book.take_all(
+            &HOME,
+            &ProfileId::new(MAIN.clone()),
+            &json!({"providers": [payload("anthropic", "healthy", 5.)]}),
+            book.heard,
+        );
         assert!(shown(&book).is_empty());
     }
 

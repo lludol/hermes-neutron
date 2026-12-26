@@ -226,7 +226,7 @@ impl Usage {
                 let days: Vec<_> = part.days.iter().flatten().copied().collect();
                 if days.iter().any(|day| day.used != Use::default()) {
                     parts.push(Part {
-                        name: part.profile.clone(),
+                        name: part.profile.text(),
                         machine: Some(machine.source.name.clone()),
                         color: self.color(index, &part.profile, theme),
                         total: days.iter().map(|day| measure.of(&day.used)).sum(),

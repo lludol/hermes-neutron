@@ -54,6 +54,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 - What costs money goes out once for each click, and never again by itself, also after a lost answer. Then the app says that it may have arrived. The app asks again only where Hermes takes the same id once: `src/chat/waiting.rs`.
 - Hermes is asked when it says that something changed, and not from time to time. Exceptions are named in their part.
 - What isn't known is missing, and never 0 or a guess.
+- An id has a type of its own, so that a chat can't stand in the place of its profile: `src/ids.rs`. A text becomes an id where it comes in, such as in an answer of Hermes or a new `uuid`, and never at a call to make it fit.
 - What deletes has one place in the code. If the user deletes something, the app asks first, looks once more, and deletes only what the question counted.
 
 ## How the app looks

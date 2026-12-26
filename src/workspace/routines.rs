@@ -2,8 +2,9 @@
 
 use super::Workspace;
 use crate::{
-    chat::ChatKey,
+    ids::{ProfileId, RoutineId},
     routine::{RoutineEvent, RoutineView},
+    routines::RoutineKey,
     routines::{RoutineRef, Routines, RoutinesEvent},
     tiles::Tab,
 };
@@ -21,7 +22,8 @@ impl Workspace {
             RoutinesEvent::Open(routine) => self.open_routine(routine, window, cx),
             RoutinesEvent::New => {
                 let nobody = SharedString::default;
-                let routine = ChatKey { machine: nobody(), profile: nobody(), id: nobody() };
+                let routine =
+                    RoutineKey { machine: nobody(), profile: ProfileId::default(), id: RoutineId::default() };
                 self.open_routine(&RoutineRef { routine, title: "New routine".into() }, window, cx);
             }
             RoutinesEvent::Gone(key) => {

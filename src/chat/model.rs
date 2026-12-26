@@ -28,7 +28,7 @@ impl ChatView {
     pub(super) fn load_catalog(&mut self, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         let params = match self.key.is_new() {
-            true => json!({"profile": self.key.profile.as_str()}),
+            true => json!({"profile": self.key.profile}),
             false => self.params(json!({})),
         };
         cx.spawn(async move |this, cx| {

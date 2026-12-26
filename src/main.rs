@@ -15,6 +15,7 @@ mod gateway;
 mod groups;
 mod highlight;
 mod history;
+mod ids;
 mod inbox;
 mod joined;
 mod layout;

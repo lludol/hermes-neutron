@@ -8,6 +8,7 @@ use super::{
 };
 use crate::{
     gateway::Refusal,
+    ids::AdmissionId,
     refs,
     theme::{Theme, icon_slot, loader, push_icon},
     transcript::{Item, Phase, Queued},
@@ -68,7 +69,7 @@ impl PushFailure {
 
 impl ChatView {
     /// Takes a message out of the queue. If its turn started meanwhile, Hermes stops it.
-    fn cancel_queued(&mut self, id: String, cx: &mut Context<Self>) {
+    fn cancel_queued(&mut self, id: AdmissionId, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone().filter(|_| !self.pushing.contains(&id)) else { return };
         self.cancelling.insert(id.clone());
         self.queue_error = None;
@@ -106,7 +107,7 @@ impl ChatView {
     }
 
     /// Hands a message in the queue to the running turn, which goes on. What became of it comes with the queue.
-    fn push_queued(&mut self, id: String, cx: &mut Context<Self>) {
+    fn push_queued(&mut self, id: AdmissionId, cx: &mut Context<Self>) {
         let message = self.next_to_push().filter(|it| it.id.as_ref() == Some(&id));
         let can_push = message.is_some_and(|it| it.can_push) && !self.cancelling.contains(&id);
         let Some(gateway) = self.gateway.clone().filter(|_| can_push) else { return };
@@ -131,12 +132,12 @@ impl ChatView {
         .detach();
     }
 
-    fn push_failed(&mut self, id: &str, error: &anyhow::Error, cx: &mut Context<Self>) {
+    fn push_failed(&mut self, id: &AdmissionId, error: &anyhow::Error, cx: &mut Context<Self>) {
         match PushFailure::of(error) {
             PushFailure::Waits => self.note_push(STAYS_QUEUED, cx),
             // It has left the queue, or does so any moment.
             PushFailure::Started => {
-                if self.transcript.queued.iter().any(|it| it.id.as_deref() == Some(id)) {
+                if self.transcript.queued.iter().any(|it| it.id.as_ref() == Some(id)) {
                     self.note_push("It runs already", cx);
                 }
             }
@@ -285,7 +286,7 @@ impl ChatView {
         // Once the running turn has it, Hermes can't take it back.
         let is_pushing = self.is_pushing(message);
         // While the user changes it, only that can happen to it.
-        let is_edited = id.is_some() && self.edited_queued() == id.as_deref();
+        let is_edited = id.is_some() && self.edited_queued() == id.as_ref();
         let can_cancel = self.is_ready() && id.is_some() && !is_cancelling && !is_pushing && !is_edited;
         let edit = self.edit_queued_button(message, theme, cx);
         let push = if is_pushing {

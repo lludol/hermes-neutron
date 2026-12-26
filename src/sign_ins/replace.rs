@@ -4,6 +4,7 @@
 use crate::{
     api::{Request, Session, escape},
     aside::About,
+    ids::ProfileId,
     routines::calls::{Answer, send},
 };
 use futures::future::{Either, select};
@@ -99,7 +100,7 @@ fn find(answer: &Value) -> Old {
 
 /// Asks Hermes for the sign-ins of a profile, until `timeout`. The rest of the answer has parts of tokens in it, and is
 /// forgotten here.
-pub async fn ask(session: Session, profile: &str, timeout: Task<()>) -> Old {
+pub async fn ask(session: Session, profile: &ProfileId, timeout: Task<()>) -> Old {
     let path = format!("/api/credentials/pool?profile={}", escape(profile));
     let request = Request { method: Method::GET, path, body: None, patience: Some(PATIENCE) };
     let answer = session.aside(About::SignIns, move |session| match send(session, &request) {

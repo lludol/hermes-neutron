@@ -215,8 +215,8 @@ impl Sidebar {
 /// The chat as Markdown, without the secrets that Hermes finds in it.
 async fn fetch(gateway: &Gateway, key: &ChatKey) -> Result<String> {
     let params = json!({
-        "session_id": key.id.as_ref(),
-        "profile": key.profile.as_ref(),
+        "session_id": key.id,
+        "profile": key.profile,
         "format": "md",
         "redact": true,
     });

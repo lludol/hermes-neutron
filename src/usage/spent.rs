@@ -14,6 +14,7 @@ use super::{
 use crate::{
     ago,
     gateway::{self, Gateway},
+    ids::ProfileId,
     limits::{Key, Limits},
     settings::card,
     theme::{NUMBER_HEIGHT, Theme, main_number, placeholder, title_tooltip},
@@ -128,7 +129,7 @@ fn missing_note(why: Missing, users: &[(Option<&str>, Vec<&str>)]) -> String {
 
 /// The question about a profile. Its name is the only part that changes, so it has to be one that Hermes can have
 /// (`PROFILE_ID_RE`). With another one, Hermes would run something else, or take another profile.
-fn question(profile: &str) -> Option<Value> {
+fn question(profile: &ProfileId) -> Option<Value> {
     let is_plain = |letter: char| letter.is_ascii_lowercase() || letter.is_ascii_digit();
     let is_name = profile.starts_with(is_plain)
         && profile.len() <= 64
@@ -258,7 +259,7 @@ struct Asked {
 /// The questions to one machine, of which only one runs at a time.
 #[derive(Default)]
 pub struct Bills {
-    profiles: HashMap<SharedString, Asked>,
+    profiles: HashMap<ProfileId, Asked>,
     /// It goes on when the page is closed, but only until the program that runs has ended.
     asking: Option<Task<()>>,
     /// New answers wait for the last one. Profiles with the same key would have other numbers until all are read.
@@ -266,7 +267,7 @@ pub struct Bills {
 }
 
 impl Bills {
-    fn want(&mut self, profile: &SharedString, why: Why, now: Instant) {
+    fn want(&mut self, profile: &ProfileId, why: Why, now: Instant) {
         let asked = self.profiles.entry(profile.clone()).or_default();
         asked.is_due |= match (why, asked.at) {
             (Why::Refreshed, _) | (_, None) => true,
@@ -282,16 +283,16 @@ impl Bills {
     /// The profile to ask about now.
     fn next<'a>(
         &mut self,
-        mut profiles: impl Iterator<Item = &'a SharedString>,
+        mut profiles: impl Iterator<Item = &'a ProfileId>,
         now: Instant,
-    ) -> Option<SharedString> {
+    ) -> Option<ProfileId> {
         let next = profiles.find(|it| self.profiles.get(*it).is_some_and(|asked| asked.is_due))?;
         let asked = self.profiles.get_mut(next)?;
         (asked.is_due, asked.at) = (false, Some(now));
         Some(next.clone())
     }
 
-    fn take(&mut self, profile: &SharedString, answer: Result<Spent, Missing>) {
+    fn take(&mut self, profile: &ProfileId, answer: Result<Spent, Missing>) {
         if answer == Err(Missing::TooOld) {
             // It is for the others too.
             self.profiles.values_mut().for_each(|it| it.is_due = false);
@@ -311,7 +312,7 @@ impl Bills {
         }
     }
 
-    fn answer(&self, profile: &SharedString) -> Option<&Result<Spent, Missing>> {
+    fn answer(&self, profile: &ProfileId) -> Option<&Result<Spent, Missing>> {
         self.profiles.get(profile)?.answer.as_ref()
     }
 }
@@ -377,7 +378,7 @@ impl Bill {
 
 impl Machine {
     /// The profiles that have OpenRouter: they used it, or are signed in to it.
-    fn with_openrouter(&self, limits: &Limits) -> Vec<SharedString> {
+    fn with_openrouter(&self, limits: &Limits) -> Vec<ProfileId> {
         let has_it = |part: &&super::Part| {
             let models = part.models.iter().flat_map(|it| &it.models);
             models.into_iter().any(|it| it.provider == OPENROUTER && it.used != Use::default())
@@ -386,7 +387,7 @@ impl Machine {
         self.parts.iter().filter(has_it).map(|part| part.profile.clone()).collect()
     }
 
-    fn next_bill(&mut self) -> Option<(Arc<Gateway>, SharedString)> {
+    fn next_bill(&mut self) -> Option<(Arc<Gateway>, ProfileId)> {
         let gateway = self.source.gateway.clone()?;
         Some((gateway, self.bills.next(self.source.profiles.iter(), Instant::now())?))
     }
@@ -628,10 +629,10 @@ mod tests {
     #[test]
     fn asks_only_for_a_name_that_hermes_can_have() {
         let argv = ["-p", "my-work_2", "usage", "--provider", "openrouter", "--json"];
-        assert_eq!(question("my-work_2").unwrap()["argv"], json!(argv));
+        assert_eq!(question(&"my-work_2".into()).unwrap()["argv"], json!(argv));
         for name in ["", "-p", "--yolo", "_a", "My work", "Work", "a b", "a;b", "é", "../a", &"a".repeat(65)]
         {
-            assert_eq!(question(name), None, "{name}");
+            assert_eq!(question(&name.into()), None, "{name}");
         }
     }
 
@@ -746,7 +747,7 @@ mod tests {
 
     #[test]
     fn a_program_runs_only_now_and_then() {
-        let (start, profiles) = (Instant::now(), ["a", "b"].map(SharedString::from));
+        let (start, profiles) = (Instant::now(), ["a", "b"].map(ProfileId::from));
         let at = |minutes: u64| start + Duration::from_secs(minutes * 60);
         let mut bills = Bills::default();
         let mut asks = |why, minutes| {
@@ -768,7 +769,7 @@ mod tests {
 
     #[test]
     fn new_numbers_wait_for_the_last_profile() {
-        let (now, [a, b]) = (Instant::now(), ["a", "b"].map(SharedString::from));
+        let (now, [a, b]) = (Instant::now(), ["a", "b"].map(ProfileId::from));
         let total = |bills: &Bills, profile| {
             bills.answer(profile).and_then(|it| it.as_ref().ok()).and_then(|it| it.total)
         };
@@ -791,7 +792,7 @@ mod tests {
 
     #[test]
     fn an_old_hermes_is_asked_once() {
-        let (now, profiles) = (Instant::now(), ["a", "b"].map(SharedString::from));
+        let (now, profiles) = (Instant::now(), ["a", "b"].map(ProfileId::from));
         let mut bills = Bills::default();
         profiles.iter().for_each(|it| bills.want(it, Why::Opened, now));
         let first = bills.next(profiles.iter(), now).unwrap();

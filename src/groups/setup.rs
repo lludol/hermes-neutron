@@ -10,7 +10,10 @@
 //! agent, together with the one that it is shown.
 
 use super::rooms::Room;
-use crate::gateway::{Gateway, Refusal};
+use crate::{
+    gateway::{Gateway, Refusal},
+    ids::{MemberId, ProfileId, RoomId},
+};
 use anyhow::{Error, Result, anyhow};
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
@@ -43,14 +46,14 @@ impl Calls for Arc<Gateway> {
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Place {
     pub machine: SharedString,
-    pub profile: SharedString,
+    pub profile: ProfileId,
 }
 
 /// What a group is made of. It has no secret.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     /// It is made once, so that a second try can't make another group.
-    pub room: String,
+    pub room: RoomId,
     pub name: String,
     pub members: Vec<Value>,
     pub home: Place,
@@ -61,7 +64,7 @@ pub struct Plan {
     pub made_at: f64,
     /// The guests, by their member, whose machines may have given a grant. It is saved before they are asked.
     #[serde(default)]
-    pub invited: Vec<String>,
+    pub invited: Vec<MemberId>,
     /// The user was told that there is no group, so nothing of it may stay.
     #[serde(default)]
     pub is_given_up: bool,
@@ -71,7 +74,7 @@ pub struct Plan {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Guest {
     pub place: Place,
-    pub member: String,
+    pub member: MemberId,
     pub installation: String,
     pub digest: String,
 }
@@ -137,7 +140,7 @@ pub async fn make<C: Calls>(
         Err(error) => return Err(undo(plan, machines, save, error, None).await),
     };
     let room = Room::parse(&plan.home.machine, &plan.home.profile, &answer["room"]);
-    let Some(room) = room.filter(|room| *room.key.id == plan.room) else {
+    let Some(room) = room.filter(|room| room.key.id == plan.room) else {
         let error = anyhow!("Hermes gave an answer that makes no sense.");
         return Err(undo(plan, machines, save, error, None).await);
     };
@@ -201,7 +204,7 @@ async fn register<C: Calls>(
     let (catalog, endpoint) = (&invitation["catalog"], &invitation["endpoint"]);
     let is_right = catalog["installation_id"] == guest.installation.as_str()
         && catalog["catalog_digest"] == guest.digest.as_str()
-        && invitation["target_profile"] == guest.place.profile.as_str()
+        && invitation["target_profile"] == *guest.place.profile
         && endpoint["url"].as_str().is_some_and(|url| !url.is_empty());
     if !is_right {
         return Err(Changed.into());
@@ -238,7 +241,7 @@ impl std::error::Error for Changed {}
 async fn invite<C: Calls>(
     lender: &C,
     guest: &Guest,
-    room: &str,
+    room: &RoomId,
     authority: &str,
     epoch: u64,
 ) -> Result<Value> {
@@ -262,11 +265,11 @@ async fn invite<C: Calls>(
     }
 }
 
-async fn is_seated<C: Calls>(home: &C, room: &Room, member: &str) -> bool {
+async fn is_seated<C: Calls>(home: &C, room: &Room, member: &MemberId) -> bool {
     let params = json!({"profile": room.key.profile, "room_id": room.key.id});
     let Ok(state) = home.call("groups.state", params).await else { return false };
     let mut routes = state["driver_status"]["peer_routes"].as_array().into_iter().flatten();
-    routes.any(|route| route["member_id"] == member && route["status"] == "ready")
+    routes.any(|route| route["member_id"] == **member && route["status"] == "ready")
 }
 
 /// Takes everything back that there may be of a group. Returns whether nothing is left.
@@ -303,7 +306,7 @@ async fn revoke<C: Calls>(lender: &C, plan: &Plan, guest: &Guest) -> Result<()> 
 /// Looks for the group. Hermes doesn't say in a clear way that a single one isn't there.
 async fn find<C: Calls>(home: &C, plan: &Plan) -> Result<Option<Value>> {
     let rooms = list(home, "groups.list", json!({"profile": plan.home.profile})).await?;
-    Ok(rooms.0.into_iter().find(|room| room["room_id"] == plan.room.as_str()))
+    Ok(rooms.0.into_iter().find(|room| room["room_id"] == *plan.room))
 }
 
 /// Reads all pages of a list of rooms, and the profiles whose rooms couldn't be read.
@@ -311,7 +314,7 @@ pub async fn list<C: Calls>(
     gateway: &C,
     method: &str,
     mut params: Value,
-) -> Result<(Vec<Value>, Vec<String>)> {
+) -> Result<(Vec<Value>, Vec<ProfileId>)> {
     let (mut rooms, mut unread) = (Vec::new(), Vec::new());
     params["limit"] = LIST_LIMIT.into();
     let mut offset = 0;
@@ -320,7 +323,7 @@ pub async fn list<C: Calls>(
         let answer = gateway.call(method, params.clone()).await?;
         rooms.extend(answer["rooms"].as_array().cloned().unwrap_or_default());
         let names = answer["unread_profiles"].as_array().into_iter().flatten().filter_map(Value::as_str);
-        unread.extend(names.map(str::to_owned));
+        unread.extend(names.map(ProfileId::new));
         match answer["next_offset"].as_u64() {
             Some(next) if next > offset => offset = next,
             _ => return Ok((rooms, unread)),
@@ -343,8 +346,7 @@ pub async fn clean<C: Calls>(plan: &Plan, machines: &Machines<C>) -> bool {
         let Ok(state) = home.call("groups.state", params).await else { return false };
         let routes = state["driver_status"]["peer_routes"].as_array().cloned().unwrap_or_default();
         // Whether it can be reached just now says nothing about that.
-        let is_seated =
-            |guest: &Guest| routes.iter().any(|route| route["member_id"] == guest.member.as_str());
+        let is_seated = |guest: &Guest| routes.iter().any(|route| route["member_id"] == *guest.member);
         if plan.guests.iter().all(is_seated) {
             return true;
         }
@@ -691,7 +693,7 @@ mod tests {
         assert!(matches!(result, Err(Failure::Undone { is_left: true, is_noted: false, .. })), "{result:?}");
         // What is on the disk is enough to do it after a restart.
         let saved = serde_json::from_value::<Plan>(saved.unwrap()).unwrap();
-        assert!(!world.borrow().grants.is_empty() && saved.invited == ["hermes-server"]);
+        assert!(!world.borrow().grants.is_empty() && saved.invited == ["hermes-server".into()]);
         assert!(block_on(clean(&saved, &machines)) && world.borrow().grants.is_empty());
     }
 

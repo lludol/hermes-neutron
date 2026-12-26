@@ -21,6 +21,7 @@ use self::{
 use crate::{
     api::Session,
     gateway::Gateway,
+    ids::ProfileId,
     limits::{Key, Limits, Why},
     settings::defaults::sentence,
     theme::hues_apart,
@@ -58,14 +59,14 @@ pub struct Source {
     /// Missing while the machine isn't connected.
     pub session: Option<Session>,
     pub gateway: Option<Arc<Gateway>>,
-    pub profiles: Vec<SharedString>,
+    pub profiles: Vec<ProfileId>,
     /// Whether Hermes said which profiles there are, also hidden ones. Before it answers, some can be missing.
     pub is_listed: Option<bool>,
 }
 
 /// What a profile used. It is only there for the time that the page shows.
 struct Part {
-    profile: SharedString,
+    profile: ProfileId,
     models: Option<Models>,
     days: Option<Vec<Day>>,
     /// Why one of them is missing.
@@ -76,7 +77,7 @@ struct Part {
 }
 
 impl Part {
-    fn new(profile: SharedString) -> Self {
+    fn new(profile: ProfileId) -> Self {
         Self { profile, models: None, days: None, error: None, is_asking: false, asking: Task::ready(()) }
     }
 
@@ -116,7 +117,7 @@ impl Machine {
         (self.source.id.clone(), part.profile.clone())
     }
 
-    fn part(&mut self, profile: &SharedString) -> Option<&mut Part> {
+    fn part(&mut self, profile: &ProfileId) -> Option<&mut Part> {
         self.parts.iter_mut().find(|part| part.profile == *profile)
     }
 }
@@ -124,7 +125,7 @@ impl Machine {
 pub struct Usage {
     machines: Vec<Machine>,
     /// The hue of each profile of all machines. It goes by their names alone, and not by what was read.
-    hues: BTreeMap<SharedString, f32>,
+    hues: BTreeMap<ProfileId, f32>,
     /// Some profiles are hidden everywhere in the app, and so here.
     hides_profiles: bool,
     is_in_view: bool,
@@ -184,8 +185,8 @@ impl Usage {
             return;
         }
         self.hides_profiles = hides_profiles;
-        let names = sources.iter().flat_map(|it| &it.profiles).map(AsRef::as_ref);
-        self.hues = hues_apart(names).into_iter().map(|(name, hue)| (name.to_owned().into(), hue)).collect();
+        let names = sources.iter().flat_map(|it| &it.profiles).map(|it| &**it);
+        self.hues = hues_apart(names).into_iter().map(|(name, hue)| (ProfileId::new(name), hue)).collect();
         let mut old = std::mem::take(&mut self.machines);
         for source in sources {
             let index = old.iter().position(|it| it.source.id == source.id);
@@ -338,7 +339,7 @@ impl Usage {
         }
         let of = |machine: &Machine| {
             let users = users.iter().filter(|(id, _)| *id == machine.source.id);
-            let users: Vec<_> = users.map(|(_, profile)| profile.as_ref()).collect();
+            let users: Vec<_> = users.map(|(_, profile)| &**profile).collect();
             let users = (!users.is_empty()).then(|| users.join(", "))?;
             Some(match self.machines.len() {
                 1 => users,
@@ -415,7 +416,7 @@ impl Usage {
 
     fn ask(
         id: SharedString,
-        profile: SharedString,
+        profile: ProfileId,
         session: Session,
         days: i64,
         cx: &mut Context<Self>,
@@ -452,7 +453,7 @@ impl Usage {
     fn take(
         &mut self,
         id: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Part),
     ) {

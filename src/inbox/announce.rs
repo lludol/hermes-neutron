@@ -2,8 +2,7 @@
 //! the desktop.
 
 use super::mail::Item;
-use crate::chat::ChatKey;
-use gpui::SharedString;
+use crate::{chat::ChatKey, ids::ChatId};
 use std::collections::HashSet;
 
 /// What the inbox of a profile has had, to tell what comes new.
@@ -45,7 +44,7 @@ pub enum News {
 pub struct Waiting {
     items: Vec<Item>,
     /// The sessions of all results that came. Two connections can lead to the same Hermes.
-    told: HashSet<SharedString>,
+    told: HashSet<ChatId>,
 }
 
 impl Waiting {
@@ -291,7 +290,7 @@ mod tests {
         a.preview = "⚠️ Cron 'R&D' failed: the login ran out.".into();
         assert_eq!(one(&a, None, true, true).1, "Failed: the login ran out.");
         assert_eq!(one(&a, None, false, true).1, "Failed");
-        a.preview = SharedString::default();
+        a.preview = "".into();
         assert_eq!(one(&a, None, true, false).1, "Finished without an answer");
         assert_eq!(one(&a, None, true, true).1, "Failed");
         let items = [a, item("m", "b", 1.)];

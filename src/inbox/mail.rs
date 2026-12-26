@@ -2,6 +2,7 @@
 
 use crate::{
     chat::{ChatKey, ChatRef, Status},
+    ids::{ChatId, ProfileId, RoutineId},
     theme::profile_hue,
     transcript::one_line,
 };
@@ -19,7 +20,7 @@ pub struct Item {
     /// The name of the routine.
     pub name: SharedString,
     /// The routine itself.
-    pub job: SharedString,
+    pub job: RoutineId,
     /// The start of what Hermes wrote. It can be empty.
     pub preview: SharedString,
     /// In seconds since the Unix epoch.
@@ -40,16 +41,16 @@ impl Item {
 }
 
 /// The items of a profile, from the answer of `inbox.list`. What can't be read is left out.
-pub fn parse(machine: &SharedString, profile: &SharedString, answer: &Value) -> Vec<Item> {
+pub fn parse(machine: &SharedString, profile: &ProfileId, answer: &Value) -> Vec<Item> {
     let hue = profile_hue(profile);
     let item = |item: &Value| {
         let text = |name: &str| one_line(item[name].as_str().unwrap_or_default());
-        let id = item["session_id"].as_str().filter(|id| !id.is_empty())?.to_owned().into();
+        let id = ChatId::new(item["session_id"].as_str().filter(|id| !id.is_empty())?);
         let name = [text("job_name"), text("job_id")].into_iter().find(|name| !name.is_empty());
         Some(Item {
             key: ChatKey { machine: machine.clone(), profile: profile.clone(), id },
             name: name.unwrap_or_else(|| "Untitled".into()).into(),
-            job: text("job_id").into(),
+            job: RoutineId::new(text("job_id")),
             preview: text("preview").into(),
             delivered_at: item["delivered_at"].as_f64().unwrap_or(0.),
             is_unread: item["unread"] == true,
@@ -111,9 +112,9 @@ impl Reads {
     }
 
     /// Corrects the list of a profile, which was asked for at `asked_at`.
-    pub fn correct(&mut self, machine: &str, profile: &str, items: &mut [Item], asked_at: Instant) {
+    pub fn correct(&mut self, machine: &str, profile: &ProfileId, items: &mut [Item], asked_at: Instant) {
         self.0.retain(|key, mark| {
-            let is_other = *key.machine != *machine || *key.profile != *profile;
+            let is_other = *key.machine != *machine || key.profile != *profile;
             is_other || mark.known_at.is_none_or(|known_at| known_at > asked_at)
         });
         self.apply(items, asked_at);
@@ -182,27 +183,27 @@ impl Pace {
 pub enum Changed {
     /// Hermes doesn't say which.
     All,
-    Only(Vec<SharedString>),
+    Only(Vec<ProfileId>),
 }
 
 /// Reads the event `sessions.changed`, which comes every two seconds while Hermes writes in any chat.
 /// `is_news` says whether a session of a profile may be a run of a routine.
-pub fn changed(payload: &Value, is_news: impl Fn(&str, &str) -> bool) -> Changed {
+pub fn changed(payload: &Value, is_news: impl Fn(&ProfileId, &ChatId) -> bool) -> Changed {
     let Some(changes) = payload["changes"].as_array().filter(|changes| !changes.is_empty()) else {
         let profiles = payload["profiles"].as_array().filter(|profiles| !profiles.is_empty());
         let names = |profiles: &Vec<Value>| {
-            profiles.iter().filter_map(|it| Some(it.as_str()?.to_owned().into())).collect()
+            profiles.iter().filter_map(|it| it.as_str().map(ProfileId::new)).collect()
         };
         return profiles.map_or(Changed::All, |profiles| Changed::Only(names(profiles)));
     };
     let mut only = Vec::new();
     for change in changes {
-        let Some(profile) = change["profile"].as_str() else { return Changed::All };
+        let Some(profile) = change["profile"].as_str().map(ProfileId::new) else { return Changed::All };
         let ids = ["session_ids", "deleted_ids"].map(|name| change[name].as_array());
         let mut ids = ids.into_iter().flatten().flatten().filter_map(Value::as_str).peekable();
         let is_vague = change["full_refresh"] == true || ids.peek().is_none();
-        if is_vague || ids.any(|id| is_news(profile, id)) {
-            only.push(profile.to_owned().into());
+        if is_vague || ids.any(|id| is_news(&profile, &ChatId::new(id))) {
+            only.push(profile);
         }
     }
     Changed::Only(only)
@@ -263,7 +264,7 @@ mod tests {
         let at = |seconds| start + Duration::from_secs(seconds);
         let is_unread = |reads: &mut Reads, profile: &'static str, asked_at| {
             let mut items = [item(profile, "a", 1.)];
-            reads.correct("m", profile, &mut items, asked_at);
+            reads.correct("m", &profile.into(), &mut items, asked_at);
             items[0].is_unread
         };
         let key = item("work", "a", 1.).key;
@@ -337,7 +338,7 @@ mod tests {
 
     #[test]
     fn finds_the_profiles_that_changed() {
-        let is_news = |profile: &str, id: &str| profile == "work" && id.starts_with("run");
+        let is_news = |profile: &ProfileId, id: &ChatId| &**profile == "work" && id.starts_with("run");
         let only = |names: &[&'static str]| Changed::Only(names.iter().map(|name| (*name).into()).collect());
         // An older Hermes only says that something changed.
         assert_eq!(changed(&json!({}), is_news), Changed::All);

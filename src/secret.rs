@@ -3,6 +3,7 @@
 
 use crate::{
     chat::cards::{card_button, card_buttons},
+    ids::RequestId,
     theme::Theme,
     transcript::Secret,
 };
@@ -19,7 +20,7 @@ pub struct SecretEvent(pub String);
 
 pub struct Fields {
     /// The prompt that they are for.
-    pub id: String,
+    pub id: RequestId,
     secret: Secret,
     inputs: Vec<Entity<InputState>>,
     /// Without a connection, nothing can be sent.
@@ -29,7 +30,7 @@ pub struct Fields {
 impl EventEmitter<SecretEvent> for Fields {}
 
 impl Fields {
-    pub fn new(id: String, secret: Secret, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(id: RequestId, secret: Secret, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let names: &[_] = match &secret {
             Secret::Sudo { .. } => &[("Password", true)],
             Secret::Variable { .. } => &[("Value", true)],

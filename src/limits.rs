@@ -8,6 +8,7 @@ use crate::{
     ago,
     api::{Request, Session, escape},
     aside::About,
+    ids::ProfileId,
     routines::calls::{Answer, send},
     theme::{Theme, small_text_width},
 };
@@ -63,7 +64,7 @@ const ANY: SharedString = SharedString::new_static("");
 const MOST_ACCOUNTS: usize = 6;
 
 /// A machine and a profile of it.
-pub type Key = (SharedString, SharedString);
+pub type Key = (SharedString, ProfileId);
 
 /// Why somebody wants to know.
 #[derive(Clone, Copy, PartialEq)]

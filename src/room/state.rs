@@ -4,6 +4,7 @@ use crate::{
     chat::Status,
     effect::{self, Fact},
     groups::rooms::{self, Member},
+    ids::MemberId,
 };
 use serde_json::Value;
 use std::{collections::HashMap, ops::Range};
@@ -20,7 +21,7 @@ pub struct State {
     pub most_continues: u64,
     /// Hermes says when something changes, so it is hardly ever asked.
     pub has_events: bool,
-    routes: HashMap<String, Route>,
+    routes: HashMap<MemberId, Route>,
     routing: Routing,
     /// Why the last try to start the agents failed.
     pub error: Option<String>,
@@ -29,7 +30,7 @@ pub struct State {
 /// What a member does now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Activity {
-    pub member: String,
+    pub member: MemberId,
     pub is_waiting: bool,
     pub is_stopping: bool,
     pub tool: Option<String>,
@@ -39,7 +40,7 @@ pub struct Activity {
 /// What the user has to decide before a member goes on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decision {
-    pub member: String,
+    pub member: MemberId,
     pub task: String,
     /// The try that the answer is for.
     pub generation: u64,
@@ -87,7 +88,12 @@ impl Decision {
             _ => Asked::Other,
         };
         let generation = action["execution_generation"].as_u64().unwrap_or(0);
-        Self { member: text(&action["member_id"]), task: text(&action["task_id"]), generation, kind }
+        Self {
+            member: MemberId::new(text(&action["member_id"])),
+            task: text(&action["task_id"]),
+            generation,
+            kind,
+        }
     }
 }
 
@@ -145,7 +151,7 @@ impl State {
         let array = |value: &Value| value.as_array().cloned().unwrap_or_default();
         let activity = array(&driver["member_activity"]).into_iter().filter_map(|activity| {
             Some(Activity {
-                member: activity["member_id"].as_str()?.to_owned(),
+                member: MemberId::new(activity["member_id"].as_str()?),
                 is_waiting: activity["status"] == "queued",
                 is_stopping: activity["status"] == "stopping",
                 tool: activity["tool"].as_str().and_then(rooms::clean),
@@ -158,7 +164,7 @@ impl State {
                 "needs_reauthorization" => Route::Expired,
                 _ => Route::Unreachable,
             };
-            Some((route["member_id"].as_str()?.to_owned(), status))
+            Some((MemberId::new(route["member_id"].as_str()?), status))
         });
         let routing = match (context["routing"].as_str(), context["lead_member_id"].as_str()) {
             (Some("lead"), Some(lead)) => Routing::Lead(lead.to_owned()),
@@ -190,7 +196,7 @@ impl State {
     /// in its answer. Hermes lets somebody choose only for a new thread, and asks all agents in any other.
     pub fn audience(&self, members: &[Member], text: &str, is_new_thread: bool) -> String {
         let mentioned = mentioned(members, text);
-        let name = |id: &str| members.iter().find(|it| it.id == id).map(|it| it.called.to_string());
+        let name = |id: &str| members.iter().find(|it| *it.id == *id).map(|it| it.called.to_string());
         match (&mentioned[..], if is_new_thread { &self.routing } else { &Routing::Everyone }) {
             ([], Routing::Lead(lead)) if name(lead).is_some() => {
                 format!("{} chooses who answers", name(lead).unwrap_or_default())
@@ -348,7 +354,8 @@ mod tests {
     #[test]
     fn says_who_is_asked() {
         let members = room().members;
-        let ids = |text: &str| mentioned(&members, text).iter().map(|it| it.id.clone()).collect::<Vec<_>>();
+        let ids =
+            |text: &str| mentioned(&members, text).iter().map(|it| it.id.to_string()).collect::<Vec<_>>();
         assert_eq!(ids("Hi @hermes-server, and you?"), ["hermes-server"]);
         assert_eq!(ids("@HERMES go"), ["default"]);
         assert_eq!(ids("@default go"), ["default"], "the profile of the one on the room's machine");

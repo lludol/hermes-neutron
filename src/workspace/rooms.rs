@@ -4,7 +4,11 @@ use super::{Workspace, tag};
 use crate::{
     chat::ChatKey,
     files::{self, Copies},
-    groups::{Groups, GroupsEvent, rooms::RoomRef},
+    groups::{
+        Groups, GroupsEvent,
+        rooms::{RoomKey, RoomRef},
+    },
+    ids::{ChatId, ProfileId},
     room::{RoomEvent, RoomView},
     tiles::Tab,
     transcript::Event,
@@ -12,8 +16,12 @@ use crate::{
 use gpui::{Context, Entity, SharedString, Window, prelude::*};
 
 /// Names the draft of a group, however the group was found.
-fn draft_key(room: &ChatKey) -> ChatKey {
-    ChatKey { machine: SharedString::default(), profile: SharedString::default(), id: room.id.clone() }
+fn draft_key(room: &RoomKey) -> ChatKey {
+    ChatKey {
+        machine: SharedString::default(),
+        profile: ProfileId::default(),
+        id: ChatId::new(room.id.text()),
+    }
 }
 
 impl Workspace {
@@ -40,17 +48,17 @@ impl Workspace {
     }
 
     /// The user knows that a group is gone, so its tab goes without a word.
-    fn room_deleted(&mut self, key: &ChatKey, window: &mut Window, cx: &mut Context<Self>) {
+    fn room_deleted(&mut self, key: &RoomKey, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.tiles.read(cx).rooms().into_iter().find(|room| room.read(cx).key.id == key.id);
         if let Some(room) = open {
-            let tag = tag(&room.read(cx).key);
+            let tag = tag(room.read(cx).key.parts());
             if self.notified.remove(&tag) {
                 cx.dismiss_system_notification(&tag).detach();
             }
             self.tiles.update(cx, |tiles, cx| tiles.remove(&room.into(), window, cx));
         }
         self.drafts.remove(&draft_key(key));
-        Copies::chat_left("", "", Some(&key.id), &key.id, cx);
+        Copies::group_left(&key.id, cx);
         cx.notify();
     }
 
@@ -104,7 +112,7 @@ impl Workspace {
                 RoomEvent::Asks => "An agent needs your answer.",
             };
             if !window.is_window_active() {
-                let (tag, title) = (tag(&room.read(cx).key), room.read(cx).title().clone());
+                let (tag, title) = (tag(room.read(cx).key.parts()), room.read(cx).title().clone());
                 this.notify(tag, title, text, cx);
             }
         })
@@ -141,7 +149,7 @@ impl Workspace {
     }
 
     /// Tells the groups which of them are open, since these ask for themselves, and which the user sees.
-    pub(super) fn mark_rooms(&self, active: Option<ChatKey>, cx: &mut Context<Self>) {
+    pub(super) fn mark_rooms(&self, active: Option<RoomKey>, cx: &mut Context<Self>) {
         let tiles = self.tiles.read(cx);
         let rooms = tiles.rooms();
         let in_view: Vec<_> = tiles.in_view().iter().filter_map(Tab::room).cloned().collect();

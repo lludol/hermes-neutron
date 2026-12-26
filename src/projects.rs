@@ -1,6 +1,7 @@
 //! The projects of Hermes: names for folders on its machine. A chat belongs to the project that its folder is
 //! in, unless somebody put it into another one.
 
+use crate::ids::ProfileId;
 use gpui::SharedString;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -27,7 +28,7 @@ struct Folder {
 /// Where a chat of a project starts.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Home {
-    pub profile: SharedString,
+    pub profile: ProfileId,
     /// The project's id in that profile.
     pub id: SharedString,
     pub name: SharedString,
@@ -55,14 +56,14 @@ pub struct Location {
 /// The projects of a machine.
 #[derive(Default)]
 pub struct Projects {
-    entries: HashMap<SharedString, Vec<Entry>>,
+    entries: HashMap<ProfileId, Vec<Entry>>,
     all: Vec<Project>,
     by_folder: HashMap<String, usize>,
 }
 
 impl Projects {
     /// Takes over what some profiles have. The others keep what was known.
-    pub fn update(&mut self, new: Vec<(SharedString, Vec<Entry>)>) -> bool {
+    pub fn update(&mut self, new: Vec<(ProfileId, Vec<Entry>)>) -> bool {
         let has_changed = new.iter().any(|(profile, entries)| self.entries.get(profile) != Some(entries));
         if !has_changed {
             return false;
@@ -100,7 +101,7 @@ impl Projects {
     }
 
     /// The index of the project that a chat belongs to.
-    pub fn of(&self, profile: &str, location: &Location) -> Option<usize> {
+    pub fn of(&self, profile: &ProfileId, location: &Location) -> Option<usize> {
         if self.all.is_empty() {
             return None;
         }
@@ -159,7 +160,7 @@ mod tests {
         let projects = projects();
         let project = project.map(|id| id.to_owned().into());
         let location = Location { project, folder: folder.map(str::to_owned), repository: None };
-        projects.of(profile, &location).map(|index| projects.all()[index].name.to_string())
+        projects.of(&profile.into(), &location).map(|index| projects.all()[index].name.to_string())
     }
 
     #[test]

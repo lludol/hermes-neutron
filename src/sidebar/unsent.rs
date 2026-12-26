@@ -74,7 +74,7 @@ mod tests {
             copy("going", "", Stage::Going),
             copy("there", "", Stage::Old),
         ];
-        let rows = unlisted(&copies, |key| key.id == "listed").into_iter().map(Row::of_unsent);
+        let rows = unlisted(&copies, |key| key.id == "listed".into()).into_iter().map(Row::of_unsent);
         let rows = rows.map(|row| (row.key.id.to_string(), row.title.to_string())).collect::<Vec<_>>();
         let row = |id: &str, title: &str| (id.to_owned(), title.to_owned());
         // An earlier version saved no title.

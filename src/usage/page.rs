@@ -10,6 +10,7 @@ use super::{
 };
 use crate::{
     ago,
+    ids::ProfileId,
     limits::Limits,
     page,
     routine::heading,
@@ -64,7 +65,7 @@ const NO_PROVIDER: &str = "Hermes didn't record the provider of these calls.";
 /// A profile and what it used, if that is known.
 struct Place<'a> {
     machine: &'a SharedString,
-    profile: &'a SharedString,
+    profile: &'a ProfileId,
     color: Hsla,
     used: Option<Use>,
     is_asking: bool,
@@ -238,9 +239,9 @@ impl Usage {
     /// The color of a profile.
     /// Where several machines have a profile with the same name, each has its own shade.
     /// Profiles whose hues are close are moved apart: `hues` of `set_sources`.
-    pub(super) fn color(&self, machine: usize, profile: &SharedString, theme: Theme) -> Hsla {
+    pub(super) fn color(&self, machine: usize, profile: &ProfileId, theme: Theme) -> Hsla {
         let same = self.machines[..machine].iter().filter(|it| it.source.profiles.contains(profile)).count();
-        theme.area(self.hues[profile.as_ref()], same)
+        theme.area(self.hues[profile], same)
     }
 
     /// Whose model it is, for the chosen provider or for all.
@@ -552,7 +553,7 @@ impl Usage {
                 div()
                     .gap_2()
                     .child(beside_text().child(profile_dot(place.color)))
-                    .child(div().min_w_0().truncate().child(place.profile.clone()))
+                    .child(div().min_w_0().truncate().child(place.profile.text()))
                     .children(has_machines.then(|| {
                         small(theme).truncate().text_color(theme.faint).child(place.machine.clone())
                     }));

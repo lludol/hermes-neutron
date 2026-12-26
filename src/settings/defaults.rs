@@ -6,6 +6,7 @@ use super::{card, section};
 use crate::{
     api::{Request, Session, escape},
     ask,
+    ids::ProfileId,
     models::{Catalog, Choice, ModelPicker, Picked},
     routines::calls::{Answer, refusal, send},
     theme::{Theme, beside_text, loader, profile_dot, profile_hue, title_tooltip},
@@ -37,16 +38,16 @@ pub struct Source {
     pub name: SharedString,
     /// Missing while the machine isn't connected.
     pub session: Option<Session>,
-    pub profiles: Vec<SharedString>,
+    pub profiles: Vec<ProfileId>,
 }
 
 pub enum DefaultsEvent {
     /// Hermes said what new chats of a profile use.
-    Read { machine: SharedString, profile: SharedString, catalog: Arc<Catalog> },
+    Read { machine: SharedString, profile: ProfileId, catalog: Arc<Catalog> },
 }
 
 /// A machine and a profile of it.
-type Key = (SharedString, SharedString);
+type Key = (SharedString, ProfileId);
 
 #[derive(Default, PartialEq)]
 enum State {
@@ -290,8 +291,8 @@ impl Defaults {
             .items_center()
             .gap_2()
             .child(beside_text().child(profile_dot(theme.tag(profile_hue(&key.1)))))
-            .child(div().min_w_0().truncate().child(key.1.clone()))
-            .tooltip(title_tooltip(key.1.clone()));
+            .child(div().min_w_0().truncate().child(key.1.text()))
+            .tooltip(title_tooltip(key.1.text()));
         let control = self.control(key, source, profile, theme, cx);
         let line = div()
             .flex()
@@ -399,7 +400,7 @@ impl Defaults {
 impl Render for Defaults {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
-        let is_offered = |machine: &SharedString, name: &SharedString| {
+        let is_offered = |machine: &SharedString, name: &ProfileId| {
             !self.profiles.get(&(machine.clone(), name.clone())).is_some_and(|it| it.is_hidden)
         };
         let has_machines = self.sources.len() > 1;
@@ -429,7 +430,7 @@ impl Render for Defaults {
 
 /// The title and the text of the question that Hermes wants asked. The machine is only there if there are
 /// several.
-fn question(profile: &str, machine: Option<&str>, model: &str, words: &str) -> (String, String) {
+fn question(profile: &ProfileId, machine: Option<&str>, model: &str, words: &str) -> (String, String) {
     let short = |name: &str| match name.char_indices().nth(MAX_NAME) {
         Some((end, _)) => format!("{}…", name[..end].trim_end()),
         None => name.to_owned(),
@@ -439,12 +440,12 @@ fn question(profile: &str, machine: Option<&str>, model: &str, words: &str) -> (
     (title, format!("Model: {model}\n\n{words}"))
 }
 
-fn options(profile: &str) -> Request {
+fn options(profile: &ProfileId) -> Request {
     let path = format!("/api/model/options?profile={}", escape(profile));
     Request { method: Method::GET, path, body: None, patience: Some(READ_PATIENCE) }
 }
 
-fn set(profile: &str, choice: &Choice, is_confirmed: bool) -> Request {
+fn set(profile: &ProfileId, choice: &Choice, is_confirmed: bool) -> Request {
     let mut body =
         json!({"scope": "main", "provider": choice.provider.as_str(), "model": choice.model.as_str()});
     if is_confirmed {
@@ -541,13 +542,13 @@ mod tests {
 
     #[test]
     fn the_question_says_where_the_model_is_used() {
-        let (title, text) = question("work", None, "big-model", "Costly\n$$$");
+        let (title, text) = question(&"work".into(), None, "big-model", "Costly\n$$$");
         assert_eq!(title, "Use this model for work?");
         assert_eq!(text, "Model: big-model\n\nCostly\n$$$");
-        let (title, _) = question("work", Some("My server"), "big-model", "Costly");
+        let (title, _) = question(&"work".into(), Some("My server"), "big-model", "Costly");
         assert_eq!(title, "Use this model for work on My server?");
         let long = "é".repeat(300);
-        let (title, _) = question(&long, Some(&long), "big-model", "Costly");
+        let (title, _) = question(&ProfileId::new(long.clone()), Some(&long), "big-model", "Costly");
         let short = format!("{}…", "é".repeat(MAX_NAME));
         assert_eq!(title, format!("Use this model for {short} on {short}?"));
     }
@@ -555,10 +556,10 @@ mod tests {
     #[test]
     fn confirms_only_when_the_user_did() {
         let choice = Choice { provider: "p".into(), model: "m".into() };
-        let request = set("my work", &choice, false);
+        let request = set(&"my work".into(), &choice, false);
         assert_eq!(request.path, "/api/model/set?profile=my%20work");
         assert_eq!(request.body, Some(json!({"scope": "main", "provider": "p", "model": "m"})));
-        assert_eq!(set("work", &choice, true).body.unwrap()["confirm_expensive_model"], true);
+        assert_eq!(set(&"work".into(), &choice, true).body.unwrap()["confirm_expensive_model"], true);
     }
 
     #[test]

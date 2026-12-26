@@ -13,6 +13,7 @@
 
 use super::{ChatKey, IMAGE_QUESTION};
 use crate::{
+    ids::{AdmissionId, SubmissionId},
     refs::{self, Kept},
     store, transcript,
 };
@@ -68,7 +69,7 @@ pub struct File {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Waiting {
     /// What the gateway calls it.
-    pub id: String,
+    pub id: AdmissionId,
     /// It surely doesn't wait any more, so the new one never comes in its place.
     pub is_over: bool,
 }
@@ -97,8 +98,8 @@ pub enum Found {
 }
 
 impl Resend {
-    pub fn id(&self) -> &str {
-        self.message["submission_id"].as_str().unwrap_or_default()
+    pub fn id(&self) -> SubmissionId {
+        SubmissionId::new(self.message["submission_id"].as_str().unwrap_or_default())
     }
 
     /// Its files that Hermes keeps, and its words.
@@ -112,7 +113,7 @@ impl Resend {
         let (kept, words) = self.parts();
         let count = kept.len() + self.files.len();
         for row in rows.iter().rev() {
-            if transcript::is_submission(row, self.id()) {
+            if transcript::is_submission(row, &self.id()) {
                 return Some(Found::New);
             }
             if self.waiting.is_some() {
@@ -229,23 +230,28 @@ impl Resends {
 
     /// Puts back what `start` has replaced, since the new copy with this id couldn't be saved. Hermes may still do
     /// what it was asked for the earlier one, and forget the message.
-    pub fn take_back(chat: &ChatKey, id: &str, earlier: Option<Resend>, cx: &mut App) {
+    pub fn take_back(chat: &ChatKey, id: &SubmissionId, earlier: Option<Resend>, cx: &mut App) {
         let resends = cx.global_mut::<Self>();
         resends.put_back(chat, id, earlier);
         drop(store::save_resends(resends.0.clone(), Bytes::new()));
     }
 
-    fn put_back(&mut self, chat: &ChatKey, id: &str, earlier: Option<Resend>) {
-        let place = self.0.iter().position(|it| it.chat == *chat && it.id() == id);
+    fn put_back(&mut self, chat: &ChatKey, id: &SubmissionId, earlier: Option<Resend>) {
+        let place = self.0.iter().position(|it| it.chat == *chat && it.id() == *id);
         if let Some(place) = place {
             self.0.splice(place..=place, earlier);
         }
     }
 
     /// Changes a copy, unless the chat has another one now.
-    pub fn change(chat: &ChatKey, id: &str, cx: &mut App, change: impl FnOnce(&mut Resend)) -> Saving {
+    pub fn change(
+        chat: &ChatKey,
+        id: &SubmissionId,
+        cx: &mut App,
+        change: impl FnOnce(&mut Resend),
+    ) -> Saving {
         let all = &mut cx.global_mut::<Self>().0;
-        if let Some(it) = all.iter_mut().find(|it| it.chat == *chat && it.id() == id) {
+        if let Some(it) = all.iter_mut().find(|it| it.chat == *chat && it.id() == *id) {
             change(it);
         }
         Box::pin(store::save_resends(all.clone(), Bytes::new()))
@@ -253,14 +259,14 @@ impl Resends {
 
     /// Hermes has refused what the app is at. See `Resend::refused`.
     pub fn refused(chat: &ChatKey, earlier: Option<u64>, cx: &mut App) {
-        let copy = Self::of(chat, cx).filter(|it| it.stage == Stage::Going).map(|it| it.id().to_owned());
+        let copy = Self::of(chat, cx).filter(|it| it.stage == Stage::Going).map(|it| it.id());
         Self::settle(chat, copy, cx, |copy| copy.refused(earlier, true));
     }
 
     /// Changes a copy, and takes it away if `change` says that it isn't needed any more.
     pub fn settle(
         chat: &ChatKey,
-        id: Option<String>,
+        id: Option<SubmissionId>,
         cx: &mut App,
         change: impl FnOnce(&mut Resend) -> bool,
     ) {
@@ -274,15 +280,15 @@ impl Resends {
 
     /// The app is done with a copy, and only the rows of the chat can say what became of the message.
     pub fn doubt(chat: &ChatKey, cx: &mut App) {
-        let copy = Self::of(chat, cx).filter(|it| it.stage == Stage::Going).map(|it| it.id().to_owned());
+        let copy = Self::of(chat, cx).filter(|it| it.stage == Stage::Going).map(|it| it.id());
         if let Some(id) = copy {
             drop(Self::change(chat, &id, cx, |copy| copy.stage = Stage::Unclear));
         }
     }
 
     /// Takes a copy away that isn't needed any more, with its files.
-    pub fn end(chat: &ChatKey, id: &str, cx: &mut App) {
-        Self::retain(cx, |it| it.chat != *chat || it.id() != id);
+    pub fn end(chat: &ChatKey, id: &SubmissionId, cx: &mut App) {
+        Self::retain(cx, |it| it.chat != *chat || it.id() != *id);
     }
 
     /// The same for all those of chats that are gone.
