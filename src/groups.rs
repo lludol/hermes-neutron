@@ -12,7 +12,7 @@ use self::{
     change::Changes,
     new::{NewGroup, NewGroupEvent},
     rooms::{Room, RoomRef},
-    setup::{Calls, Failure, Guest, Machines, Place, Plan},
+    setup::{Calls, Failure, Guest, Machines, Place, Plan, Unsaved},
 };
 use crate::{
     ago::{ago, now},
@@ -82,6 +82,9 @@ pub enum GroupsEvent {
     /// Hermes has deleted this room, because the user wanted that here.
     Deleted(ChatKey),
 }
+
+/// Whether what was just changed is on the disk. It is saved also if nobody waits for it.
+pub type Saving = LocalBoxFuture<'static, store::Saved>;
 
 /// What the app has begun and has to go on with after a crash. There is no secret in it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -554,11 +557,33 @@ impl Groups {
         change: impl FnOnce(&mut Outbox) -> T,
         cx: &mut Context<Self>,
     ) -> T {
+        let result = self.change_message(room, change, cx);
+        if self.outbox.saved() != self.unfinished.unsent {
+            drop(self.save_unfinished());
+        }
+        result
+    }
+
+    /// The same before a step that has to wait until this is on the disk. It is always written, also if nothing is new:
+    /// what is in memory may have failed to get there before.
+    pub fn keep_outbox<T>(
+        &mut self,
+        room: &SharedString,
+        change: impl FnOnce(&mut Outbox) -> T,
+        cx: &mut Context<Self>,
+    ) -> (T, Saving) {
+        let result = self.change_message(room, change, cx);
+        (result, self.save_unfinished())
+    }
+
+    fn change_message<T>(
+        &mut self,
+        room: &SharedString,
+        change: impl FnOnce(&mut Outbox) -> T,
+        cx: &mut Context<Self>,
+    ) -> T {
         let before = self.outbox.state(room);
         let result = change(&mut self.outbox);
-        if self.outbox.saved() != self.unfinished.unsent {
-            self.save_unfinished();
-        }
         // Each answer about a room in view comes here, and most say nothing new.
         if self.outbox.state(room) != before {
             self.arrange(cx);
@@ -572,9 +597,9 @@ impl Groups {
         self.outbox.get(&room.key.id).is_some_and(Message::is_undecided)
     }
 
-    fn save_unfinished(&mut self) {
+    fn save_unfinished(&mut self) -> Saving {
         self.unfinished.unsent = self.outbox.saved();
-        store::save_unfinished_groups(self.unfinished.clone());
+        store::save_unfinished_groups(store::groups_file(), self.unfinished.clone()).boxed_local()
     }
 
     /// When this app last let a room ask an agent of another machine.
@@ -586,24 +611,20 @@ impl Groups {
         let now = now();
         self.unfinished.seated.retain(|_, time| now - *time < 86_400.);
         self.unfinished.seated.insert(format!("{room}/{member}"), now);
-        self.save_unfinished();
+        // If this is lost, the permission is only renewed once more.
+        drop(self.save_unfinished());
     }
 
     /// Makes a group. This goes on if nobody waits for it.
     fn make(&mut self, plan: Plan, cx: &mut Context<Self>) {
         let machines = self.gateways();
-        if !plan.guests.is_empty() {
-            self.keep_plan(plan.clone());
-        }
         self.active.insert(plan.room.clone());
         cx.spawn(async move |this, cx| {
-            // What may have to be cleaned up is on the disk before there is anything.
-            store::finish().await;
             let mut plan = plan;
-            let saving = cx.clone();
+            let app = cx.clone();
             let save = async |plan: &Plan| {
-                this.update(&mut saving.clone(), |this, _| this.keep_plan(plan.clone())).ok();
-                store::finish().await;
+                let saving = this.update(&mut app.clone(), |this, _| this.keep_plan(plan.clone()));
+                saving.map_err(|_| Unsaved("the app is closing".into()))?.await.map_err(Unsaved)
             };
             let result = setup::make(&mut plan, &machines, save).await;
             this.update(cx, |this, cx| this.made(plan, result, cx)).ok();
@@ -645,14 +666,22 @@ impl Groups {
                 format!("{} The group may be there already. To try again makes no second one.", reason(error))
             }
             Failure::Refused(error) => format!("There is no group. {}", reason(error)),
-            Failure::Undone { error, guest: at, is_left } => {
+            Failure::Undone { error, guest: at, is_left, is_noted } => {
                 let why = match error.downcast_ref::<Refusal>().map(|it| it.message.as_str()) {
                     Some("peer_unreachable") => format!("{home} can't reach {}.", guest(at)),
+                    // That was this computer, and none of the machines.
+                    _ if error.is::<Unsaved>() => reason(error),
                     _ => format!("{}: {}", guest(at), reason(error)),
                 };
-                let left = match is_left {
-                    true => "What is left of the group is removed when all its machines are connected.",
-                    false => "Nothing is left of the group.",
+                let left = match (is_left, is_noted) {
+                    (true, true) => {
+                        "What is left of the group is removed when all its machines are connected."
+                    }
+                    (true, false) => {
+                        "What is left of the group is removed when all its machines are connected. Keep the app open \
+                         until then, since it can't save that on this computer."
+                    }
+                    (false, _) => "Nothing is left of the group.",
                 };
                 format!("{why} {left}")
             }
@@ -676,17 +705,18 @@ impl Groups {
         self.is_choosing && self.new.as_ref().is_some_and(|new| new.read(cx).is_making(&plan.room))
     }
 
-    fn keep_plan(&mut self, plan: Plan) {
+    fn keep_plan(&mut self, plan: Plan) -> Saving {
         self.unfinished.plans.retain(|it| it.room != plan.room);
         self.unfinished.plans.push(plan);
-        self.save_unfinished();
+        self.save_unfinished()
     }
 
     fn forget_plan(&mut self, room: &str) {
         let before = self.unfinished.plans.len();
         self.unfinished.plans.retain(|plan| plan.room != room);
         if self.unfinished.plans.len() != before {
-            self.save_unfinished();
+            // If this is lost, `clean_up` looks at the group once more after the next start, and finds it done.
+            drop(self.save_unfinished());
         }
     }
 

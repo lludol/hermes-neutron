@@ -12,14 +12,14 @@ use crate::{
     seen::Seen,
     tiles::{TabRef, restore},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Error, Result};
 use futures::channel::oneshot;
 use gpui::SharedString;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     env, fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{LazyLock, OnceLock, mpsc},
     thread,
@@ -136,7 +136,11 @@ pub fn save_seen_groups(seen: Seen) {
 
 /// What the app has begun with group chats, and not finished.
 pub fn unfinished_groups() -> groups::Unfinished {
-    state_file("groups.json").map(|file| read_groups(&file)).unwrap_or_default()
+    groups_file().map(|file| read_groups(&file)).unwrap_or_default()
+}
+
+pub fn groups_file() -> Option<PathBuf> {
+    state_file("groups.json")
 }
 
 /// What this version can't read of it is kept in a file of its own.
@@ -149,8 +153,12 @@ fn read_groups(file: &Path) -> groups::Unfinished {
     known
 }
 
-pub fn save_unfinished_groups(unfinished: groups::Unfinished) {
-    save(state_file("groups.json"), unfinished);
+/// Says whether exactly this is on the disk now, whatever becomes of the saves before and after it.
+pub fn save_unfinished_groups(
+    file: Option<PathBuf>,
+    unfinished: groups::Unfinished,
+) -> impl Future<Output = Saved> {
+    keep(file, move || unfinished)
 }
 
 /// Where all is that couldn't be read of a file.
@@ -341,12 +349,15 @@ pub fn copies<T: DeserializeOwned + Serialize>(file: &Path) -> (Vec<T>, bool) {
     (known, unread(file).exists())
 }
 
-pub fn save_copies(file: PathBuf, copies: Vec<impl Serialize + Send + 'static>) {
+/// The answer matters before the app shows a new copy to anybody, see `Copies::open`. After any other lost write, the
+/// record is only older. Then a copy that was edited still counts as edited, since the record has the stamp of its
+/// download. One that wasn't can go earlier than it should, and is downloaded again when the user opens it.
+pub fn save_copies(
+    file: Option<PathBuf>,
+    copies: Vec<impl Serialize + Send + 'static>,
+) -> impl Future<Output = Saved> {
     // A path that JSON can't have must not take the others with it.
-    drop(in_order(move || {
-        let copies = copies.iter().filter_map(|it| serde_json::to_value(it).ok()).collect::<Vec<_>>();
-        write(&file, &copies).ok()
-    }));
+    keep(file, move || copies.iter().filter_map(|it| serde_json::to_value(it).ok()).collect::<Vec<_>>())
 }
 
 /// Makes a folder that only the user can look into.
@@ -390,6 +401,32 @@ fn save(file: Option<PathBuf>, value: impl Serialize + Send + 'static) {
     }
 }
 
+/// Whether something is on the disk, or why not, in words for the end of a sentence.
+pub type Saved = Result<(), String>;
+
+/// Saves what something else waits for. It is saved also if nobody waits.
+fn keep<T: Serialize>(
+    file: Option<PathBuf>,
+    value: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Saved> {
+    let saving = in_order(move || {
+        let file = file.ok_or("there is no home folder")?;
+        write(&file, &value()).map_err(|error| why_unsaved(&file, &error))
+    });
+    async { saving.await.unwrap_or_else(|_| Err("the app is closing".into())) }
+}
+
+fn why_unsaved(file: &Path, error: &Error) -> String {
+    let folder = file.parent().unwrap_or(file).display();
+    match error.downcast_ref::<io::Error>().map(io::Error::kind) {
+        Some(ErrorKind::StorageFull | ErrorKind::QuotaExceeded) => "the disk is full".into(),
+        Some(ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => {
+            format!("the app isn't allowed to write to {folder}")
+        }
+        _ => format!("writing to {folder} failed ({error:#})"),
+    }
+}
+
 /// Writes a file that only the user can read. A crash leaves either the old or the new content.
 fn write(file: &Path, value: &impl Serialize) -> Result<()> {
     write_bytes(file, &serde_json::to_vec_pretty(value)?)
@@ -428,6 +465,16 @@ mod tests {
         fs::write(&file, "not json").unwrap();
         assert!(read::<Vec<u8>>(&file).is_err());
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn says_in_plain_words_why_something_is_not_saved() {
+        let say =
+            |kind: ErrorKind| why_unsaved(Path::new("/state/groups.json"), &io::Error::from(kind).into());
+        assert_eq!(say(ErrorKind::StorageFull), "the disk is full");
+        assert_eq!(say(ErrorKind::PermissionDenied), "the app isn't allowed to write to /state");
+        let no_home = save_unfinished_groups(None, groups::Unfinished::default());
+        assert_eq!(futures::executor::block_on(no_home), Err("there is no home folder".into()));
     }
 
     #[test]

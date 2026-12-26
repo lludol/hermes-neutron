@@ -4,7 +4,7 @@
 //! grant for exactly this group and this agent, and the app carries it over. A grant is a secret: it is only
 //! ever in the memory of the app, for as long as the two calls take.
 //!
-//! Before anything is made, a plan of it is saved, without any grant. Whatever ends the work in between, such
+//! Before anything is made, a plan of it is saved, without any grant. If that fails, nothing is made. Whatever ends the work in between, such
 //! as a lost connection or the end of the app, the plan says what may be left, and `clean` removes it. To take
 //! grants back, none of them has to be known: Hermes takes back all that it gave before for the same group and
 //! agent, together with the one that it is shown.
@@ -96,19 +96,36 @@ pub enum Failure {
     Unknown(Error),
     /// There is no group.
     Refused(Error),
-    /// The group couldn't be completed. It was taken back, unless that `is_left` to do.
-    Undone { error: Error, guest: Option<Place>, is_left: bool },
+    /// The group couldn't be completed. It was taken back, unless that `is_left` to do. The plan on the disk says so only
+    /// if it `is_noted`.
+    Undone { error: Error, guest: Option<Place>, is_left: bool, is_noted: bool },
 }
 
+/// A plan isn't on the disk, for this reason.
+#[derive(Debug)]
+pub struct Unsaved(pub String);
+
+impl std::fmt::Display for Unsaved {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(output, "Can't save the group on this computer: {}.", self.0)
+    }
+}
+
+impl std::error::Error for Unsaved {}
+
 /// Makes the group, and lets it ask its agents on other machines. This starts no work and costs nothing.
-/// `save` keeps the plan before each step that can leave something behind.
+/// `save` keeps the plan before each step that can leave something behind. Without it, the step isn't done.
 pub async fn make<C: Calls>(
     plan: &mut Plan,
     machines: &Machines<C>,
-    save: impl AsyncFn(&Plan),
+    save: impl AsyncFn(&Plan) -> Result<(), Unsaved>,
 ) -> Result<Room, Failure> {
     let lost = || anyhow!("The connection to Hermes was lost.");
     let home = machines.get(&plan.home.machine).ok_or_else(|| Failure::Unknown(lost()))?;
+    // A group without guests is whole at once, so nothing has to be cleaned up.
+    if !plan.guests.is_empty() {
+        save(plan).await.map_err(|error| Failure::Refused(error.into()))?;
+    }
     let params = json!({
         "profile": plan.home.profile, "room_id": plan.room, "name": plan.name, "members": plan.members,
     });
@@ -128,12 +145,15 @@ pub async fn make<C: Calls>(
         let result = match machines.get(&guest.place.machine) {
             Some(lender) => {
                 plan.invited.push(guest.member.clone());
-                save(plan).await;
-                match invite(lender, &guest, &room.key.id, &room.authority, room.epoch).await {
+                let invitation = match save(plan).await {
+                    Ok(()) => invite(lender, &guest, &room.key.id, &room.authority, room.epoch).await,
+                    Err(error) => Err(error.into()),
+                };
+                match invitation {
                     Ok(invitation) => register(home, &room, &guest, &invitation, true).await,
                     Err(error) => {
-                        // Who refuses gives nothing, so there is nothing to take back.
-                        if error.is::<Refusal>() {
+                        // Who refuses or wasn't asked gives nothing, so there is nothing to take back.
+                        if error.is::<Refusal>() || error.is::<Unsaved>() {
                             plan.invited.retain(|member| *member != guest.member);
                         }
                         Err(error)
@@ -152,14 +172,15 @@ pub async fn make<C: Calls>(
 async fn undo<C: Calls>(
     plan: &mut Plan,
     machines: &Machines<C>,
-    save: impl AsyncFn(&Plan),
+    save: impl AsyncFn(&Plan) -> Result<(), Unsaved>,
     error: Error,
     guest: Option<Place>,
 ) -> Failure {
     plan.is_given_up = true;
-    save(plan).await;
+    // It is taken back in any case. That is what the user was told, and an older plan is on the disk.
+    let is_noted = save(plan).await.is_ok();
     let is_left = !remove(plan, machines).await;
-    Failure::Undone { error, guest, is_left }
+    Failure::Undone { error, guest, is_left, is_noted }
 }
 
 /// Lets a room ask an agent on another machine. If it `is_first`, the room couldn't ask it before. Otherwise
@@ -465,7 +486,10 @@ mod tests {
     /// Makes the group, and returns the plan as it is on the disk then.
     fn try_to_make(plan: &Plan, machines: &Machines<Fake>) -> (Result<Room, Failure>, Plan) {
         let saved = RefCell::new(plan.clone());
-        let save = async |plan: &Plan| *saved.borrow_mut() = plan.clone();
+        let save = async |plan: &Plan| {
+            *saved.borrow_mut() = plan.clone();
+            Ok(())
+        };
         let result = block_on(make(&mut plan.clone(), machines, save));
         (result, saved.into_inner())
     }
@@ -606,9 +630,69 @@ mod tests {
     fn a_grant_is_on_the_disk_before_it_is_asked_for() {
         let (world, machines) = world(&[]);
         let calls = RefCell::new(Vec::new());
-        let save = async |plan: &Plan| calls.borrow_mut().push((plan.invited.len(), world.borrow().count));
+        let save = async |plan: &Plan| {
+            calls.borrow_mut().push((plan.invited.len(), world.borrow().calls.len(), world.borrow().count));
+            Ok(())
+        };
         block_on(make(&mut plan(true), &machines, save)).unwrap();
-        assert_eq!(calls.into_inner(), [(1, 0)]);
+        assert_eq!(calls.into_inner(), [(0, 0, 0), (1, 1, 0)], "the plan comes before the group too");
+    }
+
+    /// Makes the group while the disk takes the plan only `good` times: then a file is in the place of the folder.
+    fn make_with_a_bad_disk(
+        good: usize,
+        machines: &Machines<Fake>,
+    ) -> (Result<Room, Failure>, Option<Value>) {
+        let root = std::env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let (state, aside) = (root.join("state"), root.join("aside"));
+        std::fs::create_dir_all(&state).unwrap();
+        let count = RefCell::new(0);
+        let save = async |plan: &Plan| {
+            let index = count.replace_with(|it| *it + 1);
+            if index == good {
+                std::fs::rename(&state, &aside).unwrap();
+                std::fs::write(&state, "").unwrap();
+            }
+            let text = json!({"plans": [plan]}).to_string();
+            let unfinished = crate::groups::Unfinished::read(text.as_bytes()).0;
+            let file = Some(state.join("groups.json"));
+            crate::store::save_unfinished_groups(file, unfinished).await.map_err(Unsaved)
+        };
+        let result = block_on(make(&mut plan(true), machines, save));
+        let text = std::fs::read(aside.join("groups.json")).ok();
+        std::fs::remove_dir_all(root).unwrap();
+        (result, text.map(|text| serde_json::from_slice::<Value>(&text).unwrap()["plans"][0].clone()))
+    }
+
+    #[test]
+    fn makes_nothing_that_it_could_not_save() {
+        let (world, machines) = world(&[]);
+        let (result, saved) = make_with_a_bad_disk(0, &machines);
+        let Err(Failure::Refused(error)) = result else { panic!("{result:?}") };
+        assert!(error.to_string().starts_with("Can't save the group on this computer: "), "{error}");
+        assert!(world.borrow().calls.is_empty() && saved.is_none());
+
+        // The group is there by then, so it is taken back, and nobody was asked for a grant.
+        let (result, saved) = make_with_a_bad_disk(1, &machines);
+        let Err(Failure::Undone { error, is_left: false, is_noted: false, .. }) = result else {
+            panic!("{result:?}")
+        };
+        assert!(error.is::<Unsaved>());
+        assert!(world.borrow().rooms.is_empty() && world.borrow().count == 0);
+        assert_eq!(saved.unwrap()["invited"], json!([]));
+    }
+
+    #[test]
+    fn says_what_is_left_and_not_saved() {
+        // Hermes gives the grant, and then nothing can be taken back or saved.
+        let failing = [("groups.peer.register", LOST), ("groups.state", LOST), ("groups.peer.revoke", LOST)];
+        let (world, machines) = world(&failing);
+        let (result, saved) = make_with_a_bad_disk(2, &machines);
+        assert!(matches!(result, Err(Failure::Undone { is_left: true, is_noted: false, .. })), "{result:?}");
+        // What is on the disk is enough to do it after a restart.
+        let saved = serde_json::from_value::<Plan>(saved.unwrap()).unwrap();
+        assert!(!world.borrow().grants.is_empty() && saved.invited == ["hermes-server"]);
+        assert!(block_on(clean(&saved, &machines)) && world.borrow().grants.is_empty());
     }
 
     #[test]

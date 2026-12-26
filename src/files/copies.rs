@@ -6,7 +6,8 @@
 
 use super::transfer::{Transfer, cant_write};
 use crate::{ago::now, refs, store};
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
+use futures::executor::block_on;
 use gpui::{App, BorrowAppContext, Global, SharedString};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -227,11 +228,27 @@ impl Copies {
 
     /// Writes down what the app knows, for the next launch.
     pub fn write_down(&self) {
+        drop(self.save_record());
+    }
+
+    fn save_record(&self) -> impl Future<Output = store::Saved> + use<> {
         let mut book = self.book();
         book.is_changed = false;
-        if let Some(record) = &self.record {
-            store::save_copies(record.clone(), book.entries.values().cloned().collect());
-        }
+        store::save_copies(self.record.clone(), book.entries.values().cloned().collect())
+    }
+
+    /// Writes down what a new copy is, before it has its name. Without that, nobody would know after a restart that the
+    /// user edited it, and it would be deleted.
+    fn note_copy(&self, source: &Source, copy: Option<Stamp>) -> Result<()> {
+        let mut before = Default::default();
+        self.change(source, |entry| {
+            before = (entry.copy, entry.is_moved);
+            (entry.copy, entry.is_moved) = (copy, false);
+        });
+        block_on(self.save_record()).map_err(|why| {
+            self.change(source, |entry| (entry.copy, entry.is_moved) = before);
+            anyhow!("Can't open the file, since the app can't keep a record of it on this computer: {why}.")
+        })
     }
 
     /// Does so before the app ends, if something is new.
@@ -407,18 +424,16 @@ impl Copies {
                     bail!("{} is a link, so the app doesn't write there.", folder.display());
                 }
                 let path = folder.join(safe_name(&source.name));
-                let new = transfer.run(part(&folder), load, |new| {
+                transfer.run(part(&folder), load, |new| {
                     // A program may have written there meanwhile, and that isn't replaced.
                     if Stamp::read(&path).is_none() {
-                        fs::rename(new, &path).map_err(|error| cant_write(folder.display(), error))?;
-                        return Ok(Stamp::read(&path));
+                        // Its new name changes neither its size nor its time.
+                        self.note_copy(source, Stamp::read(new))?;
+                        return fs::rename(new, &path).map_err(|error| cant_write(folder.display(), error));
                     }
                     fs::remove_file(new).ok();
-                    Ok(None)
+                    Ok(())
                 })?;
-                if let Some(new) = new {
-                    self.change(source, |entry| (entry.copy, entry.is_moved) = (Some(new), false));
-                }
                 path
             }
         };
@@ -747,7 +762,8 @@ mod tests {
             return;
         }
         if device(&disk) != device(&kit.root) {
-            kit.copies = Copies::new(Some(kit.root.join("cache")), Some(disk.join("Hermes")), None);
+            let record = Some(kit.root.join("state/files.json"));
+            kit.copies = Copies::new(Some(kit.root.join("cache")), Some(disk.join("Hermes")), record);
             let source = file(PATH);
             let copy = kit.open(&source).unwrap();
             let saved = kit.save(&source).unwrap();
@@ -777,6 +793,33 @@ mod tests {
         fs::remove_file(kit.root.join("downloads")).unwrap();
         kit.save(&source).unwrap();
         assert_eq!(kit.loads.get(), 1);
+    }
+
+    /// If it could be opened, the user could edit it, and after a restart nobody would know that.
+    #[test]
+    fn opens_no_new_copy_that_it_can_not_record() {
+        let mut kit = Kit::new();
+        let source = file(PATH);
+        // A file is where the folder of the record should be.
+        fs::write(kit.root.join("state"), "").unwrap();
+        let error = kit.open(&source).unwrap_err().to_string();
+        assert!(error.starts_with("Can't open the file, since the app can't keep a record of it"), "{error}");
+        assert!(!kit.cached(&source).exists());
+        fs::remove_file(kit.root.join("state")).unwrap();
+        let copy = kit.open(&source).unwrap();
+        assert_eq!((read(&copy).as_str(), kit.loads.get()), (SENT, 2));
+        // What is lost later takes nothing from the user.
+        futures::executor::block_on(store::finish());
+        fs::rename(kit.root.join("state"), kit.root.join("aside")).unwrap();
+        fs::write(kit.root.join("state"), "").unwrap();
+        edit(&copy, "my notes");
+        assert_eq!(kit.open(&source).unwrap(), copy, "it is there, so it can still be opened");
+        futures::executor::block_on(store::finish());
+        fs::remove_file(kit.root.join("state")).unwrap();
+        fs::rename(kit.root.join("aside"), kit.root.join("state")).unwrap();
+        kit.restart();
+        kit.copies.clean(crate::files::clean::Rule::Due(7), now() as u64 + 30 * DAY);
+        assert_eq!(read(&copy), "my notes");
     }
 
     #[test]
