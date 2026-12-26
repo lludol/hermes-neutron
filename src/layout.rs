@@ -244,6 +244,16 @@ impl<T: PartialEq> Layout<T> {
         }
     }
 
+    /// The same, but what is shown stays so.
+    pub fn add_behind(&mut self, tab: T) {
+        if let Some(tile) = self.root.tile_mut(self.active) {
+            let shown = tile.active;
+            let is_empty = tile.tabs.is_empty();
+            tile.insert(shown + 1, tab);
+            tile.active = if is_empty { 0 } else { shown };
+        }
+    }
+
     /// Opens a tab in the place of the one that is shown in the active tile, and returns that one.
     pub fn replace(&mut self, tab: T) -> Option<T> {
         let tile = self.root.tile_mut(self.active)?;
@@ -401,6 +411,17 @@ mod tests {
             last = Some(tab);
         }
         layout
+    }
+
+    #[test]
+    fn a_tab_behind_does_not_take_the_place_of_another() {
+        let mut layout = Layout::default();
+        layout.add_behind('a');
+        assert_eq!(layout.shown(), Some(&'a'));
+        layout.add('c');
+        layout.show(&'a');
+        layout.add_behind('b');
+        assert_eq!((layout.shown(), layout.tabs().collect::<String>()), (Some(&'a'), "abc".to_owned()));
     }
 
     #[test]

@@ -21,7 +21,7 @@ use self::{
 use crate::{
     ago::now,
     attachment::Attachment,
-    chat::{ChatKey, Reply, Status},
+    chat::{ChatKey, Reply, Status, Unsent},
     gateway::{self, Gateway},
     groups::{
         Groups, GroupsEvent, is_final, reason,
@@ -256,12 +256,14 @@ impl RoomView {
     }
 
     /// Text that wasn't sent, for when the room is closed.
-    pub fn draft(&self, cx: &gpui::App) -> SharedString {
-        self.composer.read(cx).value()
+    pub fn draft(&self, cx: &gpui::App) -> Unsent {
+        let text = self.composer.read(cx).value();
+        Unsent { text, attachments: self.attachments.clone(), ..Default::default() }
     }
 
-    pub fn set_draft(&mut self, draft: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |composer, cx| composer.set_value(draft, window, cx));
+    pub fn set_draft(&mut self, draft: Unsent, window: &mut Window, cx: &mut Context<Self>) {
+        self.attachments = draft.attachments;
+        self.composer.update(cx, |composer, cx| composer.set_value(draft.text, window, cx));
     }
 
     /// Another connection can lead to the same room, for which this one has another name.

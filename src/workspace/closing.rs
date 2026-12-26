@@ -1,12 +1,12 @@
 //! What the app asks before chats lose the access to the computer while they aren't done. To close the window,
 //! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
-//! It also asks before results are deleted from the inbox.
+//! The same goes for a message that is still on its way to Hermes. It also asks before results are deleted from the inbox.
 
 use super::{Section, Workspace};
 use crate::{
     ask,
     chat::{
-        ChatKey, ChatRef,
+        ChatKey, ChatRef, ChatView,
         resend::{Resends, Stage},
     },
     config::Machine,
@@ -44,26 +44,37 @@ impl Workspace {
 
     /// Whether the window can close at once. If not, this asks the user, but never twice.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        // Chats that are only kept have no access.
-        let chats = self.tiles.read(cx).chats().into_iter().map(|chat| chat.read(cx));
-        let chats = chats.filter(|chat| chat.is_using_computer()).map(|chat| chat.title().clone());
-        let titles = chats.collect::<Vec<_>>();
-        if titles.is_empty() {
-            return true;
-        }
+        let Some(ends) = self.what_ends(|_| true, "close the app", cx) else { return true };
         // It may be behind others, such as when it is closed from an overview of all windows.
         window.activate_window();
         if self.closing.is_open() {
             return false;
         }
         let (held, handle) = (self.closing.open(), window.window_handle());
-        ask::confirm("Close the app?", ask::what_ends(&titles), "Close", window, cx, move |cx| {
+        ask::confirm("Close the app?", ends, "Close", window, cx, move |cx| {
             // The dialog has this closure as long as it is open.
             let _ = &held;
             // The window is still busy with the click.
             cx.defer(move |cx| _ = handle.update(cx, |_, window, _| window.remove_window()));
         });
         false
+    }
+
+    /// Says what is lost if the user does this to these chats now, such as “close the app”: what they do on the computer,
+    /// and messages that are being sent.
+    fn what_ends(&self, is_it: impl Fn(&ChatKey) -> bool, act: &str, cx: &App) -> Option<String> {
+        let open = self.tiles.read(cx).chats();
+        // Chats that are only kept have no access, but can still be sending.
+        let chats = open.iter().chain(&self.kept).map(|chat| chat.read(cx)).filter(|chat| is_it(&chat.key));
+        let chats = chats.collect::<Vec<_>>();
+        let titles = |does: fn(&ChatView) -> bool| {
+            let titles = chats.iter().filter(|chat| does(chat)).map(|chat| chat.title().clone());
+            Some(titles.collect::<Vec<_>>()).filter(|titles| !titles.is_empty())
+        };
+        let ends = titles(ChatView::is_using_computer).map(|titles| ask::what_ends(&titles));
+        let sends = titles(ChatView::is_sending).map(|titles| ask::what_may_not_arrive(&titles, act));
+        let lost = ends.into_iter().chain(sends).collect::<Vec<_>>();
+        (!lost.is_empty()).then(|| lost.join("\n\n"))
     }
 
     /// Archives or deletes a chat. The user is asked before anything is lost.
@@ -74,8 +85,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_using_computer = self.find(&chat.key, cx).is_some_and(|it| it.read(cx).is_using_computer());
-        let ends = is_using_computer.then(|| ask::what_ends(std::slice::from_ref(&chat.title)));
+        let act = if is_deleted { "delete the chat" } else { "archive the chat" };
+        let ends = self.what_ends(|key| *key == chat.key, act, cx);
         let (sidebar, removed) = (self.sidebar.clone(), chat.clone());
         let remove = move |cx: &mut App| {
             sidebar.update(cx, |sidebar, cx| match is_deleted {
@@ -146,11 +157,8 @@ impl Workspace {
         if let Some(lost) = what_is_lost(copies.len(), are_sure, forms) {
             text += &format!("\n\n{lost}");
         }
-        let chats = self.open_chats_of(&machine.id, cx).into_iter();
-        let chats = chats.filter(|chat| chat.read(cx).is_using_computer());
-        let titles = chats.map(|chat| chat.read(cx).title().clone()).collect::<Vec<_>>();
-        if !titles.is_empty() {
-            text += &format!("\n\n{}", ask::what_ends(&titles));
+        if let Some(ends) = self.what_ends(|key| key.machine == machine.id, "remove the machine", cx) {
+            text += &format!("\n\n{ends}");
         }
         let (settings, id) = (self.settings.as_ref().map(|it| it.downgrade()), machine.id.clone());
         ask::confirm("Remove machine?", text, "Remove", window, cx, move |cx| {

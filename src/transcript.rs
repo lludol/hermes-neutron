@@ -1397,6 +1397,11 @@ impl Transcript {
         })
     }
 
+    /// Whether the user sees the message that an app sent under this name: in the queue, or as the last one.
+    pub fn has(&self, submission: &str) -> bool {
+        self.queued.iter().any(|it| it.submission == submission) || self.has_asked(submission)
+    }
+
     /// Whether the last message is the one that an app sent under this name.
     fn has_asked(&self, submission: &str) -> bool {
         let asked = self.asked.as_ref().filter(|it| it.0 == submission);
@@ -2268,6 +2273,33 @@ mod tests {
         chat.send("one", "one".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat
+    }
+
+    #[test]
+    fn a_message_without_a_receipt_is_found_once_hermes_shows_it() {
+        let lost = || {
+            let mut chat = working();
+            chat.send("two", "two".into(), 2.);
+            assert!(chat.has("two") && !chat.has("three"));
+            chat.send_failed("two", "The connection is lost.".into());
+            assert!(!chat.has("two"));
+            chat
+        };
+        let mut chat = lost();
+        chat.apply(&event("session.info", json!({"running": true, "pending": [waiting("two", "queued")]})));
+        assert!(chat.has("two"), "it waits");
+        let mut chat = lost();
+        let start = json!({"user_submission_id": "two", "user_text": "two"});
+        chat.apply(&Event { message: Some("id-two".into()), ..event("message.start", start) });
+        assert!(chat.has("two"), "its turn runs");
+        let row =
+            |id: &str| json!({"role": "user", "text": "two", "display_metadata": {"submission_id": id}});
+        // Another app sent the same words.
+        for (id, is_it) in [("two", true), ("other", false)] {
+            let mut chat = lost();
+            chat.replace(&[row(id)]);
+            assert_eq!(chat.has("two"), is_it);
+        }
     }
 
     #[test]

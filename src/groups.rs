@@ -43,7 +43,7 @@ use gpui_kit::component::{
     menu::ContextMenuExt,
     popover::Popover,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -95,6 +95,37 @@ pub struct Unfinished {
     seated: BTreeMap<String, f64>,
     /// When this app renamed a room, and the last change before that.
     renamed: BTreeMap<String, (f64, f64)>,
+}
+
+impl Unfinished {
+    /// Takes over each part that this version can read, and says whether that is all.
+    pub fn read(text: &[u8]) -> (Self, bool) {
+        let mut all = serde_json::from_slice::<serde_json::Map<String, Value>>(text).ok();
+        let mut is_whole = all.is_some();
+        let mut part = |name| all.as_mut().and_then(|all| all.remove(name)).unwrap_or_default();
+        let known = Self {
+            plans: readable_list(part("plans"), &mut is_whole),
+            unsent: readable_map(part("unsent"), &mut is_whole),
+            seated: readable_map(part("seated"), &mut is_whole),
+            renamed: readable_map(part("renamed"), &mut is_whole),
+        };
+        // A later version may have saved more.
+        (known, is_whole && all.is_some_and(|rest| rest.is_empty()))
+    }
+}
+
+/// The entries of a list that can be read, one by one. If there are others, it isn't `is_whole`.
+fn readable_list<T: DeserializeOwned>(list: Value, is_whole: &mut bool) -> Vec<T> {
+    *is_whole &= list.is_array() || list.is_null();
+    let list = list.as_array().into_iter().flatten().map(T::deserialize);
+    list.inspect(|it| *is_whole &= it.is_ok()).flatten().collect()
+}
+
+/// The same with names.
+fn readable_map<T: DeserializeOwned>(map: Value, is_whole: &mut bool) -> BTreeMap<String, T> {
+    *is_whole &= map.is_object() || map.is_null();
+    let map = map.as_object().into_iter().flatten().map(|(name, it)| Ok((name.clone(), T::deserialize(it)?)));
+    map.inspect(|it: &serde_json::Result<_>| *is_whole &= it.is_ok()).flatten().collect()
 }
 
 struct Machine {
@@ -179,7 +210,7 @@ impl Groups {
             }
         })
         .detach();
-        let mut unfinished = store::unfinished_groups().unwrap_or_default();
+        let mut unfinished = store::unfinished_groups();
         unfinished.plans.retain(|plan| !plan.is_over(now()));
         Self {
             sidebar,

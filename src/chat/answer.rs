@@ -55,6 +55,14 @@ pub struct Unsent {
     pub text: SharedString,
     /// Answers that Hermes may have.
     pub answers: String,
+    /// The files that go with the text.
+    pub attachments: Vec<Attachment>,
+}
+
+impl Unsent {
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty()
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -211,6 +219,7 @@ impl ChatView {
 
     /// Follows the question that waits.
     pub(super) fn update_answer_box(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_returned(window, cx);
         let asked = self.question().map(|prompt| prompt.id.clone());
         if self.answer_box.asked != asked {
             // They are places in the list of the other question.
@@ -338,11 +347,13 @@ impl ChatView {
         if let Some(words) = sent.or(answers.returned.take().map(|(_, words)| words)) {
             answers.keep(&words);
         }
-        let Draft { text, editing, .. } = answers.draft.unwrap_or_default();
-        let before = editing.map_or(text.into(), Editing::into_draft);
-        let now = self.editing.take().map_or(typed, Editing::into_draft);
+        let Draft { text, editing, attachments, .. } = answers.draft.unwrap_or_default();
+        let (before, mut files) = editing.map_or((text.into(), attachments), Editing::into_draft);
+        let typed = (typed, std::mem::take(&mut self.attachments));
+        let (now, others) = self.editing.take().map_or(typed, Editing::into_draft);
+        files.extend(others);
         let text = if before.is_empty() { now } else { joined(&before, &now).into() };
-        Unsent { text, answers: answers.kept }
+        Unsent { text, answers: answers.kept, attachments: files }
     }
 
     /// Whether the user wrote or added something here that Hermes doesn't have for sure.
@@ -351,13 +362,14 @@ impl ChatView {
         let has_files = !self.attachments.is_empty() || !self.kept.is_empty();
         let has_answer = answers.draft.is_some() || answers.sent.is_some() || answers.returned.is_some();
         let has_text = !self.composer.read(cx).value().trim().is_empty() || !answers.kept.is_empty();
-        has_text || has_files || has_answer || self.editing.is_some()
+        has_text || has_files || has_answer || self.editing.is_some() || self.is_sending()
     }
 
     /// Takes back what wasn't sent the last time.
     pub fn set_unsent(&mut self, unsent: Unsent, window: &mut Window, cx: &mut Context<Self>) {
         self.set_draft(unsent.text, window, cx);
         self.answer_box.kept = unsent.answers;
+        self.attachments = unsent.attachments;
     }
 
     /// The answers that Hermes may have. They go into the box only by a click, so that Enter alone sends none twice.

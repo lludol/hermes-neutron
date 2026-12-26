@@ -205,6 +205,8 @@ pub enum ChatEvent {
     Asks,
     /// The user wrote something.
     Sent,
+    /// A message may not have reached Hermes, and is where the user writes again.
+    NotSent,
     /// The chat was read, or its access to this computer changed.
     Changed,
 }
@@ -228,6 +230,11 @@ pub struct ChatView {
     home: Option<Home>,
     /// A message is on its way whose chat has to be made or whose files have to be uploaded first.
     is_preparing: bool,
+    /// How many messages are on their way that are only here until Hermes says that it has them. Those that are sent in
+    /// the place of another one have a copy on the disk.
+    sending: usize,
+    /// The last one that went back to where the user writes.
+    returned: Option<Returned>,
     transcript: Transcript,
     /// Formatted replies, by their entry's key.
     replies: HashMap<u64, Reply>,
@@ -358,6 +365,23 @@ struct Question {
     text: SharedString,
 }
 
+/// A message that went back to where the user writes, since its receipt didn't come.
+struct Returned {
+    submission: String,
+    text: String,
+    /// The keys of its files.
+    files: Vec<String>,
+    kept: Vec<Kept>,
+    /// Hermes has it among its rows.
+    is_stored: bool,
+}
+
+impl Returned {
+    fn is_same(&self, text: &str, files: &[Attachment], kept: &[Kept]) -> bool {
+        *text == self.text && self.kept == kept && files.iter().map(|it| &it.key).eq(&self.files)
+    }
+}
+
 #[derive(PartialEq)]
 enum Loading {
     Busy,
@@ -472,6 +496,8 @@ impl ChatView {
             creation: uuid::Uuid::new_v4().to_string(),
             home: None,
             is_preparing: false,
+            sending: 0,
+            returned: None,
             transcript: Transcript::default(),
             replies: HashMap::new(),
             questions: HashMap::new(),
@@ -601,6 +627,11 @@ impl ChatView {
 
     pub fn is_connected(&self) -> bool {
         self.gateway.is_some()
+    }
+
+    /// Whether what the user wrote is on its way, and would be lost with the app.
+    pub fn is_sending(&self) -> bool {
+        self.sending > 0
     }
 
     /// Whether there is something to come back to after the user leaves the chat.
@@ -821,6 +852,10 @@ impl ChatView {
                 formatted.insert(text.clone(), reply);
             }
         }
+        if let Some(returned) = &mut self.returned {
+            returned.is_stored |=
+                page.rows.iter().any(|row| transcript::is_submission(row, &returned.submission));
+        }
         let is_first = self.transcript.entries().is_empty();
         self.transcript.replace(&page.rows);
         self.older = page.older.clone();
@@ -1018,6 +1053,10 @@ impl ChatView {
     /// Takes the events of the connection that the chats share. What Hermes wants from this computer comes
     /// to `serve` instead, for one chat only.
     pub fn receive(&mut self, events: &[Event], cx: &mut Context<Self>) {
+        if self.gateway.is_none() {
+            // A closed chat isn't connected again until the user opens it, and all is read then.
+            return;
+        }
         if self.loading == Loading::Busy {
             self.early.extend(events.iter().filter(|event| !event.session_id.is_empty()).cloned());
             return;
@@ -1130,34 +1169,16 @@ impl ChatView {
         if !changes.is_empty() {
             self.shown = None;
         }
-        let mut added = 0;
-        let mut updated = BTreeSet::new();
-        for change in changes {
-            match change {
-                Change::Added => added += 1,
-                Change::Removed(index) => {
-                    updated = updated
-                        .iter()
-                        .filter(|it| **it != index)
-                        .map(|it| it - usize::from(*it > index))
-                        .collect();
-                    self.scroller.update(cx, |scroller, cx| scroller.splice(index..index + 1, 0, cx));
-                }
-                Change::Inserted(index) => {
-                    updated = updated.iter().map(|it| it + usize::from(*it >= index)).collect();
-                    // Its space depends on what is above.
-                    updated.insert(index + 1);
-                    self.scroller.update(cx, |scroller, cx| {
-                        // It can be before one that was added just now.
-                        scroller.append(std::mem::take(&mut added), cx);
-                        scroller.splice(index..index, 1, cx);
-                    });
-                }
-                Change::Updated(index) => {
-                    updated.insert(index);
-                }
+        let (edits, mut updated) = edits(changes);
+        self.scroller.update(cx, |scroller, cx| {
+            for edit in edits {
+                match edit {
+                    Edit::Append(count) => scroller.append(count, cx),
+                    Edit::Insert(index) => scroller.splice(index..index, 1, cx),
+                    Edit::Remove(index) => scroller.splice(index..index + 1, 0, cx),
+                };
             }
-        }
+        });
         let open_reply = self.transcript.open_reply();
         if let Some(key) = self.open_reply.filter(|key| Some(*key) != open_reply) {
             // A path at its end is complete now.
@@ -1175,9 +1196,6 @@ impl ChatView {
             }
         }
         self.scroller.update(cx, |scroller, cx| {
-            if added > 0 {
-                scroller.append(added, cx);
-            }
             for index in updated {
                 scroller.remeasure_items(index..index + 1, cx);
             }
@@ -1221,6 +1239,7 @@ impl ChatView {
 
     /// Sends the composer's text, as an answer if Hermes waits for one.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_returned(window, cx);
         let text = self.composer.read(cx).value().trim().to_owned();
         let question = self.answered_question().cloned();
         let has_more = if question.is_some() { !self.picks.is_empty() } else { self.has_files() };
@@ -1272,6 +1291,8 @@ impl ChatView {
         });
         let home = self.home.clone();
         self.is_preparing = creation.is_some() || !attachments.is_empty();
+        self.sending += 1;
+        self.returned = None;
         self.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
         let references = kept.iter().map(Kept::shown).chain(attachments.iter().map(Attachment::reference));
         let references = references.collect::<Vec<_>>();
@@ -1304,6 +1325,7 @@ impl ChatView {
             }
             this.update_in(cx, |this, window, cx| {
                 this.is_preparing = false;
+                this.sending -= 1;
                 cx.notify();
                 let error = match result {
                     Ok(receipt) => {
@@ -1315,8 +1337,17 @@ impl ChatView {
                 };
                 let changes = this.transcript.send_failed(&submission, error);
                 this.changed(changes, cx);
+                let files = attachments.iter().map(|it| it.key.clone()).collect();
+                this.returned = Some(Returned {
+                    submission,
+                    text: text.clone(),
+                    files,
+                    kept: kept.clone(),
+                    is_stored: false,
+                });
                 this.draft_files().splice(0..0, attachments);
                 this.give_back(text, kept, window, cx);
+                cx.emit(ChatEvent::NotSent);
             })
             .ok();
         })
@@ -1334,6 +1365,20 @@ impl ChatView {
             let both = [text, composer.value().to_string()].join("\n\n");
             composer.set_value(both.trim().to_owned(), window, cx);
         });
+    }
+
+    /// Hermes got a message although its receipt was lost, and the chat shows it. So it leaves the box, or Enter would
+    /// send it twice. If the user changed anything of it, it stays.
+    fn drop_returned(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // What is behind an answer or an edit comes back first.
+        let is_in_box = !self.answer_box.is_open() && self.editing.is_none();
+        let has_arrived = |it: &mut Returned| it.is_stored || self.transcript.has(&it.submission);
+        let Some(returned) = self.returned.take_if(|it| is_in_box && has_arrived(it)) else { return };
+        if returned.is_same(&self.composer.read(cx).value(), &self.attachments, &self.kept) {
+            self.attachments.clear();
+            self.kept.clear();
+            self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
+        }
     }
 
     /// Hermes has the chat now, and its events come from here on.
@@ -2968,6 +3013,44 @@ impl Reply {
     }
 }
 
+/// What happens to the rows of the list.
+#[derive(Debug, PartialEq)]
+enum Edit {
+    /// This many come at the end.
+    Append(usize),
+    Insert(usize),
+    Remove(usize),
+}
+
+/// What a batch of changes does to the list, in this order, and which rows have another height after it.
+fn edits(changes: Vec<Change>) -> (Vec<Edit>, BTreeSet<usize>) {
+    let (mut edits, mut updated) = (Vec::new(), BTreeSet::new());
+    for change in changes {
+        match change {
+            Change::Added => match edits.last_mut() {
+                Some(Edit::Append(count)) => *count += 1,
+                _ => edits.push(Edit::Append(1)),
+            },
+            Change::Removed(index) => {
+                updated = updated
+                    .iter()
+                    .filter(|it| **it != index)
+                    .map(|it| it - usize::from(*it > index))
+                    .collect();
+                edits.push(Edit::Remove(index));
+            }
+            Change::Inserted(index) => {
+                updated = updated.iter().map(|it| it + usize::from(*it >= index)).collect();
+                // Its space depends on what is above.
+                updated.insert(index + 1);
+                edits.push(Edit::Insert(index));
+            }
+            Change::Updated(index) => _ = updated.insert(index),
+        }
+    }
+    (edits, updated)
+}
+
 async fn read_chat(
     gateway: &Arc<Gateway>,
     resume: Value,
@@ -3008,8 +3091,6 @@ async fn read_chat(
     Ok(Opened { snapshot, subscription, page, events, missed, last_seq })
 }
 
-/// Changes the chat itself. There is no answer if it has changed in a way that this app didn't know of. It
-/// does now, and can try again.
 /// Makes a chat, in a project if it has one.
 async fn create(gateway: &Gateway, mut params: Value, home: Option<Home>) -> Result<Value> {
     if let Some(home) = &home {
@@ -3042,6 +3123,8 @@ async fn create(gateway: &Gateway, mut params: Value, home: Option<Home>) -> Res
     }
 }
 
+/// Changes the chat itself. There is no answer if it has changed in a way that this app didn't know of. It
+/// does now, and can try again.
 async fn try_mutate(
     this: &WeakEntity<ChatView>,
     gateway: &Gateway,
@@ -3207,10 +3290,69 @@ pub fn elapsed(seconds: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{PushFailure, elapsed};
-    use crate::gateway::Refusal;
+    use super::{Attachment, Change, Edit, PushFailure, Returned, edits, elapsed};
+    use crate::{
+        gateway::Refusal,
+        transcript::{Event, Transcript},
+    };
     use anyhow::anyhow;
-    use serde_json::Value;
+    use serde_json::{Value, json};
+
+    /// Does with the keys of the entries what the list does with its rows.
+    fn follow(rows: &mut Vec<u64>, chat: &Transcript, changes: Vec<Change>) {
+        for edit in edits(changes).0 {
+            // A new row shows the entry that is there in the end.
+            match edit {
+                Edit::Append(count) => rows.extend(std::iter::repeat_n(0, count)),
+                Edit::Insert(index) => rows.insert(index, 0),
+                Edit::Remove(index) => _ = rows.remove(index),
+            }
+        }
+        assert_eq!(rows.len(), chat.entries().len());
+    }
+
+    /// Hermes gives a pushed message back that this app took for read, and all of it comes at once.
+    #[test]
+    fn a_batch_leaves_as_many_rows_as_entries() {
+        let event = |kind: &str, payload| Event { kind: kind.into(), payload, ..Event::default() };
+        let start = |id: &str| Event { message: Some(id.into()), ..event("message.start", json!({})) };
+        let pending = |is_pushed: bool| {
+            let status = if is_pushed { "started" } else { "queued" };
+            let two = json!({"admission_id": "id-two", "input_id": "two", "text": "two", "status": status,
+                "steering": is_pushed});
+            event("session.info", json!({"running": true, "pending": [two]}))
+        };
+        for is_batch in [false, true] {
+            let (mut chat, mut rows) = (Transcript::default(), Vec::new());
+            let changes = chat.send("one", "one".into(), 1.);
+            follow(&mut rows, &chat, changes);
+            let tool = json!({"tool_id": "a", "name": "x"});
+            let text = json!({"turn_id": "t", "segment": 1, "offset": 0, "text": "Done"});
+            let first = [start("id-one"), event("tool.start", tool.clone()), pending(false), pending(true)];
+            let then = [
+                event("tool.complete", tool),
+                event("message.delta", text),
+                event("message.complete", json!({"text": "Done", "status": "complete"})),
+                start("id-two"),
+            ];
+            first.iter().for_each(|event| {
+                let changes = chat.apply(event);
+                follow(&mut rows, &chat, changes);
+            });
+            let is_removed = |changes: &[Change]| changes.iter().any(|it| matches!(it, Change::Removed(_)));
+            let mut all = Vec::new();
+            for event in &then {
+                let changes = chat.apply(event);
+                if is_batch {
+                    all.extend(changes);
+                } else {
+                    follow(&mut rows, &chat, changes);
+                }
+            }
+            assert_eq!(is_removed(&all), is_batch);
+            follow(&mut rows, &chat, all);
+        }
+    }
 
     #[test]
     fn a_message_that_was_not_pushed_is_never_lost_or_sent_twice() {
@@ -3224,6 +3366,19 @@ mod tests {
         // It may have happened, so the app looks.
         assert_eq!(refused(5010, "storage_unavailable"), PushFailure::Unsure);
         assert_eq!(PushFailure::of(&anyhow!("The connection is lost.")), PushFailure::Unsure);
+    }
+
+    #[test]
+    fn a_message_that_the_user_changed_is_another_one() {
+        let file = |name: &str| Attachment::new(name.into(), b"a".to_vec(), None).unwrap();
+        let (one, two) = (file("a.txt"), file("a.txt"));
+        let (files, text) = (vec![one.key.clone()], "Hi".to_owned());
+        let returned = Returned { submission: "s".into(), text, files, kept: Vec::new(), is_stored: true };
+        assert!(returned.is_same("Hi", std::slice::from_ref(&one), &[]));
+        assert!(!returned.is_same("Hi you", std::slice::from_ref(&one), &[]));
+        for files in [vec![], vec![two.clone()], vec![one, two]] {
+            assert!(!returned.is_same("Hi", &files, &[]));
+        }
     }
 
     #[test]

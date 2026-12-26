@@ -106,7 +106,7 @@ pub enum SidebarEvent {
 }
 
 /// What the user does with a chat.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Action {
     Archive,
     /// Takes an archived chat back.
@@ -125,6 +125,26 @@ enum Notice {
     Failed(SharedString),
     /// The chat, the name that it can't have, and why.
     NotRenamed(ChatRef, SharedString, SharedString),
+}
+
+impl Notice {
+    /// Says why a chat wasn't changed.
+    fn of(chat: ChatRef, action: Action, problem: &str) -> Self {
+        let what = match &action {
+            Action::Archive => "archive",
+            Action::Restore => "restore",
+            Action::Delete => "delete",
+            Action::Pin(true) => "pin",
+            Action::Pin(false) => "unpin",
+            Action::Move(_) => "move",
+            Action::Rename(_) => "rename",
+        };
+        let text = format!("Couldn't {what} “{}”. {problem}", chat.title).into();
+        match action {
+            Action::Rename(name) => Self::NotRenamed(chat, name.into(), text),
+            _ => Self::Failed(text),
+        }
+    }
 }
 
 /// What the chats do that this app follows, and what to say about those that stopped at an error.
@@ -564,9 +584,10 @@ impl Sidebar {
         let Some(session) = source.session.clone() else { return };
         source.is_loading = true;
         cx.notify();
-        session.retry();
+        let retrying = session.retry(cx);
         let (id, asked_at) = (id.clone(), Instant::now());
         cx.spawn(async move |this, cx| {
+            retrying.await;
             let (chats, profiles) = (session.clone(), session.clone());
             let chats = cx.background_spawn(async move { chats.run(|client| client.chats()) });
             let profiles = cx.background_spawn(async move { profiles.run(|client| client.profiles()) });
@@ -938,6 +959,8 @@ impl Sidebar {
             return;
         };
         if !self.leaving.insert(chat.key.clone()) {
+            let problem = "Hermes still does something else with this chat. Try again in a moment.";
+            self.notice = Some(Notice::of(chat, action, problem));
             return;
         }
         // The plugin that sets the tags looks for them in the titles.
@@ -962,20 +985,7 @@ impl Sidebar {
                     Ok(Err(refusal)) => reason(&refusal),
                     Err(error) => error.to_string(),
                 };
-                let what = match &action {
-                    Action::Archive => "archive",
-                    Action::Restore => "restore",
-                    Action::Delete => "delete",
-                    Action::Pin(true) => "pin",
-                    Action::Pin(false) => "unpin",
-                    Action::Move(_) => "move",
-                    Action::Rename(_) => "rename",
-                };
-                let text = format!("Couldn't {what} “{}”. {problem}", chat.title).into();
-                this.notice = Some(match action {
-                    Action::Rename(name) => Notice::NotRenamed(chat, name.into(), text),
-                    _ => Notice::Failed(text),
-                });
+                this.notice = Some(Notice::of(chat, action, &problem));
                 this.tell(cx);
                 cx.notify();
             })
@@ -1044,6 +1054,12 @@ impl Sidebar {
         self.find(cx);
         cx.emit(SidebarEvent::Listed);
         self.update_soon(&key.machine, cx);
+    }
+
+    /// Says below the list what didn't work with a chat.
+    pub fn tell_user(&mut self, text: String, cx: &mut Context<Self>) {
+        self.notice = Some(Notice::Failed(text.into()));
+        cx.notify();
     }
 
     /// The messages below the list.
@@ -1543,7 +1559,7 @@ fn newest(list: &ChatList) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatList, Sidebar, Status, newest, reason, simplified};
+    use super::{Action, ChatList, ChatRef, Notice, Sidebar, Status, newest, reason, simplified};
 
     #[test]
     fn a_first_list_with_gaps_does_not_say_what_is_old() {
@@ -1560,6 +1576,20 @@ mod tests {
         let all = [Status::Idle, Status::Running, Status::Working, Status::Waiting];
         assert_eq!(all.map(|status| Sidebar::has_dot(status, true)), [true, true, false, false]);
         assert!(!all.iter().any(|status| Sidebar::has_dot(*status, false)));
+    }
+
+    #[test]
+    fn a_name_that_a_chat_did_not_get_can_be_used_again() {
+        let chat = r#"{"key":{"machine":"m","profile":"p","id":"c"},"title":"Roof"}"#;
+        let chat: ChatRef = serde_json::from_str(chat).unwrap();
+        let Notice::NotRenamed(of, name, text) =
+            Notice::of(chat.clone(), Action::Rename("Tour".into()), "Why.")
+        else {
+            panic!("the name is lost");
+        };
+        assert_eq!((of, &*name, &*text), (chat.clone(), "Tour", "Couldn't rename “Roof”. Why."));
+        let moved = Notice::of(chat, Action::Move(None), "Why.");
+        assert!(matches!(moved, Notice::Failed(text) if *text == *"Couldn't move “Roof”. Why."));
     }
 
     #[test]

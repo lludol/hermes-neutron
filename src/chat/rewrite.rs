@@ -66,8 +66,8 @@ pub(super) enum Target {
 }
 
 impl Editing {
-    pub(super) fn into_draft(self) -> SharedString {
-        self.draft
+    pub(super) fn into_draft(self) -> (SharedString, Vec<Attachment>) {
+        (self.draft, self.attachments)
     }
 
     /// The message of the queue that it is for.

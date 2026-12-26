@@ -12,7 +12,7 @@ use crate::{
     tiles::Tab,
 };
 use gpui::{Context, SharedString, Window};
-use std::{collections::HashMap, time::Duration};
+use std::{collections::VecDeque, time::Duration};
 
 /// Results that come within this are one notification.
 const SETTLE: Duration = Duration::from_secs(2);
@@ -20,11 +20,28 @@ const SETTLE: Duration = Duration::from_secs(2);
 /// Names the notification of several results, and starts the names of the others.
 const SUMMARY: &str = "inbox";
 
+/// How many notifications can still be clicked. The desktop hardly keeps more.
+const MAX_SHOWN: usize = 100;
+
 #[derive(Default)]
 pub(super) struct Announcer {
     waiting: Waiting,
-    /// The result of each notification that was shown, for a click on it.
-    shown: HashMap<SharedString, ChatRef>,
+    /// The results of the last notifications that were shown, for a click on one of them.
+    shown: VecDeque<(SharedString, ChatRef)>,
+}
+
+impl Announcer {
+    fn remember(&mut self, tag: SharedString, chat: ChatRef) {
+        self.shown.retain(|(it, _)| *it != tag);
+        self.shown.push_back((tag, chat));
+        if self.shown.len() > MAX_SHOWN {
+            self.shown.pop_front();
+        }
+    }
+
+    fn result(&self, tag: &SharedString) -> Option<ChatRef> {
+        self.shown.iter().find(|(it, _)| it == tag).map(|(_, chat)| chat.clone())
+    }
 }
 
 impl Workspace {
@@ -85,7 +102,7 @@ impl Workspace {
                     announce::one(&item, origin.as_deref(), preferences.notifies_text, has_failed);
                 // Not that of the chat, which has its own notifications if the user goes on with it.
                 let tag: SharedString = format!("{SUMMARY}/{}", tag(&item.key)).into();
-                this.announcer.shown.insert(tag.clone(), item.chat());
+                this.announcer.remember(tag.clone(), item.chat());
                 this.notify(tag, title.into(), &text, cx);
             })
             .ok();
@@ -119,7 +136,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let chat = self.announcer.shown.get(notified).cloned();
+        let chat = self.announcer.result(notified);
         if chat.is_none() && notified != SUMMARY {
             return false;
         }
@@ -129,5 +146,29 @@ impl Workspace {
             self.open(&chat, window, cx);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_notifications_are_remembered() {
+        let mut announcer = Announcer::default();
+        let chat = |id: usize| {
+            let key = ChatKey { machine: "m".into(), profile: "p".into(), id: id.to_string().into() };
+            ChatRef { key, title: "A".into() }
+        };
+        let tag = |id: usize| SharedString::from(id.to_string());
+        (0..MAX_SHOWN).for_each(|id| announcer.remember(tag(id), chat(id)));
+        // It comes once more, so it is the last one now.
+        announcer.remember(tag(0), chat(0));
+        announcer.remember(tag(MAX_SHOWN), chat(MAX_SHOWN));
+        assert_eq!(announcer.shown.len(), MAX_SHOWN);
+        assert_eq!(
+            [0, 1, 2, MAX_SHOWN].map(|id| announcer.result(&tag(id)).is_some()),
+            [true, false, true, true]
+        );
     }
 }

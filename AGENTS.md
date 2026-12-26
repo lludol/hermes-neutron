@@ -92,7 +92,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A notification is only for a result that came while the app runs and that the user doesn't see: `src/inbox/announce.rs` decides what is new, and those that come together are one. Nothing that was there at the start, or when a machine or profile was added, is told, and nothing that is read. It has plain text without markup or addresses, and can leave out what Hermes wrote. Nothing of it gets into a log.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
 - Results are deleted in `src/inbox/clean.rs` only, for one and for many in the same way: look at the lists of Hermes, ask the user, look once more, and only then delete. What goes out are ids that the question counted, less those that changed since, and never one more. The call names the profile, is sent once, and nothing leaves the list before Hermes says that it is gone. After a lost answer the app looks at the list again, and never deletes again by itself.
-- “Delete read results…” leaves out what is unread, runs, has a draft or was replied to. `inbox.list` doesn't say whether the user replied. The scheduler ends a run with `cron_complete` or `cron_incomplete_no_output`, and only a reply takes that away: `Reply` in `src/inbox/clean.rs`. If the app can't tell, the result stays, and the question says so. Where one result is deleted, the question says that the replies are lost too.
+- “Delete read results…” leaves out what is unread, runs, has a draft or was replied to. `inbox.list` doesn't say whether the user replied. The scheduler ends a run with `cron_complete`, `cron_incomplete_no_output` or `cron_suppressed`, and only a reply takes that away: `Reply` in `src/inbox/clean.rs`. If the app can't tell, the result stays, and the question says so. Where one result is deleted, the question says that the replies are lost too.
 - Hermes lists only the newest 200 results of a profile, so older ones can come up after a deletion. They aren't new and are never told, and the app doesn't go on by itself.
 
 ### Routines
@@ -202,6 +202,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The card belongs to the last turn only. Once something came after it, it is one line. The whole error is always behind “Details” or in the tooltip.
 - “Retry” makes Hermes forget the message and sends it again with its files: one click sends once, and nothing does it by itself, also not after the reset or a lost connection.
 - Hermes can't do both in one step, for a changed message neither. What the user wrote is always in one place: in the chat, in the message box, or in `src/chat/resend.rs`. That is on the disk before Hermes is asked to forget anything, and until the rows of the chat say that Hermes has the message. If it has neither the old nor the new one, a card shows it until the user decides, and the list says “Not sent”.
+- A message is on its way from the click until Hermes confirms it (`ChatView::is_sending`), and is only in memory. So the app asks before it closes the window or the tab of a new chat, archives or deletes the chat, or removes its machine: `Workspace::what_ends`. A closed tab doesn't stop it. If it fails then, its tab comes back behind the one that is shown, with the words in the message box and a notice: `Workspace::reopen`.
+- What was given back since no receipt came leaves the message box once Hermes shows a message with the same `submission_id`, but only if the user didn't change it: `Returned` in `src/chat.rs`.
 - Such a message always has a row. If its chat isn't in the list, since it has no other message, was deleted elsewhere, is in the archive or belongs to a hidden profile, the row is above the pinned chats (`src/sidebar/unsent.rs`).
 - Only a clear refusal means that Hermes did nothing: `Refusal::is_sure`.
 - Nothing is forgotten that came after the failed turn, nor an answer. Hermes doesn't list the messages that it writes to itself, so a reply can be to one of those: `has_only_failed` in `src/transcript.rs`. Where it isn't sure, there is no “Retry”.
@@ -239,6 +241,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ## Files
 
 - Only one copy of the app uses a state folder, since each writes whole files from what it has in memory. `store::is_alone` takes a lock before anything is read, which ends with the app, also after a crash. A second copy only says that the app is open: `src/second.rs`.
+- What can't be read of `groups.json`, `resends.json` and `files.json` is kept in a file with `-unread` in its name, before anything is saved, and the rest is read entry by entry. As long as there is such a file for `files.json`, a copy without a record counts as edited, so that nothing more is deleted: `kind` in `src/files/clean.rs`.
 
 ## How it stays fast
 
@@ -252,6 +255,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ## Connection
 
 - Hermes takes messages, files and answers only for a chat that this connection follows, and has one subscription for each. So nothing but `Subscription` in `src/gateway.rs` ends one, once no part of the app needs it and no question for one is on its way.
+- A chat takes events only while it has a connection. A closed one gets none after a reconnect, and reads all again when it is opened.
 
 ## Security
 

@@ -135,16 +135,53 @@ pub fn save_seen_groups(seen: Seen) {
 }
 
 /// What the app has begun with group chats, and not finished.
-pub fn unfinished_groups() -> Option<groups::Unfinished> {
-    read(&state_file("groups.json")?).ok()?
+pub fn unfinished_groups() -> groups::Unfinished {
+    state_file("groups.json").map(|file| read_groups(&file)).unwrap_or_default()
+}
+
+/// What this version can't read of it is kept in a file of its own.
+fn read_groups(file: &Path) -> groups::Unfinished {
+    let Some(text) = read_or_move(file) else { return Default::default() };
+    let (known, is_whole) = groups::Unfinished::read(&text);
+    if !is_whole && put_aside(file, &text) {
+        write(file, &known).ok();
+    }
+    known
 }
 
 pub fn save_unfinished_groups(unfinished: groups::Unfinished) {
     save(state_file("groups.json"), unfinished);
 }
 
-/// The messages of `resends.json` that couldn't be read.
-const UNREAD: &str = "resends-unread.json";
+/// Where all is that couldn't be read of a file.
+fn unread(file: &Path) -> PathBuf {
+    let name = file.file_stem().unwrap_or_default().to_string_lossy();
+    file.with_file_name(format!("{name}-unread.json"))
+}
+
+/// Keeps the text of a file that this version can't read as a whole, behind what was kept before. Returns whether that
+/// worked. If not, the file stays as it is until something else is saved.
+fn put_aside(file: &Path, text: &[u8]) -> bool {
+    let unread = unread(file);
+    let before = fs::read(&unread).unwrap_or_default();
+    write_bytes(&unread, &[&before, text].concat()).is_ok()
+}
+
+/// The text of a file, if there is one. If the disk doesn't give it, the file gets another name, so that nothing is
+/// saved over it.
+fn read_or_move(file: &Path) -> Option<Vec<u8>> {
+    match fs::read(file) {
+        Ok(text) => return Some(text),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(_) => {
+            let unread = unread(file);
+            let is_free = fs::symlink_metadata(&unread).is_err();
+            let other = file.with_extension(format!("{}.unread", uuid::Uuid::new_v4()));
+            fs::rename(file, if is_free { unread } else { other }).ok();
+        }
+    }
+    None
+}
 
 /// The messages that Hermes may not have, though it was asked to forget those before them.
 pub fn resends() -> Vec<Resend> {
@@ -159,10 +196,8 @@ fn read_resends(file: &Path) -> Vec<Resend> {
     let known =
         all.into_iter().flatten().filter_map(|it| serde_json::from_value(it).ok()).collect::<Vec<_>>();
     if count != Some(known.len()) {
-        let unread = file.with_file_name(UNREAD);
-        let before = fs::read(&unread).unwrap_or_default();
         // Without a copy of them, they stay where they are until something else is saved.
-        if write_bytes(&unread, &[before, text].concat()).is_ok() {
+        if put_aside(file, &text) {
             write(file, &known).ok();
         }
     }
@@ -198,7 +233,7 @@ fn write_resends(file: &Path, folder: &Path, resends: &[Resend], new: Bytes) -> 
     }
     write(file, &resends)?;
     let needed = resends.iter().flat_map(|it| &it.files).map(|it| it.file.as_str()).collect::<Vec<_>>();
-    let unread = fs::read(file.with_file_name(UNREAD)).unwrap_or_default();
+    let unread = fs::read(unread(file)).unwrap_or_default();
     let unread = String::from_utf8_lossy(&unread);
     for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
         if entry.file_name().to_str().is_none_or(|name| !needed.contains(&name) && !unread.contains(name)) {
@@ -279,10 +314,22 @@ pub fn copies_file() -> Option<PathBuf> {
     state_file("files.json")
 }
 
-/// What it says, without what can't be read.
-pub fn copies<T: DeserializeOwned>(file: &Path) -> Vec<T> {
-    let all: Vec<Value> = read(file).ok().flatten().unwrap_or_default();
-    all.into_iter().filter_map(|it| serde_json::from_value(it).ok()).collect()
+/// What it says, and whether something of it couldn't be read, now or at an earlier start. That is kept in a file of its
+/// own.
+pub fn copies<T: DeserializeOwned + Serialize>(file: &Path) -> (Vec<T>, bool) {
+    let mut known = Vec::new();
+    if let Some(text) = read_or_move(file) {
+        let all = serde_json::from_slice::<Vec<Value>>(&text).ok();
+        let count = all.as_ref().map(Vec::len);
+        known.extend(all.into_iter().flatten().filter_map(|it| serde_json::from_value(it).ok()));
+        if count != Some(known.len()) {
+            if put_aside(file, &text) {
+                write(file, &known).ok();
+            }
+            return (known, true);
+        }
+    }
+    (known, unread(file).exists())
 }
 
 pub fn save_copies(file: PathBuf, copies: Vec<impl Serialize + Send + 'static>) {
@@ -413,6 +460,38 @@ mod tests {
         fs::write(&file, "[{\"text\": \"half").unwrap();
         assert!(read_resends(&file).is_empty());
         assert!(aside().contains("half") && aside().contains("from another version"));
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn one_group_that_cannot_be_read_takes_no_other_with_it() {
+        let folder = env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let file = folder.join("groups.json");
+        let aside = || fs::read_to_string(folder.join("groups-unread.json")).unwrap_or_default();
+        let saved = |known: &groups::Unfinished| serde_json::to_value(known).unwrap();
+        assert_eq!(read_groups(&file), groups::Unfinished::default());
+        let good = serde_json::json!({"event": "e", "payload": {"text": "my words"}, "after": 3, "is_held": true,
+            "files": 0});
+        // Another version needs less, or more.
+        let other = serde_json::json!({"event": "f", "payload": {"text": "other words"}});
+        let all = serde_json::json!({"unsent": {"a": good, "b": other}, "seated": {"x": 1.0}, "plans": [{}]});
+        write(&file, &all).unwrap();
+        let known = read_groups(&file);
+        let texts = &saved(&known)["unsent"];
+        assert_eq!((&texts["a"]["payload"]["text"], texts["b"].is_null()), (&"my words".into(), true));
+        assert_eq!(saved(&known)["seated"]["x"], 1.0);
+        // It is there before anything is saved, and only once.
+        assert!(aside().contains("other words"));
+        assert_eq!((read_groups(&file), aside().matches("other words").count()), (known, 1));
+        // The same goes for what is no JSON, and for a file that the disk doesn't give.
+        fs::write(&file, "{\"unsent\": {\"half").unwrap();
+        assert_eq!(read_groups(&file), groups::Unfinished::default());
+        assert!(aside().contains("half") && aside().contains("other words"));
+        fs::remove_file(&file).unwrap();
+        fs::create_dir_all(file.join("inside")).unwrap();
+        assert_eq!(read_groups(&file), groups::Unfinished::default());
+        assert!(!file.exists() && aside().contains("half"));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 2, "it has another name");
         fs::remove_dir_all(folder).unwrap();
     }
 

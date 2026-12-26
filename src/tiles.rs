@@ -334,6 +334,14 @@ impl Tiles {
         self.changed(window, cx);
     }
 
+    /// Opens a tab beside the one that is shown, which the user goes on with.
+    pub fn open_behind(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.layout.add_behind(tab);
+        self.reveal_tabs();
+        cx.emit(TilesEvent::Changed);
+        cx.notify();
+    }
+
     pub fn place(
         &mut self,
         tab: Tab,
@@ -346,13 +354,18 @@ impl Tiles {
         self.changed(window, cx);
     }
 
-    /// Closes a tab, after a question if this ends something that its chat does on the computer. A group has
-    /// no access to it, and a message to one goes on without its tab.
+    /// Closes a tab, after a question if this ends something that its chat does on the computer, or if its message is
+    /// being sent and nothing else would lead back to it. A group has no access to the computer, and a message to one
+    /// goes on without its tab.
     pub fn close(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if !tab.chat().is_some_and(|chat| chat.read(cx).is_using_computer()) {
+        let chat = tab.chat().map(|chat| chat.read(cx));
+        let ends = chat.filter(|it| it.is_using_computer()).map(|it| ask::what_ends(&[it.title().clone()]));
+        let sends = chat.filter(|it| it.is_sending() && !it.can_be_kept());
+        let sends = sends.map(|it| ask::what_goes_on(it.title().clone()));
+        let text = ends.into_iter().chain(sends).collect::<Vec<_>>().join("\n\n");
+        if text.is_empty() {
             return self.close_now(tab, window, cx);
         }
-        let text = ask::what_ends(&[tab.title(cx)]);
         let (this, tab, handle) = (cx.weak_entity(), tab.clone(), window.window_handle());
         ask::confirm("Close this tab?", text, "Close", window, cx, move |cx| {
             let (this, tab) = (this.clone(), tab.clone());

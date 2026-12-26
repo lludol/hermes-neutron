@@ -169,6 +169,7 @@ fn question(clearing: &Clearing) -> (String, Option<SharedString>) {
         let is_one = clearing.edited.len() == 1;
         let (was, stays) = if is_one { ("was", "It stays") } else { ("were", "They stay") };
         let names = named(&clearing.edited);
+        let was = if clearing.is_unsure { "may have been" } else { was };
         lines.push(format!("{names} {was} edited here. {stays}, unless you tick the box."));
     }
     (lines.join("\n\n"), more)
@@ -243,6 +244,14 @@ mod tests {
         (clearing.files, clearing.size) = (files, files as u64 * 2048);
         (clearing.unknown, clearing.edited) = (unknown, edited);
         clearing
+    }
+
+    #[test]
+    fn does_not_say_that_a_file_was_edited_if_the_record_is_lost() {
+        let mut unsure = clearing(0, 0, &["a.txt"]);
+        unsure.is_unsure = true;
+        assert!(question(&unsure).0.contains("“a.txt” may have been edited here."));
+        assert!(question(&clearing(0, 0, &["a.txt"])).0.contains("“a.txt” was edited here."));
     }
 
     #[test]
