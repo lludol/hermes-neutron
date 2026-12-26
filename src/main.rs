@@ -78,10 +78,13 @@ fn main() {
                 return cx.activate(true);
             }
             chat::resend::Resends::init(cx);
+            files::Copies::init(cx);
+            files::Copies::keep_clean(cx);
             workspace::bind_keys(cx);
-            cx.on_app_quit(|_| {
+            cx.on_app_quit(|cx| {
                 device::end_all();
                 files::end_all();
+                files::Copies::of(cx).finish();
                 store::finish()
             })
             .detach();

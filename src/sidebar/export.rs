@@ -3,7 +3,7 @@
 use super::{Sidebar, notice_box, reason};
 use crate::{
     chat::{ChatKey, ChatRef},
-    files::{Fetched, Target, Transfer, store_file},
+    files::{Transfer, save_new, saved_folder},
     gateway::{Gateway, Refusal},
     theme::{Theme, loader, title_tooltip},
 };
@@ -120,7 +120,7 @@ impl Sidebar {
                         this.update(cx, |this, _| this.exports.running.remove(&chat.key)).ok();
                         return;
                     }
-                    // There is none, so it goes where downloads go.
+                    // There is none, so it goes where the saved files go.
                     _ => None,
                 };
                 let asked = this.update(cx, |this, cx| {
@@ -236,10 +236,7 @@ fn save(place: Option<PathBuf>, name: &str, content: &str, transfer: &Transfer) 
         transfer.copy(length, &mut content.as_bytes(), &mut transfer.open(part)?)
     };
     let Some(path) = place else {
-        return match store_file(Target::Downloads, "", name, transfer, write)? {
-            Fetched::Saved(path) => Ok(path),
-            _ => Err(anyhow!("The file wasn't saved.")),
-        };
+        return save_new(&saved_folder()?, name, transfer, write);
     };
     let folder = path.parent().context("This is no place for a file.")?;
     let part = folder.join(format!(".hermes-{}.part", uuid::Uuid::new_v4()));

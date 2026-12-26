@@ -18,6 +18,7 @@ use crate::{
     chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Status, Unsent, resend::Resends},
     config::{self, Machine},
     device::{self, Route},
+    files::{self, Copies},
     gateway::{self, Gateway, Offer},
     groups::{Groups, rooms::RoomRef},
     inbox::{Inbox, InboxEvent},
@@ -222,6 +223,7 @@ impl Workspace {
             this.look(window, cx);
             this.ask_limits(window, cx);
             if window.is_window_active() {
+                files::look(cx);
                 // The user is here, so nothing has to be announced any more.
                 for tag in this.notified.drain() {
                     cx.dismiss_system_notification(&tag).detach();
@@ -463,6 +465,7 @@ impl Workspace {
                 self.ahead.retain(|ahead| ahead.key != *key);
                 self.drafts.remove(key);
                 Resends::retain(cx, |copy| copy.chat != *key || !copy.is_unsaved());
+                Copies::chat_left(&key.machine, &key.profile, None, &key.id, cx);
                 self.chats_changed(&key.machine, cx);
             }
             SidebarEvent::Marked { key, is_unread } => {
@@ -1079,6 +1082,7 @@ impl Workspace {
     }
 
     fn new_chat(&mut self, chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Entity<ChatView> {
+        files::look(cx);
         if let Some(kept) = self.take_kept(&chat, cx) {
             return kept;
         }

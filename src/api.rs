@@ -722,11 +722,6 @@ impl Session {
         })?
     }
 
-    /// The address of the machine.
-    pub fn url(&self) -> String {
-        self.lock().config.url.clone()
-    }
-
     /// Lets a refused login be tried again.
     pub fn retry(&self) {
         self.lock().refusal = None;

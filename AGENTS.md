@@ -51,7 +51,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The user chooses the fonts and the size. So code has the font `cx.theme().mono_font_family`, and all sizes are in `rems` or in steps like `gap_2`, never in pixels, or they don't grow with the text.
 - Markdown has the style `theme.markdown(..)`.
 - Titles are `SEMIBOLD`. The name of a profile before a title is too. `main_number` is too. The name in a tool row is `MEDIUM`. Nothing else is bold.
-- Text that may not fit is cut off with `truncate` and shown whole in a tooltip.
+- Text that may not fit is cut off with `truncate` and shown whole in a tooltip. The name of a file in its row is cut in the middle, so that its ending stays: `file_name` in `src/theme.rs`.
 - Times and days are written by `src/ago.rs` only, so that they have the same words everywhere: “Tomorrow at 09:00”, “in 5m”.
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript.rs`. What a person wrote is never a notice, and can always be read whole.
@@ -163,6 +163,19 @@ Before you draw something new, find the thing in the app that is most like it, a
 - The list never covers a card above the message box. A card closes it at once, and there is none while one is there. For the moment that a card takes no click, Enter and Tab do nothing, since they were meant for the list.
 - Hermes stores what it read behind the words of the user. `refs::authored` cuts it off, so that a message is always shown, changed and sent again as it was written.
 
+### Files that are opened and saved
+
+- A file that the user opens is temporary, and one that he saves is his. There is one copy: “Open” takes the saved file, then the copy in the cache, and only then downloads it. “Save” moves the copy to `Hermes` in the downloads, and downloads only without one. `Copies` in `src/files/copies.rs` does all of it, for chats and groups alike, and keeps the record.
+- Each row asks the record what it shows, so all tabs agree at once. The record is in memory and drawing never looks at the disk. The app looks there in the background when a chat opens or the window gets the focus, and at each click.
+- What is done to a copy is done by the one who holds it (`begin`), so a download, a move and a deletion never meet. What takes long never holds the lock of the record.
+- `what_goes` in `src/files/clean.rs` is the only place that decides what is deleted, and `delete` beside it the only one that does it. Nothing else deletes a copy, and nothing at all deletes in the downloads. Only files in a folder with 16 hexadecimal digits in the cache go, one by one, no link is followed, and what was written or opened in the last 10 minutes stays.
+- The place of a copy is always computed, and never read from the record (`Source::id`). So a wrong record can't lead to another file. The hash in it must never change, or all copies become unknown.
+- Before this rule, the folder of a group's file had the id that Hermes gave it, in no fixed form. The app can't tell such a folder from something else, so it stays.
+- A copy whose size or time of change isn't that of the download was edited, and so was one with something else beside it. It only goes with “Clear now”, and only if the user ticks that.
+- “Clear now” always asks. The question counts only what goes, names the edited files, and says that saved ones stay. Exactly what it counted is deleted, and what changed or came since stays: `Clearing` in `src/files/clean.rs`.
+- After “Save”, a program can still have the copy open and write to its old place. So the empty folder stays there until it is old. If a file comes back, it is newer than the saved one: “Open” opens it, “Save” is there again and gives it a name of its own, and it counts as edited.
+- What the user attached is his own file, and is never recorded, moved or deleted: `RemoteFile::own`.
+
 ### Limits of a plan
 
 - The line below the message box says how much of the plan is used, for the model of the chat. It is in the space that is empty otherwise, so nothing moves when it comes or goes: `src/chat/limits.rs`. In a narrow tile the times go first, then all but the fullest limit. A limit that is all used is tried alone with its time before the times go. “1 of 3 accounts” becomes “1 of 3”, and is left out if even that doesn't fit whole. In a low one it goes before all else (`Drawn::has_limits`).
@@ -213,7 +226,8 @@ Before you draw something new, find the thing in the app that is most like it, a
 - What an approval does comes from the fields of Hermes only (`src/effect.rs`), and stands before the command and the buttons. What Hermes doesn't send isn't shown, and what it doesn't know is said to be unknown.
 - If Hermes asks in a turn that was begun elsewhere, the chat is read again once, so that the message is above the question: `ChatView::read_question`.
 - What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What can be undone happens at once, without a question and without a message.
-- What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `store_file`.
+- A question can have one more thing to tick (`ask::confirm_with`), if without it less is lost. It is never ticked at first.
+- What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `Copies`, or `save_new` if they aren't from Hermes.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
 - Labels are short and in plain words: a verb for a button, no exclamation marks.
 

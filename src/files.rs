@@ -1,17 +1,24 @@
 //! The files in a chat's messages: images are shown, and other files can be opened or saved.
 
+mod clean;
+mod copies;
+#[cfg(test)]
+mod kit;
 mod transfer;
 
+pub use clean::{Clearing, Overview};
+pub use copies::{Copies, Source, folder_name, save_new, saved_folder, saved_note};
 pub use transfer::{Transfer, end_all};
 
 use crate::{
     api::{self, Session},
     attachment::Attachment,
+    chat::ChatKey,
     picture::Picture,
-    refs, store,
-    theme::{Theme, image_icon, loader, title_tooltip},
+    refs,
+    theme::{Theme, file_name, image_icon, loader, title_tooltip},
 };
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Hsla, Rems, Render, SharedString, Stateful, Window, div, img,
@@ -23,8 +30,6 @@ use gpui_kit::component::{
 };
 use std::{
     collections::HashMap,
-    fs::{self, OpenOptions},
-    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
@@ -42,7 +47,8 @@ const ROW_HEIGHT: Rems = rems(3.5);
 
 pub struct Files {
     session: Option<Session>,
-    profile: SharedString,
+    /// The chat in the list. It has no id before its first message.
+    owner: ChatKey,
     /// The gateway's name for the chat, which decides what files it hands out.
     chat: String,
     files: HashMap<String, RemoteFile>,
@@ -52,9 +58,10 @@ pub struct Files {
 #[derive(Default)]
 struct RemoteFile {
     picture: Option<Picture>,
-    /// A copy on this computer that can be opened.
-    copy: Option<PathBuf>,
-    saved: Option<PathBuf>,
+    /// Only for a file that the user attached here: where he has it, unless it was pasted.
+    own: Option<Option<PathBuf>>,
+    /// Its name in [`Copies`], once these know that the chat shows it.
+    id: Option<String>,
     state: State,
     download: Option<Download>,
 }
@@ -152,19 +159,19 @@ pub enum Target {
 /// What came of a download.
 pub enum Fetched {
     Picture(Picture),
-    Copy(PathBuf),
-    Saved(PathBuf),
+    File(PathBuf),
 }
 
 impl Files {
-    pub fn new(profile: SharedString, cx: &mut Context<Self>) -> Self {
+    pub fn new(owner: ChatKey, cx: &mut Context<Self>) -> Self {
+        Copies::observe(cx, |_, cx| cx.notify());
         cx.on_release(|this, cx| {
             this.files.values().filter_map(|file| file.download.as_ref()).for_each(Download::leave);
             // The window keeps the pixels of images until it is told otherwise.
             this.drop_pictures(cx);
         })
         .detach();
-        Self { session: None, profile, chat: String::new(), files: HashMap::new() }
+        Self { session: None, chat: owner.id.to_string(), owner, files: HashMap::new() }
     }
 
     pub fn connected(&mut self, session: Session, cx: &mut Context<Self>) {
@@ -184,12 +191,21 @@ impl Files {
         self.chat = chat.to_owned();
     }
 
+    /// Hermes has the chat now, and this is its name in the list.
+    pub fn set_owner(&mut self, owner: ChatKey) {
+        self.owner = owner;
+    }
+
+    fn source(&self, path: &str) -> Source {
+        Source::in_chat(&self.owner.machine, &self.owner.profile, path)
+    }
+
     /// Shows a file of the user, which needs no download.
     pub fn add_own(&mut self, attachment: &Attachment) {
         let file = RemoteFile {
             picture: attachment.picture.clone(),
-            copy: attachment.path.clone(),
-            saved: None,
+            own: Some(attachment.path.clone()),
+            id: None,
             state: State::Done,
             download: None,
         };
@@ -204,6 +220,7 @@ impl Files {
 
     fn fetch(&mut self, path: &str, target: Target, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
+        let source = self.source(path);
         let file = self.files.entry(path.to_owned()).or_default();
         if file.state == State::Busy {
             return;
@@ -211,7 +228,8 @@ impl Files {
         file.state = State::Busy;
         let request = Request {
             session,
-            profile: self.profile.to_string(),
+            source,
+            profile: self.owner.profile.to_string(),
             chat: self.chat.clone(),
             path: path.to_owned(),
             target,
@@ -226,8 +244,9 @@ impl Files {
                 this.files.get_mut(&path)?.download.as_mut()
             });
         }
+        let copies = Copies::of(cx);
         let (sender, result) = oneshot::channel();
-        let run = move || _ = sender.send(request.run());
+        let run = move || _ = sender.send(request.run(&copies));
         match target {
             Target::Message => cx.background_spawn(async move { run() }).detach(),
             // It can take long, and must not keep the threads of the app from others.
@@ -235,6 +254,10 @@ impl Files {
         }
         cx.spawn(async move |this, cx| {
             let result = result.await.unwrap_or_else(|_| Err(anyhow!("The download failed. Try it again.")));
+            if target != Target::Message {
+                // Also for the others that show this file.
+                cx.update(Copies::changed);
+            }
             this.update(cx, |this, cx| {
                 let Some(file) = this.files.get_mut(&path) else { return };
                 // The user may have started another one since.
@@ -245,11 +268,9 @@ impl Files {
                 file.state = State::Done;
                 match result {
                     Ok(Fetched::Picture(picture)) => file.picture = Some(picture),
-                    Ok(Fetched::Copy(copy)) => {
-                        cx.open_with_system(&copy);
-                        file.copy = Some(copy);
-                    }
-                    Ok(Fetched::Saved(path)) => file.saved = Some(path),
+                    Ok(Fetched::File(path)) if target == Target::Program => cx.open_with_system(&path),
+                    // The record has its place.
+                    Ok(Fetched::File(_)) => {}
                     Err(error) => file.state = State::Failed(format!("{error:#}").into()),
                 }
                 cx.notify();
@@ -270,9 +291,21 @@ impl Files {
 
     fn open(&mut self, path: &str, cx: &mut Context<Self>) {
         // The user's own file may have moved since.
-        match self.files.get(path).and_then(|file| file.copy.as_ref()).filter(|copy| copy.exists()) {
-            Some(copy) => cx.open_with_system(copy),
-            None => self.fetch(path, Target::Program, cx),
+        let own = self.files.get(path).and_then(|file| file.own.clone().flatten());
+        if let Some(own) = own.filter(|own| own.exists()) {
+            return cx.open_with_system(&own);
+        }
+        let path = path.to_owned();
+        open_copy(self.source(&path), cx, move |this, cx| this.fetch(&path, Target::Program, cx));
+    }
+
+    /// Tells the record once that this chat shows a file of Hermes.
+    fn note(&mut self, path: &str, cx: &mut Context<Self>) {
+        let source = self.source(path);
+        let Some(file) = self.files.get_mut(path) else { return };
+        if file.own.is_none() && file.id.is_none() && !self.owner.is_new() {
+            file.id = Some(source.id());
+            Copies::of(cx).show(&source, &self.owner.id, cx);
         }
     }
 
@@ -290,6 +323,9 @@ impl Files {
         let is_image = is_remote || refs::is_image(path);
         if is_image && !is_remote && file.state == State::New && self.session.is_some() {
             self.fetch(path, Target::Message, cx);
+        }
+        if !is_remote {
+            self.note(path, cx);
         }
         let Some(file) = self.files.get(path) else { return div().into_any_element() };
         let id = SharedString::from(format!("{}-{}-{path}", id.0, id.1));
@@ -312,6 +348,7 @@ impl Files {
             return shown_picture(id, picture, name, note, download, is_busy, open, cancel, theme);
         }
         let is_busy = file.state == State::Busy;
+        let saved = file.id.as_ref().and_then(|id| Copies::of(cx).saved(id));
         let name = match is_remote {
             true => format!("Image on {}", path.split('/').nth(2).unwrap_or_default()),
             false => refs::name(path).to_owned(),
@@ -329,10 +366,9 @@ impl Files {
             if refs::can_open(path) {
                 buttons = buttons.child(button("open", "Open").on_click(on_click(path, Self::open)));
             }
-            buttons = match file.saved.clone() {
-                Some(saved) => buttons.child(
-                    button("reveal", "Show in folder")
-                        .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&saved))),
+            buttons = match file.id.clone().filter(|_| saved.is_some()) {
+                Some(id) => buttons.child(
+                    button("reveal", "Show in folder").on_click(move |_, _, cx| reveal(id.clone(), cx)),
                 ),
                 None => {
                     let save = on_click(path, |this, path, cx| this.fetch(path, Target::Downloads, cx));
@@ -341,14 +377,64 @@ impl Files {
             };
         }
         let progress = file.download.as_ref().and_then(|it| it.progress.clone());
+        let is_error = matches!(file.state, State::Failed(_));
         let note = match &file.state {
             State::Busy => progress.map(|progress| (progress, theme.muted)),
             State::Failed(error) => Some((error.clone(), theme.error)),
-            _ if file.saved.is_some() => Some(("Saved in your downloads".into(), theme.success)),
-            _ => None,
+            _ => saved.map(|path| (saved_note(&path), theme.success)),
         };
-        file_box(id, is_image, name.into(), note, is_busy, buttons, theme).into_any_element()
+        file_box(id, is_image, name.into(), note, is_error, buttons, theme).into_any_element()
     }
+}
+
+/// Opens a file that is on this computer already, or lets `fetch` download it.
+pub fn open_copy<V: 'static>(
+    source: Source,
+    cx: &mut Context<V>,
+    fetch: impl FnOnce(&mut V, &mut Context<V>) + 'static,
+) {
+    let copies = Copies::of(cx);
+    let looking = cx.background_spawn(async move { copies.ready(&source) });
+    cx.spawn(async move |this, cx| {
+        let path = looking.await;
+        this.update(cx, |this, cx| match path {
+            Some(path) => {
+                cx.open_with_system(&path);
+                Copies::changed(cx);
+            }
+            None => fetch(this, cx),
+        })
+        .ok();
+    })
+    .detach();
+}
+
+/// Shows a saved file in its folder. If it is gone, its button is “Save” again.
+pub fn reveal(id: String, cx: &mut App) {
+    let copies = Copies::of(cx);
+    cx.spawn(async move |cx| {
+        let looked = copies.clone();
+        cx.background_spawn(async move { looked.look() }).await;
+        cx.update(|cx| {
+            if let Some(path) = copies.saved(&id) {
+                cx.reveal_path(&path);
+            }
+            Copies::changed(cx);
+        });
+    })
+    .detach();
+}
+
+/// Looks whether the files are still there that the user opened or saved.
+pub fn look(cx: &mut App) {
+    let copies = Copies::of(cx);
+    let looking = cx.background_spawn(async move { copies.look() });
+    cx.spawn(async move |cx| {
+        if looking.await {
+            cx.update(Copies::changed);
+        }
+    })
+    .detach();
 }
 
 /// A picture that a click opens. While it is fetched for that, and if that fails, a box like the one of any
@@ -373,7 +459,7 @@ pub fn shown_picture(
             false => file_buttons(),
         };
         let id = SharedString::from(format!("{id}-box"));
-        file_box(id, true, name, note, is_busy, buttons, theme)
+        file_box(id, true, name, note, !is_busy, buttons, theme)
     });
     // It is on the picture, so that nothing moves if it is there fast.
     let wait = (is_busy && !is_slow).then(|| {
@@ -400,7 +486,7 @@ pub fn file_box(
     is_image: bool,
     name: SharedString,
     note: Option<(SharedString, Hsla)>,
-    is_busy: bool,
+    is_error: bool,
     buttons: Div,
     theme: Theme,
 ) -> Stateful<Div> {
@@ -434,23 +520,19 @@ pub fn file_box(
                         .small()
                         .text_color(theme.muted),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().line_height(rems(1.375)).child(name))
-                        .children(note.map(|(note, color)| {
-                            let line = div().text_xs().line_height(rems(1.125)).text_color(color);
-                            // Only progress changes all the time, and must not take another line.
-                            match is_busy {
-                                true => {
-                                    let line = line.id("progress").truncate().child(note.clone());
-                                    line.tooltip(title_tooltip(note)).into_any_element()
-                                }
-                                false => line.whitespace_normal().child(note).into_any_element(),
+                .child(div().flex_1().min_w_0().child(file_name(name).line_height(rems(1.375))).children(
+                    note.map(|(note, color)| {
+                        let line = div().text_xs().line_height(rems(1.125)).text_color(color);
+                        // An error has to be read whole. Anything else must not take another line.
+                        match is_error {
+                            true => line.whitespace_normal().child(note).into_any_element(),
+                            false => {
+                                let line = line.id("note").truncate().child(note.clone());
+                                line.tooltip(title_tooltip(note)).into_any_element()
                             }
-                        })),
-                ),
+                        }
+                    }),
+                )),
         )
         .child(buttons.ml_auto())
 }
@@ -487,6 +569,7 @@ impl Render for Files {
 
 struct Request {
     session: Session,
+    source: Source,
     profile: String,
     chat: String,
     path: String,
@@ -495,7 +578,17 @@ struct Request {
 }
 
 impl Request {
-    fn run(self) -> Result<Fetched> {
+    fn run(self, copies: &Copies) -> Result<Fetched> {
+        let load = |part: &Path| {
+            // This runs again after a new login.
+            self.session.run_on_file(|client| match self.transfer.open(part) {
+                Ok(mut output) => {
+                    let (profile, chat) = (&self.profile, &self.chat);
+                    client.download_file(profile, chat, &self.path, &self.transfer, &mut output)
+                }
+                Err(error) => Ok(Err(error)),
+            })?
+        };
         match self.target {
             Target::Message => {
                 let bytes = if self.path.starts_with("https://") {
@@ -509,109 +602,8 @@ impl Request {
                 };
                 Picture::decode(&bytes).map(Fetched::Picture)
             }
-            target => {
-                let load = |part: &Path| {
-                    // This runs again after a new login.
-                    self.session.run_on_file(|client| match self.transfer.open(part) {
-                        Ok(mut output) => {
-                            let (profile, chat) = (&self.profile, &self.chat);
-                            client.download_file(profile, chat, &self.path, &self.transfer, &mut output)
-                        }
-                        Err(error) => Ok(Err(error)),
-                    })?
-                };
-                store_file(target, &self.copy_id(), &self.path, &self.transfer, load)
-            }
+            Target::Program => copies.open(&self.source, &self.transfer, load).map(Fetched::File),
+            Target::Downloads => copies.save(&self.source, &self.transfer, load).map(Fetched::File),
         }
-    }
-
-    /// The same for the same file, so that opening it again replaces its copy.
-    fn copy_id(&self) -> String {
-        let mut hasher = DefaultHasher::new();
-        (self.session.url(), &self.profile, &self.path).hash(&mut hasher);
-        format!("{:016x}", hasher.finish())
-    }
-}
-
-/// Puts a file that the user asked for where it belongs. `load` writes it under a hidden name into the same
-/// folder, and it gets its own name only when it is whole. The id is the same for the same file, so that
-/// opening it again replaces its copy.
-pub fn store_file(
-    target: Target,
-    id: &str,
-    name: &str,
-    transfer: &Transfer,
-    load: impl FnOnce(&Path) -> Result<()>,
-) -> Result<Fetched> {
-    let name = safe_name(name);
-    let part = |folder: &Path| folder.join(format!(".hermes-{}.part", uuid::Uuid::new_v4()));
-    if target == Target::Downloads {
-        let default = || Some(dirs::home_dir()?.join("Downloads"));
-        let folder = dirs::download_dir().or_else(default).context("There is no home folder.")?;
-        fs::create_dir_all(&folder)?;
-        return transfer.run(part(&folder), load, |new| keep(new, &folder, &name)).map(Fetched::Saved);
-    }
-    let folder = store::copies_folder()?.join(safe_name(id));
-    store::create_private_folder(&folder)?;
-    let path = folder.join(name);
-    // A copy that is already there stays whole until the new one is.
-    transfer.run(part(&folder), load, |new| Ok(fs::rename(new, &path)?))?;
-    Ok(Fetched::Copy(path))
-}
-
-/// A name that any system takes and that stays in its folder.
-pub fn safe_name(path: &str) -> String {
-    let name = refs::name(path).replace(|it: char| it.is_control() || "<>:\"|?*".contains(it), "_");
-    let name = name.trim_start_matches('.').trim_end_matches(['.', ' ']);
-    if name.is_empty() { "file".into() } else { name.into() }
-}
-
-/// Gives a file its name in the folder, or a similar one if that is taken.
-fn keep(file: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
-    let path = free_path(folder, name)?;
-    if let Err(error) = fs::rename(file, &path) {
-        fs::remove_file(&path).ok();
-        return Err(error).with_context(|| format!("Can't write to {}", folder.display()));
-    }
-    Ok(path)
-}
-
-/// Makes a new empty file, so that no other file is replaced.
-fn free_path(folder: &Path, name: &str) -> Result<PathBuf> {
-    let (stem, extension) = match name.rsplit_once('.') {
-        Some((stem, extension)) => (stem, format!(".{extension}")),
-        None => (name, String::new()),
-    };
-    for count in 0..1000 {
-        let name = if count == 0 { name.to_owned() } else { format!("{stem} ({count}){extension}") };
-        let path = folder.join(name);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => return Ok(path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).with_context(|| format!("Can't write to {}", folder.display())),
-        }
-    }
-    anyhow::bail!("There are too many files named {name}.")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn names_are_safe() {
-        assert_eq!(
-            ["/a/b.txt", "/a/..", "/x/.a?b.", r"C:\d\e.f"].map(safe_name),
-            ["b.txt", "file", "a_b", "e.f"]
-        );
-    }
-
-    #[test]
-    fn never_replaces_a_file() {
-        let folder = std::env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
-        fs::create_dir(&folder).unwrap();
-        let names = [0; 3].map(|_| free_path(&folder, "a.txt").unwrap().file_name().unwrap().to_owned());
-        assert_eq!(names, ["a.txt", "a (1).txt", "a (2).txt"]);
-        fs::remove_dir_all(folder).unwrap();
     }
 }

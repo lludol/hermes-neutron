@@ -438,8 +438,7 @@ impl ChatView {
             this.repair(cx);
         })
         .detach();
-        let files = cx.new(|cx| Files::new(key.profile.clone(), cx));
-        files.update(cx, |files, _| files.set_chat(&key.id));
+        let files = cx.new(|cx| Files::new(key.clone(), cx));
         cx.observe(&files, |this, _, cx| this.redraw(cx)).detach();
         cx.observe_global::<Preferences>(|this, cx| {
             // The steps take space or not, and the text may have another size.
@@ -1346,6 +1345,7 @@ impl ChatView {
         let seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
         self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), seq));
         self.key.id = self.session_id.clone().into();
+        self.files.update(cx, |files, _| files.set_owner(self.key.clone()));
         self.origin = run::Origin::Chat;
         cx.emit(ChatEvent::Created);
         cx.notify();

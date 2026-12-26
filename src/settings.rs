@@ -1,8 +1,9 @@
 //! The settings page, for the machines that run Hermes and for how chats look.
 
 pub mod defaults;
+mod opened;
 
-use self::defaults::Defaults;
+use self::{defaults::Defaults, opened::Opened};
 use crate::{
     api::{Client, Session, SignInError},
     config::{self, Machine},
@@ -61,6 +62,7 @@ pub struct SettingsView {
     size: Entity<Choices<TextSize>>,
     mode: Entity<Choices<Mode>>,
     defaults: Entity<Defaults>,
+    opened: Entity<Opened>,
 }
 
 /// A list that can be searched.
@@ -134,6 +136,7 @@ impl SettingsView {
             size,
             mode,
             defaults,
+            opened: cx.new(|cx| Opened::new(window, cx)),
         };
         this.read_fonts(window, cx);
         if is_first_machine {
@@ -502,6 +505,7 @@ impl Render for SettingsView {
                 .when(!self.machines.is_empty(), |page| {
                     let page = page.child(self.defaults.clone());
                     let page = page.child(self.appearance(theme, cx).pt_4()).child(chats(theme, cx).pt_4());
+                    let page = page.child(self.opened.clone());
                     page.children(self.has_inbox.then(|| notifications(theme, cx).pt_4()))
                 }),
         )
@@ -509,9 +513,9 @@ impl Render for SettingsView {
 }
 
 /// The start of a part of the page.
-fn section(title: &'static str, about: Option<&'static str>, theme: Theme) -> Div {
+fn section(title: &'static str, about: Option<&str>, theme: Theme) -> Div {
     let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
-    let about = about.map(|about| div().text_color(theme.muted).child(about));
+    let about = about.map(|about| div().text_color(theme.muted).child(about.to_owned()));
     div().flex().flex_col().gap_1().child(title).children(about)
 }
 
@@ -620,11 +624,11 @@ fn sample(theme: Theme) -> Div {
 }
 
 /// A list to choose from. What the user picks counts at once.
-fn choices<T: SearchableListItem + 'static>(
+fn choices<T: SearchableListItem + 'static, V: 'static>(
     all: Vec<T>,
     current: &T::Value,
     window: &mut Window,
-    cx: &mut Context<SettingsView>,
+    cx: &mut Context<V>,
     choose: fn(&mut Preferences, T::Value),
 ) -> Entity<Choices<T>> {
     // The user may have removed a font since, and then has the default, which comes first.

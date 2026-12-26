@@ -1,11 +1,12 @@
 //! A download that the user waits for: how far it is, how long it still takes, and what is left when it ends
 //! too early, which is nothing.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use std::{
     collections::VecDeque,
+    fmt::Display,
     fs::{self, File, OpenOptions},
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, Weak,
@@ -96,8 +97,8 @@ impl Transfer {
         {
             let mut place = self.0.part();
             self.check()?;
-            File::create_new(&part)
-                .with_context(|| format!("Can't write to {}", part.parent().unwrap_or(&part).display()))?;
+            let folder = part.parent().unwrap_or(&part).display();
+            File::create_new(&part).map_err(|error| cant_write(folder, error))?;
             *place = Some(part.clone());
         }
         let result = load(&part).and_then(|()| {
@@ -120,7 +121,7 @@ impl Transfer {
         OpenOptions::new().write(true).truncate(true).open(part).context("Can't write the file")
     }
 
-    fn check(&self) -> Result<()> {
+    pub(super) fn check(&self) -> Result<()> {
         if self.is_cancelled() {
             bail!("The download was cancelled.");
         }
@@ -142,19 +143,32 @@ impl Transfer {
                 Err(error) if error.kind() == ErrorKind::Interrupted => continue,
                 Err(_) => return Err(stopped()),
             };
-            output.write_all(&buffer[..count]).context("Can't write the file")?;
+            output.write_all(&buffer[..count]).map_err(|error| cant_write("the file", error))?;
             loaded += count as u64;
             self.0.loaded.store(loaded, Relaxed);
         }
         if total.is_some_and(|total| loaded < total) {
             return Err(stopped());
         }
-        output.flush().context("Can't write the file")
+        output.flush().map_err(|error| cant_write("the file", error))
     }
 
     fn progress(&self) -> (u64, Option<u64>) {
         let total = Some(self.0.total.load(Relaxed)).filter(|total| *total > 0);
         (self.0.loaded.load(Relaxed), total)
+    }
+}
+
+/// Says in plain words why something can't be written.
+pub fn cant_write(place: impl Display, error: io::Error) -> Error {
+    match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+            anyhow!("There is no space left on the disk. Make some, and try it again.")
+        }
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+            anyhow!("The app isn't allowed to write to {place}.")
+        }
+        _ => Error::new(error).context(format!("Can't write to {place}")),
     }
 }
 
@@ -441,6 +455,14 @@ mod tests {
         assert_eq!(result.unwrap_err().to_string(), "The download was cancelled.");
         // Nothing is in the folder, or this fails.
         fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn says_why_nothing_can_be_written() {
+        let say = |kind: ErrorKind| format!("{:#}", cant_write("/a", kind.into()));
+        assert!(say(ErrorKind::StorageFull).starts_with("There is no space left"));
+        assert_eq!(say(ErrorKind::ReadOnlyFilesystem), "The app isn't allowed to write to /a.");
+        assert_eq!(say(ErrorKind::NotADirectory), "Can't write to /a: not a directory");
     }
 
     #[test]

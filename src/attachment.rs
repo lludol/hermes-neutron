@@ -13,6 +13,7 @@ use std::{
 };
 
 const MB: usize = 1024 * 1024;
+const GB: usize = 1024 * MB;
 
 /// The gateway takes no larger image.
 const MAX_IMAGE: usize = 25 * MB;
@@ -81,7 +82,8 @@ pub fn readable_size(bytes: usize) -> String {
     match bytes {
         0..1024 => format!("{bytes} B"),
         1024..MB => format!("{} KB", bytes / 1024),
-        _ => format!("{:.1} MB", bytes as f64 / MB as f64),
+        MB..GB => format!("{:.1} MB", bytes as f64 / MB as f64),
+        _ => format!("{:.1} GB", bytes as f64 / GB as f64),
     }
 }
 

@@ -274,6 +274,25 @@ pub fn copies_folder() -> Result<PathBuf> {
     Ok(folder("XDG_CACHE_HOME", ".cache").context("There is no home folder.")?.join("files"))
 }
 
+/// The record of these copies, and of the files that the user saved.
+pub fn copies_file() -> Option<PathBuf> {
+    state_file("files.json")
+}
+
+/// What it says, without what can't be read.
+pub fn copies<T: DeserializeOwned>(file: &Path) -> Vec<T> {
+    let all: Vec<Value> = read(file).ok().flatten().unwrap_or_default();
+    all.into_iter().filter_map(|it| serde_json::from_value(it).ok()).collect()
+}
+
+pub fn save_copies(file: PathBuf, copies: Vec<impl Serialize + Send + 'static>) {
+    // A path that JSON can't have must not take the others with it.
+    drop(in_order(move || {
+        let copies = copies.iter().filter_map(|it| serde_json::to_value(it).ok()).collect::<Vec<_>>();
+        write(&file, &copies).ok()
+    }));
+}
+
 /// Makes a folder that only the user can look into.
 pub fn create_private_folder(folder: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();

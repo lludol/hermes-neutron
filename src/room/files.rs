@@ -5,19 +5,21 @@ use crate::{
     attachment::readable_size,
     chat::ChatKey,
     files::{
-        Download, Fetched, Target, Transfer, busy_buttons, file_box, file_buttons, shown_picture, store_file,
+        Copies, Download, Fetched, Source, Target, Transfer, busy_buttons, file_box, file_buttons, open_copy,
+        reveal, saved_note, shown_picture,
     },
     gateway::Gateway,
     picture::Picture,
     refs,
     theme::Theme,
 };
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use futures::{channel::oneshot, executor::block_on};
 use gpui::{AnyElement, Context, Render, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{Sizable, button::Button};
 use serde_json::{Value, json};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc, thread};
 
 /// Larger images are only shown when the user opens them.
 const MAX_IMAGE: usize = 25 * 1024 * 1024;
@@ -25,9 +27,8 @@ const MAX_IMAGE: usize = 25 * 1024 * 1024;
 #[derive(Default)]
 struct Known {
     picture: Option<Picture>,
-    /// A copy on this computer that can be opened.
-    copy: Option<PathBuf>,
-    saved: Option<PathBuf>,
+    /// Its name in [`Copies`], once these know that the group shows it.
+    id: Option<String>,
     is_busy: bool,
     /// What the user waits for, and can cancel.
     download: Option<Download>,
@@ -50,6 +51,7 @@ impl Render for RoomFiles {
 
 impl RoomFiles {
     pub fn new(room: ChatKey, cx: &mut Context<Self>) -> Self {
+        Copies::observe(cx, |_, cx| cx.notify());
         // The window keeps the pixels of images until it is told otherwise.
         cx.on_release(|this, cx| {
             this.files.values().filter_map(|file| file.download.as_ref()).for_each(Download::leave);
@@ -79,7 +81,7 @@ impl RoomFiles {
             "profile": self.room.profile, "room_id": self.room.id, "event_id": file.event,
             "attachment_id": file.id,
         });
-        let (id, name) = (file.id.clone(), file.name.to_string());
+        let id = file.id.clone();
         let transfer = Transfer::new();
         if target != Target::Message {
             known.download = Some(Download::new(transfer.clone(), target));
@@ -88,14 +90,39 @@ impl RoomFiles {
                 this.files.get_mut(&id)?.download.as_mut()
             });
         }
-        cx.spawn(async move |this, cx| {
-            let result = match gateway.transfer("groups.attachment.download", params).await {
-                Ok(answer) => {
-                    let (id, transfer) = (id.clone(), transfer.clone());
-                    cx.background_spawn(async move { take(&answer, target, &id, &name, &transfer) }).await
-                }
-                Err(error) => Err(anyhow::anyhow!(crate::groups::reason(&error))),
+        let (sender, result) = oneshot::channel();
+        let asking = async move {
+            let answer = gateway.transfer("groups.attachment.download", params).await;
+            content(&answer.map_err(|error| anyhow!(crate::groups::reason(&error)))?)
+        };
+        if target == Target::Message {
+            let show = async move {
+                let picture = asking.await.and_then(|bytes| Picture::decode(&bytes));
+                sender.send(picture.map(Fetched::Picture)).ok();
             };
+            cx.background_spawn(show).detach();
+        } else {
+            let (source, copies, running) = (self.source(file), Copies::of(cx), transfer.clone());
+            // It can wait long, and must not keep the threads of the app from others.
+            thread::spawn(move || {
+                // A file that is here already isn't asked for.
+                let load = |part: &Path| {
+                    let bytes = block_on(asking)?;
+                    running.copy(Some(bytes.len() as u64), &mut &bytes[..], &mut running.open(part)?)
+                };
+                let file = match target {
+                    Target::Downloads => copies.save(&source, &running, load),
+                    _ => copies.open(&source, &running, load),
+                };
+                sender.send(file.map(Fetched::File)).ok();
+            });
+        }
+        cx.spawn(async move |this, cx| {
+            let result = result.await.unwrap_or_else(|_| Err(anyhow!("The download failed. Try it again.")));
+            if target != Target::Message {
+                // Also for the others that show this file.
+                cx.update(Copies::changed);
+            }
             this.update(cx, |this, cx| {
                 let Some(known) = this.files.get_mut(&id) else { return };
                 // The user may have started another one since.
@@ -105,11 +132,9 @@ impl RoomFiles {
                 (known.is_busy, known.download) = (false, None);
                 match result {
                     Ok(Fetched::Picture(picture)) => known.picture = Some(picture),
-                    Ok(Fetched::Copy(copy)) => {
-                        cx.open_with_system(&copy);
-                        known.copy = Some(copy);
-                    }
-                    Ok(Fetched::Saved(path)) => known.saved = Some(path),
+                    Ok(Fetched::File(path)) if target == Target::Program => cx.open_with_system(&path),
+                    // The record has its place.
+                    Ok(Fetched::File(_)) => {}
                     Err(error) => known.error = Some(format!("{error:#}").into()),
                 }
                 cx.notify();
@@ -120,12 +145,13 @@ impl RoomFiles {
         cx.notify();
     }
 
+    fn source(&self, file: &RoomFile) -> Source {
+        Source::in_group(&self.room.id, &file.id, &file.name)
+    }
+
     fn open(&mut self, file: &RoomFile, cx: &mut Context<Self>) {
-        // The system may have cleared the copy away.
-        match self.files.get(&file.id).and_then(|known| known.copy.as_ref()).filter(|copy| copy.exists()) {
-            Some(copy) => cx.open_with_system(copy),
-            None => self.fetch(file, Target::Program, cx),
-        }
+        let wanted = file.clone();
+        open_copy(self.source(file), cx, move |this, cx| this.fetch(&wanted, Target::Program, cx));
     }
 
     fn cancel(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -141,7 +167,13 @@ impl RoomFiles {
         if is_wanted && !self.files.get(&file.id).is_some_and(|known| known.was_asked) {
             self.fetch(file, Target::Message, cx);
         }
+        let source = self.source(file);
         let known = self.files.entry(file.id.clone()).or_default();
+        if known.id.is_none() {
+            known.id = Some(source.id());
+            Copies::of(cx).show(&source, &self.room.id, cx);
+        }
+        let saved = known.id.as_ref().and_then(|id| Copies::of(cx).saved(id));
         let id = SharedString::from(format!("{}-{}", file.event, file.id));
         let act = |target| {
             let file = file.clone();
@@ -174,31 +206,22 @@ impl RoomFiles {
             busy_buttons(&id, known.download.as_ref(), cancel_file(), theme)
         } else {
             let open = refs::can_open(&file.name).then(|| button("open", "Open").on_click(open_file()));
-            file_buttons().children(open).child(match known.saved.clone() {
-                Some(saved) => button("reveal", "Show in folder")
-                    .on_click(cx.listener(move |_, _, _, cx| cx.reveal_path(&saved))),
+            file_buttons().children(open).child(match known.id.clone().filter(|_| saved.is_some()) {
+                Some(id) => {
+                    button("reveal", "Show in folder").on_click(move |_, _, cx| reveal(id.clone(), cx))
+                }
                 None => button("save", "Save").on_click(act(Target::Downloads)),
             })
         };
-        let note = match (&known.error, &known.saved) {
+        let note = match (&known.error, saved) {
             _ if known.is_busy => is_slow.then(|| (size(), theme.muted)),
             (Some(error), _) => Some((error.clone(), theme.error)),
-            (None, Some(_)) => Some(("Saved in your downloads".into(), theme.success)),
+            (None, Some(path)) => Some((saved_note(&path), theme.success)),
             (None, None) => None,
         };
-        file_box(id, file.is_image, file.name.clone(), note, known.is_busy, buttons, theme).into_any_element()
+        let is_error = !known.is_busy && known.error.is_some();
+        file_box(id, file.is_image, file.name.clone(), note, is_error, buttons, theme).into_any_element()
     }
-}
-
-/// Puts what Hermes sent where it belongs.
-fn take(answer: &Value, target: Target, id: &str, name: &str, transfer: &Transfer) -> Result<Fetched> {
-    let bytes = content(answer)?;
-    if target == Target::Message {
-        return Picture::decode(&bytes).map(Fetched::Picture);
-    }
-    store_file(target, id, name, transfer, |part| {
-        transfer.copy(Some(bytes.len() as u64), &mut &bytes[..], &mut transfer.open(part)?)
-    })
 }
 
 /// The file in an answer. Without one, there must be no empty file.
