@@ -99,11 +99,6 @@ pub fn what_may_not_arrive(titles: &[SharedString], act: &str) -> String {
     )
 }
 
-/// Says what becomes of the message of a new chat if its tab is closed while it is being sent.
-pub fn what_goes_on(title: SharedString) -> String {
-    format!("{} It goes on without the tab. If it fails, the tab comes back.", on_their_way(&[title]))
-}
-
 /// Says what is lost if these chats lose the access to the computer now, for a question.
 pub fn what_ends(titles: &[SharedString]) -> String {
     let names = named(titles);
