@@ -663,7 +663,7 @@ impl Client {
 
 /// The login of one machine, which clones share. It signs in when it has to.
 #[derive(Clone)]
-pub struct Session(Arc<Mutex<State>>, [Aside; 2]);
+pub struct Session(Arc<Mutex<State>>, [Aside; 3]);
 
 struct State {
     config: Config,

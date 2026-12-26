@@ -371,6 +371,26 @@ pub fn loader(size: f32, color: Hsla) -> Svg {
         .with_timed_transformation(turning.with_max_fps(LOADER_FPS))
 }
 
+/// A ring that is filled up to `share`, from the top. Its size is in pixels if the text has its usual one.
+pub fn ring(share: f64, size: f32, color: Hsla, track: Hsla) -> Div {
+    // Whole percents, since GPUI keeps each picture. A little is seen, and so is what is left.
+    let percent = match share {
+        ..=0. => 0.,
+        1.0.. => 100.,
+        _ => (share * 100.).round().clamp(4., 97.),
+    };
+    let circle = |percent: f64, color: Hsla| {
+        let (radius, whole) = (9., 18. * std::f64::consts::PI);
+        let part = whole * percent / 100.;
+        let picture = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="4"><circle cx="12" cy="12" r="{radius}" stroke-dasharray="{part:.2} {whole:.2}" transform="rotate(-90 12 12)"/></svg>"#
+        );
+        svg().data(picture.as_bytes()).absolute().inset_0().size_full().text_color(color)
+    };
+    let ring = div().relative().flex_none().size(rems(size / 16.)).child(circle(100., track));
+    ring.children((percent > 0.).then(|| circle(percent, color)))
+}
+
 /// How much of its color a filled button keeps under the pointer, and while it is pressed.
 const HOVERED: f32 = 0.9;
 const PRESSED: f32 = 0.83;
@@ -624,6 +644,12 @@ impl Theme {
     pub fn area(&self, hue: f32, same: usize) -> Hsla {
         let shade = if self.is_dark { 1. } else { 0.75 };
         self.tag(hue).opacity(shade * [1., 0.6, 0.35][same.min(2)])
+    }
+
+    /// The color of a part of one whole, such as of the context. The largest part has rank 0, and is the darkest.
+    pub fn shade(&self, rank: usize) -> Hsla {
+        const SHADES: [f32; 6] = [1., 0.75, 0.56, 0.42, 0.31, 0.22];
+        self.accent.opacity(SHADES[rank.min(SHADES.len() - 1)])
     }
 
     /// Behind what a search found, for letters with the color `text`.

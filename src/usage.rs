@@ -9,7 +9,7 @@ mod plans;
 mod spent;
 mod sums;
 mod table;
-mod words;
+pub mod words;
 
 use self::{
     calls::Models,

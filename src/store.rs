@@ -269,6 +269,15 @@ pub fn save_hidden_profiles(hidden: Vec<(SharedString, SharedString)>) {
     save(state_file("hidden-profiles.json"), hidden);
 }
 
+/// The machines, providers and profiles of the sign-ins that the user doesn't want to hear about for now.
+pub fn dismissed_sign_ins() -> Vec<(SharedString, SharedString, SharedString)> {
+    state_file("dismissed-sign-ins.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+}
+
+pub fn save_dismissed_sign_ins(dismissed: Vec<(SharedString, SharedString, SharedString)>) {
+    save(state_file("dismissed-sign-ins.json"), dismissed);
+}
+
 /// The machines and keys of the projects whose chats are shown.
 pub fn open_projects() -> Vec<(SharedString, SharedString)> {
     state_file("open-projects.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()

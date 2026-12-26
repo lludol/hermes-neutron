@@ -82,18 +82,16 @@ impl UnsentCard {
     }
 }
 
+/// The box of a text as it is.
+pub fn code_box(theme: Theme, cx: &gpui::App) -> Div {
+    let font = cx.theme().mono_font_family.clone();
+    div().p_2().rounded_sm().bg(theme.raised).font_family(font).text_xs()
+}
+
 /// Text as it is, in a box.
 pub fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::App) -> Stateful<Div> {
     let id = id.into();
-    div()
-        .id((id.clone(), "box"))
-        .p_2()
-        .rounded_sm()
-        .bg(theme.raised)
-        .overflow_y_scroll()
-        .font_family(cx.theme().mono_font_family.clone())
-        .text_xs()
-        .child(selectable(id, text))
+    code_box(theme, cx).id((id.clone(), "box")).overflow_y_scroll().child(selectable(id, text))
 }
 
 pub fn user_message(

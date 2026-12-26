@@ -16,6 +16,7 @@ const MOST: usize = 2;
 pub enum About {
     Usage,
     Limits,
+    SignIns,
 }
 
 type Work = Box<dyn FnOnce() + Send>;

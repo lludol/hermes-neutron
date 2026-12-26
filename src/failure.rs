@@ -101,6 +101,13 @@ pub struct Failure {
     pub turn: Turn,
 }
 
+/// The provider that refused the sign-in of Hermes, if that is why a turn failed. The same message works only after a
+/// new one, so this is no `Failure`.
+pub fn refused_by(value: &Value) -> Option<String> {
+    let surface = &value["error_surface"];
+    string(surface, "provider").filter(|_| surface["layer"] == "auth").map(str::to_owned)
+}
+
 impl Failure {
     /// Reads what Hermes says about a failed turn, in an event or in a stored row. `at` is when it failed.
     /// There is none if Hermes says too little, or if the same message would only fail again.
@@ -290,6 +297,19 @@ mod tests {
 
     fn failure(value: Value) -> Option<Failure> {
         Failure::parse(&value, "HTTP 429".into(), AT)
+    }
+
+    #[test]
+    fn a_refused_sign_in_names_the_provider() {
+        let refused = |layer: &str| {
+            let surface =
+                json!({"layer": layer, "code": "auth", "retryable": false, "provider": "anthropic"});
+            json!({"error_surface": surface})
+        };
+        assert_eq!(refused_by(&refused("auth")).as_deref(), Some("anthropic"));
+        assert_eq!(failure(refused("auth")), None);
+        assert_eq!(refused_by(&refused("provider")), None);
+        assert_eq!(refused_by(&json!({"error_surface": {"layer": "auth"}})), None);
     }
 
     fn surface(code: &str, more: Value) -> Failure {

@@ -152,6 +152,7 @@ impl ChatView {
     /// Follows all that the card depends on. It runs after each change of the chat, and does nothing if the card
     /// stays the same.
     pub(super) fn update_card(&mut self, cx: &mut Context<Self>) {
+        self.update_renewal(cx);
         let open = self.transcript.open_failure();
         let Some((index, failure)) = open.filter(|_| !self.key.is_new()) else {
             self.card_timer = None;
@@ -199,10 +200,14 @@ impl ChatView {
         let asks = |card: &Option<Card>| card.clone().map(|card| Card { reset: None, ..card });
         self.card_changes += usize::from(asks(&old) != asks(&self.card));
         let keys = [&old, &self.card].map(|card| card.as_ref().map(|card| card.key));
+        self.remeasure(keys, cx);
+    }
+
+    /// These entries have another height now.
+    pub(super) fn remeasure(&self, keys: [Option<u64>; 2], cx: &mut Context<Self>) {
         let entries = self.transcript.entries().iter().enumerate();
         let places = entries.filter(|(_, entry)| keys.contains(&Some(entry.key))).map(|(index, _)| index);
         let places = places.collect::<Vec<_>>();
-        // It has another height now.
         self.scroller.update(cx, |scroller, cx| {
             for index in places {
                 scroller.remeasure_items(index..index + 1, cx);
@@ -303,7 +308,12 @@ impl ChatView {
             button.on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx)))
         });
         let buttons = card_buttons().flex_auto().max_w_full().justify_end().children(details_button);
-        let buttons = buttons.children(model).children(billing).children(retry).children(go_on);
+        let buttons = buttons
+            .children(self.renew_button(key))
+            .children(model)
+            .children(billing)
+            .children(retry)
+            .children(go_on);
         let card = card(color)
             .flex()
             .flex_col()
@@ -312,6 +322,7 @@ impl ChatView {
             .child(text)
             .children(details)
             .children(notes)
+            .children(self.renew_note(key, theme, cx))
             .child(div().flex().flex_wrap().items_center().gap_2().children(reset).child(buttons));
         match &self.card_look {
             Some(look) => guard(card, look).into_any_element(),

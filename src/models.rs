@@ -26,7 +26,7 @@ pub struct Choice {
 
 impl Choice {
     /// Reads the fields `model` and `provider`.
-    fn parse(value: &Value) -> Option<Self> {
+    pub fn parse(value: &Value) -> Option<Self> {
         let text = |key: &str| value[key].as_str().map(|text| SharedString::from(text.to_owned()));
         let model = text("model").filter(|model| !model.is_empty())?;
         Some(Self { provider: text("provider").unwrap_or_default(), model })
