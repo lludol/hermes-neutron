@@ -146,7 +146,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
 | `model.options`, `session.mutate` | Changing the model of a chat |
 | `session.mutate` | Editing your last message, or sending it again |
-| `session.context_breakdown`, event `session.usage` | How full the context of a chat is, and what fills it. The first one is only asked while its popup is open |
+| `session.context_breakdown`, event `session.usage` | How full the context of a chat is, and what fills it. The first one is asked while its popup is open, and once in the background if the number isn't known |
 | `session.mutate` | Compressing a chat, only after a click on “Compress now”. This has a connection of its own, since Hermes answers nothing else on it meanwhile |
 | `approval.respond`, `clarify.respond` | Permissions, new routines that Hermes suggests, and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |

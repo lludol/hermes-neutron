@@ -9,7 +9,7 @@ use super::{BUTTON, ChatView, Loading, read::read_page};
 use crate::{
     ago::now,
     api::Session,
-    context::{Gauge, Now, Outcome, Part, has_compressed, is_compressing, last_summary, parts},
+    context::{Asked, Gauge, Now, Outcome, Part, has_compressed, is_compressing, last_summary, parts},
     gateway::{self, Gateway, Refusal, is_unknown},
     theme::{Theme, loader, ring, small_text_width},
     transcript::{Event, Phase},
@@ -47,6 +47,8 @@ const UNCHANGED: &str = "Not compressed. Something failed on the way, and the ch
 pub(super) struct State {
     gauge: Gauge,
     popup: Option<Popup>,
+    /// The one question for what fills it that is on its way, for the popup or for the number alone.
+    asking: Option<(Asked, Task<()>)>,
     compressing: Option<Compressing>,
     /// What came of it, until the chat is read again.
     ending: Option<Ending>,
@@ -57,7 +59,6 @@ pub(super) struct State {
 
 struct Popup {
     answer: Answer,
-    _asking: Task<()>,
 }
 
 #[derive(Clone)]
@@ -90,6 +91,16 @@ impl State {
     pub fn since(&self) -> Option<f64> {
         self.compressing.as_ref().map(|it| it.since)
     }
+
+    /// Stops waiting for what fills the context, since the connection that was asked is gone.
+    pub fn stop_asking(&mut self) {
+        self.asking = None;
+        if let Some(popup) = &mut self.popup
+            && matches!(popup.answer, Answer::Loading)
+        {
+            popup.answer = Answer::Failed;
+        }
+    }
 }
 
 impl ChatView {
@@ -110,7 +121,9 @@ impl ChatView {
             Some(Outcome::Unknown) => self.context.error = Some(LOST.into()),
             None => return,
         }
-        if self.context.popup.is_some() {
+        if let Some(popup) = &mut self.context.popup {
+            // What it listed is from before.
+            popup.answer = Answer::Loading;
             self.ask_breakdown(cx);
         }
     }
@@ -143,38 +156,65 @@ impl ChatView {
         }
     }
 
+    /// Asks for the number if nothing is known about it. This comes with each frame of the chat, so only a chat that
+    /// is shown in a tile asks, and none that is only read ahead or closed.
+    pub(super) fn find_fill(&mut self, cx: &mut Context<Self>) {
+        if !self.context.is_too_old
+            && self.context_now().can_ask_fill()
+            && self.context.gauge.is_wanted(self.model.current.as_ref())
+        {
+            self.ask_breakdown(cx);
+        }
+    }
+
+    /// Asks Hermes what fills the context, which also says how full it is. It builds no agent and costs nothing.
     fn ask_breakdown(&mut self, cx: &mut Context<Self>) {
+        let model = self.model.current.as_ref();
+        let about = self.context.gauge.about(&self.session_id, model);
+        if self.context.asking.as_ref().is_some_and(|(asked, _)| *asked == about) {
+            return;
+        }
+        let Some(gateway) = self.gateway.clone().filter(|_| !self.key.is_new()) else {
+            return self.context.stop_asking();
+        };
+        let asked = self.context.gauge.ask(&self.session_id, model);
         let params = self.params(json!({}));
-        let gateway = self.gateway.clone().filter(|_| !self.key.is_new());
-        let asking = cx.spawn(async move |this, cx| {
-            let answer = match &gateway {
-                Some(gateway) => gateway.call("session.context_breakdown", params).await.ok_or_unknown(),
-                None => Some(None),
-            };
-            this.update(cx, |this, cx| {
-                let Some(popup) = &mut this.context.popup else { return };
-                match answer {
-                    Some(Some(answer)) => {
-                        popup.answer = Answer::Known(parts(&answer));
-                        this.context.gauge.read(&answer, this.model.current.as_ref());
-                    }
-                    Some(None) => popup.answer = Answer::Failed,
-                    None => {
-                        popup.answer = Answer::Known(Vec::new());
-                        this.context.is_too_old = true;
-                        if this.context.gauge.fill(this.model.current.as_ref()).is_none() {
-                            // There is nothing to say, as in a Hermes that never says how full the context is.
-                            this.context.popup = None;
-                        }
-                    }
-                }
-                cx.notify();
-            })
-            .ok();
+        let task = cx.spawn(async move |this, cx| {
+            let answer = gateway.call("session.context_breakdown", params).await.ok_or_unknown();
+            this.update(cx, |this, cx| this.breakdown_arrived(answer, cx)).ok();
         });
-        // What is shown already stays until there is something newer.
-        let answer = self.context.popup.take().map_or(Answer::Loading, |popup| popup.answer);
-        self.context.popup = Some(Popup { answer, _asking: asking });
+        self.context.asking = Some((asked, task));
+    }
+
+    fn breakdown_arrived(&mut self, answer: Option<Option<Value>>, cx: &mut Context<Self>) {
+        let Some((asked, _)) = self.context.asking.take() else { return };
+        let model = self.model.current.as_ref();
+        let popup = &mut self.context.popup;
+        match answer {
+            Some(Some(answer)) => {
+                let is_new = self.context.gauge.read(&answer, &asked, &self.session_id, model);
+                match popup {
+                    Some(popup) => popup.answer = Answer::Known(parts(&answer)),
+                    None if !is_new => return,
+                    None => {}
+                }
+            }
+            Some(None) => match popup {
+                // What is listed already stays.
+                Some(popup) if matches!(popup.answer, Answer::Loading) => popup.answer = Answer::Failed,
+                _ => return,
+            },
+            None => {
+                self.context.is_too_old = true;
+                if let Some(it) = popup {
+                    it.answer = Answer::Known(Vec::new());
+                }
+                if self.context.gauge.fill(model).is_none() {
+                    // There is nothing to say, as in a Hermes that never says how full the context is.
+                    *popup = None;
+                }
+            }
+        }
         cx.notify();
     }
 
@@ -217,7 +257,7 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The end of the line below the message box, and how wide it is. `rest` is the space that it can have with the
+    /// The end of the line below the message box, and how much space it takes, also if there is nothing to draw yet. `rest` is the space that it can have with the
     /// limits of the plan as they are at their longest, and `space` is all of it. The word goes before the limits get
     /// shorter, and the ring with its number stays.
     pub(super) fn context_sign(
@@ -227,7 +267,7 @@ impl ChatView {
         theme: Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<(AnyElement, Pixels)> {
+    ) -> Option<(Option<AnyElement>, Pixels)> {
         let is_open = self.context.popup.is_some();
         let is_empty = self.key.is_new() || self.transcript.entries().is_empty();
         let fill = self.context.gauge.fill(self.model.current.as_ref()).filter(|_| !is_empty);
@@ -237,13 +277,17 @@ impl ChatView {
         let width = |text: SharedString| small_text_width(text, None, window).ceil() + gap;
         let number = fill.map(|fill| fill.percent_text());
         let has_ring = fill.is_some() || is_open;
-        let short = number.clone().map_or(px(0.), width) + if has_ring { size } else { px(0.) };
-        let long = short + width(NAME.into());
-        // Where nothing is known, the word alone leads to the popup, and says nothing that could be taken for a 0.
-        let has_word = long <= rest.min(space);
         let can_ask = !is_empty && !self.context.is_too_old && self.is_live();
-        if !has_ring && !(has_word && can_ask) {
+        if !has_ring && !can_ask {
             return None;
+        }
+        // The space is that of the widest number, also while there is none, so that nothing moves when it comes.
+        let widest = width("100%".into()) + size;
+        let has_word = widest + width(NAME.into()) <= rest.min(space);
+        let taken = if has_word { widest + width(NAME.into()) } else { widest };
+        // Where nothing is known, the word alone leads to the popup, and says nothing that could be taken for a 0.
+        if !has_ring && !has_word {
+            return Some((None, taken));
         }
         let color = fill.and_then(|fill| fill.color(theme));
         let label = div().flex().items_center().gap(gap).text_xs().text_color(theme.faint);
@@ -286,6 +330,7 @@ impl ChatView {
                     if !*is_open {
                         this.context.popup = None;
                     } else if this.context.popup.is_none() {
+                        this.context.popup = Some(Popup { answer: Answer::Loading });
                         this.ask_breakdown(cx);
                     }
                     cx.notify();
@@ -295,7 +340,7 @@ impl ChatView {
             .content(move |_, _, _| div().children(popup.borrow_mut().take()));
         // The area under the pointer is a little wider than what is at the edge.
         let sign = div().flex_none().mr(rems(-0.25)).child(popover);
-        Some((sign.into_any_element(), if has_word { long } else { short }))
+        Some((Some(sign.into_any_element()), taken))
     }
 
     fn context_popup(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {

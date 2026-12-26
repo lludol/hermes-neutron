@@ -55,11 +55,10 @@ impl ChatView {
         let widths = usage.as_ref().and_then(|(usage, model)| usage.widths(model, window));
         let rest = space - widths.map_or(Pixels::ZERO, |(whole, _)| whole + gap);
         let context = self.context_sign(rest, space, theme, window, cx);
-        let (context, width) =
-            context.map_or((None, Pixels::ZERO), |(sign, width)| (Some(sign), width + gap));
+        let (context, width) = context.map_or((None, Pixels::ZERO), |(sign, width)| (sign, width + gap));
         let space = space - width;
         // Beside the context, half a number would only confuse.
-        let fits = context.is_none() || widths.is_some_and(|(_, least)| least <= space);
+        let fits = width == Pixels::ZERO || widths.is_some_and(|(_, least)| least <= space);
         let line = usage.filter(|_| fits);
         let line = line.and_then(|(usage, model)| usage.draw(&model, space, theme, window));
         let line = div().flex_1().min_w_0().children(line);

@@ -67,6 +67,20 @@ pub struct Gauge {
     /// With the model that it was read for, since another one can hold more or less.
     fill: Option<(Fill, Option<Choice>)>,
     compressions: u64,
+    /// The model that this was about last, so that another choice is seen.
+    model: Option<Choice>,
+    /// There is a reason to ask for the number, which wasn't looked at yet.
+    is_due: bool,
+    /// How often the number became another one, or wrong.
+    changes: u64,
+}
+
+/// What Hermes was asked about. The number in its answer counts only while all of this is still so.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asked {
+    chat: String,
+    model: Option<Choice>,
+    changes: u64,
 }
 
 impl Gauge {
@@ -75,11 +89,20 @@ impl Gauge {
         let usage = &snapshot["info"]["usage"];
         self.fill = Fill::parse(usage).map(|fill| (fill, model.cloned()));
         self.compressions = usage["compressions"].as_u64().unwrap_or(0);
+        self.model = model.cloned();
+        self.is_due = true;
+        self.changes += 1;
     }
 
     /// Follows a live event. `model` is the one that the chat has after it.
     pub fn follow(&mut self, event: &Event, model: Option<&Choice>) {
         let payload = &event.payload;
+        if has_compressed(event) {
+            // The number is from before, and so is an answer that is on its way.
+            self.fill = None;
+            self.is_due = true;
+            self.changes += 1;
+        }
         if !matches!(event.kind.as_str(), "session.usage" | "message.complete") {
             return;
         }
@@ -90,17 +113,45 @@ impl Gauge {
         let is_rewritten = payload["prompt_cache_warm_until"].as_f64() == Some(0.);
         if let Some(fill) = Fill::parse(usage).or_else(|| Fill::parse_compacted(payload)) {
             self.fill = Some((fill, model.cloned()));
+            self.changes += 1;
         } else if !usage["compressions"].is_null() || usage.is_null() && is_rewritten {
             // It would have said how full the context is, or the chat was changed so that the last number is wrong.
+            // For another model, there was no number that could become wrong.
+            self.changes += u64::from(self.fill(model).is_some());
             self.fill = None;
         }
     }
 
-    /// Takes what the popup asked for, which is newer than what the last turn said.
-    pub fn read(&mut self, breakdown: &Value, model: Option<&Choice>) {
-        if let Some(fill) = Fill::parse(breakdown) {
-            self.fill = Some((fill, model.cloned()));
+    /// Whether to ask for the number now. Call it only while the chat is shown and rests. It says yes once for each
+    /// reason, and only if nothing is known: the chat was read, it was compressed, or it has another model.
+    pub fn is_wanted(&mut self, model: Option<&Choice>) -> bool {
+        if self.model.as_ref() != model {
+            self.model = model.cloned();
+            self.is_due = true;
         }
+        std::mem::take(&mut self.is_due) && self.fill(model).is_none()
+    }
+
+    /// What a question would be about now.
+    pub fn about(&self, chat: &str, model: Option<&Choice>) -> Asked {
+        Asked { chat: chat.to_owned(), model: model.cloned(), changes: self.changes }
+    }
+
+    /// Takes note that Hermes is asked now, whatever the reason was.
+    pub fn ask(&mut self, chat: &str, model: Option<&Choice>) -> Asked {
+        self.model = model.cloned();
+        self.is_due = false;
+        self.about(chat, model)
+    }
+
+    /// Takes the answer, and says whether it gave a new number. It gives none if a newer one came meanwhile, or if
+    /// the chat or its model is another one by now.
+    pub fn read(&mut self, breakdown: &Value, asked: &Asked, chat: &str, model: Option<&Choice>) -> bool {
+        let fill = Fill::parse(breakdown).filter(|_| *asked == self.about(chat, model));
+        let Some(fill) = fill else { return false };
+        self.fill = Some((fill, model.cloned()));
+        self.changes += 1;
+        true
     }
 
     /// The number, unless it isn't known for the model that the chat has now.
@@ -161,6 +212,21 @@ pub struct Now {
 }
 
 impl Now {
+    /// Whether the chat rests, so that the number of its context can be asked for. A turn says it at its end.
+    pub fn can_ask_fill(self) -> bool {
+        let holds = [
+            self.is_offline,
+            self.is_compressing,
+            self.is_unread,
+            self.is_empty,
+            self.asks,
+            self.is_working,
+            self.is_sending,
+            self.is_changing_model,
+        ];
+        !holds.contains(&true)
+    }
+
     /// Why the chat can't be compressed.
     pub fn why_not(self) -> Option<&'static str> {
         let reasons = [
@@ -358,11 +424,89 @@ mod tests {
         assert_eq!(gauge.fill(Some(&two)), None);
         gauge.follow(&event("session.usage", json!({"usage": usage(85_000, 1_000_000)})), Some(&two));
         assert_eq!(gauge.fill(Some(&two)).unwrap().max, 1_000_000);
-        // What the popup asked for counts too, but an answer without numbers changes nothing.
-        gauge.read(&json!({"context_used": 0, "context_max": 0}), Some(&two));
-        assert_eq!(gauge.fill(Some(&two)).unwrap().used, 85_000);
-        gauge.read(&json!({"context_used": 7, "context_max": 10, "context_estimated": true}), Some(&two));
-        assert!(gauge.fill(Some(&two)).unwrap().is_estimate);
+    }
+
+    fn breakdown(used: u64) -> Value {
+        json!({"context_used": used, "context_max": 200_000, "context_estimated": true})
+    }
+
+    fn opened(model: &Choice, info: Value) -> Gauge {
+        let mut gauge = Gauge::default();
+        gauge.open(&json!({"info": info}), Some(model));
+        gauge
+    }
+
+    #[test]
+    fn asks_once_for_each_reason_and_only_if_nothing_is_known() {
+        let (one, two) = (model("one"), model("two"));
+        let (first, second) = (Some(&one), Some(&two));
+        // It was read, and whatever comes of the question, that was it.
+        let mut gauge = opened(&one, json!({}));
+        assert!(gauge.is_wanted(first));
+        assert!(!gauge.is_wanted(first));
+        // Another model, also the one before it.
+        assert!(gauge.is_wanted(second) && !gauge.is_wanted(second));
+        assert!(gauge.is_wanted(first) && !gauge.is_wanted(first));
+        // Compressed, also by another app, and the event that follows is no second reason.
+        let done = json!({"operation": "compress", "target_session_id": "a"});
+        gauge.follow(&event("session.updated", done), first);
+        assert!(gauge.is_wanted(first));
+        gauge.follow(&event("session.usage", json!({"prompt_cache_warm_until": 0.0})), first);
+        assert!(!gauge.is_wanted(first));
+        // Read again.
+        gauge.open(&json!({"info": {}}), first);
+        assert!(gauge.is_wanted(first));
+        // A known number needs no question, and losing it later is none of the reasons.
+        let mut gauge = opened(&one, json!({"usage": usage(84_000, 200_000)}));
+        assert!(!gauge.is_wanted(first));
+        gauge.follow(&event("session.usage", json!({"prompt_cache_warm_until": 0.0})), first);
+        assert!(!gauge.is_wanted(first));
+        // Another model can hold more or less.
+        assert!(gauge.is_wanted(second));
+        // A turn of the new model said it before the chat rested.
+        let mut gauge = opened(&one, json!({}));
+        gauge.follow(&event("message.complete", json!({"usage": usage(9000, 200_000)})), second);
+        assert!(!gauge.is_wanted(second));
+        // The popup asked already.
+        let mut gauge = opened(&one, json!({}));
+        gauge.ask("a", first);
+        assert!(!gauge.is_wanted(first));
+    }
+
+    #[test]
+    fn an_answer_counts_only_while_nothing_has_changed() {
+        let (one, two) = (model("one"), model("two"));
+        let (first, second) = (Some(&one), Some(&two));
+        let used = |gauge: &Gauge, model| gauge.fill(model).map(|fill| fill.used);
+        let mut gauge = opened(&one, json!({}));
+        let asked = gauge.ask("a", first);
+        // Without numbers, it changes nothing.
+        assert!(!gauge.read(&json!({"context_used": 0, "context_max": 0}), &asked, "a", first));
+        // Another chat, and another model.
+        assert!(!gauge.read(&breakdown(7), &asked, "b", first));
+        assert!(!gauge.read(&breakdown(7), &asked, "a", second));
+        assert_eq!(used(&gauge, first), None);
+        assert!(gauge.read(&breakdown(7), &asked, "a", first));
+        assert_eq!(used(&gauge, first), Some(7));
+        // A turn said a newer one.
+        let asked = gauge.ask("a", first);
+        gauge.follow(&event("message.complete", json!({"usage": usage(9000, 200_000)})), first);
+        assert!(!gauge.read(&breakdown(7), &asked, "a", first));
+        assert_eq!(used(&gauge, first), Some(9000));
+        // The chat was compressed, or read again.
+        let done = json!({"operation": "compress", "target_session_id": "a"});
+        let asked = gauge.ask("a", first);
+        gauge.follow(&event("session.updated", done), first);
+        assert!(!gauge.read(&breakdown(7), &asked, "a", first));
+        let asked = gauge.ask("a", first);
+        gauge.open(&json!({"info": {}}), first);
+        assert!(!gauge.read(&breakdown(7), &asked, "a", first));
+        assert_eq!(used(&gauge, first), None);
+        // That another model has no number left is no news about this one.
+        let mut gauge = opened(&one, json!({"usage": usage(84_000, 200_000)}));
+        let asked = gauge.ask("a", second);
+        gauge.follow(&event("session.usage", json!({"prompt_cache_warm_until": 0.0})), second);
+        assert!(gauge.read(&breakdown(7), &asked, "a", second));
     }
 
     #[test]
@@ -400,6 +544,25 @@ mod tests {
         // A question matters more than the turn that asks it.
         let now = Now { asks: true, is_working: true, ..Now::default() };
         assert_eq!(now.why_not(), Some("Hermes waits for your answer."));
+    }
+
+    #[test]
+    fn asks_for_the_number_only_while_the_chat_rests() {
+        assert!(Now::default().can_ask_fill());
+        // These don't stop it: they say nothing about a turn that runs.
+        assert!(Now { is_lost: true, has_queue: true, ..Now::default() }.can_ask_fill());
+        for now in [
+            Now { is_offline: true, ..Now::default() },
+            Now { is_compressing: true, ..Now::default() },
+            Now { is_unread: true, ..Now::default() },
+            Now { is_empty: true, ..Now::default() },
+            Now { asks: true, ..Now::default() },
+            Now { is_working: true, ..Now::default() },
+            Now { is_sending: true, ..Now::default() },
+            Now { is_changing_model: true, ..Now::default() },
+        ] {
+            assert!(!now.can_ask_fill());
+        }
     }
 
     #[test]

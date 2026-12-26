@@ -564,6 +564,7 @@ impl ChatView {
         self.gateway = None;
         self.subscription = None;
         self.background.clear();
+        self.context.stop_asking();
         self.problem = problem;
         // The next connection reads the chat again.
         self.loading = Loading::Busy;
@@ -591,6 +592,7 @@ impl ChatView {
         // What is still being read isn't for this chat any more, and would follow it again.
         self.reading = Task::ready(());
         self.background.clear();
+        self.context.stop_asking();
         self.keep_edit(cx);
         let draft = self.take_draft(cx);
         (self.looking, self.taken_back) = (None, None);
@@ -1178,6 +1180,7 @@ impl Render for ChatView {
         self.follow_queued_edit();
         self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
         self.follow_card(window, cx);
+        self.find_fill(cx);
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
