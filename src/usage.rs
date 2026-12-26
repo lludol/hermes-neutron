@@ -3,14 +3,17 @@
 //! Hermes reads all its chats for these numbers. So it is asked only while the page is open.
 
 mod calls;
+mod chart;
 mod page;
 mod plans;
 mod spent;
 mod sums;
+mod table;
 mod words;
 
 use self::{
     calls::Models,
+    chart::Measure,
     plans::{Late, Plans},
     spent::{Bill, Bills},
     sums::{Day, Period, Span},
@@ -20,10 +23,12 @@ use crate::{
     gateway::Gateway,
     limits::{Key, Limits, Why},
     settings::defaults::sentence,
+    theme::hues_apart,
 };
 use gpui::{Context, EventEmitter, ScrollHandle, SharedString, Task, point, px};
 use jiff::{Timestamp, ZonedDateTime};
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -118,12 +123,18 @@ impl Machine {
 
 pub struct Usage {
     machines: Vec<Machine>,
+    /// The hue of each profile of all machines. It goes by their names alone, and not by what was read.
+    hues: BTreeMap<SharedString, f32>,
     /// Some profiles are hidden everywhere in the app, and so here.
     hides_profiles: bool,
     is_in_view: bool,
     period: Period,
-    /// The provider that the user chose, as Hermes calls it, or none for all. It is empty for what has none.
+    /// The provider that the user chose, as Hermes calls it, or none for all.
     provider: Option<SharedString>,
+    /// What the bars of the days show.
+    measure: Measure,
+    /// All models are listed, and not only the first.
+    shows_all: bool,
     /// What all numbers are for.
     span: Span,
     read_at: Option<Instant>,
@@ -143,10 +154,13 @@ impl Usage {
         cx.observe(&limits, |this, _, cx| this.limits_changed(cx)).detach();
         Self {
             machines: Vec::new(),
+            hues: BTreeMap::new(),
             hides_profiles: false,
             is_in_view: false,
             period,
             provider: None,
+            measure: Measure::default(),
+            shows_all: false,
             span: Span::new(period, &ZonedDateTime::now()),
             read_at: None,
             is_settled: false,
@@ -170,6 +184,8 @@ impl Usage {
             return;
         }
         self.hides_profiles = hides_profiles;
+        let names = sources.iter().flat_map(|it| &it.profiles).map(AsRef::as_ref);
+        self.hues = hues_apart(names).into_iter().map(|(name, hue)| (name.to_owned().into(), hue)).collect();
         let mut old = std::mem::take(&mut self.machines);
         for source in sources {
             let index = old.iter().position(|it| it.source.id == source.id);
@@ -249,14 +265,15 @@ impl Usage {
             return;
         }
         if !is_in_view {
-            self.provider = None;
+            (self.provider, self.shows_all) = (None, false);
             return self.stop();
         }
         let is_old = self.read_at.is_none_or(|read_at| read_at.elapsed() > FRESH);
         self.load(is_old, cx);
         self.ask_limits(Why::Opened, cx);
         self.ask_bills(spent::Why::Opened, cx);
-        self.show_limits(cx);
+        self.read_limits(true, cx);
+        self.scroll.set_offset(point(px(0.), px(0.)));
     }
 
     /// Nobody waits for the answers any more, so what wasn't asked yet isn't.
@@ -287,10 +304,10 @@ impl Usage {
         }
     }
 
-    /// Puts all that is known to the top of the page, which moves the rest.
-    fn show_limits(&mut self, cx: &mut Context<Self>) {
+    /// Shows the limits and the money that came late. They are at the end of the page, or beside what is there.
+    fn show_waiting(&mut self, cx: &mut Context<Self>) {
         self.read_limits(true, cx);
-        self.scroll.set_offset(point(px(0.), px(0.)));
+        self.scroll.scroll_to_bottom();
     }
 
     /// Takes over what is known about the plans. Unless the page `is_opened` now, a machine is left out while it answers,
@@ -338,7 +355,7 @@ impl Usage {
         }
     }
 
-    /// The limits are at the top, so the page moves, but after a click.
+    /// The limits are only those of the provider, so the page moves, but after a click.
     fn choose_provider(&mut self, provider: Option<SharedString>, cx: &mut Context<Self>) {
         if self.provider != provider {
             self.provider = provider;

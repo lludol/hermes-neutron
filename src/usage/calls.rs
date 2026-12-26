@@ -14,7 +14,7 @@ use ureq::http::Method;
 /// Hermes reads all chats of the time, and a machine can be slow.
 const PATIENCE: Duration = Duration::from_secs(60);
 
-/// The models that a profile used, with all helper work.
+/// The models that a profile used, with all helper work, and those that it only began a chat with.
 #[derive(Debug, PartialEq)]
 pub struct Models {
     pub models: Vec<Model>,
@@ -72,8 +72,9 @@ pub fn read_models(answer: Answer) -> Result<Models, SharedString> {
     };
     let models = rows.iter().map(model).collect::<Option<Vec<_>>>().ok_or(UNREADABLE)?;
     let chats = number(&answer["totals"], "total_sessions").ok_or(UNREADABLE)?;
-    // A chat that never got an answer has a model too.
-    let models = models.into_iter().filter(|it| it.used != Use::default()).collect();
+    // A chat that never got an answer has a model too. With its provider, it still says whose the model is.
+    let is_useful = |it: &Model| it.used != Use::default() || !it.provider.is_empty();
+    let models = models.into_iter().filter(is_useful).collect();
     Ok(Models { models, chats })
 }
 
@@ -167,6 +168,11 @@ mod tests {
         assert_eq!((read.models.len(), read.chats), (2, 40));
         assert_eq!((read.models[0].used.tokens(), read.models[0].used.calls), (115, 12));
         assert_eq!(read.models[1].used.price(), Price::Unknown);
+        let mut idle = row("new", "xai", [0; 3], 0.);
+        idle["api_calls"] = 0.into();
+        let idle =
+            read_models(said(200, json!({"models": [idle], "totals": {"total_sessions": 1}}))).unwrap();
+        assert_eq!((idle.models[0].provider.as_ref(), idle.models[0].used), ("xai", Use::default()));
         let nothing =
             json!({"models": [], "totals": {"total_input": null, "total_sessions": 0}, "period_days": 7});
         assert_eq!(read_models(said(200, nothing)), Ok(Models { models: Vec::new(), chats: 0 }));

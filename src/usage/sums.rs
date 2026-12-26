@@ -2,11 +2,17 @@
 
 use gpui::SharedString;
 use jiff::{ToSpan, ZonedDateTime, civil::Date};
+use std::collections::HashMap;
 
 const DAY: i64 = 24 * 60 * 60;
 
-/// The most days that Hermes looks back.
-const MAX_DAYS: i64 = 365;
+/// The most days that the page asks for. Hermes could look back further, but deletes older chats.
+const MAX_DAYS: i64 = 90;
+
+/// The chart leaves out the days before the first one with numbers if they are at least this many, and more than this
+/// part of all.
+const EMPTY_DAYS: usize = 3;
+const EMPTY_PART: f32 = 0.25;
 
 /// What the user can choose.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -17,12 +23,21 @@ pub enum Period {
 }
 
 impl Period {
-    pub const ALL: [Self; 4] = [Self::ThisMonth, Self::Days(7), Self::Days(30), Self::Days(90)];
+    pub const ALL: [Self; 6] =
+        [Self::ThisMonth, Self::Days(7), Self::Days(14), Self::Days(30), Self::Days(60), Self::Days(90)];
 
     pub fn label(self) -> SharedString {
         match self {
             Self::ThisMonth => "This month".into(),
             Self::Days(days) => format!("{days} days").into(),
+        }
+    }
+
+    /// For where all of them don't fit beside each other.
+    pub fn short_label(self) -> SharedString {
+        match self {
+            Self::ThisMonth => "Month".into(),
+            Self::Days(days) => format!("{days}d").into(),
         }
     }
 }
@@ -67,13 +82,19 @@ impl Span {
     }
 
     /// All days for the chart, also those without use. The clock of a machine can be a day before or after this one.
-    pub fn fill(&self, days: &[Day]) -> Vec<Day> {
+    pub fn dates(&self, days: &[Day]) -> Vec<Date> {
         let start = days.iter().map(|day| day.date).fold(self.first, Date::min);
         let end = days.iter().map(|day| day.date).fold(self.today, Date::max);
-        let dates = start.series(1.day()).take_while(|date| *date <= end);
-        let day = |date| days.iter().find(|day| day.date == date).copied().unwrap_or_else(|| Day::new(date));
-        dates.map(day).collect()
+        start.series(1.day()).take_while(|date| *date <= end).collect()
     }
+}
+
+/// Where the first numbers are, if they come so late that the chart would be empty for long before them. That says
+/// nothing about the time before, since chats can be deleted.
+pub fn since(dates: &[Date], days: &[Day]) -> Option<Date> {
+    let first = days.iter().filter(|day| day.used != Use::default()).map(|day| day.date).min()?;
+    let empty = dates.iter().filter(|date| **date < first).count();
+    (empty >= EMPTY_DAYS && empty as f32 > dates.len() as f32 * EMPTY_PART).then_some(first)
 }
 
 /// Tokens, and what they would have cost.
@@ -149,35 +170,71 @@ pub struct Model {
     pub used: Use,
 }
 
-/// The same model of several profiles is one, and the largest comes first.
-pub fn by_model<'a>(models: impl Iterator<Item = &'a Model>) -> Vec<Model> {
-    let mut all: Vec<Model> = Vec::new();
-    for model in models {
-        match all.iter_mut().find(|it| it.name == model.name && it.provider == model.provider) {
-            Some(same) => same.used.add(&model.used),
-            None => all.push(model.clone()),
+/// The provider of each model, as far as Hermes says it.
+///
+/// Hermes names none for the calls of its helpers, such as those that check approvals or find titles. If exactly one
+/// provider has the same model, in any profile of any machine, they are counted there.
+pub struct Owners(HashMap<SharedString, Option<SharedString>>);
+
+impl Owners {
+    pub fn new<'a>(models: impl Iterator<Item = &'a Model>) -> Self {
+        let mut owners: HashMap<SharedString, Option<SharedString>> = HashMap::new();
+        for model in models.filter(|model| !model.provider.is_empty()) {
+            let owner = owners.entry(model.name.clone()).or_insert_with(|| Some(model.provider.clone()));
+            if owner.as_ref() != Some(&model.provider) {
+                *owner = None;
+            }
+        }
+        Self(owners)
+    }
+
+    /// The provider that a row of Hermes counts for, or none if that isn't known.
+    pub fn of<'a>(&'a self, model: &'a Model) -> Option<&'a SharedString> {
+        match model.provider.is_empty() {
+            true => self.0.get(&model.name)?.as_ref(),
+            false => Some(&model.provider),
+        }
+    }
+}
+
+/// What Hermes counted without a provider that could be found.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rest {
+    pub used: Use,
+    pub models: Vec<SharedString>,
+}
+
+/// The models that were used, and the rest. The same model of several profiles is one, and the largest comes first.
+pub fn by_model<'a>(rows: impl Iterator<Item = &'a Model>, owners: &Owners) -> (Vec<Model>, Rest) {
+    let (mut all, mut rest) = (Vec::<Model>::new(), Rest::default());
+    for row in rows.filter(|row| row.used != Use::default()) {
+        let Some(provider) = owners.of(row) else {
+            rest.used.add(&row.used);
+            if !rest.models.contains(&row.name) {
+                rest.models.push(row.name.clone());
+            }
+            continue;
+        };
+        match all.iter_mut().find(|it| it.name == row.name && it.provider == *provider) {
+            Some(same) => same.used.add(&row.used),
+            None => all.push(Model { provider: provider.clone(), ..row.clone() }),
         }
     }
     all.sort_by(|one, other| one.used.compare(&other.used).then_with(|| one.name.cmp(&other.name)));
-    all
+    (all, rest)
 }
 
-/// The providers of the models, and what each was used for. The largest comes first.
-pub fn by_provider<'a>(models: impl Iterator<Item = &'a Model>) -> Vec<(SharedString, Use)> {
-    let mut all: Vec<(SharedString, Use)> = Vec::new();
+/// The providers of the models that were used. The one that was used most comes first.
+pub fn by_provider(models: &[Model]) -> Vec<SharedString> {
+    let mut all: Vec<(&SharedString, Use)> = Vec::new();
     for model in models {
-        match all.iter_mut().find(|(provider, _)| *provider == model.provider) {
+        match all.iter_mut().find(|(provider, _)| *provider == &model.provider) {
             Some((_, used)) => used.add(&model.used),
-            None => all.push((model.provider.clone(), model.used)),
+            None => all.push((&model.provider, model.used)),
         }
     }
-    // What has no provider is the last.
-    let order = |(provider, _): &(SharedString, Use)| provider.is_empty();
-    all.sort_by(|one, other| {
-        let by_use = one.1.compare(&other.1).then_with(|| one.0.cmp(&other.0));
-        order(one).cmp(&order(other)).then(by_use)
-    });
-    all
+    all.sort_by(|one, other| one.1.compare(&other.1).then_with(|| one.0.cmp(other.0)));
+    all.into_iter().map(|(provider, _)| provider.clone()).collect()
 }
 
 /// What the chats that began on a day used, without the helper work.
@@ -186,12 +243,6 @@ pub struct Day {
     pub date: Date,
     pub chats: u64,
     pub used: Use,
-}
-
-impl Day {
-    fn new(date: Date) -> Self {
-        Self { date, chats: 0, used: Use::default() }
-    }
 }
 
 /// The days of several profiles together.
@@ -265,18 +316,32 @@ mod tests {
     fn the_chart_has_all_days() {
         let now = at("2026-12-03T16:40:00+01:00[Europe/Berlin]");
         let dates = |period, days: &[Day]| {
-            Span::new(period, &now).fill(days).iter().map(|day| day.date.day()).collect::<Vec<_>>()
+            Span::new(period, &now).dates(days).iter().map(|date| date.day()).collect::<Vec<_>>()
         };
         assert_eq!(dates(Period::ThisMonth, &[]), [1, 2, 3]);
-        let days = [day(date(2026, 12, 2), 7)];
-        assert_eq!(dates(Period::ThisMonth, &days), [1, 2, 3]);
-        let filled = Span::new(Period::ThisMonth, &now).fill(&days);
-        assert_eq!(filled.iter().map(|day| day.used.tokens()).collect::<Vec<_>>(), [0, 7, 0]);
+        assert_eq!(dates(Period::ThisMonth, &[day(date(2026, 12, 2), 7)]), [1, 2, 3]);
         // What is in the total is in the chart, also from the evening before and from a clock that is ahead.
         let days = [day(date(2026, 12, 4), 7), day(date(2026, 11, 30), 7)];
         assert_eq!(dates(Period::ThisMonth, &days), [30, 1, 2, 3, 4]);
         // The first of the last seven days began in the middle of one.
         assert_eq!(dates(Period::Days(7), &[]), [26, 27, 28, 29, 30, 1, 2, 3]);
+        assert_eq!(dates(Period::Days(90), &[]).len(), 91);
+    }
+
+    #[test]
+    fn the_chart_begins_where_the_numbers_do() {
+        let now = at("2026-12-25T16:40:00+01:00[Europe/Berlin]");
+        let begins = |period, days: &[Day]| since(&Span::new(period, &now).dates(days), days);
+        let late = day(date(2026, 11, 28), 5);
+        assert_eq!(begins(Period::Days(90), &[day(date(2026, 12, 3), 5), late]), Some(late.date));
+        assert_eq!(begins(Period::Days(30), &[late]), None, "a few empty days hide nothing");
+        assert_eq!(begins(Period::Days(90), &[day(date(2026, 10, 10), 5)]), None, "most of it is there");
+        assert_eq!(begins(Period::Days(90), &[]), None);
+        // A chat without an answer is a day without a bar.
+        let idle = Day { date: date(2026, 9, 27), chats: 1, used: Use::default() };
+        assert_eq!(begins(Period::Days(90), &[idle, late]), Some(late.date));
+        assert_eq!(begins(Period::Days(7), &[day(date(2026, 12, 20), 5)]), None, "two of eight days");
+        assert_eq!(begins(Period::Days(7), &[day(date(2026, 12, 23), 5)]), Some(date(2026, 12, 23)));
     }
 
     #[test]
@@ -291,29 +356,90 @@ mod tests {
         );
     }
 
+    fn model(name: &'static str, provider: &'static str, tokens: u64, cost: f64) -> Model {
+        let used = if tokens == 0 { Use::default() } else { used(tokens, cost) };
+        Model { name: name.into(), provider: provider.into(), used }
+    }
+
+    fn names(models: &[Model]) -> Vec<(&str, &str, u64)> {
+        models.iter().map(|it| (it.name.as_ref(), it.provider.as_ref(), it.used.tokens())).collect()
+    }
+
     #[test]
     fn a_model_of_several_profiles_is_one() {
-        let model = |name: &'static str, provider: &'static str, tokens, cost| Model {
-            name: name.into(),
-            provider: provider.into(),
-            used: used(tokens, cost),
-        };
         let models = [
             model("grok", "xai", 900, 0.),
             model("opus", "anthropic", 10, 2.),
-            model("opus", "", 10, 1.),
             model("gpt", "openai-codex", 1000, 0.),
             model("opus", "anthropic", 5, 3.),
+            model("opus", "openrouter", 5, 1.),
         ];
-        let all = by_model(models.iter());
-        let names: Vec<_> = all.iter().map(|it| (it.name.as_ref(), it.provider.as_ref())).collect();
-        // Another provider can have another price, and one without a name could be any.
-        assert_eq!(names, [("opus", "anthropic"), ("opus", ""), ("gpt", "openai-codex"), ("grok", "xai")]);
-        assert_eq!((all[0].used.tokens(), all[0].used.cost), (15, 5.));
-        let providers = by_provider(models.iter());
-        let names: Vec<_> = providers.iter().map(|(name, used)| (name.as_ref(), used.tokens())).collect();
-        assert_eq!(names, [("anthropic", 15), ("openai-codex", 1000), ("xai", 900), ("", 10)]);
-        assert_eq!(sum(all.iter().map(|it| &it.used)), sum(models.iter().map(|it| &it.used)));
+        let (all, rest) = by_model(models.iter(), &Owners::new(models.iter()));
+        // Another provider can have another price.
+        let expected = [
+            ("opus", "anthropic", 15),
+            ("opus", "openrouter", 5),
+            ("gpt", "openai-codex", 1000),
+            ("grok", "xai", 900),
+        ];
+        assert_eq!((names(&all), rest), (expected.to_vec(), Rest::default()));
+        assert_eq!(by_provider(&all), ["anthropic", "openrouter", "openai-codex", "xai"]);
+    }
+
+    /// Rows as Hermes has them, from several profiles.
+    fn with_helpers() -> Vec<Model> {
+        vec![
+            model("opus", "anthropic", 10, 2.),
+            model("opus", "", 7, 0.),
+            // Two providers have it.
+            model("haiku", "anthropic", 20, 1.),
+            model("haiku", "openrouter", 30, 0.5),
+            model("haiku", "", 4, 0.1),
+            // None has it.
+            model("glm", "", 3, 0.),
+            model("glm", "", 2, 0.),
+            // Only a chat without an answer says whose it is.
+            model("grok", "xai", 0, 0.),
+            model("grok", "", 5, 0.),
+            model("unknown", "", 0, 0.),
+        ]
+    }
+
+    #[test]
+    fn calls_of_helpers_belong_to_the_only_provider_of_their_model() {
+        let models = with_helpers();
+        let (all, rest) = by_model(models.iter(), &Owners::new(models.iter()));
+        let expected = [
+            ("opus", "anthropic", 17),
+            ("haiku", "anthropic", 20),
+            ("haiku", "openrouter", 30),
+            ("grok", "xai", 5),
+        ];
+        assert_eq!(names(&all), expected);
+        assert_eq!((rest.used.tokens(), rest.models), (9, vec!["haiku".into(), "glm".into()]));
+    }
+
+    #[test]
+    fn nothing_is_lost_or_counted_twice() {
+        let models = with_helpers();
+        let owners = Owners::new(models.iter());
+        let (all, rest) = by_model(models.iter(), &owners);
+        let is_same = |one: Use, other: Use| {
+            assert!((one.cost - other.cost).abs() < 1e-9);
+            assert_eq!(Use { cost: 0., ..one }, Use { cost: 0., ..other });
+        };
+        let whole = sum(models.iter().map(|it| &it.used));
+        is_same(sum(all.iter().map(|it| &it.used).chain([&rest.used])), whole);
+        // The same for each provider alone and the rest.
+        let of = |provider: &SharedString| {
+            let rows = models.iter().filter(|row| owners.of(row) == Some(provider));
+            let (rows, rest) = by_model(rows, &owners);
+            assert_eq!(rest, Rest::default());
+            sum(rows.iter().map(|it| &it.used))
+        };
+        let parts: Vec<_> = by_provider(&all).iter().map(of).collect();
+        assert_eq!(parts.len(), 3);
+        is_same(sum(parts.iter().chain([&rest.used])), whole);
     }
 
     #[test]

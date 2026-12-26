@@ -6,19 +6,20 @@
 
 use super::{
     Machine, Usage,
-    page::{detail, note},
+    page::{detail, small, titled, warning},
     plans::line,
+    sums::Use,
     words::money,
 };
 use crate::{
     ago,
     gateway::{self, Gateway},
     limits::{Key, Limits},
-    routine::heading,
-    theme::{Theme, loader, title_tooltip},
+    settings::card,
+    theme::{NUMBER_HEIGHT, Theme, main_number, placeholder, title_tooltip},
 };
 use anyhow::Result;
-use gpui::{App, Context, Div, SharedString, Task, div, prelude::*, rems};
+use gpui::{App, Context, Div, SharedString, Stateful, Task, div, prelude::*, rems};
 use jiff::Timestamp;
 use serde_json::{Value, json};
 use std::{
@@ -39,8 +40,10 @@ const PATIENCE: u64 = 45;
 /// A number that is older says how old it is.
 const FRESH: i64 = 15 * 60;
 
-const ABOUT: &str = "This is what OpenRouter counted for the key, also outside of Hermes and for deleted chats. It goes \
-    by the calendar month of OpenRouter, whatever time is chosen here.";
+const ABOUT: &str = "What was spent at OpenRouter is what it counted for the key, also outside of Hermes and for deleted \
+    chats. It goes by the calendar month of OpenRouter, whatever time is chosen here.";
+const TITLE: &str = "Spent at OpenRouter";
+const REAL: &str = "Real money, by the month of OpenRouter";
 const SHARED: &str = "Several keys can share the same credits.";
 
 /// How much a key may spend, in cents.
@@ -104,7 +107,7 @@ impl Nothing {
     /// The words in place of the sum, if it has any, below it, and in place of each amount.
     fn words(self) -> (Option<&'static str>, &'static str, &'static str) {
         match self {
-            Self::Coming => (None, "Spent this month", "…"),
+            Self::Coming => (None, "", "…"),
             Self::Waiting => (Some("Not shown yet"), "“Show spending” at the top shows it.", "…"),
             Self::Failed(why) => {
                 let why = why.map_or("No connected profile uses OpenRouter.", Missing::text);
@@ -346,7 +349,7 @@ impl Bill {
     }
 
     /// The amounts beside each other, unless those of the month and the limit are above them.
-    fn amounts(&self, index: usize, has_all: bool, theme: Theme) -> Div {
+    fn amounts(&self, index: usize, has_all: bool, theme: Theme) -> Vec<Stateful<Div>> {
         let spent = &self.spent;
         let amount = |label: &'static str, amount: Option<u64>, about: &str| {
             Some(detail(format!("{label}-{index}"), label, money(amount?), Some(about.into()), theme))
@@ -368,7 +371,7 @@ impl Bill {
             amount("Credits left", spent.credits, "In the account at OpenRouter"),
             allowance,
         ];
-        div().flex().flex_wrap().gap_x_5().gap_y_2().children(details.into_iter().flatten())
+        details.into_iter().flatten().collect()
     }
 }
 
@@ -377,7 +380,7 @@ impl Machine {
     fn with_openrouter(&self, limits: &Limits) -> Vec<SharedString> {
         let has_it = |part: &&super::Part| {
             let models = part.models.iter().flat_map(|it| &it.models);
-            models.into_iter().any(|it| it.provider == OPENROUTER)
+            models.into_iter().any(|it| it.provider == OPENROUTER && it.used != Use::default())
                 || limits.is_signed_in(&self.key(part), OPENROUTER)
         };
         self.parts.iter().filter(has_it).map(|part| part.profile.clone()).collect()
@@ -463,51 +466,49 @@ impl Usage {
         cx.notify();
     }
 
-    /// The block beside the limits of the plans, if anything is known.
+    /// The card beside the limits of the plans, if anything is known.
     pub(super) fn spent(&self, theme: Theme) -> Option<Div> {
         let now = Timestamp::now();
         let bills = self.bills.shown.iter().enumerate().map(|(index, bill)| {
             let users = self.users(&bill.users).unwrap_or_else(|| "All profiles".into());
             let title = line(format!("bill-{index}").into(), users.into(), None, bill.spent.age(now), theme);
-            div().flex().flex_col().gap_1().child(title).child(bill.amounts(index, true, theme))
+            let amounts =
+                div().flex().flex_wrap().gap_x_5().gap_y_2().children(bill.amounts(index, true, theme));
+            div().flex().flex_col().gap_1().child(title).child(amounts)
         });
         let bills: Vec<_> = bills.collect();
-        let page = div().flex().flex_col().gap_3().child(heading("Spent at OpenRouter"));
-        (!bills.is_empty()).then(|| page.children(bills).child(self.about_bills(theme)))
+        let page = card(theme).flex().flex_col().gap_3().child(titled(TITLE, REAL, theme));
+        (!bills.is_empty()).then(|| page.children(bills))
     }
 
-    fn about_bills(&self, theme: Theme) -> Div {
-        let mut about = ABOUT.to_owned();
-        if self.bills.shown.len() > 1 {
-            about = format!("{about} {SHARED}");
-        }
-        div().text_xs().text_color(theme.muted).child(about)
+    pub(super) fn about_bills(&self) -> Option<String> {
+        let about = match self.bills.shown.len() {
+            2.. => format!("{ABOUT} {SHARED}"),
+            _ => ABOUT.into(),
+        };
+        let has_any = self.is_openrouter() || self.provider.is_none() && !self.bills.shown.is_empty();
+        has_any.then_some(about)
     }
 
     /// The first numbers of the page if OpenRouter is chosen. One key has the same height from the start.
     pub(super) fn spent_first(&self, theme: Theme, cx: &mut App) -> Div {
         let now = Timestamp::now();
-        // One line each, also without a limit, so that nothing moves when it comes.
-        let caption = |id: &'static str, text: String| {
-            div()
-                .id(id)
-                .h(rems(1.))
-                .truncate()
-                .text_xs()
-                .line_height(rems(1.))
-                .text_color(theme.muted)
-                .when(!text.is_empty(), |it| it.tooltip(title_tooltip(text.clone().into())))
-                .child(text)
+        // One line, so that nothing moves when it comes.
+        let caption = |index: usize, text: String| {
+            let about = title_tooltip(text.clone().into());
+            small(theme).id(("spent-by", index)).h(rems(1.)).truncate().tooltip(about).child(text)
         };
-        // The limit of the key is never cut off.
-        let whole = |text: String| {
-            div().min_h(rems(1.)).text_xs().line_height(rems(1.)).text_color(theme.muted).child(text)
-        };
-        let block = |index: usize, value: Div, [text, limit]: [String; 2], amounts: Div| {
-            let value = div().h(rems(1.75)).flex().items_center().child(value);
-            let first = div().flex().flex_col().gap_1().child(value).child(caption("spent-by", text));
-            let first = first.child(whole(limit));
-            div().id(("spent", index)).flex().flex_col().gap_3().child(first).child(amounts)
+        let block = |index: usize, value: Div, [text, limit]: [String; 2], amounts: Vec<Stateful<Div>>| {
+            let value = div().h(NUMBER_HEIGHT).flex().items_center().child(value);
+            let first = div().flex().flex_col().gap_1().flex_grow(2.).flex_basis(rems(16.)).min_w_0();
+            // The limit of the key is never cut off.
+            let limit = small(theme).min_h(rems(1.)).child(limit);
+            let first = first.child(caption(index, text)).child(value).child(limit);
+            // They share the space with the sum, as the numbers of the estimate do.
+            let amounts = amounts.into_iter().map(|it| it.flex_grow(1.).flex_basis(rems(6.)));
+            let amounts = amounts.map(|it| it.gap_1().line_height(NUMBER_HEIGHT).text_xl());
+            let page = card(theme).id(("spent", index)).flex().flex_wrap().gap_x_5().gap_y_3();
+            page.child(first).children(amounts)
         };
         let bills = self.bills.shown.iter().enumerate().map(|(index, bill)| {
             let month = bill.spent.month.map_or("Not known".into(), money);
@@ -518,7 +519,7 @@ impl Usage {
                 format!("Limit of the key: {}{resets}", it.left())
             });
             let texts = [about, limit.unwrap_or_default()];
-            block(index, div().text_xl().child(month), texts, bill.amounts(index, false, theme))
+            block(index, main_number(month), texts, bill.amounts(index, false, theme))
         });
         let bills: Vec<_> = bills.collect();
         let is_coming = self.is_bill_coming(cx);
@@ -531,21 +532,16 @@ impl Usage {
             let (value, text, amount) = why.words();
             let value = match value {
                 Some(value) => div().text_xl().child(value),
-                None => div().child(loader(16., theme.muted)),
+                None => placeholder(5., theme).h(rems(1.25)),
             };
             let labels = ["This week", "Today", "Credits left"];
             let labels = labels.map(|label| detail(label, label, amount.into(), None, theme));
-            let amounts = div().flex().flex_wrap().gap_x_5().gap_y_2().children(labels);
-            block(0, value, [text.into(), String::new()], amounts)
+            block(0, value, ["Spent this month".into(), text.into()], labels.into())
         });
-        // What it is about keeps its place while the numbers are on their way.
-        let has_numbers = !self.bills.shown.is_empty();
-        let about = (has_numbers || is_coming || self.bills.waiting.is_some())
-            .then(|| self.about_bills(theme).when(!has_numbers, |it| it.invisible()));
         let notes = (!is_coming).then(|| self.bill_notes()).into_iter().flatten();
-        let notes = notes.map(|text| note(true, text, theme));
-        let page = div().flex().flex_col().gap_3().child(heading("Spent at OpenRouter"));
-        page.children(bills).children(nothing).children(notes).children(about)
+        let notes = notes.map(|text| warning(text, theme));
+        let page = div().flex().flex_col().gap_3().child(titled(TITLE, REAL, theme));
+        page.children(bills).children(nothing).children(notes)
     }
 
     /// Whether numbers can still come: a question runs, or it isn't known yet who has OpenRouter.
@@ -713,7 +709,7 @@ mod tests {
 
     #[test]
     fn nothing_that_may_still_come_is_said_to_be_missing() {
-        assert_eq!(Nothing::Coming.words(), (None, "Spent this month", "…"));
+        assert_eq!(Nothing::Coming.words(), (None, "", "…"));
         assert_eq!(Nothing::Waiting.words().0, Some("Not shown yet"));
         let failed = Nothing::Failed(Some(Missing::Failed)).words();
         assert_eq!(failed, (Some("Not known"), "Hermes could not ask OpenRouter.", "–"));
