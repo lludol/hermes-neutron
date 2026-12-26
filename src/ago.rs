@@ -99,6 +99,11 @@ pub fn day_and_month(date: Date) -> String {
     format!("{} {}", date.day(), &MONTHS[date.month() as usize - 1][..3])
 }
 
+/// A day beside others, such as `Today` or `3 Feb`.
+pub fn short_day(date: Date, today: Date) -> String {
+    if date == today { "Today".into() } else { day_and_month(date) }
+}
+
 /// How long it still takes, in a few characters, such as `in 5m` or `in 3d`.
 pub fn until(time: Timestamp, now: Timestamp) -> String {
     match (time.as_second() - now.as_second()) / 60 {
