@@ -257,9 +257,9 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The end of the line below the message box, and how much space it takes, also if there is nothing to draw yet. `rest` is the space that it can have with the
-    /// limits of the plan as they are at their longest, and `space` is all of it. The word goes before the limits get
-    /// shorter, and the ring with its number stays.
+    /// The end of the line below the message box, and how much space it takes, also if there is nothing to draw yet.
+    /// `rest` is the space that it can have with the limits of the plan as they are at their longest, and `space` is
+    /// all of it. The word goes before the limits get shorter, and the ring with its number stays.
     pub(super) fn context_sign(
         &self,
         rest: Pixels,
