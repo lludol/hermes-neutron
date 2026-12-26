@@ -18,6 +18,7 @@ use crate::{
     sidebar::notice_box,
     store,
     theme::Theme,
+    words,
 };
 use anyhow::Error;
 use gpui::{App, AsyncApp, Context, Div, Entity, SharedString, WeakEntity, Window, div, prelude::*};
@@ -40,6 +41,9 @@ const STOP_PAUSE: Duration = Duration::from_secs(3);
 /// For how long the app asks again whether a group got its new name, and the pause before each time.
 const PATIENCE: Duration = Duration::from_secs(5 * 60);
 const PAUSE: Duration = Duration::from_secs(2);
+
+/// How many new names are remembered. A name matters only until something else happens in the group.
+const MAX_RENAMED: usize = 100;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Change {
@@ -222,15 +226,6 @@ fn why(error: &Error, home: &str, guests: &str) -> String {
     }
 }
 
-/// “A”, “A and B” or “A, B and C”.
-fn list(names: &[SharedString]) -> String {
-    match names {
-        [] => String::new(),
-        [name] => name.to_string(),
-        [names @ .., last] => format!("{} and {last}", names.join(", ")),
-    }
-}
-
 /// Says what is lost with a group. There is no status if nobody knows what its agents do, and `message` says whether
 /// the one that the user wrote surely wasn't sent, if there is one.
 fn what_is_lost(
@@ -239,7 +234,7 @@ fn what_is_lost(
     status: Option<Status>,
     message: Option<bool>,
 ) -> String {
-    let places = if places.is_empty() { String::new() } else { format!(" on {}", list(places)) };
+    let places = if places.is_empty() { String::new() } else { format!(" on {}", words::names(places)) };
     let mut text = format!(
         "This deletes “{name}” and its whole history for you and its agents{places}. Files and notes that the agents \
          made elsewhere stay. This can't be undone."
@@ -471,7 +466,7 @@ impl Groups {
         }
         // What the user saw of it. If only the name is new, that is nothing new.
         let before = (home.room.latest, self.shown_at(&room.room.id).unwrap_or(home.room.updated_at));
-        let guests = list(&self.guests(&home.room));
+        let guests = words::names(&self.guests(&home.room));
         let event = uuid::Uuid::new_v4().to_string();
         let at = room.clone();
         cx.spawn(async move |this, cx| {
@@ -508,6 +503,7 @@ impl Groups {
         let Some(room) = Room::parse(&key.machine, &key.profile, &answer["room"]) else { return };
         if let Some(at) = renamed_at(before.0, answer) {
             self.unfinished.renamed.insert(key.id.to_string(), (at, before.1));
+            forget_first(&mut self.unfinished.renamed);
             self.save_unfinished();
         }
         if let Some(machine) = self.machine(&key.machine)
@@ -531,7 +527,7 @@ impl Groups {
         if !self.begin(&room.room.id, Change::Delete, cx) {
             return;
         }
-        let guests = list(&self.guests(&home.room));
+        let guests = words::names(&self.guests(&home.room));
         let title = self.title_of(room);
         let cancel = uuid::Uuid::new_v4().to_string();
         cx.spawn(async move |this, cx| {
@@ -625,6 +621,16 @@ impl Groups {
 fn renamed_at(latest: u64, answer: &Value) -> Option<f64> {
     let event = &answer["room"]["event"];
     event["created_at"].as_f64().filter(|_| event["seq"].as_u64() == Some(latest + 1))
+}
+
+/// Keeps only the last new names. A list can miss a room because its machine isn't connected, so that says nothing.
+fn forget_first(renamed: &mut BTreeMap<String, (f64, f64)>) {
+    while renamed.len() > MAX_RENAMED
+        && let Some(first) = renamed.iter().min_by(|one, other| one.1.0.total_cmp(&other.1.0))
+    {
+        let first = first.0.clone();
+        renamed.remove(&first);
+    }
 }
 
 /// A new name changes the time of a room, but it isn't news. So the room keeps its place, and gets no dot.
@@ -783,6 +789,17 @@ mod tests {
     }
 
     #[test]
+    fn only_the_last_new_names_are_remembered() {
+        let mut renamed: BTreeMap<_, _> =
+            (0..=MAX_RENAMED).map(|id| (id.to_string(), (1000. - id as f64, 0.))).collect();
+        forget_first(&mut renamed);
+        assert_eq!(renamed.len(), MAX_RENAMED);
+        assert!(!renamed.contains_key(&MAX_RENAMED.to_string()), "it is the oldest");
+        forget_first(&mut renamed);
+        assert_eq!(renamed.len(), MAX_RENAMED);
+    }
+
+    #[test]
     fn says_what_is_lost() {
         let text = what_is_lost("Trip", &["Home".into(), "Server".into()], Some(Status::Idle), None);
         assert_eq!(
@@ -799,7 +816,6 @@ mod tests {
         assert!(
             text.contains("If its agents are working") && text.ends_with("Your unsent message is lost too.")
         );
-        assert_eq!(list(&["A".into(), "B".into(), "C".into()]), "A, B and C");
     }
 
     #[test]

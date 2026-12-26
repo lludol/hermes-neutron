@@ -1,0 +1,411 @@
+//! Draws the entries of the chat, and formats the replies before they are drawn, so that the messages don't jump.
+
+use super::{ChatView, card, code, column, user_message};
+use crate::{
+    highlight::{self, Colors},
+    lazy::{Heights, LazyColumn},
+    preferences::Preferences,
+    refs::{self, Part},
+    theme::{
+        Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, selectable,
+        title_tooltip,
+    },
+    transcript::{Item, Tool, ToolState},
+};
+use gpui::{
+    AnyElement, Context, Div, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, rems,
+};
+use gpui_kit::{
+    base::{TextView, TextViewState},
+    component::{Icon, IconName, Sizable, clipboard::Clipboard},
+};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+
+/// Older rows are read when the user is this close to the oldest entry.
+const NEAR_START: usize = 3;
+
+/// How many entries above the drawn ones have their replies formatted already, for a user who scrolls up.
+const FORMATTED_ABOVE: usize = 30;
+
+/// How much text of the newest replies is formatted before a chat is drawn. It fills a tall window.
+const FORMATTED_FIRST: usize = 12_000;
+
+/// How long a chat waits for that at most.
+const MAX_FORMATTING: Duration = Duration::from_millis(200);
+
+/// A reply as it is drawn.
+#[derive(Default)]
+pub struct Reply {
+    /// Long text is split, so that only what is in view has to be laid out.
+    pub parts: Rc<[ReplyPart]>,
+    pub heights: Rc<RefCell<Heights>>,
+}
+
+pub enum ReplyPart {
+    Text { text: String, state: Entity<TextViewState>, colors: Rc<Colors> },
+    File(String),
+    Remote(String),
+}
+
+/// A message of the user as it is drawn.
+#[derive(Clone)]
+pub(super) struct Question {
+    files: Rc<[String]>,
+    text: SharedString,
+}
+
+impl ChatView {
+    /// Starts to format the replies that are seen first. Long ones are formatted in the background, and
+    /// would make the messages jump if they were drawn before.
+    pub(super) fn format_first(&mut self, cx: &mut Context<Self>) {
+        let mut length = 0;
+        let replies = self.transcript.entries().iter().rev().filter_map(|entry| match &entry.item {
+            Item::Assistant(text) => Some((entry.key, text.clone())),
+            _ => None,
+        });
+        let replies = replies.take_while(|(_, text)| {
+            let is_needed = length < FORMATTED_FIRST;
+            length += text.len();
+            is_needed
+        });
+        let replies: Vec<_> = replies.collect();
+        if !self.is_connected() {
+            // Nobody waits for a chat that was read ahead, so it doesn't hold up the window.
+            self.reading = cx.spawn(async move |this, cx| {
+                for (key, text) in replies {
+                    cx.background_executor().timer(Duration::from_millis(5)).await;
+                    this.update(cx, |this, cx| this.format(key, &text, cx)).ok();
+                }
+            });
+            return;
+        }
+        for (key, text) in replies {
+            self.format(key, &text, cx);
+        }
+        self.formatting = Some(Instant::now());
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(MAX_FORMATTING).await;
+            this.update(cx, |_, cx| cx.notify()).ok();
+        })
+        .detach();
+    }
+
+    /// Formats the replies above an entry that is drawn, one after another.
+    fn format_above(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.drawn = index;
+        if self.formatting_above.is_some() || self.unformatted_above().is_none() {
+            return;
+        }
+        self.formatting_above = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(5)).await;
+                let has_more = this.update(cx, |this, cx| match this.unformatted_above() {
+                    Some((key, text)) => {
+                        this.format(key, &text, cx);
+                        true
+                    }
+                    None => {
+                        this.formatting_above = None;
+                        false
+                    }
+                });
+                if !matches!(has_more, Ok(true)) {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// The closest one, since the user gets there first.
+    fn unformatted_above(&self) -> Option<(u64, String)> {
+        let entries = self.transcript.entries();
+        // The steps may be hidden, and then don't fill any space.
+        let above = entries[..self.drawn.min(entries.len())].iter().rev().filter(|it| !is_step(&it.item));
+        above.take(FORMATTED_ABOVE).find_map(|entry| match &entry.item {
+            Item::Assistant(text) if !self.replies.contains_key(&entry.key) => {
+                Some((entry.key, text.clone()))
+            }
+            _ => None,
+        })
+    }
+
+    pub(super) fn format(&mut self, key: u64, text: &str, cx: &mut Context<Self>) {
+        highlight::prepare(text, cx);
+        self.replies.entry(key).or_default().update(text, false, cx);
+    }
+
+    pub(super) fn is_formatting(&mut self, cx: &gpui::App) -> bool {
+        let Some(since) = self.formatting else { return false };
+        let is_parsing =
+            |part: &ReplyPart| matches!(part, ReplyPart::Text { state, .. } if state.read(cx).is_parsing());
+        if since.elapsed() < MAX_FORMATTING
+            && self.replies.values().flat_map(|reply| reply.parts.iter()).any(is_parsing)
+        {
+            return true;
+        }
+        self.formatting = None;
+        false
+    }
+
+    pub(super) fn toggle(&mut self, index: usize, key: u64, cx: &mut Context<Self>) {
+        if !self.expanded.remove(&key) {
+            self.expanded.insert(key);
+        }
+        self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(index..index + 1, cx));
+        cx.notify();
+    }
+
+    pub(super) fn entry(&mut self, index: usize, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        if index < NEAR_START {
+            self.load_older(cx);
+        }
+        self.format_above(index, cx);
+        let Some(entry) = self.transcript.entries().get(index) else { return div().into_any_element() };
+        let key = entry.key;
+        let shows_steps = Preferences::of(cx).shows_steps;
+        if !shows_steps && is_step(&entry.item) {
+            let older = if index == 0 { self.older_failure(theme, cx) } else { None };
+            return column().children(older).into_any_element();
+        }
+        let content = match &entry.item {
+            Item::User(text) | Item::Said(text) => {
+                let question = self.questions.entry(key).or_insert_with(|| {
+                    let (files, text) = refs::split_message(text);
+                    Question { files: files.into(), text: text.into() }
+                });
+                let Question { files: paths, text } = question.clone();
+                let files = self.files.update(cx, |files, cx| {
+                    let paths = paths.iter().enumerate();
+                    paths.map(|(index, path)| files.element((key, index), path, false, theme, cx)).collect()
+                });
+                let marks = self.marks(key, theme);
+                let text = (!text.is_empty()).then(|| {
+                    let text = selectable(("message", key), text).highlights(marks.all);
+                    match marks.revealed {
+                        Some(range) => text.reveal_range(range),
+                        None => text,
+                    }
+                });
+                user_message(files, text, self.rewrite_buttons(index, cx), theme).into_any_element()
+            }
+            Item::Assistant(text) => {
+                let is_open = self.open_reply == Some(key);
+                if !self.replies.contains_key(&key) {
+                    let text = text.clone();
+                    self.replies.entry(key).or_default().update(&text, is_open, cx);
+                }
+                let reply = &self.replies[&key];
+                let parts = reply.parts.clone();
+                let files = self.files.clone();
+                let block = move |index: usize, _: &mut Window, cx: &mut gpui::App| {
+                    let mut file = |path: &str, is_remote| {
+                        files.update(cx, |files, cx| files.element((key, index), path, is_remote, theme, cx))
+                    };
+                    let is_text = |index: usize| matches!(parts[index], ReplyPart::Text { .. });
+                    let block = match &parts[index] {
+                        ReplyPart::Text { state, colors, .. } => {
+                            reply_text(state, colors, theme, cx).into_any_element()
+                        }
+                        ReplyPart::File(path) => file(path, false),
+                        ReplyPart::Remote(url) => file(url, true),
+                    };
+                    div()
+                        .w_full()
+                        .when(index > 0, |it| match is_text(index) && is_text(index - 1) {
+                            // As much as between the paragraphs of one text.
+                            true => it.pt(rems(0.75)),
+                            false => it.pt_2(),
+                        })
+                        .child(block)
+                        .into_any_element()
+                };
+                LazyColumn::new(reply.heights.clone(), block).into_any_element()
+            }
+            Item::Thinking(text) => self.thought(index, key, text, theme, cx),
+            Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
+            Item::Notice(line) | Item::News { line, .. } => {
+                let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
+                let row = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
+                let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
+                div().flex().justify_center().child(line).into_any_element()
+            }
+            Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
+            Item::Error(text) => card(theme.error)
+                .text_color(theme.error)
+                .child(selectable(("error", key), text.clone()))
+                .into_any_element(),
+        };
+        let older = if index == 0 { self.older_failure(theme, cx) } else { None };
+        // Tools and thoughts that follow each other are lines of one list. The space depends on what is
+        // above and not below, so that a new entry doesn't move the one before it.
+        let entries = self.transcript.entries();
+        let is_line_here = is_step(&entries[index].item);
+        let is_after_line = shows_steps && index > 0 && is_step(&entries[index - 1].item);
+        let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
+        column()
+            .when(!is_line_here, |it| it.pb_3())
+            // Each question starts a new part of the chat.
+            .when(is_question && !is_after_line, |it| it.pt_3())
+            .when(!is_line_here && is_after_line, |it| it.pt_3())
+            .when(is_line_here && self.expanded.contains(&key), |it| it.pb_2())
+            .children(older)
+            .child(content)
+            .into_any_element()
+    }
+
+    /// A row that shows more when it is clicked.
+    fn fold(
+        &self,
+        (index, key): (usize, u64),
+        icon: AnyElement,
+        name: SharedString,
+        summary: SharedString,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let is_open = self.expanded.contains(&key);
+        div()
+            .id(("fold", key))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_0p5()
+            .rounded_md()
+            .text_xs()
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, key, cx)))
+            .child(icon_slot().child(icon))
+            .child(
+                div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name),
+            )
+            .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
+            .child(
+                beside_text().child(
+                    Icon::new(if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
+                        .xsmall()
+                        .text_color(theme.muted),
+                ),
+            )
+    }
+
+    fn thought(
+        &self,
+        index: usize,
+        key: u64,
+        text: &str,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        // The newest line, which moves while Hermes thinks.
+        let last_line = text.lines().rev().find(|line| !line.trim().is_empty()).unwrap_or_default();
+        let last_line = last_line.trim().trim_matches('*').to_owned();
+        let icon = Icon::new(IconName::Asterisk).xsmall().text_color(theme.muted).into_any_element();
+        div()
+            .child(self.fold((index, key), icon, "Thought".into(), last_line.into(), theme, cx))
+            .when(self.expanded.contains(&key), |thought| {
+                thought.child(
+                    div()
+                        .ml(rems(0.9375))
+                        .mt_1()
+                        .pl_4()
+                        .border_l_1()
+                        .border_color(theme.border)
+                        .text_color(theme.muted)
+                        .child(
+                            TextView::markdown(("thought", key), text.trim().to_owned())
+                                .style(theme.markdown(theme.muted)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn tool(&self, index: usize, key: u64, tool: &Tool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let icon = |name, color: Hsla| Icon::new(name).xsmall().text_color(color).into_any_element();
+        let icon = match tool.state {
+            ToolState::Running => loader(12., theme.accent).into_any_element(),
+            ToolState::Done => icon(IconName::Check, theme.success),
+            ToolState::Failed => icon(IconName::CircleX, theme.error),
+            ToolState::Stopped => icon(IconName::Minus, theme.muted),
+        };
+        let (name, summary) = (tool.name.clone().into(), tool.summary.clone().into());
+        div()
+            .child(self.fold((index, key), icon, name, summary, theme, cx))
+            .when(self.expanded.contains(&key), |row| {
+                let detail = if tool.detail.is_empty() { "No details" } else { &tool.detail };
+                row.child(
+                    code(("detail", key), detail.to_owned(), theme, cx)
+                        .ml(rems(0.9375))
+                        .mt_1()
+                        .max_h(rems(20.)),
+                )
+            })
+            .into_any_element()
+    }
+}
+
+/// Draws a part of a reply.
+pub fn reply_text(state: &Entity<TextViewState>, colors: &Colors, theme: Theme, cx: &gpui::App) -> TextView {
+    TextView::new(state)
+        .style(theme.markdown(theme.text).with_code_block(code_block_with_button()))
+        .shared_code_block_highlighter(colors.painter(cx))
+        .code_block_actions(|block, _, _| code_block_button(Clipboard::new("copy").value(block.code())))
+}
+
+impl Reply {
+    /// Shows another text, with the files that it names.
+    pub(super) fn update(&mut self, text: &str, is_open: bool, cx: &mut Context<ChatView>) {
+        self.set(refs::split_reply(text, is_open), cx);
+    }
+
+    /// Shows other parts. What is drawn already keeps its state, so that nothing flickers.
+    pub fn set<V: 'static>(&mut self, new: Vec<Part>, cx: &mut Context<V>) {
+        let mut parts = Vec::new();
+        for part in new {
+            match part {
+                Part::Text(text) => {
+                    parts.extend(refs::split_blocks(&text).into_iter().map(|it| Part::Text(it.to_owned())))
+                }
+                file => parts.push(file),
+            }
+        }
+        let old = std::mem::take(&mut self.parts);
+        let mut heights = self.heights.borrow_mut();
+        heights.resize(parts.len());
+        let parts = parts.into_iter().enumerate().map(|(index, part)| match (part, old.get(index)) {
+            (Part::Text(text), Some(ReplyPart::Text { text: old, state, colors })) => {
+                if text != *old {
+                    state.update(cx, |state, cx| state.set_text(&text, cx));
+                    heights.forget(index);
+                }
+                ReplyPart::Text { text, state: state.clone(), colors: colors.clone() }
+            }
+            (part, _) => {
+                heights.forget(index);
+                match part {
+                    Part::Text(text) => {
+                        let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                        // Long code is formatted in the background, and then has another height.
+                        cx.observe(&state, |_, _, cx| cx.notify()).detach();
+                        let colors = Rc::new(Colors::new(&state));
+                        ReplyPart::Text { text, state, colors }
+                    }
+                    Part::File(path) => ReplyPart::File(path),
+                    Part::Remote(url) => ReplyPart::Remote(url),
+                }
+            }
+        });
+        self.parts = parts.collect::<Vec<_>>().into();
+    }
+}
+
+/// Whether an entry is a thought or a tool call. They are drawn as lines that can be unfolded, or not at all.
+fn is_step(item: &Item) -> bool {
+    matches!(item, Item::Tool(_) | Item::Thinking(_))
+}

@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
-use gpui::SharedString;
+use gpui::{App, SharedString, Task};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -722,9 +722,11 @@ impl Session {
         })?
     }
 
-    /// Lets a refused login be tried again.
-    pub fn retry(&self) {
-        self.lock().refusal = None;
+    /// Lets a refused login be tried again. While the app signs in, this waits for that, which can take as long as a
+    /// request. So it never happens on the UI thread, like all else that needs the lock.
+    pub fn retry(&self, cx: &App) -> Task<()> {
+        let session = self.clone();
+        cx.background_executor().spawn(async move { session.lock().refusal = None })
     }
 
     /// A client from another login than the one that has `ended`.

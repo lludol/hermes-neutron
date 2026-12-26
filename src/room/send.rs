@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     ago::now,
-    attachment::{Attachment, readable_size},
+    attachment::{self, Attachment, Read, from_paths, readable_size},
     chat::Status,
     gateway::{self, Gateway, Refusal},
     groups::reason,
@@ -17,9 +17,9 @@ use crate::{
 use anyhow::{Context as _, Error, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::{FutureExt, future::join_all, select_biased};
-use gpui::{AppContext, AsyncApp, ClipboardEntry, ClipboardItem, Context, PathPromptOptions, Window};
+use gpui::{AppContext, AsyncApp, ClipboardItem, Context, Window};
 use serde_json::{Value, json};
-use std::{path::PathBuf, time::Duration};
+use std::time::Duration;
 
 /// What Hermes takes with one message.
 const MAX_FILES: usize = 8;
@@ -218,18 +218,16 @@ impl RoomView {
     }
 
     pub(super) fn pick_files(&mut self, cx: &mut Context<Self>) {
-        let options = PathPromptOptions { files: true, directories: false, multiple: true, prompt: None };
-        let paths = cx.prompt_for_paths(options);
+        let paths = attachment::pick(cx);
         cx.spawn(async move |this, cx| {
             let paths = paths.await;
             this.update(cx, |this, cx| match paths {
-                Ok(Ok(Some(paths))) => this.attach_paths(paths, cx),
-                Ok(Err(error)) => {
-                    this.act_error = Some(format!("Can't show the file picker: {error:#}").into());
+                Ok(Some(paths)) => this.attach(from_paths(paths), cx),
+                Ok(None) => {}
+                Err(error) => {
+                    this.act_error = Some(error);
                     cx.notify();
                 }
-                // The user closed the picker.
-                Ok(Ok(None)) | Err(_) => {}
             })
             .ok();
         })
@@ -241,37 +239,15 @@ impl RoomView {
         self.room.as_ref().is_some_and(|room| !room.has_peers())
     }
 
-    pub(super) fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.attach(move || paths.iter().map(|path| Attachment::read(path)).collect(), cx);
-    }
-
     /// Takes images and files from the clipboard. If there are none, the composer pastes the text.
     pub(super) fn paste(&mut self, item: &ClipboardItem, cx: &mut Context<Self>) -> bool {
-        let has_text = item.text().is_some_and(|text| !text.trim().is_empty());
-        for entry in item.entries() {
-            match entry {
-                ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
-                    self.attach_paths(paths.paths().to_vec(), cx);
-                    return true;
-                }
-                // Programs that copy text often add a picture of it.
-                ClipboardEntry::Image(image) if !has_text => {
-                    let image = image.clone();
-                    let name = format!("Pasted image.{}", image.format.extension());
-                    self.attach(move || vec![Attachment::new(name, image.bytes, None)], cx);
-                    return true;
-                }
-                _ => {}
-            }
-        }
-        false
+        let read = attachment::from_clipboard(item);
+        let has_files = read.is_some();
+        read.into_iter().for_each(|read| self.attach(read, cx));
+        has_files
     }
 
-    fn attach(
-        &mut self,
-        read: impl FnOnce() -> Vec<Result<Attachment>> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn attach(&mut self, read: Read, cx: &mut Context<Self>) {
         self.act_error = None;
         cx.notify();
         if !self.takes_files() {

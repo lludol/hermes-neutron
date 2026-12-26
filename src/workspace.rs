@@ -530,13 +530,19 @@ impl Workspace {
             }
             TilesEvent::Closed(Tab::Room(room)) => self.leave_room(room, cx),
             TilesEvent::Closed(Tab::Routine(routine)) => self.leave_routine(routine, cx),
-            TilesEvent::Closed(Tab::Chat(chat)) if !chat.read(cx).can_be_kept() => self.leave(chat, cx),
+            // A message that is on its way still has a place to come back to if it fails.
+            TilesEvent::Closed(Tab::Chat(chat))
+                if !chat.read(cx).can_be_kept() && !chat.read(cx).is_sending() =>
+            {
+                self.leave(chat, cx)
+            }
             TilesEvent::Closed(Tab::Chat(chat)) => {
                 // Nobody would see what it does there.
                 chat.update(cx, |chat, cx| chat.close(cx));
                 self.kept.push(chat.clone());
-                if self.kept.len() > MAX_KEPT {
-                    let oldest = self.kept.remove(0);
+                let oldest = self.kept.iter().position(|chat| !chat.read(cx).is_sending());
+                if let Some(oldest) = oldest.filter(|_| self.kept.len() > MAX_KEPT) {
+                    let oldest = self.kept.remove(oldest);
                     self.leave(&oldest, cx);
                 }
                 self.chats_changed(&chat.read(cx).key.machine.clone(), cx);
@@ -561,7 +567,7 @@ impl Workspace {
     fn leave(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
         let (key, draft) = chat.update(cx, |chat, cx| chat.leave(cx));
         self.chats_changed(&key.machine, cx);
-        if !draft.text.is_empty() || !draft.answers.is_empty() {
+        if !draft.is_empty() {
             self.drafts.insert(key, draft);
         }
     }
@@ -1011,6 +1017,21 @@ impl Workspace {
         Some(kept)
     }
 
+    /// Brings the tab of a closed chat back, since its message may not have been sent, and says so. Returns whether it
+    /// was closed.
+    fn reopen(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) -> bool {
+        if !self.kept.contains(chat) {
+            return false;
+        }
+        let closed = ChatRef { key: chat.read(cx).key.clone(), title: chat.read(cx).title().clone() };
+        let text =
+            format!("Your message in “{}” may not have been sent. Its tab is open again.", closed.title);
+        let Some(chat) = self.take_kept(&closed, cx) else { return false };
+        self.tiles.update(cx, |tiles, cx| tiles.open_behind(chat.into(), cx));
+        self.sidebar.update(cx, |sidebar, cx| sidebar.tell_user(text, cx));
+        true
+    }
+
     fn host(&self, id: &SharedString) -> Option<&Host> {
         self.hosts.iter().find(|host| host.machine.id == *id)
     }
@@ -1121,6 +1142,9 @@ impl Workspace {
                     let key = chat.read(cx).key.clone();
                     return this.sidebar.update(cx, |sidebar, cx| sidebar.opened(&key, cx));
                 }
+                // An open chat says it itself.
+                ChatEvent::NotSent if !this.reopen(chat, cx) => return,
+                ChatEvent::NotSent => "Your message may not have been sent.",
                 ChatEvent::Changed => {
                     // The tab shows some of it.
                     this.tiles.update(cx, |_, cx| cx.notify());

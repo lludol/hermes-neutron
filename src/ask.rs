@@ -64,8 +64,8 @@ pub fn confirm_with(
     });
 }
 
-/// Says what is lost if these chats lose the access to the computer now, for a question.
-pub fn what_ends(titles: &[SharedString]) -> String {
+/// The names of these chats for a question, each in quotes.
+fn named(titles: &[SharedString]) -> Vec<String> {
     let names = titles.iter().take(MAX_NAMED).map(|title| match title.char_indices().nth(MAX_TITLE) {
         Some((end, _)) => format!("“{}…”", title[..end].trim_end()),
         None => format!("“{title}”"),
@@ -74,6 +74,34 @@ pub fn what_ends(titles: &[SharedString]) -> String {
     if titles.len() > MAX_NAMED {
         names.push(format!("and {} more", titles.len() - MAX_NAMED));
     }
+    names
+}
+
+/// Says that messages of these chats are still being sent, for a question.
+fn on_their_way(titles: &[SharedString]) -> String {
+    match &named(titles)[..] {
+        [name] => format!("Your message in {name} is still on its way to Hermes."),
+        names => {
+            format!(
+                "Your messages in these chats are still on their way to Hermes:\n{}\n\n",
+                names.join("\n")
+            )
+        }
+    }
+}
+
+/// Says what is lost if the user does this now, such as “close the app”, while messages of these chats are being sent.
+pub fn what_may_not_arrive(titles: &[SharedString], act: &str) -> String {
+    let (space, it) = if titles.len() == 1 { (" ", "it") } else { ("", "they") };
+    format!(
+        "{}{space}If you {act} now, {it} may not arrive, and what you wrote is lost.",
+        on_their_way(titles)
+    )
+}
+
+/// Says what is lost if these chats lose the access to the computer now, for a question.
+pub fn what_ends(titles: &[SharedString]) -> String {
+    let names = named(titles);
     let (who, whose) = match &names[..] {
         [name] => (format!("{name} isn't done, and has access to your computer. "), "this chat runs"),
         _ => {
@@ -140,6 +168,20 @@ mod tests {
                 "These chats aren't done, and have access to your computer:\n“Tidy up”\n“Tests”\n\nThis ends \
                 the access and everything that they run {end}"
             )
+        );
+    }
+
+    #[test]
+    fn says_which_messages_may_not_arrive() {
+        assert_eq!(
+            what_may_not_arrive(&["Roof".into()], "close the app"),
+            "Your message in “Roof” is still on its way to Hermes. If you close the app now, it may not arrive, \
+             and what you wrote is lost."
+        );
+        assert_eq!(
+            what_may_not_arrive(&["Roof".into(), "Trip".into()], "close the app"),
+            "Your messages in these chats are still on their way to Hermes:\n“Roof”\n“Trip”\n\nIf you close the \
+             app now, they may not arrive, and what you wrote is lost."
         );
     }
 

@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use gpui::{App, ClipboardEntry, ClipboardItem, PathPromptOptions, SharedString};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -71,6 +72,40 @@ impl Attachment {
     }
 }
 
+/// Reads the files that go with a message. This can take a while, so it runs off the UI thread.
+pub type Read = Box<dyn FnOnce() -> Vec<Result<Attachment>> + Send>;
+
+pub fn from_paths(paths: Vec<PathBuf>) -> Read {
+    Box::new(move || paths.iter().map(|path| Attachment::read(path)).collect())
+}
+
+/// The images and files of the clipboard. If there are none, the message box pastes the text.
+pub fn from_clipboard(item: &ClipboardItem) -> Option<Read> {
+    let has_text = item.text().is_some_and(|text| !text.trim().is_empty());
+    item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
+            Some(from_paths(paths.paths().to_vec()))
+        }
+        // Programs that copy text often add a picture of it.
+        ClipboardEntry::Image(image) if !has_text => {
+            let image = image.clone();
+            let name = format!("Pasted image.{}", image.format.extension());
+            Some(Box::new(move || vec![Attachment::new(name, image.bytes, None)]))
+        }
+        _ => None,
+    })
+}
+
+/// Lets the user pick files. There are none if the user closes the picker.
+pub fn pick(cx: &App) -> impl Future<Output = Result<Option<Vec<PathBuf>>, SharedString>> + use<> {
+    let options = PathPromptOptions { files: true, directories: false, multiple: true, prompt: None };
+    let paths = cx.prompt_for_paths(options);
+    async move {
+        let paths = paths.await.unwrap_or(Ok(None));
+        paths.map_err(|error| format!("Can't show the file picker: {error:#}").into())
+    }
+}
+
 fn check_size(name: &str, size: usize, max: usize) -> Result<()> {
     if size > max {
         bail!("{name} is larger than {} MB.", max / MB);
@@ -90,6 +125,7 @@ pub fn readable_size(bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{ClipboardString, ExternalPaths, Image, ImageFormat};
 
     #[test]
     fn describes_a_file() {
@@ -107,5 +143,20 @@ mod tests {
         image[..3].copy_from_slice(&[0xff, 0xd8, 0xff]);
         let error = Attachment::new("a.jpg".into(), image, None).err().unwrap().to_string();
         assert_eq!(error, "a.jpg is larger than 25 MB.");
+    }
+
+    #[test]
+    fn text_goes_before_its_picture() {
+        let image = ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, b"a".to_vec()));
+        let text = ClipboardEntry::String(ClipboardString::new("Hi".into()));
+        let path = std::env::temp_dir().join("no such file");
+        let paths = ClipboardEntry::ExternalPaths(ExternalPaths([path].into_iter().collect()));
+        let read = |entries: &[&ClipboardEntry]| {
+            let entries = entries.iter().map(|&it| it.clone()).collect();
+            from_clipboard(&ClipboardItem { entries }).map(|read| read())
+        };
+        assert_eq!(read(&[&image]).unwrap()[0].as_ref().unwrap().name, "Pasted image.png");
+        assert!(read(&[&text]).is_none() && read(&[&text, &image]).is_none() && read(&[]).is_none());
+        assert!(read(&[&text, &paths]).unwrap()[0].is_err());
     }
 }

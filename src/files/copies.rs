@@ -139,6 +139,8 @@ impl Entry {
 pub(super) struct Book {
     /// By the ids of the files.
     pub(super) entries: HashMap<String, Entry>,
+    /// A part of the record was lost, so a copy that isn't in it may have been edited.
+    pub(super) is_incomplete: bool,
     /// The files that are being downloaded, moved or deleted. Only who has put one here touches its copy.
     busy: HashSet<String>,
     /// Something isn't written down yet.
@@ -206,7 +208,7 @@ impl Copies {
     }
 
     pub(super) fn new(folder: Option<PathBuf>, downloads: Option<PathBuf>, record: Option<PathBuf>) -> Self {
-        let entries = record.as_deref().map(store::copies).unwrap_or_default();
+        let (entries, is_incomplete) = record.as_deref().map(store::copies).unwrap_or_default();
         let entries = entries.into_iter().map(|mut entry: Entry| {
             // Only a file that the app itself has put there.
             let name = entry.name();
@@ -214,7 +216,7 @@ impl Copies {
             entry.is_saved = entry.saved.is_some();
             (entry.source.id(), entry)
         });
-        let book = Book { entries: entries.collect(), ..Default::default() };
+        let book = Book { entries: entries.collect(), is_incomplete, ..Default::default() };
         Self { folder, downloads, record, book: Mutex::new(book), free: Condvar::new() }
     }
 

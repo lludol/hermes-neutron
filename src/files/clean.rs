@@ -3,7 +3,7 @@
 //!
 //! A copy that was changed since its download is the work of the user. Only he deletes it, with “Clear now”.
 
-use super::copies::{Copies, Entry, Stamp, is_part};
+use super::copies::{Book, Copies, Entry, Stamp, is_part};
 use crate::{ago::now, preferences::Preferences};
 use gpui::{App, AppContext, SharedString};
 use std::{
@@ -91,6 +91,8 @@ pub struct Clearing {
     pub unknown: usize,
     /// The names of the edited files that can go, the last changed first.
     pub edited: Vec<String>,
+    /// The app doesn't know of all of these whether they were edited.
+    pub is_unsure: bool,
 }
 
 /// Whether a file of a folder is as Hermes sent it. What a program put beside the copy is none of the app.
@@ -98,8 +100,12 @@ fn is_same((name, stamp): &(String, Stamp), entry: &Entry) -> bool {
     *name == entry.name() && entry.copy == Some(*stamp)
 }
 
-fn kind(found: &Found, entry: Option<&Entry>) -> Kind {
-    let Some(entry) = entry.filter(|it| it.copy.is_some() || it.is_moved) else { return Kind::Unknown };
+fn kind(found: &Found, book: &Book) -> Kind {
+    let entry = book.entries.get(&found.id);
+    let Some(entry) = entry.filter(|it| it.copy.is_some() || it.is_moved) else {
+        // The lost part of the record may have said that it was edited, so only the user decides.
+        return if book.is_incomplete { Kind::Edited } else { Kind::Unknown };
+    };
     if found.has_more || !found.files.iter().all(|file| is_same(file, entry)) {
         Kind::Edited
     } else {
@@ -107,22 +113,17 @@ fn kind(found: &Found, entry: Option<&Entry>) -> Kind {
     }
 }
 
-/// Decides what is deleted, and is the only place that does. `entries` is the record, by the names of the folders.
-pub(super) fn what_goes(
-    found: &[Found],
-    entries: &HashMap<String, Entry>,
-    rule: Rule,
-    now: u64,
-) -> Vec<Goes> {
+/// Decides what is deleted, and is the only place that does. `book` has the record.
+pub(super) fn what_goes(found: &[Found], book: &Book, rule: Rule, now: u64) -> Vec<Goes> {
     let goes = found.iter().filter_map(|folder| {
-        let entry = entries.get(&folder.id);
+        let entry = book.entries.get(&folder.id);
         let opened_at = entry.map_or(0, |entry| entry.opened_at);
         let times = folder.files.iter().map(|(_, stamp)| stamp.changed).chain([folder.changed]);
         let touched_at = times.max().unwrap_or(0) / 1_000_000_000;
         // A time after now is one of a wrong clock.
         let is_recent = |time: u64| now.abs_diff(time) < RECENT;
         let is_old = |time: u64, days: u64| now.saturating_sub(time) >= days * DAY;
-        let kind = kind(folder, entry);
+        let kind = kind(folder, book);
         let is_left = kind == Kind::Same && entry.is_some_and(|entry| entry.chats.is_empty());
         let is_due = |days| match kind {
             Kind::Edited => false,
@@ -145,11 +146,11 @@ pub(super) fn what_goes(
     goes.collect()
 }
 
-fn clearing(found: &[Found], entries: &HashMap<String, Entry>, now: u64) -> Clearing {
-    let goes = |with_edited| what_goes(found, entries, Rule::All { with_edited }, now);
+fn clearing(found: &[Found], book: &Book, now: u64) -> Clearing {
+    let goes = |with_edited| what_goes(found, book, Rule::All { with_edited }, now);
     let mut clearing = Clearing { unedited: goes(false), all: goes(true), ..Default::default() };
     let folders = found.iter().map(|folder| (folder.id.as_str(), folder)).collect::<HashMap<_, _>>();
-    let kind_of = |goes: &Goes| kind(folders[goes.id.as_str()], entries.get(&goes.id));
+    let kind_of = |goes: &Goes| kind(folders[goes.id.as_str()], book);
     for goes in &clearing.unedited {
         let files = goes.files.iter().filter(|(name, _)| !is_part(name)).count();
         clearing.files += files;
@@ -159,7 +160,9 @@ fn clearing(found: &[Found], entries: &HashMap<String, Entry>, now: u64) -> Clea
     let mut edited = Vec::new();
     for goes in clearing.all.iter().filter(|goes| kind_of(goes) == Kind::Edited) {
         let files = goes.files.iter().filter(|(name, _)| !is_part(name)).collect::<Vec<_>>();
-        let is_changed = |file: &(String, Stamp)| entries.get(&goes.id).is_none_or(|it| !is_same(file, it));
+        let entry = book.entries.get(&goes.id);
+        clearing.is_unsure |= entry.is_none_or(|it| it.copy.is_none() && !it.is_moved);
+        let is_changed = |file: &(String, Stamp)| entry.is_none_or(|it| !is_same(file, it));
         // If only something else is beside the copy, the copy stands for it.
         let has_changed = files.iter().any(|file| is_changed(file));
         edited.extend(files.into_iter().filter(|file| !has_changed || is_changed(file)));
@@ -169,10 +172,10 @@ fn clearing(found: &[Found], entries: &HashMap<String, Entry>, now: u64) -> Clea
     clearing
 }
 
-fn overview(found: &[Found], entries: &HashMap<String, Entry>) -> Overview {
+fn overview(found: &[Found], book: &Book) -> Overview {
     let mut all = Overview::default();
     for folder in found {
-        let kind = kind(folder, entries.get(&folder.id));
+        let kind = kind(folder, book);
         all.size += folder.files.iter().chain(&folder.parts).map(|(_, stamp)| stamp.size).sum::<u64>();
         all.files += folder.files.len();
         match kind {
@@ -254,7 +257,7 @@ impl Copies {
     /// What [`Self::clear`] would delete now.
     pub fn clearing(&self, now: u64) -> Clearing {
         let found = self.folder.as_deref().map(scan).unwrap_or_default();
-        clearing(&found, &self.book().entries, now)
+        clearing(&found, &self.book(), now)
     }
 
     /// Deletes what the user was asked about. What changed or came since then stays.
@@ -266,13 +269,13 @@ impl Copies {
     fn clean_only(&self, rule: Rule, asked: Option<&[Goes]>, now: u64) {
         let Some(folder) = &self.folder else { return };
         let found = scan(folder);
-        let goes = what_goes(&found, &self.book().entries, rule, now);
+        let goes = what_goes(&found, &self.book(), rule, now);
         let mut errors = Vec::new();
         for id in goes.into_iter().map(|goes| goes.id) {
             let Some(_busy) = self.try_begin(&id) else { continue };
             // Nobody else touches it from here on, so what counts is what is there now.
             let Some(found) = read_folder(folder, &id) else { continue };
-            let goes = what_goes(&[found], &self.book().entries, rule, now);
+            let goes = what_goes(&[found], &self.book(), rule, now);
             let Some(goes) = goes.first() else { continue };
             if asked.is_some_and(|asked| !asked.contains(goes)) {
                 continue;
@@ -294,7 +297,7 @@ impl Copies {
     pub fn overview(&self) -> (Overview, Option<SharedString>) {
         let found = self.folder.as_deref().map(scan).unwrap_or_default();
         let book = self.book();
-        (overview(&found, &book.entries), book.problem.clone())
+        (overview(&found, &book), book.problem.clone())
     }
 
     /// Cleans a moment after the start, and then once a day.
@@ -367,7 +370,7 @@ mod tests {
 
     /// The ids of what goes, without deleting anything.
     fn goes(kit: &Kit, rule: Rule, now: u64) -> Vec<String> {
-        let goes = what_goes(&scan(&kit.root.join("cache")), &kit.copies.book().entries, rule, now);
+        let goes = what_goes(&scan(&kit.root.join("cache")), &kit.copies.book(), rule, now);
         goes.into_iter().map(|goes| goes.id).collect()
     }
 
@@ -569,6 +572,43 @@ mod tests {
         kit.copies.clean(Rule::Left, in_days(1));
         kit.copies.clean(Rule::Due(30), in_days(29));
         assert_eq!(read(&kit.cached(&source)), "mine");
+    }
+
+    #[test]
+    fn a_damaged_record_deletes_no_more_than_a_whole_one() {
+        for is_all_lost in [true, false] {
+            let mut kit = Kit::new();
+            let (edited, same) = (open(&kit, "/edited.txt", &["1"]), open(&kit, "/same.txt", &["1"]));
+            edit(&kit.cached(&edited), "mine");
+            kit.restart();
+            let record = kit.root.join("state/files.json");
+            let whole = read(&record);
+            let mut all: Vec<serde_json::Value> = serde_json::from_str(&whole).unwrap();
+            // What this version needs has another form.
+            let lost = all.iter_mut().find(|it| it["name"] == "edited.txt").unwrap();
+            lost["chats"] = "1".into();
+            let damaged = serde_json::to_string(&all).unwrap();
+            let damaged = if is_all_lost { whole[..whole.len() - 9].to_owned() } else { damaged };
+            std::fs::write(&record, &damaged).unwrap();
+            // It stays so after more starts, and when the file is used again.
+            for _ in 0..2 {
+                kit.restart();
+                kit.copies.note(&edited, &"1".into(), today());
+                kit.copies.write_down();
+            }
+            assert_eq!(read(&kit.root.join("state/files-unread.json")), damaged);
+            kit.copies.leave("home", "work", None, "1");
+            kit.copies.clean(Rule::Left, in_days(1));
+            let asked = kit.copies.clearing(in_days(400));
+            assert!(asked.is_unsure && asked.edited.contains(&"edited.txt".to_owned()), "{asked:?}");
+            kit.copies.clear(&asked, false, in_days(400));
+            kit.copies.clean(Rule::Due(7), in_days(400));
+            assert_eq!(read(&kit.cached(&edited)), "mine");
+            // What is still known goes as before.
+            assert_eq!(kit.cached(&same).exists(), is_all_lost);
+            kit.copies.clear(&asked, true, in_days(400));
+            assert!(!kit.cached(&edited).exists());
+        }
     }
 
     #[test]

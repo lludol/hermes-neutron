@@ -334,6 +334,14 @@ impl Tiles {
         self.changed(window, cx);
     }
 
+    /// Opens a tab beside the one that is shown, which the user goes on with.
+    pub fn open_behind(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.layout.add_behind(tab);
+        self.reveal_tabs();
+        cx.emit(TilesEvent::Changed);
+        cx.notify();
+    }
+
     pub fn place(
         &mut self,
         tab: Tab,
@@ -346,13 +354,15 @@ impl Tiles {
         self.changed(window, cx);
     }
 
-    /// Closes a tab, after a question if this ends something that its chat does on the computer. A group has
-    /// no access to it, and a message to one goes on without its tab.
+    /// Closes a tab, after a question if this ends something that its chat does on the computer. A message that is being
+    /// sent goes on without the tab, and the one of a chat comes back if that fails. A group has no access to the
+    /// computer.
     pub fn close(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        if !tab.chat().is_some_and(|chat| chat.read(cx).is_using_computer()) {
+        let chat = tab.chat().map(|chat| chat.read(cx));
+        let Some(chat) = chat.filter(|chat| chat.is_using_computer()) else {
             return self.close_now(tab, window, cx);
-        }
-        let text = ask::what_ends(&[tab.title(cx)]);
+        };
+        let text = ask::what_ends(&[chat.title().clone()]);
         let (this, tab, handle) = (cx.weak_entity(), tab.clone(), window.window_handle());
         ask::confirm("Close this tab?", text, "Close", window, cx, move |cx| {
             let (this, tab) = (this.clone(), tab.clone());

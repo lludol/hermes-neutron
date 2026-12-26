@@ -4,7 +4,7 @@
 //! this file decides which chat a request is for, and what runs. The user allows it for a chat, or not. Only a
 //! chat that has this access gets grants, and only what comes with one runs, in the chat that it was made for.
 
-use crate::{screen, shell, store};
+use crate::{screen, shell, store, transcript::string};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::{
@@ -201,11 +201,11 @@ pub fn is_request(request: &Value) -> bool {
 /// Finds the chat that decides about a request, so that each gets one answer. `id` is that of this computer.
 pub fn route(request: &Value, id: &str, chats: &[Candidate]) -> Route {
     let params = &request["params"];
-    if text(params, "device_id") != id {
+    if string(params, "device_id") != id {
         return Route::Answer(Err(Refusal::OtherComputer));
     }
     // Two profiles can have a chat with the same id. An older Hermes doesn't say which one it means.
-    let (session, profile) = (text(params, "session_id"), text(params, "profile"));
+    let (session, profile) = (string(params, "session_id"), string(params, "profile"));
     let is_in_profile = |chat: &Candidate| profile.is_empty() || chat.profile == profile;
     let meant = chats
         .iter()
@@ -230,7 +230,7 @@ pub fn route(request: &Value, id: &str, chats: &[Candidate]) -> Route {
 
 /// The answer to a request that the user isn't asked about.
 pub fn decline(request: &Value, reason: &str) -> Result<Value, Refusal> {
-    let is_command = TOOLS.contains(&text(&request["params"], "tool"));
+    let is_command = TOOLS.contains(&string(&request["params"], "tool"));
     match decide(None, request) {
         Decision::Answer(answer) if request["method"] != "device.authorize" || !is_command => answer,
         _ => Ok(denied(reason)),
@@ -245,7 +245,7 @@ pub fn denied(reason: &str) -> Value {
 pub fn decide(access: Option<&Access>, request: &Value) -> Decision {
     let params = &request["params"];
     match request["method"].as_str().unwrap_or_default() {
-        "device.authorize" => match text(params, "tool") {
+        "device.authorize" => match string(params, "tool") {
             tool if !TOOLS.contains(&tool) => Decision::Answer(Ok(denied(ONLY_COMMANDS))),
             tool => match access {
                 Some(access) => Decision::Answer(Ok(access.allow(tool == SCREEN))),
@@ -258,21 +258,17 @@ pub fn decide(access: Option<&Access>, request: &Value) -> Decision {
             None => Decision::Answer(Err(Refusal::NotAllowed)),
         },
         "device.cancel" => {
-            let is_cancelled = access.is_some_and(|access| access.cancel(text(params, "exec_id")));
+            let is_cancelled = access.is_some_and(|access| access.cancel(string(params, "exec_id")));
             Decision::Answer(Ok(json!({"cancelled": is_cancelled})))
         }
         "device.release" => {
             if let Some(access) = access {
-                access.state().grants.remove(text(params, "grant"));
+                access.state().grants.remove(string(params, "grant"));
             }
             Decision::Answer(Ok(json!({"released": true})))
         }
         _ => Decision::Answer(Err(Refusal::NotAllowed)),
     }
-}
-
-fn text<'a>(params: &'a Value, key: &str) -> &'a str {
-    params[key].as_str().unwrap_or_default()
 }
 
 impl Access {
@@ -286,18 +282,18 @@ impl Access {
     fn start(&self, params: &Value) -> Decision {
         let mut state = self.state();
         state.grants.retain(|_, grant| grant.end > Instant::now());
-        let id = text(params, "exec_id");
-        let grant = state.grants.get(text(params, "grant")).filter(|_| !state.is_closed).copied();
+        let id = string(params, "exec_id");
+        let grant = state.grants.get(string(params, "grant")).filter(|_| !state.is_closed).copied();
         let Some(grant) = grant.filter(|_| !id.is_empty() && !state.running.contains_key(id)) else {
             return Decision::Answer(Err(Refusal::NotAllowed));
         };
         let (text, input) = match grant.is_screen {
-            true => match screen::allowed(text(params, "command")) {
+            true => match screen::allowed(string(params, "command")) {
                 Some(script) => (script.text, script.input),
                 // To say that it isn't allowed would make Hermes ask for another grant.
                 None => return Decision::Answer(Ok(output(screen::REFUSED.to_owned(), NOT_RUN, false))),
             },
-            false => (text(params, "command").to_owned(), text(params, "stdin")),
+            false => (string(params, "command").to_owned(), string(params, "stdin")),
         };
         let timeout = params["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT).clamp(1, MAX_TIMEOUT);
         state.running.insert(id.to_owned(), Arc::default());

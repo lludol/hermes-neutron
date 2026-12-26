@@ -1,7 +1,10 @@
 //! When a routine runs. Hermes takes a text for it, which this reads to say it in plain words and to know the next
 //! run. A text that can't be read here can still be one for Hermes, which checks it when it is saved.
 
-use crate::ago::{MONTHS, WEEKDAYS, clock, date_and_time};
+use crate::{
+    ago::{MONTHS, WEEKDAYS, clock, date_and_time},
+    words,
+};
 use jiff::{
     SignedDuration, Timestamp, ZonedDateTime,
     civil::{Date, DateTime},
@@ -159,7 +162,7 @@ impl Cron {
                     names.rotate_left(sundays);
                     match names[..] {
                         [day] => same(day),
-                        _ => Some((list(&names), format!(", on {}", list(&names)))),
+                        _ => Some((words::names(&names), format!(", on {}", words::names(&names)))),
                     }
                 }
             };
@@ -168,7 +171,7 @@ impl Cron {
             return None;
         }
         let numbers: Vec<_> = days.iter().map(usize::to_string).collect();
-        let numbers = list(&numbers);
+        let numbers = words::names(&numbers);
         let on = match (&months[..], days.len()) {
             ([month], 1) => format!("{numbers} {}", MONTHS[month - 1]),
             _ if self.months != ALL_MONTHS => return None,
@@ -202,7 +205,7 @@ impl Cron {
         let [minute] = minutes[..] else { return None };
         if hours.len() <= MOST_NAMED && !(is_row && hours.len() > 2) {
             let times: Vec<_> = hours.iter().map(|hour| clock(*hour, minute)).collect();
-            return Some(format!("{days} at {}", list(&times)));
+            return Some(format!("{days} at {}", words::names(&times)));
         }
         if let Some(step) = step(&hours, 24) {
             return Some(format!("Every {step} hours{}{on_days}", at(minute)));
@@ -211,16 +214,6 @@ impl Cron {
         is_row.then(|| {
             format!("Every hour from {} to {}{on_days}", clock(*first, minute), clock(*last, minute))
         })
-    }
-}
-
-/// Names in a row, with “and” before the last one.
-fn list(names: &[impl AsRef<str>]) -> String {
-    let names: Vec<_> = names.iter().map(AsRef::as_ref).collect();
-    match &names[..] {
-        [] => String::new(),
-        [name] => (*name).into(),
-        [names @ .., last] => format!("{} and {last}", names.join(", ")),
     }
 }
 

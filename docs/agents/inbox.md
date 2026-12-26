@@ -1,0 +1,11 @@
+# The rail and the inbox
+
+Read this before you change the rail, the inbox, notifications, or what deletes results.
+
+- The rail chooses what is in the place of the list, and the open chats stay. Only the usage takes the place of both. A list of the rail is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
+- A count on an icon is the number of round dots in its list, and never something else. The routines have none, since what they bring is counted in the inbox.
+- A notification is only for a result that came while the app runs and that the user doesn't see: `src/inbox/announce.rs` decides what is new, and those that come together are one. Nothing that was there at the start, or when a machine or profile was added, is told, and nothing that is read. It has plain text without markup or addresses, and can leave out what Hermes wrote. Nothing of it gets into a log.
+- Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.
+- Results are deleted in `src/inbox/clean.rs` only, for one and for many in the same way: look at the lists of Hermes, ask the user, look once more, and only then delete. What goes out are ids that the question counted, less those that changed since, and never one more. The call names the profile, is sent once, and nothing leaves the list before Hermes says that it is gone. After a lost answer the app looks at the list again, and never deletes again by itself.
+- “Delete read results…” leaves out what is unread, runs, has a draft or was replied to. `inbox.list` doesn't say whether the user replied. The scheduler ends a run with `cron_complete`, `cron_incomplete_no_output` or `cron_suppressed`, and only a reply takes that away: `Reply` in `src/inbox/clean.rs`. If the app can't tell, the result stays, and the question says so. Where one result is deleted, the question says that the replies are lost too.
+- Hermes lists only the newest 200 results of a profile, so older ones can come up after a deletion. They aren't new and are never told, and the app doesn't go on by itself.

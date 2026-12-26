@@ -9,6 +9,7 @@ use crate::{
     preferences::{Keep, Preferences},
     store,
     theme::{Theme, loader},
+    words,
 };
 use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, rems};
 use gpui_kit::component::{
@@ -129,10 +130,7 @@ fn named(names: &[String]) -> String {
     if names.len() > MAX_NAMED {
         parts.push(format!("{} more", names.len() - MAX_NAMED));
     }
-    match parts.split_last() {
-        Some((last, others)) if !others.is_empty() => format!("{} and {last}", others.join(", ")),
-        _ => parts.concat(),
-    }
+    words::names(&parts)
 }
 
 /// What the user has to know before the copies are deleted, and what he can choose then.
@@ -169,6 +167,7 @@ fn question(clearing: &Clearing) -> (String, Option<SharedString>) {
         let is_one = clearing.edited.len() == 1;
         let (was, stays) = if is_one { ("was", "It stays") } else { ("were", "They stay") };
         let names = named(&clearing.edited);
+        let was = if clearing.is_unsure { "may have been" } else { was };
         lines.push(format!("{names} {was} edited here. {stays}, unless you tick the box."));
     }
     (lines.join("\n\n"), more)
@@ -243,6 +242,14 @@ mod tests {
         (clearing.files, clearing.size) = (files, files as u64 * 2048);
         (clearing.unknown, clearing.edited) = (unknown, edited);
         clearing
+    }
+
+    #[test]
+    fn does_not_say_that_a_file_was_edited_if_the_record_is_lost() {
+        let mut unsure = clearing(0, 0, &["a.txt"]);
+        unsure.is_unsure = true;
+        assert!(question(&unsure).0.contains("“a.txt” may have been edited here."));
+        assert!(question(&clearing(0, 0, &["a.txt"])).0.contains("“a.txt” was edited here."));
     }
 
     #[test]

@@ -44,6 +44,7 @@ mod tiles;
 mod todo;
 mod transcript;
 mod usage;
+mod words;
 mod work;
 mod workspace;
 

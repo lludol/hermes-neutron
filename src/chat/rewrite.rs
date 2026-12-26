@@ -4,7 +4,8 @@
 use super::{
     ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, UnsentCard, Upload,
     cards::card_button,
-    mutate, newest_page, read_page,
+    model::mutate,
+    read::{newest_page, read_page},
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
     with_references,
 };
@@ -66,8 +67,8 @@ pub(super) enum Target {
 }
 
 impl Editing {
-    pub(super) fn into_draft(self) -> SharedString {
-        self.draft
+    pub(super) fn into_draft(self) -> (SharedString, Vec<Attachment>) {
+        (self.draft, self.attachments)
     }
 
     /// The message of the queue that it is for.
