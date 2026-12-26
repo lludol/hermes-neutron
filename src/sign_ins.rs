@@ -5,8 +5,10 @@
 //! for each connection.
 
 mod renew;
+mod replace;
 
 use crate::{
+    api::Session,
     chat::visible,
     gateway::{self, Gateway},
     limits::Limits,
@@ -197,6 +199,8 @@ pub struct Source {
     pub id: SharedString,
     pub name: SharedString,
     pub gateway: Option<Arc<Gateway>>,
+    /// Its login, as long as there is a connection.
+    pub session: Option<Session>,
     pub profiles: Vec<SharedString>,
 }
 

@@ -116,6 +116,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, and whether a new result failed, for its notification |
 | `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
 | `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, and how much of its plans is used (`usage`, `plan_usage`). The page of the usage takes the names of the providers from it too |
+| `GET /api/credentials/pool` | Which old sign-in for Anthropic a new one replaces, for the command that the app shows. Only asked when you open “How to renew”, and after “Check again” if it still doesn't work. Only the ids are kept |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 

@@ -122,7 +122,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ## How it stays fast
 
 - Never block the UI thread. Requests, files and images go to `cx.background_spawn`.
-- A request that can take Hermes long, such as those for the usage and the limits, goes to `Session::aside` instead: two threads for each machine and kind (`src/aside.rs`). `cx.background_spawn` has only as many places as there are processors, and the chats need them. What nobody waits for any more isn't started.
+- A request that can take Hermes long, such as those for the usage, the limits and the old sign-ins, goes to `Session::aside` instead: two threads for each machine and kind (`src/aside.rs`). `cx.background_spawn` has only as many places as there are processors, and the chats need them. What nobody waits for any more isn't started.
 - Don't use GPUI Kit's `Spinner` or `ShimmerText`, which draw their view again for every frame. Use `loader()`.
 - On Linux, the fonts come from the index of fontconfig, in the changed copy of `cosmic-text`. Never read all font files: there can be thousands, and after a boot that takes seconds. So take them from `cosmic_text::FontSystem`, and not from `load_system_fonts`.
 - Lists draw only the rows that can be seen (`uniform_list`, `MessageScroller`).

@@ -1,14 +1,17 @@
 //! The dialog that says how to sign in again on the machine of Hermes, and has Hermes check whether that worked. The
 //! app never runs the command itself.
 
-use super::{DEFAULT, Id, Known, Said, SignIns, State, check, name};
+use super::{
+    DEFAULT, Id, Known, Said, SignIns, State, check, name,
+    replace::{self, Old, Step, is_replaceable, step},
+};
 use crate::{
     ask,
-    chat::code,
-    theme::{Theme, beside_text, icon_slot, loader, profile_hue},
+    chat::{code, code_box},
+    theme::{Theme, beside_text, icon_slot, loader, profile_hue, selectable},
 };
 use futures::future::join_all;
-use gpui::{App, Context, Div, Entity, SharedString, Task, Window, div, prelude::*, rems};
+use gpui::{AnyElement, App, Context, Div, Entity, SharedString, Task, Window, div, prelude::*, rems};
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable, WindowExt,
     button::{Button, ButtonVariants},
@@ -38,6 +41,9 @@ struct Renewal {
     ids: Vec<Id>,
     outcomes: HashMap<Id, Outcome>,
     checking: Option<Task<()>>,
+    /// What a new sign-in replaces, as far as Hermes said it.
+    olds: HashMap<Id, Old>,
+    asking: HashMap<Id, Task<()>>,
 }
 
 pub(super) fn open(
@@ -54,7 +60,10 @@ pub(super) fn open(
     let ids = profiles.into_iter().map(id).collect();
     let renewal = cx.new(|cx| {
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
-        Renewal { sign_ins, name, ids, outcomes: HashMap::new(), checking: None }
+        let (outcomes, olds, asking) = (HashMap::new(), HashMap::new(), HashMap::new());
+        let mut renewal = Renewal { sign_ins, name, ids, outcomes, checking: None, olds, asking };
+        renewal.open_ids(cx).into_iter().for_each(|id| renewal.ask(id, cx));
+        renewal
     });
     ask::show(title, renewal, window, cx);
 }
@@ -89,6 +98,26 @@ impl Renewal {
         self.ids.iter().filter(is_open).cloned().collect()
     }
 
+    /// Asks which sign-ins the new one replaces, if the command can be one that does so.
+    fn ask(&mut self, id: Id, cx: &mut Context<Self>) {
+        self.olds.remove(&id);
+        let is_replaceable = self.known(&id, cx).is_some_and(|known| is_replaceable(&known.command));
+        let session = self.sign_ins.read(cx).machine(&id.machine).and_then(|it| it.session.clone());
+        let Some(session) = session.filter(|_| is_replaceable) else { return };
+        let timeout = cx.background_executor().timer(replace::PATIENCE);
+        let key = id.clone();
+        let asking = cx.spawn(async move |this, cx| {
+            let old = replace::ask(session, &id.profile, timeout).await;
+            this.update(cx, |this, cx| {
+                this.asking.remove(&id);
+                this.olds.insert(id, old);
+                cx.notify();
+            })
+            .ok();
+        });
+        self.asking.insert(key, asking);
+    }
+
     fn check(&mut self, cx: &mut Context<Self>) {
         let ids = self.open_ids(cx);
         let machine = ids.first().and_then(|id| self.sign_ins.read(cx).machine(&id.machine));
@@ -113,11 +142,51 @@ impl Renewal {
             this.update(cx, |this, cx| {
                 this.checking = None;
                 this.outcomes = found.into_iter().filter_map(|(id, it)| Some((id, it?))).collect();
+                // The user may have changed the sign-ins of Hermes since.
+                for id in this.open_ids(cx) {
+                    if this.outcomes.get(&id) == Some(&Outcome::Stale) {
+                        this.ask(id, cx);
+                    }
+                }
                 cx.notify();
             })
             .ok();
         }));
         cx.notify();
+    }
+
+    /// A command with its button and what it does. If it can be one that replaces a sign-in, it always has the space of
+    /// that, so that nothing moves when Hermes says which one.
+    fn command(&self, index: usize, id: &Id, command: &str, theme: Theme, cx: &App) -> Div {
+        let is_asking = self.asking.contains_key(id);
+        let row = |text: AnyElement, copy: Div| {
+            let copy = copy.flex_none();
+            div().flex().items_center().gap_2().child(div().flex_1().min_w_0().child(text)).child(copy)
+        };
+        let below = || div().text_xs().text_color(theme.muted);
+        let shown = (!is_asking).then(|| {
+            let Step { command, note } = step(command, self.olds.get(id).unwrap_or(&Old::Unknown));
+            let copy = Clipboard::new(("copy-command", index)).value(command.clone());
+            let text = code(("command", index), command, theme, cx).into_any_element();
+            let note = note.map(|note| below().child(selectable(("command-note", index), note)));
+            div().flex().flex_col().gap_1().child(row(text, div().child(copy))).children(note)
+        });
+        if !is_replaceable(command) {
+            return div().children(shown);
+        }
+        let Step { command, note } = step(command, &Old::These(vec!["000000".into()]));
+        let sign = is_asking.then(|| {
+            let sign = beside_text().child(loader(12., theme.accent));
+            div().absolute().inset_0().px_2().flex().items_center().child(sign)
+        });
+        let text = code_box(theme, cx).relative().child(div().invisible().child(command)).children(sign);
+        // Only the box is seen, and only while the app waits.
+        let copy = div().invisible().child(Clipboard::new(("copy-space", index)));
+        let space = div().flex().flex_col().gap_1();
+        let space = space.child(row(text.into_any_element(), copy)).child(below().invisible().children(note));
+        let cell = |it: Div| it.col_start(1).row_start(1).min_w_0();
+        let space = cell(space).when(!is_asking, |it| it.invisible());
+        div().grid().grid_cols(1).child(space).children(shown.map(cell))
     }
 
     fn part(&self, index: usize, id: &Id, theme: Theme, cx: &App) -> Div {
@@ -128,11 +197,7 @@ impl Renewal {
         });
         let command = known.map(|known| known.command.clone()).filter(|command| !command.is_empty());
         let command = match command {
-            Some(command) => {
-                let copy = Clipboard::new(("copy-command", index)).value(command.clone());
-                let text = code(("command", index), command.to_string(), theme, cx).flex_1().min_w_0();
-                div().flex().items_center().gap_2().child(text).child(div().flex_none().child(copy))
-            }
+            Some(command) => self.command(index, id, &command, theme, cx),
             None => div().text_color(theme.muted).child("Hermes doesn't say which command renews it."),
         };
         let state = known.map(|known| known.state);

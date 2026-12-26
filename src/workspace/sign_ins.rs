@@ -15,6 +15,7 @@ impl Workspace {
                 id: id.clone(),
                 name: host.machine.name.clone(),
                 gateway: host.connection.as_ref().map(|(gateway, _)| gateway.clone()),
+                session: host.connection.as_ref().map(|(_, session)| session.clone()),
                 profiles: profiles.cloned().unwrap_or_default(),
             }
         });
