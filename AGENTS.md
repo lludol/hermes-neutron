@@ -36,6 +36,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/inbox.rs`, `src/inbox/`, `src/workspace/rail.rs`, `src/workspace/announce.rs` | [inbox.md](docs/agents/inbox.md) | the rail, the inbox, notifications, or what deletes results |
 | `src/routine.rs`, `src/routine/`, `src/routines.rs`, `src/routines/`, `src/chat/run.rs`, `src/chat/schedule.rs`, `src/workspace/routines.rs` | [routines.md](docs/agents/routines.md) | routines, their runs, their form or their schedules |
 | `src/usage.rs`, `src/usage/`, `src/workspace/usage.rs` | [usage.md](docs/agents/usage.md) | the page of the usage |
+| `src/settings.rs`, `src/settings/`, `src/page.rs` | [settings.md](docs/agents/settings.md) | the settings, their pages, or a page of its own beside the rail |
 | `src/limits.rs`, `src/chat/limits.rs`, `src/usage/plans.rs` | [limits.md](docs/agents/limits.md) | the limits of a plan, also on the page of the usage |
 | `src/groups.rs`, `src/groups/`, `src/room.rs`, `src/room/`, `src/workspace/rooms.rs`, `src/store.rs` | [groups.md](docs/agents/groups.md) | groups, their agents, or the files with the arrangement of the tabs |
 | `src/files.rs`, `src/files/`, `src/refs.rs`, `src/suggest.rs`, `src/attachment.rs`, `src/chat/files_at.rs`, `src/room/files.rs`, `src/settings/opened.rs` | [files.md](docs/agents/files.md) | files in messages, or what is opened, saved or deleted on this computer |

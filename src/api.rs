@@ -733,7 +733,7 @@ impl Session {
     fn client(&self, ended: Option<usize>) -> Result<(Client, usize)> {
         let mut login = self.lock();
         if let Some(refusal) = &login.refusal {
-            return Err(anyhow!("{refusal}"));
+            return Err(Refusal(refusal.clone()).into());
         }
         if let Some(client) = &login.client
             && ended != Some(login.count)
@@ -749,7 +749,7 @@ impl Session {
             }
             Err(SignInError::Refused(error)) => {
                 login.refusal = Some(error.to_string());
-                Err(error)
+                Err(Refusal(error.to_string()).into())
             }
             Err(SignInError::Failed(error)) => Err(error),
         }
@@ -759,6 +759,18 @@ impl Session {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
+
+/// Why a session can't sign in until the user changes something.
+#[derive(Debug)]
+pub struct Refusal(String);
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refusal {}
 
 #[derive(Debug)]
 pub enum SignInError {

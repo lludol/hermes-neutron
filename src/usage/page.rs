@@ -11,11 +11,11 @@ use super::{
 use crate::{
     ago,
     limits::Limits,
+    page,
     routine::heading,
     settings::card,
     theme::{
-        BAR_HEIGHT, NUMBER_HEIGHT, RAIL_WIDTH, Theme, beside_text, icon_slot, main_number, placeholder,
-        profile_dot, title_tooltip,
+        NUMBER_HEIGHT, Theme, beside_text, icon_slot, main_number, placeholder, profile_dot, title_tooltip,
     },
 };
 use gpui::{
@@ -30,9 +30,8 @@ use gpui_kit::component::{
 };
 use jiff::civil::Date;
 
-/// The most that the page takes of the window, the space at its sides, and the one between the cards, in rems.
+/// The most that the page takes of the window, and the space between the cards, in rems.
 const WIDTH: f32 = 110.;
-const SIDE: f32 = 1.25;
 const GAP: f32 = 1.;
 
 /// From these widths on, there are three and two cards beside each other below the chart.
@@ -180,12 +179,6 @@ fn beside(cards: Vec<(f32, Div)>, is_beside: bool) -> Div {
 /// How wide a card is, in rems, that has a part of all.
 fn width_of(part: f32, all: &[f32], width: f32) -> f32 {
     (width - GAP * (all.len() as f32 - 1.)) * part / all.iter().sum::<f32>()
-}
-
-/// How much space the page has, in rems.
-fn page_width(window: &Window) -> f32 {
-    let window = window.viewport_size().width / window.rem_size();
-    (window - RAIL_WIDTH.0 - SIDE * 2.).clamp(1., WIDTH)
 }
 
 /// One of the numbers at the top of the page.
@@ -352,28 +345,13 @@ impl Usage {
         let status =
             div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).children(status);
         let content = div()
-            .w_full()
-            .max_w(rems(WIDTH))
-            .mx_auto()
-            .flex()
-            .items_center()
-            .gap_1()
             .child(div().font_weight(FontWeight::SEMIBOLD).child("Usage"))
             .child(status)
             .children(self.limits_button(cx))
             .children((width < MEDIUM).then(|| self.about(false, theme)))
             .child(refresh.on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
             .child(close.on_click(cx.listener(|_, _, _, cx| cx.emit(UsageEvent::Closed))));
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .px(rems(SIDE))
-            .h(BAR_HEIGHT)
-            .relative()
-            .bg(theme.panel)
-            .child(div().absolute().bottom_0().left_0().right_0().h_px().bg(theme.border))
-            .child(content)
+        page::bar(content, WIDTH, theme)
     }
 
     fn periods(&self, width: f32, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -754,8 +732,8 @@ fn exact(used: &Use) -> String {
 impl Render for Usage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
-        let (report, width) = (self.report(theme), page_width(window));
-        let page = div().px(rems(SIDE)).py_4().child(self.content(&report, width, theme, window, cx));
+        let (report, width) = (self.report(theme), page::width(WIDTH, window));
+        let page = div().px(rems(page::SIDE)).py_4().child(self.content(&report, width, theme, window, cx));
         let content = div().id("usage").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll);
         let content = content.child(page);
         div()

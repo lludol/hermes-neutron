@@ -14,7 +14,7 @@ use self::{
     rail::{Section, Unread},
 };
 use crate::{
-    api::Session,
+    api::{Refusal, Session},
     chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Status, Unsent, resend::Resends},
     config::{self, Machine},
     device::{self, Route},
@@ -28,7 +28,7 @@ use crate::{
     routine::RoutineView,
     routines::{RoutineRef, Routines},
     settings::{
-        MachineState, SettingsEvent, SettingsView,
+        self, MachineState, SettingsEvent, SettingsView,
         defaults::{self, Defaults, DefaultsEvent},
     },
     sidebar::{Sidebar, SidebarEvent, Statuses},
@@ -121,8 +121,10 @@ pub struct Workspace {
     tiles: Entity<Tiles>,
     /// The tabs whose newest messages were drawn last, in a window in use and with nothing in front of them.
     drawn: Vec<Tab>,
-    /// It is shown instead of the tiles.
+    /// They are shown instead of the list and the tiles.
     settings: Option<Entity<SettingsView>>,
+    /// The page of the settings that was open last.
+    settings_page: settings::Page,
     /// The page of the usage is shown instead of the list and the tiles.
     is_in_usage: bool,
     /// The default models in the settings, where a change goes on if they are closed.
@@ -163,6 +165,8 @@ struct Host {
     connection: Option<(Arc<Gateway>, Session)>,
     /// Why there is no connection.
     problem: Option<SharedString>,
+    /// The problem stays until the user changes or unlocks something.
+    needs_user: bool,
     /// Its most recent chats were read ahead.
     is_read_ahead: bool,
     /// What Hermes wants from this computer for chats that are still being read.
@@ -202,9 +206,7 @@ impl Workspace {
             this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
             this.update_usage(cx);
             this.count(cx);
-            if this.settings.is_some() {
-                this.update_defaults(cx);
-            }
+            this.update_defaults(cx);
             if this.section != Section::Chats {
                 // Below the other pages is what the list says.
                 cx.notify();
@@ -258,6 +260,7 @@ impl Workspace {
             unread: Unread::default(),
             drawn: Vec::new(),
             settings: None,
+            settings_page: settings::Page::default(),
             is_in_usage: false,
             defaults,
             problem: None,
@@ -409,6 +412,7 @@ impl Workspace {
             machine,
             connection: None,
             problem: None,
+            needs_user: false,
             is_read_ahead: false,
             requests: Vec::new(),
             wake,
@@ -622,6 +626,7 @@ impl Workspace {
                 self.update_usage(cx);
             }
             SettingsEvent::ComputerSwitched => self.switch_computer(cx),
+            SettingsEvent::Turned(page) => self.settings_page = *page,
             SettingsEvent::Closed => self.close_settings(cx),
         }
         self.update_settings(cx);
@@ -651,18 +656,24 @@ impl Workspace {
         let defaults = self.defaults.clone();
         // What was read before may have changed elsewhere.
         defaults.update(cx, |defaults, _| defaults.reset());
-        let settings = cx.new(|cx| SettingsView::new(self.hosts.is_empty(), defaults, window, cx));
+        let is_first = self.hosts.is_empty();
+        let needs_user = is_first || self.problem.is_some() || self.hosts.iter().any(|host| host.needs_user);
+        // Only there can the user do something about it.
+        let page = if needs_user { settings::Page::Machines } else { self.settings_page };
+        let settings = cx.new(|cx| SettingsView::new(page, is_first, defaults, window, cx));
         cx.subscribe_in(&settings, window, Self::settings_event).detach();
         self.show_usage(false, cx);
         self.settings = Some(settings);
         self.update_settings(cx);
+        self.update_list(cx);
         cx.notify();
     }
 
-    /// Shows the tiles again, in place of the settings or the usage.
+    /// Shows the list and the tiles again, in place of the settings or the usage.
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = None;
         self.show_usage(false, cx);
+        self.update_list(cx);
         cx.notify();
     }
 
@@ -683,8 +694,11 @@ impl Workspace {
         self.update_defaults(cx);
     }
 
-    /// Tells the settings which profiles can have a default model.
+    /// Tells the settings which profiles can have a default model, once they show that.
     fn update_defaults(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.as_ref().is_some_and(|settings| settings.read(cx).needs_models()) {
+            return;
+        }
         let choices = self.sidebar.read(cx).choices().into_iter();
         let sources = choices.map(|(machine, name, profiles)| {
             let connection = self.host(&machine).and_then(|host| host.connection.as_ref());
@@ -1206,6 +1220,12 @@ impl Workspace {
         }
     }
 
+    fn set_needs_user(&mut self, id: &SharedString, needs_user: bool) {
+        if let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) {
+            host.needs_user = needs_user;
+        }
+    }
+
     fn connected(
         &mut self,
         id: &SharedString,
@@ -1215,6 +1235,7 @@ impl Workspace {
     ) {
         if let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) {
             host.problem = None;
+            host.needs_user = false;
             host.connection = Some((gateway.clone(), session.clone()));
         }
         for chat in self.open_chats_of(id, cx) {
@@ -1396,6 +1417,7 @@ impl Connection {
                         let show = |this: &mut Workspace, cx: &mut Context<Workspace>| {
                             this.sidebar.update(cx, |it, cx| it.set_error(id, problem.clone(), cx));
                             this.disconnected(id, Some(problem), cx);
+                            this.set_needs_user(id, true);
                         };
                         // The user may have to unlock the keyring, so only the user tries again.
                         if this.update(cx, show).is_err() || self.woken.recv().await.is_err() {
@@ -1414,8 +1436,13 @@ impl Connection {
         let mut tries = 0;
         loop {
             let result = self.follow(&this, &session, &mut tries, cx).await;
+            let is_refused = result.as_ref().is_err_and(|error| error.is::<Refusal>());
             let problem = result.err().map(|error| SharedString::from(error.to_string()));
-            if this.update(cx, |this, cx| this.disconnected(id, problem, cx)).is_err() {
+            let show = |this: &mut Workspace, cx: &mut Context<Workspace>| {
+                this.disconnected(id, problem, cx);
+                this.set_needs_user(id, is_refused);
+            };
+            if this.update(cx, show).is_err() {
                 return;
             }
             let pause = Duration::from_secs(PAUSES[tries.min(PAUSES.len() - 1)]);

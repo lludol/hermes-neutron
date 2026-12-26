@@ -26,7 +26,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
 | **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
-| **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept | A warning before a sign-in ends |
+| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept | A warning before a sign-in ends |
 
 ## Roadmap
 

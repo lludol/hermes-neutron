@@ -224,7 +224,7 @@ impl Render for Opened {
             .child(div().border_b_1().border_color(theme.border))
             .child(choice("Space used", div().child(size).children(problem), buttons, theme));
         let title = section("Opened files", Some(&self.about), theme);
-        div().pt_4().flex().flex_col().gap_4().child(title).child(rows)
+        div().flex().flex_col().gap_4().child(title).child(rows)
     }
 }
 

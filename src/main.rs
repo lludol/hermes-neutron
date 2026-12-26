@@ -21,6 +21,7 @@ mod lazy;
 mod limits;
 mod models;
 mod origin;
+mod page;
 mod picture;
 mod preferences;
 mod projects;
