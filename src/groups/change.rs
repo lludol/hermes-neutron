@@ -7,13 +7,14 @@
 use super::{Changed, Groups, GroupsEvent, Machine, RETRIES, reason, rooms};
 use crate::{
     ask,
-    chat::{ChatKey, Status},
+    chat::Status,
     gateway::{Gateway, Refusal},
     groups::{
         agents::shorten,
-        rooms::{Room, RoomRef},
+        rooms::{Room, RoomKey, RoomRef},
         setup::Calls,
     },
+    ids::{EventId, RoomId},
     room::outbox::Stage,
     sidebar::notice_box,
     store,
@@ -61,14 +62,14 @@ enum Notice {
 #[derive(Default)]
 pub(super) struct Changes {
     /// What Hermes does now, by the id of the room, and the time that the row had before.
-    going: HashMap<SharedString, (Change, Option<f64>)>,
+    going: HashMap<RoomId, (Change, Option<f64>)>,
     /// Their ids are never used again. A list that was on its way may still have them.
-    deleted: HashSet<SharedString>,
+    deleted: HashSet<RoomId>,
     notice: Option<Notice>,
 }
 
 impl Changes {
-    pub fn is_going(&self, room: &SharedString) -> bool {
+    pub fn is_going(&self, room: &RoomId) -> bool {
         self.going.contains_key(room)
     }
 
@@ -81,7 +82,7 @@ impl Changes {
         }
     }
 
-    pub fn is_deleted(&self, room: &SharedString) -> bool {
+    pub fn is_deleted(&self, room: &RoomId) -> bool {
         self.deleted.contains(room)
     }
 }
@@ -144,7 +145,12 @@ fn failure(error: Error) -> Failure {
 }
 
 /// Gives a room its name. With the same event, Hermes does it once, and gives the same answer again.
-async fn rename<C: Calls>(gateway: &C, room: &ChatKey, event: &str, name: &str) -> Result<Value, Failure> {
+async fn rename<C: Calls>(
+    gateway: &C,
+    room: &RoomKey,
+    event: &EventId,
+    name: &str,
+) -> Result<Value, Failure> {
     let params = json!({"profile": room.profile, "room_id": room.id, "event_id": event, "name": name});
     let answer = gateway.call("groups.rename", params).await.map_err(failure)?;
     if answer["room"]["room_id"] == *room.id { Ok(answer) } else { Err(Failure::Unclear) }
@@ -153,7 +159,7 @@ async fn rename<C: Calls>(gateway: &C, room: &ChatKey, event: &str, name: &str) 
 /// Deletes a room. Its agents have to stop first, so this can take a while.
 async fn delete<C: Calls>(
     gateway: &C,
-    room: &ChatKey,
+    room: &RoomKey,
     cancel: &str,
     pause: impl AsyncFn(),
 ) -> Result<(), Failure> {
@@ -180,7 +186,7 @@ async fn delete<C: Calls>(
 }
 
 /// Whether Hermes still has a room, if it says so.
-async fn is_there<C: Calls>(gateway: &C, room: &ChatKey) -> Option<bool> {
+async fn is_there<C: Calls>(gateway: &C, room: &RoomKey) -> Option<bool> {
     let params = json!({"profile": room.profile, "room_id": room.id, "include_disbanded": true});
     match gateway.call("groups.state", params).await {
         Ok(answer) if answer["room"]["room_id"] == *room.id => {
@@ -362,7 +368,7 @@ async fn connection(
 
 impl Groups {
     /// The machine that can change a room, or why none can.
-    fn home_of(&self, id: &SharedString) -> Result<Home, String> {
+    fn home_of(&self, id: &RoomId) -> Result<Home, String> {
         let find = |machine: &Machine| machine.rooms.iter().find(|room| room.key.id == *id).cloned();
         let machines = self.machines.iter().filter_map(|machine| Some((machine, find(machine)?)));
         let standing = |(machine, room): &(&Machine, Room)| {
@@ -391,11 +397,11 @@ impl Groups {
     }
 
     /// The time in the row of a room.
-    fn shown_at(&self, room: &SharedString) -> Option<f64> {
+    fn shown_at(&self, room: &RoomId) -> Option<f64> {
         self.rows.iter().find(|it| it.key.id == *room).map(|it| it.updated_at)
     }
 
-    pub fn is_deleting(&self, room: &SharedString) -> bool {
+    pub fn is_deleting(&self, room: &RoomId) -> bool {
         self.changes.going.get(room).is_some_and(|(change, _)| *change == Change::Delete)
     }
 
@@ -418,13 +424,13 @@ impl Groups {
     }
 
     /// Draws again what shows a room, and lets its tab ask what is true now.
-    fn tell(&self, room: &SharedString, cx: &mut Context<Self>) {
+    fn tell(&self, room: &RoomId, cx: &mut Context<Self>) {
         cx.emit(GroupsEvent::Changed(room.clone()));
         cx.notify();
     }
 
     /// Starts a change, if there is none for the room.
-    fn begin(&mut self, room: &SharedString, change: Change, cx: &mut Context<Self>) -> bool {
+    fn begin(&mut self, room: &RoomId, change: Change, cx: &mut Context<Self>) -> bool {
         self.changes.notice = None;
         if self.changes.is_going(room) {
             return false;
@@ -435,7 +441,7 @@ impl Groups {
     }
 
     /// Ends a change. What Hermes has now is asked for again.
-    fn end(&mut self, room: &ChatKey, notice: Option<Notice>, cx: &mut Context<Self>) {
+    fn end(&mut self, room: &RoomKey, notice: Option<Notice>, cx: &mut Context<Self>) {
         self.changes.going.remove(&room.id);
         self.arrange(cx);
         if notice.is_some() {
@@ -467,7 +473,7 @@ impl Groups {
         // What the user saw of it. If only the name is new, that is nothing new.
         let before = (home.room.latest, self.shown_at(&room.room.id).unwrap_or(home.room.updated_at));
         let guests = words::names(&self.guests(&home.room));
-        let event = uuid::Uuid::new_v4().to_string();
+        let event = EventId::new(uuid::Uuid::new_v4().to_string());
         let at = room.clone();
         cx.spawn(async move |this, cx| {
             let (key, end) = (home.room.key, Instant::now() + PATIENCE);
@@ -499,10 +505,10 @@ impl Groups {
     }
 
     /// Hermes has the new name. `before` is the last event that the room had, and when that was.
-    fn renamed(&mut self, key: &ChatKey, before: (u64, f64), answer: &Value) {
+    fn renamed(&mut self, key: &RoomKey, before: (u64, f64), answer: &Value) {
         let Some(room) = Room::parse(&key.machine, &key.profile, &answer["room"]) else { return };
         if let Some(at) = renamed_at(before.0, answer) {
-            self.unfinished.renamed.insert(key.id.to_string(), (at, before.1));
+            self.unfinished.renamed.insert(key.id.clone(), (at, before.1));
             forget_first(&mut self.unfinished.renamed);
             drop(self.save_unfinished());
         }
@@ -514,7 +520,7 @@ impl Groups {
     }
 
     /// `agreed` is the message that the user knows to be lost with the group.
-    fn delete(&mut self, room: &RoomRef, agreed: Option<String>, cx: &mut Context<Self>) {
+    fn delete(&mut self, room: &RoomRef, agreed: Option<EventId>, cx: &mut Context<Self>) {
         let title = self.title_of(room);
         let kept = move |why: String| Notice::NotDeleted(format!("Couldn't delete “{title}”. {why}").into());
         let home = match self.home_of(&room.room.id) {
@@ -568,7 +574,7 @@ impl Groups {
 
     /// Hermes has deleted a room, so nothing of it stays here. A message that the user didn't agree to lose is
     /// listed on its own.
-    fn forget(&mut self, room: &Room, agreed: Option<String>, cx: &mut Context<Self>) {
+    fn forget(&mut self, room: &Room, agreed: Option<EventId>, cx: &mut Context<Self>) {
         let (key, id) = (&room.key, &room.key.id);
         self.changes.notice = None;
         self.changes.deleted.insert(id.clone());
@@ -624,7 +630,7 @@ fn renamed_at(latest: u64, answer: &Value) -> Option<f64> {
 }
 
 /// Keeps only the last new names. A list can miss a room because its machine isn't connected, so that says nothing.
-fn forget_first(renamed: &mut BTreeMap<String, (f64, f64)>) {
+fn forget_first(renamed: &mut BTreeMap<RoomId, (f64, f64)>) {
     while renamed.len() > MAX_RENAMED
         && let Some(first) = renamed.iter().min_by(|one, other| one.1.0.total_cmp(&other.1.0))
     {
@@ -634,11 +640,11 @@ fn forget_first(renamed: &mut BTreeMap<String, (f64, f64)>) {
 }
 
 /// A new name changes the time of a room, but it isn't news. So the room keeps its place, and gets no dot.
-pub(super) fn keep_places(rooms: &mut [Room], renamed: &BTreeMap<String, (f64, f64)>) {
+pub(super) fn keep_places(rooms: &mut [Room], renamed: &BTreeMap<RoomId, (f64, f64)>) {
     for room in rooms.iter_mut() {
         // A file can change the last digit.
         let is_it = |(at, _): &&(f64, f64)| (room.updated_at - at).abs() < 1e-3;
-        if let Some((_, before)) = renamed.get(&*room.key.id).filter(is_it) {
+        if let Some((_, before)) = renamed.get(&room.key.id).filter(is_it) {
             room.updated_at = *before;
         }
     }
@@ -688,7 +694,7 @@ mod tests {
         Ok(json!({"tombstone": {"room_id": "room-1", "disbanded_at": 5., "idempotent": false}}))
     }
 
-    fn key() -> ChatKey {
+    fn key() -> RoomKey {
         rooms::tests::room().key
     }
 
@@ -753,7 +759,7 @@ mod tests {
     fn renames_once() {
         let room = json!({"room": {"room_id": "room-1", "name": "New"}});
         let fake = Fake::new([lose(), refuse("storage_unavailable"), Ok(room), refuse("invalid_params")]);
-        let ask = || block_on(rename(&fake, &key(), "e", "New"));
+        let ask = || block_on(rename(&fake, &key(), &"e".into(), "New"));
         assert!(matches!(ask(), Err(Failure::Unclear)) && matches!(ask(), Err(Failure::Unclear)));
         assert!(ask().is_ok() && matches!(ask(), Err(Failure::Refused(_))));
         let params = json!({"profile": "work", "room_id": "room-1", "event_id": "e", "name": "New"});
@@ -773,10 +779,10 @@ mod tests {
         assert_eq!(renamed_at(7, &answer(9)), None, "somebody wrote before it");
         let room = |id: &str, updated_at| {
             let mut room = rooms::tests::room();
-            (room.key.id, room.updated_at) = (id.to_owned().into(), updated_at);
+            (room.key.id, room.updated_at) = (id.into(), updated_at);
             room
         };
-        let renamed = BTreeMap::from([("a".to_owned(), (50., 10.)), ("c".to_owned(), (40., 5.))]);
+        let renamed = BTreeMap::from([("a".into(), (50., 10.)), ("c".into(), (40., 5.))]);
         let mut rooms = [room("a", 50.), room("b", 20.), room("c", 60.)];
         // While it is renamed, Hermes says it before the answer comes.
         let mut changes = Changes::default();
@@ -791,10 +797,10 @@ mod tests {
     #[test]
     fn only_the_last_new_names_are_remembered() {
         let mut renamed: BTreeMap<_, _> =
-            (0..=MAX_RENAMED).map(|id| (id.to_string(), (1000. - id as f64, 0.))).collect();
+            (0..=MAX_RENAMED).map(|id| (RoomId::new(id.to_string()), (1000. - id as f64, 0.))).collect();
         forget_first(&mut renamed);
         assert_eq!(renamed.len(), MAX_RENAMED);
-        assert!(!renamed.contains_key(&MAX_RENAMED.to_string()), "it is the oldest");
+        assert!(!renamed.contains_key(&*MAX_RENAMED.to_string()), "it is the oldest");
         forget_first(&mut renamed);
         assert_eq!(renamed.len(), MAX_RENAMED);
     }

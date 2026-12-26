@@ -7,6 +7,8 @@ use super::{
 use crate::{
     ago::{ago, until, when},
     chat::{ChatKey, ChatRef},
+    ids::{ChatId, ProfileId, RoutineId},
+    routines::RoutineKey,
     theme::profile_hue,
     transcript::one_line,
 };
@@ -131,7 +133,7 @@ impl Outcome {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Routine {
     /// The id is the one of the job.
-    pub key: ChatKey,
+    pub key: RoutineKey,
     pub title: SharedString,
     /// The name as Hermes has it, which can be empty.
     pub name: String,
@@ -187,7 +189,7 @@ fn shorten(text: &str) -> String {
 impl Routine {
     pub fn parse(
         machine: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         job: &Value,
         user: &TimeZone,
         now: Timestamp,
@@ -251,7 +253,7 @@ impl Routine {
         let due = Due::parse(job, parsed, clock.zone.clone());
         let next = if state == State::Scheduled { due.next(Change::Nothing, now) } else { None };
         let mut routine = Self {
-            key: ChatKey { machine: machine.clone(), profile: profile.clone(), id: id.into() },
+            key: RoutineKey { machine: machine.clone(), profile: profile.clone(), id: RoutineId::new(id) },
             title: title.into(),
             name,
             prompt,
@@ -524,7 +526,7 @@ pub fn arrange(mut routines: Vec<Routine>, now: Timestamp) -> Vec<Routine> {
 /// One run of a routine.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
-    pub id: SharedString,
+    pub id: ChatId,
     /// There is none if no agent took part, or Hermes didn't get that far.
     pub chat: Option<ChatRef>,
     pub outcome: Option<Outcome>,
@@ -538,9 +540,14 @@ pub struct Run {
 
 /// The runs in the answer of Hermes, the newest first. What can't be read is left out, and so is what began nothing.
 /// `live` is the attempt that runs now.
-pub fn runs(routine: &ChatKey, title: &SharedString, live: Option<&str>, answer: &Value) -> Option<Vec<Run>> {
+pub fn runs(
+    routine: &RoutineKey,
+    title: &SharedString,
+    live: Option<&str>,
+    answer: &Value,
+) -> Option<Vec<Run>> {
     let run = |run: &Value| {
-        let id: SharedString = text(&run["id"])?.into();
+        let id = ChatId::new(text(&run["id"])?);
         let is_chat = run["source"] == "cron";
         let title_of_run = text(&run["title"]).unwrap_or_default();
         // Hermes puts the outcome of a run without a chat into its title.
@@ -578,7 +585,8 @@ pub fn runs(routine: &ChatKey, title: &SharedString, live: Option<&str>, answer:
         let preview = preview.or((!is_chat).then_some(title_of_run)).unwrap_or_default();
         let started_at = run["started_at"].as_f64().filter(|start| *start > 0.);
         let took = run["ended_at"].as_f64().zip(started_at).map(|(end, start)| end - start);
-        let key = ChatKey { id: id.clone(), ..routine.clone() };
+        let key =
+            ChatKey { machine: routine.machine.clone(), profile: routine.profile.clone(), id: id.clone() };
         Some(Run {
             id,
             chat: is_chat.then(|| ChatRef { key, title: title.clone() }),

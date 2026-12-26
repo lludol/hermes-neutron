@@ -35,6 +35,7 @@ use crate::{
     files::Files,
     gateway::{Gateway, Subscription},
     history::History,
+    ids::{AdmissionId, ChatId, ProfileId, RequestId, SubmissionId},
     limits::{Limits, Why},
     models::{Catalog, ModelPicker, Selection},
     preferences::Preferences,
@@ -76,6 +77,7 @@ use serde_json::{Value, json};
 use space::{Share, Wants};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
+    ops::Deref,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -90,15 +92,25 @@ const GAP: Rems = rems(0.25);
 const MODEL_SIGN: Rems = rems(1.875);
 
 /// Two machines or two profiles can have a chat with the same id.
+pub type ChatKey = Key<ChatId>;
+
+/// What names a chat, or something else of a profile.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct ChatKey {
+pub struct Key<Id> {
     pub machine: SharedString,
-    pub profile: SharedString,
-    /// It is empty for a chat that Hermes doesn't have yet.
-    pub id: SharedString,
+    pub profile: ProfileId,
+    /// It is empty for what Hermes doesn't have yet.
+    pub id: Id,
 }
 
-impl ChatKey {
+/// The machine, the profile and the id, for what is the same for all kinds of keys.
+pub type Parts<'a> = (&'a SharedString, &'a ProfileId, &'a str);
+
+impl<Id: Deref<Target = str>> Key<Id> {
+    pub fn parts(&self) -> Parts<'_> {
+        (&self.machine, &self.profile, &self.id)
+    }
+
     pub fn is_new(&self) -> bool {
         self.id.is_empty()
     }
@@ -150,7 +162,7 @@ pub struct ChatView {
     /// Why there is no connection.
     problem: Option<SharedString>,
     /// The gateway's name for the chat, which can differ from the one in the list.
-    session_id: String,
+    session_id: ChatId,
     /// A message that is being sent has it too, and is sent even if the user leaves the chat meanwhile.
     subscription: Option<Arc<Subscription>>,
     /// Names the request that makes a new chat, so that a second try doesn't make another one.
@@ -198,7 +210,7 @@ pub struct ChatView {
     /// Hermes didn't say whether it has forgotten a message, which was to be sent again. The next rows do.
     has_no_answer: bool,
     /// The copy of a message that went back to where the user writes, by its id.
-    taken_back: Option<String>,
+    taken_back: Option<SubmissionId>,
     /// Finds out what became of the message that the app has a copy of.
     looking: Option<Task<()>>,
     /// The failure that the chat stopped at, as it is drawn.
@@ -219,11 +231,11 @@ pub struct ChatView {
     /// Hermes is being told that the user has seen the lost turn.
     is_dismissing: bool,
     /// The messages in the queue that show their whole text, by their submission.
-    open_queued: HashSet<String>,
+    open_queued: HashSet<SubmissionId>,
     /// The messages in the queue that are being cancelled, by their id.
-    cancelling: HashSet<String>,
+    cancelling: HashSet<AdmissionId>,
     /// Those that are being handed to the running turn, by their id.
-    pushing: HashSet<String>,
+    pushing: HashSet<AdmissionId>,
     /// Why one wasn't, for a moment, with what takes it away.
     push_note: Option<(SharedString, Task<()>)>,
     model: Selection,
@@ -259,9 +271,9 @@ pub struct ChatView {
     picks: BTreeSet<usize>,
     /// The new routines that the user doesn't want, each with the id of its prompt. So they stay when the
     /// prompt comes again, and count for no other one.
-    unticked: BTreeSet<(String, u64)>,
+    unticked: BTreeSet<(RequestId, u64)>,
     /// The prompt whose answer is on its way.
-    answering: Option<String>,
+    answering: Option<RequestId>,
     /// Where the user types what the first prompt asks for, if that is secret.
     fields: Option<Entity<Fields>>,
     is_stopping: bool,
@@ -279,7 +291,7 @@ pub struct ChatView {
 
 /// A message that went back to where the user writes, since its receipt didn't come.
 struct Returned {
-    submission: String,
+    submission: SubmissionId,
     text: String,
     /// The keys of its files.
     files: Vec<String>,
@@ -365,7 +377,7 @@ impl ChatView {
         })
         .detach();
         Self {
-            session_id: key.id.to_string(),
+            session_id: key.id.clone(),
             key,
             title,
             gateway: None,
@@ -608,8 +620,8 @@ impl ChatView {
 
     /// The parameters that name this chat, and `more`.
     fn params(&self, mut more: Value) -> Value {
-        more["session_id"] = self.session_id.as_str().into();
-        more["profile"] = self.key.profile.as_str().into();
+        more["session_id"] = (*self.session_id).into();
+        more["profile"] = (*self.key.profile).into();
         more
     }
 
@@ -1332,7 +1344,7 @@ impl Upload<'_> {
         for file in attachments.iter().cloned() {
             if file.image_type.is_some() {
                 let session = self.session.clone();
-                let profile = self.message["profile"].as_str().unwrap_or_default().to_owned();
+                let profile = ProfileId::new(self.message["profile"].as_str().unwrap_or_default());
                 let upload = cx.background_spawn(async move {
                     let data = file.data_url();
                     session.run_on_file(|client| client.upload_image(&profile, &file.name, &data))
@@ -1436,7 +1448,7 @@ mod tests {
         };
         for is_batch in [false, true] {
             let (mut chat, mut rows) = (Transcript::default(), Vec::new());
-            let changes = chat.send("one", "one".into(), 1.);
+            let changes = chat.send(&"one".into(), "one".into(), 1.);
             follow(&mut rows, &chat, changes);
             let tool = json!({"tool_id": "a", "name": "x"});
             let text = json!({"turn_id": "t", "segment": 1, "offset": 0, "text": "Done"});

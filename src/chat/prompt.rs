@@ -126,7 +126,7 @@ impl ChatView {
         self.answering = Some(prompt.id.clone());
         cx.notify();
         let mut params = self.params(answer);
-        params["prompt_id"] = prompt.id.as_str().into();
+        params["prompt_id"] = (*prompt.id).into();
         params["execution_generation"] = prompt.generation.into();
         let id = prompt.id.clone();
         cx.spawn(async move |this, cx| {

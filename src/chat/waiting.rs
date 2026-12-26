@@ -20,6 +20,7 @@ use crate::{
     ago::now,
     gateway::{Gateway, Refusal},
     history::History,
+    ids::{AdmissionId, SubmissionId},
     refs::{self, Kept},
     theme::{Theme, pencil_icon},
     transcript::{Fate, Queued},
@@ -42,7 +43,7 @@ pub(super) const NO_FILES: &str = "Files can't be added to a waiting message.";
 #[derive(Debug, PartialEq)]
 enum Outcome {
     /// Hermes has the new message, and calls it this.
-    Taken(String),
+    Taken(AdmissionId),
     /// The old one doesn't wait any more, so the new one never comes in its place.
     Over,
     /// Hermes did nothing.
@@ -57,7 +58,9 @@ impl Outcome {
     /// If it `was_asked` before, that may have arrived, whatever is said about this time.
     fn of(result: Result<Value>, was_asked: bool) -> Self {
         let error = match result {
-            Ok(receipt) => return Self::Taken(receipt["admission_id"].as_str().unwrap_or_default().into()),
+            Ok(receipt) => {
+                return Self::Taken(AdmissionId::new(receipt["admission_id"].as_str().unwrap_or_default()));
+            }
             Err(error) => error,
         };
         match error.downcast_ref::<Refusal>().filter(|it| it.is_sure()) {
@@ -83,7 +86,7 @@ impl Outcome {
 impl Resend {
     fn of_change(
         (chat, title): (ChatKey, SharedString),
-        id: String,
+        id: AdmissionId,
         params: Value,
         words: &str,
         kept: &[Kept],
@@ -108,8 +111,8 @@ impl Resend {
     }
 
     /// The message that waits, as long as Hermes can still put this one in its place.
-    pub(super) fn replaces(&self) -> Option<&str> {
-        self.waiting.as_ref().filter(|it| !it.is_over).map(|it| it.id.as_str())
+    pub(super) fn replaces(&self) -> Option<&AdmissionId> {
+        self.waiting.as_ref().filter(|it| !it.is_over).map(|it| &it.id)
     }
 
     /// The change was only begun, and Hermes was never asked for it.
@@ -152,19 +155,19 @@ impl Resend {
 
     /// Learns from the queue of Hermes. Returns whether that has the message.
     fn is_in(&self, pending: &Value) -> bool {
-        pending.as_array().into_iter().flatten().any(|row| row["input_id"] == self.id())
+        pending.as_array().into_iter().flatten().any(|row| row["input_id"] == *self.id())
     }
 
     /// Whether the message that it replaces still waits there.
     fn finds_old(&self, pending: &Value) -> bool {
-        let is_old = |row: &Value| self.replaces().is_some_and(|id| row["admission_id"] == id);
+        let is_old = |row: &Value| self.replaces().is_some_and(|id| row["admission_id"] == **id);
         pending.as_array().into_iter().flatten().any(|row| is_old(row) && row["status"] == "queued")
     }
 
     /// Whether the message that it replaces is in the queue no more. One that was pushed is still there, and can wait
     /// again.
     fn misses_old(&self, pending: &Value) -> bool {
-        let is_old = |row: &Value| self.replaces().is_some_and(|id| row["admission_id"] == id);
+        let is_old = |row: &Value| self.replaces().is_some_and(|id| row["admission_id"] == **id);
         pending.as_array().is_some_and(|rows| !rows.iter().any(is_old))
     }
 }
@@ -181,7 +184,12 @@ fn is_changed(before: &str, words: &str, kept: &[Kept]) -> bool {
 }
 
 /// Asks for a change, with the ids that it always had. It is on the disk before.
-async fn ask(gateway: &Arc<Gateway>, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> (Outcome, bool) {
+async fn ask(
+    gateway: &Arc<Gateway>,
+    chat: &ChatKey,
+    id: &SubmissionId,
+    cx: &mut AsyncApp,
+) -> (Outcome, bool) {
     let (mut message, mut was_asked) = (Value::Null, false);
     let mut typed = String::new();
     let saving = cx.update(|cx| {
@@ -191,7 +199,7 @@ async fn ask(gateway: &Arc<Gateway>, chat: &ChatKey, id: &str, cx: &mut AsyncApp
             (copy.stage, copy.why) = (Stage::Going, None);
             message = copy.message.clone();
             typed = copy.parts().1;
-            message["admission_id"] = copy.replaces().into();
+            message["admission_id"] = copy.replaces().map(|id| &**id).into();
         })
     });
     if saving.await.is_err() {
@@ -205,13 +213,20 @@ async fn ask(gateway: &Arc<Gateway>, chat: &ChatKey, id: &str, cx: &mut AsyncApp
     (outcome, was_asked)
 }
 
-fn settle(chat: &ChatKey, id: &str, outcome: &Outcome, has_words: bool, was_asked: bool, cx: &mut App) {
-    Resends::settle(chat, Some(id.to_owned()), cx, |copy| copy.settle(outcome, has_words, was_asked));
+fn settle(
+    chat: &ChatKey,
+    id: &SubmissionId,
+    outcome: &Outcome,
+    has_words: bool,
+    was_asked: bool,
+    cx: &mut App,
+) {
+    Resends::settle(chat, Some(id.clone()), cx, |copy| copy.settle(outcome, has_words, was_asked));
 }
 
 impl ChatView {
     /// The message of the queue that the user changes, by the name that the gateway has for it.
-    pub(super) fn edited_queued(&self) -> Option<&str> {
+    pub(super) fn edited_queued(&self) -> Option<&AdmissionId> {
         self.editing.as_ref().or_else(|| self.answer_box.put_aside_edit()).and_then(Editing::waiting)
     }
 
@@ -228,7 +243,7 @@ impl ChatView {
     /// Whether the pencil is at this message: at the last one, or at the one in the box as long as that waits.
     pub(super) fn has_pencil(&self, message: &Queued) -> bool {
         let edited = self.edited_queued();
-        let is_edited = |it: &Queued| edited.is_some() && it.id.as_deref() == edited;
+        let is_edited = |it: &Queued| edited.is_some() && it.id.as_ref() == edited;
         let at = self.transcript.queued.iter().find(|it| is_edited(it)).or_else(|| self.transcript.last());
         at.is_some_and(|it| it.submission == message.submission && it.has_controls && !it.is_pushed)
     }
@@ -259,19 +274,19 @@ impl ChatView {
         })))
     }
 
-    fn edit_queued(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn edit_queued(&mut self, id: &AdmissionId, window: &mut Window, cx: &mut Context<Self>) {
         // Another one may have come behind it since the button was drawn.
-        let message = self.transcript.last().filter(|it| it.id.as_deref() == Some(id));
+        let message = self.transcript.last().filter(|it| it.id.as_ref() == Some(id));
         let Some(before) = message.filter(|it| it.can_replace).map(|it| it.raw.clone()) else { return };
         let (kept, words) = refs::split_kept(&before);
         self.queue_error = None;
-        self.edit_waiting(id.to_owned(), before, (kept, words), window, cx);
+        self.edit_waiting(id.clone(), before, (kept, words), window, cx);
         cx.notify();
     }
 
     fn edit_waiting(
         &mut self,
-        id: String,
+        id: AdmissionId,
         before: String,
         (kept, words): (Vec<Kept>, String),
         window: &mut Window,
@@ -284,14 +299,14 @@ impl ChatView {
     /// Puts a change back into the message box that wasn't saved, such as one of before a start.
     pub(super) fn resume_edit(
         &mut self,
-        id: &str,
+        id: &AdmissionId,
         parts: (Vec<Kept>, String),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let message = self.transcript.queued.iter().find(|it| it.id.as_deref() == Some(id));
+        let message = self.transcript.queued.iter().find(|it| it.id.as_ref() == Some(id));
         let before = message.map(|it| it.raw.clone()).unwrap_or_default();
-        self.edit_waiting(id.to_owned(), before, parts, window, cx);
+        self.edit_waiting(id.clone(), before, parts, window, cx);
     }
 
     /// Remembers since when the message doesn't wait any more, for the button that comes then.
@@ -366,7 +381,7 @@ impl ChatView {
         let (old, chat) = (old.clone(), self.key.clone());
         let name = (chat.clone(), self.title.clone());
         let copy = Resend::of_change(name, old.clone(), self.params(json!({})), &words, &self.kept);
-        let id = copy.id().to_owned();
+        let id = copy.id();
         self.transcript.start_replacing(&old, &id, copy.shown());
         self.is_preparing = true;
         self.queue_error = None;
@@ -386,7 +401,13 @@ impl ChatView {
     }
 
     /// Shows what became of the change. Returns whether its words are still in the message box.
-    fn saved(&mut self, id: &str, outcome: &Outcome, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn saved(
+        &mut self,
+        id: &SubmissionId,
+        outcome: &Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.is_changing_queued() {
             // The chat was left.
             return false;
@@ -404,7 +425,7 @@ impl ChatView {
         has_words
     }
 
-    fn show_outcome(&mut self, id: &str, outcome: &Outcome, cx: &mut Context<Self>) {
+    fn show_outcome(&mut self, id: &SubmissionId, outcome: &Outcome, cx: &mut Context<Self>) {
         match outcome {
             Outcome::Taken(admission) => {
                 let changes = self.transcript.replaced(id, admission);
@@ -442,13 +463,13 @@ impl ChatView {
     pub(super) fn look_after_change(&mut self, copy: &Resend, snapshot: &Value, cx: &mut Context<Self>) {
         let pending = &snapshot["pending"];
         if copy.is_in(pending) {
-            return Resends::end(&self.key, copy.id(), cx);
+            return Resends::end(&self.key, &copy.id(), cx);
         }
         if copy.sent_at.is_some() {
             return self.ask_again(copy.misses_old(pending), cx);
         }
         let outcome = if copy.finds_old(pending) { None } else { Some(Outcome::Over) };
-        Resends::settle(&self.key, Some(copy.id().to_owned()), cx, |copy| match outcome {
+        Resends::settle(&self.key, Some(copy.id()), cx, |copy| match outcome {
             Some(outcome) => copy.settle(&outcome, false, false),
             None => {
                 copy.stage = Stage::Old;
@@ -463,7 +484,7 @@ impl ChatView {
         let copy = Resends::of(&self.key, cx).filter(|it| it.stage != Stage::Going).cloned();
         let (Some(copy), Some(gateway)) = (copy, self.gateway.clone()) else { return };
         let Some(old) = copy.replaces() else { return };
-        let (chat, id) = (self.key.clone(), copy.id().to_owned());
+        let (chat, id) = (self.key.clone(), copy.id());
         self.transcript.start_replacing(old, &id, copy.shown());
         self.looking = None;
         let subscription = self.subscription.clone();
@@ -498,7 +519,7 @@ impl ChatView {
             return;
         }
         if let Some(copy) = Resends::of(&self.key, cx).filter(|it| it.replaces().is_some()) {
-            let id = copy.id().to_owned();
+            let id = copy.id();
             Resends::end(&self.key, &id, cx);
         }
     }
@@ -632,7 +653,7 @@ mod tests {
     fn finds_both_messages_in_the_queue() {
         let it = sent("New");
         let row = |id: &str, input: &str, status: &str| json!([{"admission_id": id, "input_id": input, "status": status}]);
-        assert!(it.is_in(&row("new", it.id(), "started")) && !it.is_in(&row("old", "app-old", "queued")));
+        assert!(it.is_in(&row("new", &it.id(), "started")) && !it.is_in(&row("old", "app-old", "queued")));
         assert!(it.finds_old(&row("old", "app-old", "queued")));
         assert!(!it.finds_old(&row("old", "app-old", "started")) && !it.finds_old(&Value::Null));
         // It isn't gone while a turn has it, since it can come back, nor if Hermes says nothing of its queue.
@@ -645,7 +666,7 @@ mod tests {
         let it = sent("Yes");
         let row = |id: &str| json!({"role": "user", "row_id": 5, "text": "Yes", "display_metadata": {"submission_id": id}});
         assert_eq!(it.look(&[row("other")]), None);
-        assert_eq!(it.look(&[row("other"), row(it.id())]), Some(Found::New));
+        assert_eq!(it.look(&[row("other"), row(&it.id())]), Some(Found::New));
     }
 
     #[test]

@@ -6,6 +6,7 @@ use crate::{
     attachment::Attachment,
     gateway::{Gateway, Refusal, Subscription},
     history::History,
+    ids::{AdmissionId, ChatId, SubmissionId},
     projects::Home,
     refs::Kept,
 };
@@ -33,11 +34,11 @@ impl ChatView {
         self.attach_error = None;
         self.rewrite_error = None;
         self.queue_error = None;
-        let submission = uuid::Uuid::new_v4().to_string();
+        let submission = SubmissionId::new(uuid::Uuid::new_v4().to_string());
         let mut params = self.params(json!({"submission_id": submission}));
         let creation = self.key.is_new().then(|| {
             let mut creation =
-                json!({"request_id": self.creation, "source": "gui", "profile": self.key.profile.as_str()});
+                json!({"request_id": self.creation, "source": "gui", "profile": self.key.profile});
             if let Some(choice) = &self.model.wanted {
                 creation["model"] = choice.model.as_str().into();
                 creation["provider"] = choice.provider.as_str().into();
@@ -65,7 +66,7 @@ impl ChatView {
                     let snapshot = create(&gateway, creation, home).await?;
                     params["session_id"] = snapshot["session_id"].clone();
                     // It stays here, until the message is sent, if the chat is closed already.
-                    unseen = Subscription::new(&gateway, &snapshot, &params["profile"]);
+                    unseen = Subscription::new(&gateway, &snapshot, &profile.1);
                     this.update(cx, |this, cx| this.created(&snapshot, unseen.take(), cx)).ok();
                 }
                 let upload = Upload { gateway: &gateway, session: &session, message: &mut params };
@@ -84,8 +85,8 @@ impl ChatView {
                 cx.notify();
                 let error = match result {
                     Ok(receipt) => {
-                        let id = receipt["admission_id"].as_str().unwrap_or_default();
-                        let changes = this.transcript.accepted(&submission, id);
+                        let id = AdmissionId::new(receipt["admission_id"].as_str().unwrap_or_default());
+                        let changes = this.transcript.accepted(&submission, &id);
                         return this.changed(changes, cx);
                     }
                     Err(error) => format!("Your message may not have been sent. {error}"),
@@ -144,13 +145,13 @@ impl ChatView {
 
     /// Hermes has the chat now, and its events come from here on.
     fn created(&mut self, snapshot: &Value, subscription: Option<Subscription>, cx: &mut Context<Self>) {
-        self.session_id = snapshot["session_id"].as_str().unwrap_or_default().to_owned();
+        self.session_id = ChatId::new(snapshot["session_id"].as_str().unwrap_or_default());
         self.files.update(cx, |files, _| files.set_chat(&self.session_id));
         self.model.open(snapshot);
         self.subscription = subscription.map(Arc::new);
         let seq = snapshot["last_sequence"].as_u64().unwrap_or(0);
         self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), seq));
-        self.key.id = self.session_id.clone().into();
+        self.key.id = self.session_id.clone();
         self.files.update(cx, |files, _| files.set_owner(self.key.clone()));
         self.origin = run::Origin::Chat;
         cx.emit(ChatEvent::Created);

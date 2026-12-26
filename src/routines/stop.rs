@@ -5,7 +5,7 @@ use super::{
     Routines, SHOW_TIME,
     calls::{self, Changed},
 };
-use crate::chat::ChatKey;
+use crate::{ids::ProfileId, routines::RoutineKey};
 use gpui::{Context, SharedString};
 use serde_json::Value;
 use std::time::Instant;
@@ -47,24 +47,24 @@ fn is_over(job: &Value, run: &str) -> bool {
 
 impl Routines {
     /// Whether Hermes was told to stop this run a short while ago, and the list still has it.
-    pub fn is_stopping(&self, key: &ChatKey, run: &str) -> bool {
+    pub fn is_stopping(&self, key: &RoutineKey, run: &str) -> bool {
         self.stops.get(key).is_some_and(|stop| stop.run == run)
     }
 
     /// Whether a run of this profile ends or shows in a moment, so that it is worth looking soon. “Stop” is there
     /// only once Hermes has shown the run.
-    pub(super) fn changes_soon(&self, id: &SharedString, profile: &SharedString) -> bool {
-        let is_here = |key: &ChatKey| key.machine == *id && key.profile == *profile;
-        let ends = |(key, stop): (&ChatKey, &Stop)| {
+    pub(super) fn changes_soon(&self, id: &SharedString, profile: &ProfileId) -> bool {
+        let is_here = |key: &RoutineKey| key.machine == *id && key.profile == *profile;
+        let ends = |(key, stop): (&RoutineKey, &Stop)| {
             is_here(key) && self.routine(key).is_some_and(|it| it.stoppable.as_ref() == Some(&stop.run))
         };
-        let shows = |key: &ChatKey| is_here(key) && self.routine(key).is_some_and(|it| !it.is_running);
+        let shows = |key: &RoutineKey| is_here(key) && self.routine(key).is_some_and(|it| !it.is_running);
         self.stops.iter().any(ends) || self.starts.keys().any(shows)
     }
 
     /// Forgets the stops of runs that are over, and those that took too long.
-    pub(super) fn check_stops(&mut self, id: &SharedString, profile: &SharedString, asked_at: Instant) {
-        let of_shelf = |key: &&ChatKey| key.machine == *id && key.profile == *profile;
+    pub(super) fn check_stops(&mut self, id: &SharedString, profile: &ProfileId, asked_at: Instant) {
+        let of_shelf = |key: &&RoutineKey| key.machine == *id && key.profile == *profile;
         let keys: Vec<_> = self.stops.keys().filter(of_shelf).cloned().collect();
         for key in keys {
             let Some(stop) = self.stops.get(&key) else { continue };
@@ -82,7 +82,7 @@ impl Routines {
     }
 
     /// Stops a run. It is sent once for each click.
-    pub fn stop(&mut self, key: &ChatKey, run: String, cx: &mut Context<Self>) {
+    pub fn stop(&mut self, key: &RoutineKey, run: String, cx: &mut Context<Self>) {
         if self.is_changing(key) || self.is_stopping(key, &run) {
             return;
         }

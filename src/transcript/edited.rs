@@ -3,6 +3,7 @@
 //! the call, and each of them can come first. So this keeps what the new one is, and shows one of the two at any time.
 
 use super::{Change, Queued, Transcript, string};
+use crate::ids::{AdmissionId, SubmissionId};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 
@@ -23,7 +24,7 @@ pub enum Fate {
 
 pub(super) struct Edited {
     /// What the gateway calls it.
-    id: String,
+    id: AdmissionId,
     /// Why it doesn't wait any more, if it doesn't.
     end: Option<Fate>,
     /// What comes in its place, once Hermes is asked for that.
@@ -34,8 +35,8 @@ pub(super) struct Edited {
 
 impl Transcript {
     /// The user begins to change this message.
-    pub fn start_edit(&mut self, id: &str) {
-        self.edited = Some(Edited { id: id.to_owned(), end: None, new: None, is_told: false });
+    pub fn start_edit(&mut self, id: &AdmissionId) {
+        self.edited = Some(Edited { id: id.clone(), end: None, new: None, is_told: false });
     }
 
     pub fn end_edit(&mut self) {
@@ -55,8 +56,8 @@ impl Transcript {
     }
 
     /// Hermes is asked to take a message with this text instead of the one that it calls `id`.
-    pub fn start_replacing(&mut self, id: &str, submission: &str, text: String) {
-        if self.edited.as_ref().is_none_or(|it| it.id != id) {
+    pub fn start_replacing(&mut self, id: &AdmissionId, submission: &SubmissionId, text: String) {
+        if self.edited.as_ref().is_none_or(|it| it.id != *id) {
             self.start_edit(id);
         }
         if let Some(edited) = &mut self.edited {
@@ -70,12 +71,12 @@ impl Transcript {
     }
 
     /// Hermes has the new message, and calls it `id`.
-    pub fn replaced(&mut self, submission: &str, id: &str) -> Vec<Change> {
-        let is_it = |it: &mut Edited| it.new.as_ref().is_some_and(|new| new.submission == submission);
+    pub fn replaced(&mut self, submission: &SubmissionId, id: &AdmissionId) -> Vec<Change> {
+        let is_it = |it: &mut Edited| it.new.as_ref().is_some_and(|new| new.submission == *submission);
         let Some(Edited { id: old, new: Some(mut new), is_told, .. }) = self.edited.take_if(is_it) else {
             return Vec::new();
         };
-        new.id = Some(id.to_owned());
+        new.id = Some(id.clone());
         if !is_told {
             self.swap(&old, &new);
         }
@@ -98,16 +99,16 @@ impl Transcript {
         }
     }
 
-    fn swap(&mut self, old: &str, new: &Queued) {
-        if let Some(place) = self.queued.iter().position(|it| it.id.as_deref() == Some(old)) {
+    fn swap(&mut self, old: &AdmissionId, new: &Queued) {
+        if let Some(place) = self.queued.iter().position(|it| it.id.as_ref() == Some(old)) {
             self.queued.remove(place);
             self.queued.push_back(new.clone());
         }
     }
 
     /// A message was cancelled. Returns whether that is because the new one takes its place.
-    pub(super) fn edited_was_cancelled(&mut self, id: &str) -> bool {
-        let is_it = |it: &&mut Edited| it.id == id && it.end != Some(Fate::Sent);
+    pub(super) fn edited_was_cancelled(&mut self, id: &AdmissionId) -> bool {
+        let is_it = |it: &&mut Edited| it.id == *id && it.end != Some(Fate::Sent);
         let Some(edited) = self.edited.as_mut().filter(is_it) else { return false };
         let new = edited.new.clone().filter(|_| !edited.is_told);
         if new.is_none() {
@@ -117,12 +118,12 @@ impl Transcript {
     }
 
     /// A turn starts, which answers the message that the gateway calls `id`, and the app that sent it `submission`.
-    pub(super) fn edited_starts(&mut self, id: Option<&str>, submission: Option<&str>) {
+    pub(super) fn edited_starts(&mut self, id: Option<&AdmissionId>, submission: Option<&SubmissionId>) {
         let new = self.edited.as_ref().filter(|it| !it.is_told).and_then(|it| it.new.as_ref());
-        if new.is_some_and(|new| Some(new.submission.as_str()) == submission) {
+        if new.is_some_and(|new| Some(&new.submission) == submission) {
             self.new_is_told();
         }
-        if let Some(edited) = self.edited.as_mut().filter(|it| Some(it.id.as_str()) == id) {
+        if let Some(edited) = self.edited.as_mut().filter(|it| Some(&it.id) == id) {
             edited.end = Some(Fate::Sent);
         }
     }
@@ -136,11 +137,11 @@ impl Transcript {
     /// Learns from the queue of Hermes what became of the message.
     pub(super) fn follow_edited(&mut self, rows: &[Value]) {
         let Some(edited) = &mut self.edited else { return };
-        if let Some(row) = rows.iter().find(|row| string(row, "admission_id") == edited.id) {
+        if let Some(row) = rows.iter().find(|row| string(row, "admission_id") == &*edited.id) {
             edited.end = (string(row, "status") != "queued").then_some(Fate::Sent);
         }
         let is_new =
-            |row: &Value| edited.new.as_ref().is_some_and(|new| string(row, "input_id") == new.submission);
+            |row: &Value| edited.new.as_ref().is_some_and(|new| string(row, "input_id") == &*new.submission);
         if edited.is_told || !rows.iter().any(is_new) {
             return;
         }
@@ -159,11 +160,11 @@ impl Transcript {
     /// The queue of Hermes, which can be from before a message was replaced. That one never waits again, so the new
     /// one is in its place.
     pub(super) fn without_replaced<'a>(&self, rows: &'a [Value]) -> Cow<'a, [Value]> {
-        let new = |row: &Value| self.replaced.iter().find(|it| it.0 == string(row, "admission_id"));
+        let new = |row: &Value| self.replaced.iter().find(|it| &*it.0 == string(row, "admission_id"));
         if rows.iter().all(|row| new(row).is_none()) {
             return Cow::Borrowed(rows);
         }
-        let is_there = |new: &Queued| rows.iter().any(|row| string(row, "input_id") == new.submission);
+        let is_there = |new: &Queued| rows.iter().any(|row| string(row, "input_id") == &*new.submission);
         let rows = rows.iter().filter_map(|row| match new(row) {
             Some((_, new)) => (!is_there(new)).then(|| {
                 json!({"admission_id": new.id, "input_id": new.submission, "status": "queued", "text": new.raw})
@@ -209,7 +210,7 @@ mod tests {
     fn waiting(is_other: bool) -> Transcript {
         let mut chat = Transcript::default();
         chat.join(&json!({"running": false, "pending": []}), &[], None);
-        chat.send("app-first", "first".into(), 1.);
+        chat.send(&"app-first".into(), "first".into(), 1.);
         let mut rows = vec![row("first", "first", "started"), row("old", "old", "queued")];
         rows.extend(is_other.then(|| row("other", "other", "queued")));
         for event in [info(&[row("first", "first", "queued")]), starts("first"), info(&rows)] {
@@ -248,7 +249,7 @@ mod tests {
     fn follow(chat: &mut Transcript, step: &Step, is_other: bool) {
         match step {
             Step::Event(event) => _ = chat.apply(event),
-            Step::Answer => _ = chat.replaced("app-new", "new"),
+            Step::Answer => _ = chat.replaced(&"app-new".into(), &"new".into()),
             Step::OldQueue => {
                 let mut rows = vec![row("first", "first", "started"), row("old", "old", "queued")];
                 rows.extend(is_other.then(|| row("other", "other", "queued")));
@@ -266,9 +267,9 @@ mod tests {
             let steps = [Step::Event(info(&rows)), Step::Event(cancelled("old")), Step::Answer];
             for order in orders(&steps) {
                 let mut chat = waiting(is_other);
-                chat.start_edit("old");
+                chat.start_edit(&"old".into());
                 assert_eq!(chat.fate(), Fate::Waits { is_last: !is_other });
-                chat.start_replacing("old", "app-new", "new".into());
+                chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
                 for step in &order {
                     follow(&mut chat, step, is_other);
                     assert_eq!(count(&chat, "old") + count(&chat, "new"), 1, "{step:?} of {order:?}");
@@ -297,7 +298,7 @@ mod tests {
         live.payload = json!({"user_submission_id": "app-new", "user_text": "new"});
         for order in [starts("new"), live].map(|start| orders(&steps(start))).into_iter().flatten() {
             let mut chat = waiting(false);
-            chat.start_replacing("old", "app-new", "new".into());
+            chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
             chat.apply(&turn_ends());
             for step in &order {
                 follow(&mut chat, step, false);
@@ -314,8 +315,8 @@ mod tests {
     #[test]
     fn a_queue_from_before_does_not_bring_the_old_one_back() {
         let mut chat = waiting(true);
-        chat.start_replacing("old", "app-new", "new".into());
-        chat.replaced("app-new", "new");
+        chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
+        chat.replaced(&"app-new".into(), &"new".into());
         follow(&mut chat, &Step::OldQueue, true);
         assert_eq!((count(&chat, "old"), count(&chat, "new")), (0, 1));
         // The chat was being read meanwhile.
@@ -332,8 +333,8 @@ mod tests {
     #[test]
     fn the_old_one_starts_first() {
         let mut chat = waiting(false);
-        chat.start_edit("old");
-        chat.start_replacing("old", "app-new", "new".into());
+        chat.start_edit(&"old".into());
+        chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
         for event in [turn_ends(), starts("old"), info(&[row("old", "old", "started")])] {
             chat.apply(&event);
             assert_eq!((count(&chat, "old"), count(&chat, "new")), (1, 0));
@@ -342,7 +343,7 @@ mod tests {
         assert_eq!((count(&chat, "old"), count(&chat, "new"), chat.fate()), (1, 0, Fate::Sent));
         // The refusal comes before the start.
         let mut chat = waiting(false);
-        chat.start_replacing("old", "app-new", "new".into());
+        chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
         chat.not_replaced(true);
         assert_eq!((count(&chat, "old"), chat.fate()), (1, Fate::Unknown));
         chat.apply(&turn_ends());
@@ -350,7 +351,7 @@ mod tests {
         assert_eq!((count(&chat, "old"), chat.fate()), (1, Fate::Sent));
         // One turn answers it together with another one.
         let mut chat = waiting(false);
-        chat.start_edit("old");
+        chat.start_edit(&"old".into());
         chat.apply(&info(&[row("first", "first", "started"), row("old", "old", "started")]));
         assert_eq!(chat.fate(), Fate::Sent);
     }
@@ -360,19 +361,19 @@ mod tests {
         let gone = info(&[row("first", "first", "started")]);
         for order in orders(&[cancelled("old"), gone.clone()]) {
             let mut chat = waiting(false);
-            chat.start_edit("old");
+            chat.start_edit(&"old".into());
             order.iter().for_each(|event| _ = chat.apply(event));
             assert_eq!((chat.fate(), chat.queued.len()), (Fate::TakenOut, 0));
         }
         // The user saves at the same time, and Hermes refuses.
         let mut chat = waiting(false);
-        chat.start_replacing("old", "app-new", "new".into());
+        chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
         chat.apply(&cancelled("old"));
         chat.not_replaced(true);
         assert_eq!((chat.fate(), chat.queued.len()), (Fate::TakenOut, 0));
         // The turn didn't read it after all, so it waits again.
         let mut chat = waiting(false);
-        chat.start_edit("old");
+        chat.start_edit(&"old".into());
         let mut pushed = row("old", "old", "started");
         pushed["steering"] = true.into();
         chat.apply(&info(&[row("first", "first", "started"), pushed]));
@@ -389,10 +390,10 @@ mod tests {
             info(&rows)
         };
         let mut chat = waiting(false);
-        chat.start_edit("old");
+        chat.start_edit(&"old".into());
         assert_eq!(chat.fate(), Fate::Waits { is_last: true });
         // One of this app is behind before Hermes has it.
-        chat.send("app-other", "other".into(), 2.);
+        chat.send(&"app-other".into(), "other".into(), 2.);
         assert_eq!(chat.fate(), Fate::Waits { is_last: false });
         for is_other in [false, true] {
             chat.apply(&rows(is_other));
@@ -401,29 +402,29 @@ mod tests {
         // After a start, it is opened from the disk, wherever it is.
         let mut chat = waiting(true);
         assert_eq!(chat.last().unwrap().text(), "other");
-        chat.start_edit("old");
+        chat.start_edit(&"old".into());
         assert_eq!(chat.fate(), Fate::Waits { is_last: false });
-        chat.start_replacing("old", "app-new", "new".into());
-        chat.replaced("app-new", "new");
+        chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
+        chat.replaced(&"app-new".into(), &"new".into());
         assert_eq!((count(&chat, "old"), chat.last().unwrap().text()), (0, "new"));
     }
 
     #[test]
     fn a_refusal_leaves_it_as_it_was() {
         let mut chat = waiting(true);
-        chat.start_edit("old");
-        chat.start_replacing("old", "app-new", "new".into());
+        chat.start_edit(&"old".into());
+        chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
         chat.not_replaced(false);
         assert_eq!((count(&chat, "old"), chat.fate()), (1, Fate::Waits { is_last: false }));
         // Hermes says nothing of it, since the connection is lost, and has it.
-        chat.start_replacing("old", "app-new", "new".into());
+        chat.start_replacing(&"old".into(), &"app-new".into(), "new".into());
         let rows = [row("first", "first", "started"), row("new", "new", "queued")];
         assert!(!chat.has_new());
         chat.join(&json!({"running": true, "pending": rows}), &[], None);
         assert!(chat.has_new());
         assert_eq!((count(&chat, "old"), count(&chat, "new")), (0, 1));
         // The answer comes late.
-        chat.replaced("app-new", "new");
+        chat.replaced(&"app-new".into(), &"new".into());
         assert_eq!((count(&chat, "old"), count(&chat, "new")), (0, 1));
     }
 

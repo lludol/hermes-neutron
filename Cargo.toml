@@ -38,6 +38,26 @@ cosmic-text = "0.19.0"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1.7", features = ["process", "system"] }
 
+[dev-dependencies]
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+
+# What can panic, end the app or write to a terminal that nobody sees. See "Checks" in AGENTS.md.
+[lints.clippy]
+allow_attributes_without_reason = "deny"
+await_holding_lock = "deny"
+dbg_macro = "deny"
+exit = "deny"
+expect_used = "deny"
+mem_forget = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+
 # Dependencies are optimized even in dev builds, so the UI's speed is realistic.
 [profile.dev.package."*"]
 opt-level = 2

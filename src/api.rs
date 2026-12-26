@@ -4,6 +4,7 @@ use crate::{
     aside::{About, Aside},
     config::{Config, is_local},
     files::Transfer,
+    ids::{ChatId, ProfileId},
     joined,
     projects::Location,
     refs,
@@ -50,10 +51,10 @@ const PASSWORD_PROVIDER: &str = "basic";
 
 #[derive(Debug, Deserialize)]
 pub struct Chat {
-    pub id: String,
+    pub id: ChatId,
     title: Option<String>,
     preview: Option<String>,
-    profile: Option<String>,
+    profile: Option<ProfileId>,
     last_active: Option<f64>,
     started_at: Option<f64>,
     unread: Option<bool>,
@@ -64,7 +65,7 @@ pub struct Chat {
     pub pinned: bool,
     /// The ids that the chat had before Hermes shortened its history.
     #[serde(rename = "_lineage_ids")]
-    lineage: Option<Vec<String>>,
+    lineage: Option<Vec<ChatId>>,
     project_id: Option<SharedString>,
     cwd: Option<String>,
     git_repo_root: Option<String>,
@@ -98,8 +99,8 @@ impl Chat {
             .unwrap_or_else(|| "Untitled".into())
     }
 
-    pub fn profile(&self) -> &str {
-        self.profile.as_deref().unwrap_or("default")
+    pub fn profile(&self) -> ProfileId {
+        self.profile.clone().unwrap_or_else(|| ProfileId::new("default"))
     }
 
     /// When the chat last changed, in seconds since the Unix epoch.
@@ -120,7 +121,7 @@ impl Chat {
     }
 
     /// The other ids that Hermes may use for this chat.
-    pub fn other_ids(&self) -> impl Iterator<Item = &String> {
+    pub fn other_ids(&self) -> impl Iterator<Item = &ChatId> {
         self.lineage.iter().flatten().filter(|id| **id != self.id)
     }
 }
@@ -130,7 +131,7 @@ pub struct ChatList {
     /// The most recent first.
     pub chats: Vec<Chat>,
     /// Profiles that the gateway couldn't read.
-    pub failed_profiles: Vec<String>,
+    pub failed_profiles: Vec<ProfileId>,
 }
 
 #[derive(Deserialize)]
@@ -145,7 +146,7 @@ struct Page {
 #[derive(Deserialize)]
 struct ProfileError {
     #[serde(default)]
-    profile: String,
+    profile: ProfileId,
 }
 
 #[derive(Serialize)]
@@ -175,7 +176,7 @@ struct Version {
     generation: Option<u64>,
 }
 
-fn chat_url(gateway: &str, chat: &str) -> String {
+fn chat_url(gateway: &str, chat: &ChatId) -> String {
     format!("{gateway}/api/sessions/{}", escape(chat))
 }
 
@@ -302,7 +303,7 @@ impl Client {
                     .into_iter()
                     // Pinned chats come in any case.
                     .filter(|chat| chat.archived == is_archived)
-                    .filter(|chat| seen.insert((chat.profile().to_owned(), chat.id.clone()))),
+                    .filter(|chat| seen.insert((chat.profile(), chat.id.clone()))),
             );
             list.failed_profiles = page.errors.into_iter().map(|error| error.profile).collect();
             offset += PAGE_SIZE;
@@ -319,7 +320,7 @@ impl Client {
     }
 
     /// When a chat last changed, and whether it was read. The time is missing if Hermes is too old for that.
-    pub fn reading(&self, profile: &str, chat: &str) -> Result<(Option<f64>, Reading), ureq::Error> {
+    pub fn reading(&self, profile: &ProfileId, chat: &ChatId) -> Result<(Option<f64>, Reading), ureq::Error> {
         // The rest of the answer isn't quite like a chat of the list.
         #[derive(Deserialize)]
         struct Details {
@@ -327,24 +328,24 @@ impl Client {
             unread: Option<bool>,
             last_read_at: Option<f64>,
         }
-        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", profile);
+        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", &**profile);
         let details: Details = request.call()?.body_mut().read_json()?;
         Ok((details.last_active, Reading::new(details.unread, details.last_read_at)))
     }
 
     /// Whether a chat is the run of a routine. That stays so when the user goes on with it.
-    pub fn is_run(&self, profile: &str, chat: &str) -> Result<bool, ureq::Error> {
+    pub fn is_run(&self, profile: &ProfileId, chat: &ChatId) -> Result<bool, ureq::Error> {
         #[derive(Deserialize)]
         struct Details {
             source: Option<String>,
         }
-        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", profile);
+        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", &**profile);
         let details: Details = request.call()?.body_mut().read_json()?;
         Ok(details.source.as_deref() == Some("cron"))
     }
 
     /// Searches in the messages of a profile, also in those of its archived chats.
-    pub fn search(&self, profile: &str, text: &str) -> Result<Vec<Hit>, ureq::Error> {
+    pub fn search(&self, profile: &ProfileId, text: &str) -> Result<Vec<Hit>, ureq::Error> {
         #[derive(Deserialize)]
         struct Hits {
             results: Vec<Hit>,
@@ -353,7 +354,7 @@ impl Client {
             .agent
             .get(format!("{}/api/sessions/search", self.url))
             .query("q", text)
-            .query("profile", profile)
+            .query("profile", &**profile)
             .query("exclude_sources", HIDDEN_SOURCES)
             .query("limit", MAX_HITS.to_string())
             .call()?
@@ -363,14 +364,14 @@ impl Client {
     }
 
     /// The names of all profiles.
-    pub fn profiles(&self) -> Result<Vec<String>, ureq::Error> {
+    pub fn profiles(&self) -> Result<Vec<ProfileId>, ureq::Error> {
         #[derive(Deserialize)]
         struct Profiles {
             profiles: Vec<Profile>,
         }
         #[derive(Deserialize)]
         struct Profile {
-            name: String,
+            name: ProfileId,
         }
         let answer: Profiles =
             self.agent.get(format!("{}/api/profiles", self.url)).call()?.body_mut().read_json()?;
@@ -379,13 +380,13 @@ impl Client {
 
     /// The tags of all chats by their ids, if `profile` has the plugin Chat Tags. Without a profile, the
     /// gateway takes its own.
-    pub fn tags(&self, profile: Option<&str>) -> Result<Option<HashMap<String, Tag>>, ureq::Error> {
+    pub fn tags(&self, profile: Option<&ProfileId>) -> Result<Option<HashMap<ChatId, Tag>>, ureq::Error> {
         #[derive(Deserialize)]
         struct Tags {
-            tags: HashMap<String, String>,
+            tags: HashMap<ChatId, String>,
         }
         let request = self.agent.get(format!("{}/api/plugins/chat-tags/tags", self.url));
-        let answer = request.query_pairs(profile.map(|name| ("profile", name))).call();
+        let answer = request.query_pairs(profile.map(|name| ("profile", &**name))).call();
         let answer: Tags = match answer {
             Err(ureq::Error::StatusCode(403 | 404)) => return Ok(None),
             answer => answer?.body_mut().read_json()?,
@@ -410,7 +411,12 @@ impl Client {
     }
 
     /// Takes a chat out of the list, or puts it back.
-    pub fn archive(&self, profile: &str, chat: &str, is_archived: bool) -> Result<Change, ureq::Error> {
+    pub fn archive(
+        &self,
+        profile: &ProfileId,
+        chat: &ChatId,
+        is_archived: bool,
+    ) -> Result<Change, ureq::Error> {
         let change = match is_archived {
             true => json!({"archived": true, "pinned": false}),
             false => json!({"archived": false}),
@@ -419,15 +425,15 @@ impl Client {
     }
 
     /// Keeps a chat above the others, or not any more. The official app shows the same pins.
-    pub fn pin(&self, profile: &str, chat: &str, is_pinned: bool) -> Result<Change, ureq::Error> {
+    pub fn pin(&self, profile: &ProfileId, chat: &ChatId, is_pinned: bool) -> Result<Change, ureq::Error> {
         Ok(self.change(profile, chat, json!({"pinned": is_pinned}))?.map(drop))
     }
 
     /// Marks a chat as unread, or as read if there is what the user saw of it, as for `mark_read`.
     pub fn mark(
         &self,
-        profile: &str,
-        chat: &str,
+        profile: &ProfileId,
+        chat: &ChatId,
         is_unread: bool,
         seen: Option<(f64, bool)>,
     ) -> Result<Change, ureq::Error> {
@@ -438,7 +444,7 @@ impl Client {
         }
     }
 
-    fn mark_unread(&self, profile: &str, chat: &str) -> Result<Change, ureq::Error> {
+    fn mark_unread(&self, profile: &ProfileId, chat: &ChatId) -> Result<Change, ureq::Error> {
         Ok(self.change(profile, chat, json!({"unread": true}))?.and_then(is_marked))
     }
 
@@ -446,8 +452,8 @@ impl Client {
     /// would take what came later for read too. `was_unread` says whether the user saw it after somebody marked it.
     fn mark_read(
         &self,
-        profile: &str,
-        chat: &str,
+        profile: &ProfileId,
+        chat: &ChatId,
         updated_at: f64,
         was_unread: bool,
     ) -> Result<Change, ureq::Error> {
@@ -459,12 +465,17 @@ impl Client {
         Ok(self.change_if(profile, chat, json!({"unread": false}), check)?.and_then(is_marked))
     }
 
-    pub fn rename(&self, profile: &str, chat: &str, title: &str) -> Result<Change, ureq::Error> {
+    pub fn rename(&self, profile: &ProfileId, chat: &ChatId, title: &str) -> Result<Change, ureq::Error> {
         Ok(self.change(profile, chat, json!({"title": title}))?.map(drop))
     }
 
     /// Puts a chat into a project, or takes it out of its project. It keeps its folder.
-    pub fn assign(&self, profile: &str, chat: &str, project: Option<&str>) -> Result<Change, ureq::Error> {
+    pub fn assign(
+        &self,
+        profile: &ProfileId,
+        chat: &ChatId,
+        project: Option<&str>,
+    ) -> Result<Change, ureq::Error> {
         let membership = match project {
             Some(id) => json!({"state": "assigned", "project_id": id}),
             None => json!({"state": "detached"}),
@@ -475,7 +486,12 @@ impl Client {
         Ok(answer.and_then(is_known))
     }
 
-    fn change(&self, profile: &str, chat: &str, change: Value) -> Result<Result<Value, String>, ureq::Error> {
+    fn change(
+        &self,
+        profile: &ProfileId,
+        chat: &ChatId,
+        change: Value,
+    ) -> Result<Result<Value, String>, ureq::Error> {
         self.change_if(profile, chat, change, || Ok(true))
     }
 
@@ -484,8 +500,8 @@ impl Client {
     /// comes in these few milliseconds is missed.
     fn change_if(
         &self,
-        profile: &str,
-        chat: &str,
+        profile: &ProfileId,
+        chat: &ChatId,
         change: Value,
         check: impl Fn() -> Result<bool, ureq::Error>,
     ) -> Result<Result<Value, String>, ureq::Error> {
@@ -499,7 +515,7 @@ impl Client {
                 return Ok(Err(HAS_NEWS.into()));
             }
             let mut body = change.clone();
-            body["profile"] = profile.into();
+            body["profile"] = (**profile).into();
             body["request_id"] = version.request.into();
             body["expected_revision"] = version.revision.into();
             if let Some(generation) = version.generation {
@@ -517,7 +533,7 @@ impl Client {
     }
 
     /// Deletes a chat for good. It is refused if the chat changes at the same time.
-    pub fn delete(&self, profile: &str, chat: &str) -> Result<Change, ureq::Error> {
+    pub fn delete(&self, profile: &ProfileId, chat: &ChatId) -> Result<Change, ureq::Error> {
         let version = match self.version(profile, chat)? {
             Ok(version) => version,
             Err(refusal) => return Ok(Err(refusal)),
@@ -525,7 +541,7 @@ impl Client {
         let mut request = self
             .agent
             .delete(chat_url(&self.url, chat))
-            .query("profile", profile)
+            .query("profile", &**profile)
             .query("request_id", &version.request)
             .query("expected_revision", version.revision.to_string());
         if let Some(generation) = version.generation {
@@ -569,9 +585,9 @@ impl Client {
     }
 
     /// The version of a chat that a change is for.
-    fn version(&self, profile: &str, chat: &str) -> Result<Result<Version, String>, ureq::Error> {
+    fn version(&self, profile: &ProfileId, chat: &ChatId) -> Result<Result<Version, String>, ureq::Error> {
         let url = format!("{}/mutation-snapshot", chat_url(&self.url, chat));
-        let request = self.agent.get(url).query("profile", profile);
+        let request = self.agent.get(url).query("profile", &**profile);
         let answer = outcome(request.config().http_status_as_error(false).build().call()?)?;
         Ok(answer.and_then(|answer| {
             let revision = answer["runtime_revision"].as_u64().filter(|_| answer["exists"] == true);
@@ -586,8 +602,8 @@ impl Client {
     /// Reads a file of the machine that a message of `chat` names.
     pub fn download(
         &self,
-        profile: &str,
-        chat: &str,
+        profile: &ProfileId,
+        chat: &ChatId,
         path: &str,
         max_size: u64,
         output: &mut impl Write,
@@ -596,8 +612,8 @@ impl Client {
             .agent
             .get(format!("{}/api/fs/download", self.url))
             .query("path", path)
-            .query("profile", profile)
-            .query("session_id", chat)
+            .query("profile", &**profile)
+            .query("session_id", &**chat)
             .config()
             .timeout_global(Some(TRANSFER_TIMEOUT))
             .build()
@@ -610,8 +626,8 @@ impl Client {
     /// the way to Hermes.
     pub fn download_file(
         &self,
-        profile: &str,
-        chat: &str,
+        profile: &ProfileId,
+        chat: &ChatId,
         path: &str,
         transfer: &Transfer,
         output: &mut impl Write,
@@ -620,8 +636,8 @@ impl Client {
             .agent
             .get(format!("{}/api/fs/download", self.url))
             .query("path", path)
-            .query("profile", profile)
-            .query("session_id", chat)
+            .query("profile", &**profile)
+            .query("session_id", &**chat)
             // The size of a file that something on the way makes smaller says nothing.
             .header("Accept-Encoding", "identity")
             .config()
@@ -636,10 +652,15 @@ impl Client {
     }
 
     /// Stores an image for a message.
-    pub fn upload_image(&self, profile: &str, name: &str, data_url: &str) -> Result<Upload, ureq::Error> {
+    pub fn upload_image(
+        &self,
+        profile: &ProfileId,
+        name: &str,
+        data_url: &str,
+    ) -> Result<Upload, ureq::Error> {
         self.agent
             .post(format!("{}/api/chat/image-upload", self.url))
-            .query("profile", profile)
+            .query("profile", &**profile)
             .config()
             .timeout_global(Some(TRANSFER_TIMEOUT))
             .build()
@@ -808,14 +829,14 @@ mod tests {
         let hit =
             r#"{"id":"1","title":"A","snippet":">>>b<<<","profile":"work","archived":true,"role":"user"}"#;
         let hit: Hit = serde_json::from_str(hit).unwrap();
-        assert_eq!((hit.chat.title().as_str(), hit.chat.profile(), hit.chat.archived), ("A", "work", true));
+        assert_eq!((hit.chat.title().as_str(), &*hit.chat.profile(), hit.chat.archived), ("A", "work", true));
         assert_eq!(hit.snippet.as_deref(), Some(">>>b<<<"));
     }
 
     #[test]
     fn an_id_stays_one_part_of_the_address() {
-        assert_eq!(chat_url("https://h", "2026_a-1"), "https://h/api/sessions/2026_a-1");
-        assert_eq!(chat_url("https://h", "../é?x#y"), "https://h/api/sessions/..%2F%C3%A9%3Fx%23y");
+        assert_eq!(chat_url("https://h", &"2026_a-1".into()), "https://h/api/sessions/2026_a-1");
+        assert_eq!(chat_url("https://h", &"../é?x#y".into()), "https://h/api/sessions/..%2F%C3%A9%3Fx%23y");
     }
 
     #[test]
@@ -889,7 +910,7 @@ mod tests {
         let list = Client::sign_in(&config).unwrap().chats().unwrap();
         assert_eq!(list.chats.len(), 501);
         assert_eq!(list.chats[500].title(), "T500");
-        assert_eq!(list.chats[0].profile(), "work");
+        assert_eq!(list.chats[0].profile(), "work".into());
 
         let requests = server.join().unwrap();
         assert!(requests[0].starts_with("POST /auth/password-login"));
@@ -949,7 +970,10 @@ mod tests {
             [(details(20., 5.), false), (details(20., 0.), true), (details(10., 0.), false)]
         {
             let (client, server) = gateway(vec![snapshot(3), now]);
-            assert_eq!(client.mark_read("p", "a", 10., was_unread).unwrap(), Err(HAS_NEWS.into()));
+            assert_eq!(
+                client.mark_read(&"p".into(), &"a".into(), 10., was_unread).unwrap(),
+                Err(HAS_NEWS.into())
+            );
             let requests = server.join().unwrap();
             // What changes after the first answer is refused, so the order matters.
             assert!(requests[0].starts_with("GET /api/sessions/a/mutation-snapshot"));
@@ -961,7 +985,7 @@ mod tests {
     fn never_marks_a_chat_as_unread_that_the_user_read() {
         // It isn't in the list any more, so nobody knows what the user saw.
         let client = Client { agent: Agent::new_with_defaults(), url: "http://127.0.0.1:9".into() };
-        assert!(matches!(client.mark("p", "a", false, None), Ok(Err(_))));
+        assert!(matches!(client.mark(&"p".into(), &"a".into(), false, None), Ok(Err(_))));
     }
 
     #[test]
@@ -969,7 +993,7 @@ mod tests {
         let conflict = (409, json!({"detail": "revision_conflict"}));
         let answers = vec![snapshot(3), details(10., 5.), conflict.clone(), snapshot(4), details(20., 5.)];
         let (client, server) = gateway(answers);
-        assert_eq!(client.mark_read("p", "a", 10., false).unwrap(), Err(HAS_NEWS.into()));
+        assert_eq!(client.mark_read(&"p".into(), &"a".into(), 10., false).unwrap(), Err(HAS_NEWS.into()));
         let requests = server.join().unwrap();
         assert!(requests[2].starts_with("PATCH ") && requests[2].contains(r#""expected_revision": 3"#));
 
@@ -977,7 +1001,7 @@ mod tests {
         let done = (200, json!({"ok": true, "unread": false}));
         let answers = vec![snapshot(3), details(10., 0.), conflict, snapshot(4), details(10., 0.), done];
         let (client, server) = gateway(answers);
-        assert_eq!(client.mark_read("p", "a", 10., true).unwrap(), Ok(()));
+        assert_eq!(client.mark_read(&"p".into(), &"a".into(), 10., true).unwrap(), Ok(()));
         assert!(server.join().unwrap()[5].contains(r#""expected_revision": 4"#));
     }
 }

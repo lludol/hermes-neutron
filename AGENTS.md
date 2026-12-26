@@ -14,6 +14,12 @@ cargo test
 
 `tests/style.rs` and the tests in `src/theme.rs` enforce the rules that can be measured. If one fails, change your code and not the test. A new color, corner or text size needs a reason that holds for the whole app, and then goes into `src/theme.rs` and into this file, or into `docs/agents/colors.md` for a color.
 
+What can panic or end the app isn't allowed outside of tests, nor is writing to a terminal: `[lints.clippy]` in `Cargo.toml`. A lint is not silenced to get a change through. An exception is an `#[expect(.., reason = "..")]` at the one place that needs it, and its reason says why the rule is wrong there. `vendor/` keeps its own rules.
+
+Code that cuts text at a position has a test with random text, from `src/random.rs`: nothing panics, and nothing of the text is lost where that should hold. What such a test finds becomes a plain test too.
+
+GitHub also looks for known security problems in the dependencies, with `deny.toml`, in the job `advisories`. A problem is never ignored there to get a change through. `.cargo/config.toml` says how a fix comes in before it is a week old.
+
 After a change that can be seen, look at it in the running app: light and dark mode, a narrow list, a narrow tile, a long title, and the loading, empty and error states. Compare it with what is next to it.
 
 When a feature is done, move it from "Planned" to "Works" in the table of the README, and delete it from the roadmap there, in the same pull request.
@@ -52,6 +58,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 - What costs money goes out once for each click, and never again by itself, also after a lost answer. Then the app says that it may have arrived. The app asks again only where Hermes takes the same id once: `src/chat/waiting.rs`.
 - Hermes is asked when it says that something changed, and not from time to time. Exceptions are named in their part.
 - What isn't known is missing, and never 0 or a guess.
+- An id has a type of its own, so that a chat can't stand in the place of its profile: `src/ids.rs`. A text becomes an id where it comes in, such as in an answer of Hermes or a new `uuid`, and never at a call to make it fit.
 - What deletes has one place in the code. If the user deletes something, the app asks first, looks once more, and deletes only what the question counted.
 
 ## How the app looks

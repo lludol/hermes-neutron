@@ -2,7 +2,10 @@
 //! the owner may read it. The app holds it in memory, and never puts it on the disk or into a log. A Hermes
 //! that is too old or refuses it has none, and the app says nothing about that.
 
-use crate::gateway::{Gateway, Refusal};
+use crate::{
+    gateway::{Gateway, Refusal},
+    ids::ProfileId,
+};
 use gpui::{App, BorrowAppContext, Global, SharedString};
 use serde_json::{Value, json};
 use std::{
@@ -35,12 +38,12 @@ struct Profile {
 }
 
 #[derive(Default)]
-pub struct History(HashMap<(SharedString, SharedString), Profile>);
+pub struct History(HashMap<Key, Profile>);
 
 impl Global for History {}
 
 /// The machine and the profile.
-type Key = (SharedString, SharedString);
+type Key = (SharedString, ProfileId);
 
 impl History {
     /// The list, if it was read.
@@ -69,7 +72,7 @@ impl History {
         profile.added.clear();
         let gateway = gateway.clone();
         cx.spawn(async move |cx| {
-            let params = json!({"profile": key.1.as_str()});
+            let params = json!({"profile": key.1});
             let answer = gateway.call("prompt.history.list", params).await;
             cx.update(|cx| {
                 cx.update_global::<Self, _>(|this, _| {
@@ -96,7 +99,7 @@ impl History {
         }
         let gateway = gateway.clone();
         cx.spawn(async move |cx| {
-            let params = json!({"profile": key.1.as_str(), "text": text.as_str()});
+            let params = json!({"profile": key.1, "text": text.as_str()});
             let Ok(answer) = gateway.call("prompt.history.add", params).await else { return };
             cx.update(|cx| {
                 cx.update_default_global::<Self, _>(|this, _| {

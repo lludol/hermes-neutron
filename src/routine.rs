@@ -7,7 +7,8 @@ use self::form::Form;
 use crate::{
     ago::{now, when},
     ask,
-    chat::{ChatKey, ChatRef, Status, card, column, elapsed, failure},
+    chat::{ChatRef, Status, card, column, elapsed, failure},
+    routines::RoutineKey,
     routines::{
         Presence, RoutineRef, Routines,
         due::Change,
@@ -79,7 +80,7 @@ pub enum RoutineEvent {
 
 pub struct RoutineView {
     /// The id is empty for a new routine that Hermes doesn't have yet.
-    pub key: ChatKey,
+    pub key: RoutineKey,
     title: SharedString,
     routines: Entity<Routines>,
     /// The user changes the routine, or makes one.
@@ -361,7 +362,7 @@ impl RoutineView {
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(color)
-                    .child(self.key.profile.clone()),
+                    .child(self.key.profile.text()),
             )
             .children(state);
         let title = selectable("routine-title", self.title.to_string());

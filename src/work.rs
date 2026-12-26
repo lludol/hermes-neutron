@@ -4,7 +4,10 @@
 //! Hermes tells what subagents do in events, but nothing about when a command starts or ends. So both lists
 //! are also read from it, and what they don't have any more is over, even if the event was lost.
 
-use crate::transcript::{Event, list, one_line, string};
+use crate::{
+    ids::{ChatId, ProfileId},
+    transcript::{Event, list, one_line, string},
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -357,24 +360,24 @@ pub struct Counts {
 }
 
 /// What goes on in the chats of one profile, by their ids, from the answer of `subagent.roster`.
-pub fn overview(answer: &Value) -> HashMap<String, Counts> {
+pub fn overview(answer: &Value) -> HashMap<ChatId, Counts> {
     let count = |chat: &Value, key: &str| chat[key].as_u64().unwrap_or(0) as usize;
     let chats = list(&answer["sessions"]).filter_map(|chat| {
         let counts = Counts { subagents: count(chat, "subagents"), commands: count(chat, "background") };
-        Some((chat["session_id"].as_str()?.to_owned(), counts))
+        Some((ChatId::new(chat["session_id"].as_str()?), counts))
     });
     chats.filter(|(_, counts)| *counts != Counts::default()).collect()
 }
 
 /// What Hermes said last about the chats of each profile.
 #[derive(Default)]
-pub struct Overviews(HashMap<String, (HashMap<String, Counts>, u32)>);
+pub struct Overviews(HashMap<ProfileId, (HashMap<ChatId, Counts>, u32)>);
 
 impl Overviews {
     /// Takes an answer. If there is none, the last one counts a little longer.
-    pub fn take(&mut self, profile: &str, answer: Option<HashMap<String, Counts>>) {
+    pub fn take(&mut self, profile: &ProfileId, answer: Option<HashMap<ChatId, Counts>>) {
         if let Some(chats) = answer {
-            self.0.insert(profile.to_owned(), (chats, 0));
+            self.0.insert(profile.clone(), (chats, 0));
         } else if let Some((_, failures)) = self.0.get_mut(profile) {
             *failures += 1;
             if *failures > MAX_FAILURES {
@@ -383,7 +386,7 @@ impl Overviews {
         }
     }
 
-    pub fn of(&self, profile: &str) -> Option<&HashMap<String, Counts>> {
+    pub fn of(&self, profile: &ProfileId) -> Option<&HashMap<ChatId, Counts>> {
         self.0.get(profile).map(|(chats, _)| chats)
     }
 }
@@ -605,16 +608,16 @@ mod tests {
 
     #[test]
     fn an_overview_stays_for_two_failures() {
-        let one = HashMap::from([("one".to_owned(), Counts { subagents: 1, commands: 0 })]);
+        let one = HashMap::from([("one".into(), Counts { subagents: 1, commands: 0 })]);
         let mut overviews = Overviews::default();
-        overviews.take("work", None);
-        assert!(overviews.of("work").is_none());
-        overviews.take("work", Some(one.clone()));
-        overviews.take("work", None);
-        overviews.take("work", None);
-        assert_eq!(overviews.of("work"), Some(&one));
-        overviews.take("work", None);
-        assert!(overviews.of("work").is_none());
+        overviews.take(&"work".into(), None);
+        assert!(overviews.of(&"work".into()).is_none());
+        overviews.take(&"work".into(), Some(one.clone()));
+        overviews.take(&"work".into(), None);
+        overviews.take(&"work".into(), None);
+        assert_eq!(overviews.of(&"work".into()), Some(&one));
+        overviews.take(&"work".into(), None);
+        assert!(overviews.of(&"work".into()).is_none());
     }
 
     #[test]

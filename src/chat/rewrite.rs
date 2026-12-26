@@ -15,6 +15,7 @@ use crate::{
     attachment::Attachment,
     gateway::{Gateway, Refusal},
     history::History,
+    ids::{AdmissionId, ChatId, ProfileId, SubmissionId},
     refs::{self, Kept},
     store,
     theme::{Theme, pencil_icon, retry_icon},
@@ -58,7 +59,7 @@ pub(super) enum Target {
     /// One of the queue. See `waiting.rs`.
     Waiting {
         /// What the gateway calls it.
-        id: String,
+        id: AdmissionId,
         /// Its text, as Hermes has it.
         before: String,
         /// Since when it doesn't wait any more.
@@ -72,7 +73,7 @@ impl Editing {
     }
 
     /// The message of the queue that it is for.
-    pub(super) fn waiting(&self) -> Option<&str> {
+    pub(super) fn waiting(&self) -> Option<&AdmissionId> {
         match &self.of {
             Target::Waiting { id, .. } => Some(id),
             Target::Last { .. } => None,
@@ -246,7 +247,7 @@ impl ChatView {
         }
         let Some(row) = self.editing.as_ref().map(Editing::row) else { return };
         let copy = Resends::of(&self.key, cx).filter(|it| it.is_edited && Some(it.row) == row);
-        let (id, revision) = (copy.map(|it| it.id().to_owned()), self.model.revision);
+        let (id, revision) = (copy.map(|it| it.id()), self.model.revision);
         Resends::settle(&self.key, id, cx, |copy| copy.cancel(revision));
         self.rewrite_error = None;
         self.close_edit(window, cx);
@@ -356,7 +357,7 @@ impl ChatView {
                 }
             };
             let Ready { copy, attachments, shown } = *ready;
-            let id = copy.id().to_owned();
+            let id = copy.id();
             this.update_in(cx, |this, window, cx| {
                 this.is_preparing = false;
                 // If the chat was left, the next rows show the message.
@@ -377,7 +378,7 @@ impl ChatView {
     }
 
     /// Shows a message that goes out as the last one of the chat.
-    fn show_sending(&mut self, id: &str, shown: String, cx: &mut Context<Self>) {
+    fn show_sending(&mut self, id: &SubmissionId, shown: String, cx: &mut Context<Self>) {
         self.transcript.send(id, shown, now());
         self.shown = None;
         let count = self.transcript.entries().len();
@@ -385,9 +386,12 @@ impl ChatView {
         self.changed(Vec::new(), cx);
     }
 
-    fn delivered(&mut self, id: &str, result: Result<Value>, cx: &mut Context<Self>) {
+    fn delivered(&mut self, id: &SubmissionId, result: Result<Value>, cx: &mut Context<Self>) {
         let changes = match result {
-            Ok(receipt) => self.transcript.accepted(id, receipt["admission_id"].as_str().unwrap_or_default()),
+            Ok(receipt) => {
+                let given = AdmissionId::new(receipt["admission_id"].as_str().unwrap_or_default());
+                self.transcript.accepted(id, &given)
+            }
             // The next rows say what is true, and until then it isn't clear.
             Err(error) => {
                 let text = format!("Your message may not have been sent. {}", reason(&error));
@@ -407,7 +411,7 @@ impl ChatView {
         // Hermes was only asked to change another message to this one, and didn't.
         let is_only_here = copy.waiting.is_some() && copy.sent_at.is_none();
         let pending = snapshot["pending"].as_array().into_iter().flatten();
-        let is_waiting = pending.into_iter().any(|row| row["input_id"] == copy.id());
+        let is_waiting = pending.into_iter().any(|row| row["input_id"] == *copy.id());
         let (revision, asked_at) = (self.model.revision, now());
         let mut params = newest_page(self.params(json!({})));
         self.looking = Some(cx.spawn(async move |this, cx| {
@@ -426,13 +430,13 @@ impl ChatView {
                     (None, None) => break Found::Neither,
                 }
             };
-            this.update(cx, |this, cx| this.found(copy.id(), found, revision, asked_at, cx)).ok();
+            this.update(cx, |this, cx| this.found(&copy.id(), found, revision, asked_at, cx)).ok();
         }));
     }
 
     fn found(
         &mut self,
-        id: &str,
+        id: &SubmissionId,
         found: Found,
         revision: Option<u64>,
         asked_at: f64,
@@ -478,7 +482,7 @@ impl ChatView {
     /// Hermes doesn't have the chat any more, so the message can't go there.
     pub(super) fn chat_is_gone(&mut self, cx: &mut Context<Self>) {
         let copy = Resends::of(&self.key, cx).filter(|it| !matches!(it.stage, Stage::Going | Stage::Gone));
-        let Some(id) = copy.map(|it| it.id().to_owned()) else { return };
+        let Some(id) = copy.map(|it| it.id()) else { return };
         self.taken_back = None;
         drop(Resends::change(&self.key, &id, cx, |copy| copy.stage = Stage::Gone));
     }
@@ -498,7 +502,7 @@ impl ChatView {
         let copy = Resends::of(&self.key, cx).cloned();
         if let Some(copy) = copy.filter(|it| it.clone().forgotten(row)) {
             self.looking = None;
-            drop(Resends::change(&self.key, copy.id(), cx, |copy| _ = copy.forgotten(row)));
+            drop(Resends::change(&self.key, &copy.id(), cx, |copy| _ = copy.forgotten(row)));
         }
     }
 
@@ -509,7 +513,7 @@ impl ChatView {
             return;
         }
         let Some(copy) = Resends::of(&self.key, cx).filter(|it| it.is_edited) else { return };
-        let (id, words) = (copy.id().to_owned(), copy.parts().1);
+        let (id, words) = (copy.id(), copy.parts().1);
         if copy.stage != Stage::Old {
             // Hermes has forgotten the old message after all, so there is nothing to change any more.
             let is_gone = |it: &mut Editing| {
@@ -532,7 +536,7 @@ impl ChatView {
     /// Puts the message back to where the user writes.
     fn take_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(copy) = Resends::of(&self.key, cx).cloned() else { return };
-        self.taken_back = Some(copy.id().to_owned());
+        self.taken_back = Some(copy.id());
         cx.spawn_in(window, async move |this, cx| {
             let (mut files, mut problem) = (Vec::new(), None);
             for file in &copy.files {
@@ -561,7 +565,7 @@ impl ChatView {
                 this.attach_error = problem.map(Into::into);
                 // As long as Hermes can still forget the old message, the copy stays too.
                 if copy.stage != Stage::Old || copy.is_over(this.model.revision) {
-                    Resends::end(&this.key, copy.id(), cx);
+                    Resends::end(&this.key, &copy.id(), cx);
                 }
                 cx.emit(ChatEvent::Changed);
                 this.redraw(cx);
@@ -575,7 +579,7 @@ impl ChatView {
     pub(super) fn send_copy(&mut self, cx: &mut Context<Self>) {
         let copy = Resends::of(&self.key, cx).filter(|it| it.is_whole && it.mark().is_some());
         let (Some(copy), Some(gateway)) = (copy.cloned(), self.gateway.clone()) else { return };
-        let (chat, id) = (self.key.clone(), copy.id().to_owned());
+        let (chat, id) = (self.key.clone(), copy.id());
         drop(Resends::change(&chat, &id, cx, |copy| (copy.stage, copy.why) = (Stage::Going, None)));
         cx.emit(ChatEvent::Sent);
         self.show_sending(&id, copy.shown(), cx);
@@ -625,7 +629,7 @@ impl ChatView {
             Some((title, about, button)) => (title, about, Some(button)),
             None => (title, about, None),
         };
-        let is_taken = self.taken_back.as_deref() == Some(copy.id()) || copy.stage == Stage::Going;
+        let is_taken = self.taken_back.as_ref() == Some(&copy.id()) || copy.stage == Stage::Going;
         let again = (copy.is_whole && !is_gone).then(|| {
             let again = own.unwrap_or_else(|| {
                 let again = card_button("send-again", "Try again");
@@ -753,7 +757,7 @@ async fn rewind(
         let (copy, bytes) = (next.copy.clone(), next.bytes());
         let earlier = cx.update(|cx| Resends::of(&chat, cx).cloned());
         if let Err(error) = cx.update(|cx| Resends::start(copy, bytes, cx)).await {
-            cx.update(|cx| Resends::take_back(&chat, next.copy.id(), earlier, cx));
+            cx.update(|cx| Resends::take_back(&chat, &next.copy.id(), earlier, cx));
             return refused(error, Some(next));
         }
         let mut change = params.clone();
@@ -781,7 +785,12 @@ async fn rewind(
 
 /// Sends a message that Hermes has made place for. If there is no answer, the copy stays until the rows of the
 /// chat say what became of it.
-async fn deliver(gateway: &Arc<Gateway>, chat: &ChatKey, id: &str, cx: &mut AsyncApp) -> Result<Value> {
+async fn deliver(
+    gateway: &Arc<Gateway>,
+    chat: &ChatKey,
+    id: &SubmissionId,
+    cx: &mut AsyncApp,
+) -> Result<Value> {
     let mut message = Value::Null;
     let mut was_sent = false;
     // A changed message is new to the history, and one that is only sent again isn't.
@@ -894,8 +903,9 @@ impl Ready {
                 let string = |key: &str| message[key].as_str().unwrap_or_default();
                 let bytes = session.run_on_file(|client| {
                     let mut bytes = Vec::new();
-                    let (profile, chat) = (string("profile"), string("session_id"));
-                    client.download(profile, chat, &picture.path, MAX_PICTURE, &mut bytes)?;
+                    let (profile, chat) =
+                        (ProfileId::new(string("profile")), ChatId::new(string("session_id")));
+                    client.download(&profile, &chat, &picture.path, MAX_PICTURE, &mut bytes)?;
                     Ok(bytes)
                 })?;
                 Attachment::new(refs::name(&picture.path).to_owned(), bytes, None)

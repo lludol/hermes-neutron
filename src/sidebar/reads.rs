@@ -9,6 +9,7 @@
 
 use crate::{
     chat::ChatKey,
+    ids::ChatId,
     seen::{NEVER, Reading, Seen},
 };
 use gpui::SharedString;
@@ -304,8 +305,8 @@ impl Reads {
     }
 
     /// Something came for a chat that the user may have left.
-    pub fn heard(&mut self, machine: &SharedString, id: &str) {
-        self.left.retain(|key, _| key.machine != *machine || key.id != id);
+    pub fn heard(&mut self, machine: &SharedString, id: &ChatId) {
+        self.left.retain(|key, _| key.machine != *machine || key.id != *id);
     }
 
     /// Whether the list has what happened before the connection was there.
@@ -1196,7 +1197,7 @@ mod tests {
         hermes.news();
         app.leave_before_the_list();
         hermes.news();
-        app.reads.heard(&"m".into(), "a");
+        app.reads.heard(&"m".into(), &"a".into());
         app.list(&hermes);
         assert!(app.has_dot() && !app.is_due());
     }

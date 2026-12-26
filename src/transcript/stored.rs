@@ -3,6 +3,7 @@
 use super::{Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, string};
 use crate::{
     failure::{Failure, Turn},
+    ids::SubmissionId,
     joined::{self, Part},
     refs,
 };
@@ -47,7 +48,7 @@ impl Transcript {
             let submission = string(&row["display_metadata"], "submission_id");
             let is_start = string(row, "role") == "user" && string(row, "display_kind") != "steer";
             if is_start && !submission.is_empty() {
-                self.asked = Some((submission.to_owned(), self.next_key));
+                self.asked = Some((SubmissionId::new(submission), self.next_key));
             }
             if reader.knows(row) {
                 end = Some(self.entries.len());
@@ -153,9 +154,9 @@ pub fn last_row(rows: &[Value]) -> Option<i64> {
 }
 
 /// What a client called the message in this row when it sent it.
-pub fn is_submission(row: &Value, id: &str) -> bool {
+pub fn is_submission(row: &Value, id: &SubmissionId) -> bool {
     let known = &row["display_metadata"];
-    known["submission_id"] == id || list(&known["submission_ids"]).any(|it| it == id)
+    known["submission_id"] == **id || list(&known["submission_ids"]).any(|it| *it == **id)
 }
 
 /// Reads stored rows in their order, to know which message a failed turn answers. Hermes doesn't list the
@@ -548,7 +549,7 @@ mod tests {
         assert_eq!(last_question(&rows), Some((3, "two".into())));
         assert_eq!(questions(&rows[2]), ["two", "three"]);
         assert!(has_news(&rows[2]) && !has_news(&rows[0]));
-        assert!(is_submission(&rows[2], "three") && !has_only_failed(&rows[2..], &[]));
+        assert!(is_submission(&rows[2], &"three".into()) && !has_only_failed(&rows[2..], &[]));
         let mut refused = rows[2].clone();
         refused["display_kind"] = "content_refused".into();
         chat.replace(&[refused]);
@@ -762,7 +763,7 @@ mod tests {
     #[test]
     fn a_failure_without_a_row_stays_after_a_lost_connection() {
         let failed = |chat: &mut Transcript| {
-            chat.send("a", "@file:`/a.txt`\n\nRead it".into(), 1.);
+            chat.send(&"a".into(), "@file:`/a.txt`\n\nRead it".into(), 1.);
             let error = json!({"text": "HTTP 429", "status": "error", "error_surface": limit()});
             chat.apply(&event("message.complete", error));
         };
@@ -825,8 +826,12 @@ mod tests {
     #[test]
     fn finds_a_message_by_what_the_app_called_it() {
         let mut row = question(4, "Hi");
-        assert!(!is_submission(&row, "a"));
+        assert!(!is_submission(&row, &"a".into()));
         row["display_metadata"] = json!({"submission_id": "a", "submission_ids": ["a", "b"]});
-        assert!(is_submission(&row, "a") && is_submission(&row, "b") && !is_submission(&row, "c"));
+        assert!(
+            is_submission(&row, &"a".into())
+                && is_submission(&row, &"b".into())
+                && !is_submission(&row, &"c".into())
+        );
     }
 }

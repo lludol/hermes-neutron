@@ -9,6 +9,7 @@ mod stored;
 use crate::{
     ago::now,
     failure::{self, Failure, Turn},
+    ids::{AdmissionId, ChatId, RequestId, SubmissionId},
 };
 use edited::Edited;
 pub use edited::Fate;
@@ -35,13 +36,13 @@ const RESULT: &str = "background.complete";
 #[derive(Clone, Debug, Default)]
 pub struct Event {
     pub kind: String,
-    pub session_id: String,
+    pub session_id: ChatId,
     /// Counts a chat's events.
     pub seq: u64,
     /// The turn that a stop or an answer is for.
     pub generation: Option<u64>,
     /// The message that the turn answers, as the gateway calls it.
-    pub message: Option<String>,
+    pub message: Option<AdmissionId>,
     pub payload: Value,
 }
 
@@ -49,10 +50,10 @@ impl Event {
     pub fn parse(params: &Value) -> Self {
         Self {
             kind: string(params, "type").to_owned(),
-            session_id: string(params, "session_id").to_owned(),
+            session_id: ChatId::new(string(params, "session_id")),
             seq: params["seq"].as_u64().unwrap_or(0),
             generation: params["execution_generation"].as_u64(),
-            message: params["admission_id"].as_str().map(str::to_owned),
+            message: params["admission_id"].as_str().map(AdmissionId::new),
             payload: params["payload"].clone(),
         }
     }
@@ -201,7 +202,7 @@ pub struct Transcript {
     /// The one that the user changes.
     edited: Option<Edited>,
     /// Those that were changed, by what the gateway called them, with what came in their place.
-    replaced: Vec<(String, Queued)>,
+    replaced: Vec<(AdmissionId, Queued)>,
     /// What the stored rows of the last turn have of such messages. Each is between two line breaks.
     stored: Vec<String>,
     /// Another app stopped a turn and the messages after it, until someone resumes them.
@@ -210,10 +211,10 @@ pub struct Transcript {
     /// The message that is sent and whose turn hasn't started, with the key of its entry.
     sending: Option<(Queued, u64)>,
     /// What the gateway calls the message that the last turn answers.
-    turn: Option<String>,
+    turn: Option<AdmissionId>,
     /// What the app that sent the last message calls it, as far as that is known, with the key of its entry. Hermes can
     /// say after the rows have it that its turn starts, or say so twice.
-    asked: Option<(String, u64)>,
+    asked: Option<(SubmissionId, u64)>,
     /// The last turn answers a message of the user that is shown.
     is_question: bool,
     /// It answers news of Hermes too.
@@ -412,7 +413,7 @@ impl Transcript {
     }
 
     /// Shows a message that the user sends. It waits if a turn is running or lost, or others wait already.
-    pub fn send(&mut self, submission: &str, text: String, now: f64) -> Vec<Change> {
+    pub fn send(&mut self, submission: &SubmissionId, text: String, now: f64) -> Vec<Change> {
         let message = Queued::new(submission, text);
         if self.phase != Phase::Idle || self.lost.is_some() || !self.queued.is_empty() {
             self.queued.push_back(message);
@@ -488,7 +489,7 @@ impl Transcript {
             return Vec::new();
         }
         let is_shown = begun.is_shown;
-        let own = |row: &Value| self.queued.iter().find(|it| it.submission == string(row, "input_id"));
+        let own = |row: &Value| self.queued.iter().find(|it| &*it.submission == string(row, "input_id"));
         let others = rows.iter().filter(|row| !is_shown || !is_first(row));
         let items = others
             .map(|row| said(own(row).map_or_else(|| Queued::parse(row).item, |it| it.item.clone())))
@@ -506,7 +507,7 @@ impl Transcript {
     fn join_messages(&mut self, rows: &[&Value]) -> Option<Change> {
         let begun = self.begun.as_ref()?;
         let is_first = |(index, row): &(usize, &&Value)| match &self.turn {
-            Some(turn) => row["admission_id"] == turn.as_str(),
+            Some(turn) => row["admission_id"] == **turn,
             None => *index == 0,
         };
         let is_there = |row: &(usize, &&Value)| {
@@ -515,7 +516,7 @@ impl Transcript {
         let missing = rows.iter().enumerate().filter(|row| !is_there(row)).map(|(_, row)| *row);
         let missing = missing.collect::<Vec<_>>();
         let words = |row: &&Value| {
-            let own = self.queued.iter().find(|it| it.submission == string(row, "input_id"));
+            let own = self.queued.iter().find(|it| &*it.submission == string(row, "input_id"));
             match own.map_or_else(|| Queued::parse(row).item, |it| it.item.clone()) {
                 Item::User(text) => Some(text),
                 // The stored rows say how Hermes shows it.
@@ -639,12 +640,12 @@ impl Transcript {
             self.generation = Some(generation);
         }
         match event.kind.as_str() {
-            "message.start" => self.start(event.message.as_deref(), payload),
+            "message.start" => self.start(event.message.as_ref(), payload),
             "message.delta" => self.reply_delta(payload),
             "message.interim" => self.reply_part_ends(payload),
             // A message that never had a turn, such as a cancelled one. The current turn goes on.
             "message.complete" if event.generation.is_none() && payload["outcome"].is_string() => {
-                self.cancelled(string(payload, "admission_id"))
+                self.cancelled(&AdmissionId::new(string(payload, "admission_id")))
             }
             "message.complete" => self.complete(payload),
             // Mostly funny words, which this app has no use for.
@@ -697,16 +698,16 @@ impl Transcript {
                 Vec::new()
             }
             "request.cancel" => {
-                let id = string(payload, "id");
+                let id = RequestId::new(string(payload, "id"));
                 let is_open = self.prompts.iter().any(|it| it.id == id);
-                self.settle(id);
+                self.settle(&id);
                 match is_open && string(payload, "reason") == "timeout" {
                     true => vec![self.push(Item::Notice("Hermes went on without your answer".into()))],
                     false => Vec::new(),
                 }
             }
             "approval.settled" | "clarify.settled" => {
-                self.settle(string(payload, "prompt_id"));
+                self.settle(&RequestId::new(string(payload, "prompt_id")));
                 Vec::new()
             }
             RESULT | "status.update" => {
@@ -741,8 +742,8 @@ impl Transcript {
         }
     }
 
-    pub fn settle(&mut self, prompt: &str) {
-        self.prompts.retain(|it| it.id != prompt);
+    pub fn settle(&mut self, prompt: &RequestId) {
+        self.prompts.retain(|it| it.id != *prompt);
     }
 
     /// Hermes doesn't wait for the answers about this computer any more. Says whether it did for any.
@@ -783,25 +784,28 @@ impl Transcript {
     }
 
     /// Whether the user sees the message that an app sent under this name: in the queue, or as the last one.
-    pub fn has(&self, submission: &str) -> bool {
-        self.queued.iter().any(|it| it.submission == submission) || self.has_asked(submission)
+    pub fn has(&self, submission: &SubmissionId) -> bool {
+        self.queued.iter().any(|it| it.submission == *submission) || self.has_asked(submission)
     }
 
     /// Whether the last message is the one that an app sent under this name.
-    fn has_asked(&self, submission: &str) -> bool {
-        let asked = self.asked.as_ref().filter(|it| it.0 == submission);
+    fn has_asked(&self, submission: &SubmissionId) -> bool {
+        let asked = self.asked.as_ref().filter(|it| it.0 == *submission);
         asked.is_some_and(|(_, key)| self.entries.iter().any(|entry| entry.key == *key))
     }
 
     /// A turn starts, which answers the message that the gateway calls `id`. If that is one of Hermes itself,
     /// `payload` can say in a few words what it is about. If a person wrote it, it can have the message.
-    fn start(&mut self, id: Option<&str>, payload: &Value) -> Vec<Change> {
+    fn start(&mut self, id: Option<&AdmissionId>, payload: &Value) -> Vec<Change> {
         let mut changes = Vec::new();
         let card = string(payload, "display_text");
         let live = live_message(payload);
         // What the app that sent it calls it. An older gateway doesn't say that.
-        let submission =
-            live.as_ref().map(|_| string(payload, "user_submission_id")).filter(|it| !it.is_empty());
+        let submission = live
+            .as_ref()
+            .map(|_| SubmissionId::new(string(payload, "user_submission_id")))
+            .filter(|it| !it.is_empty());
+        let submission = submission.as_ref();
         self.edited_starts(id, submission);
         if let Some(message) = id.and_then(|id| self.give_back(id, &mut changes)) {
             self.queued.push_front(message);
@@ -811,8 +815,8 @@ impl Transcript {
         // What the user sent has no card. If the gateway told its queue, it also told its name for a message.
         let is_user = card.is_empty();
         let is_named = |own: &Queued| match (own.id.as_deref(), id, submission) {
-            (_, _, Some(submission)) if own.submission == submission => true,
-            (Some(own), Some(id), _) => own == id,
+            (_, _, Some(submission)) if own.submission == *submission => true,
+            (Some(own), Some(id), _) => *own == **id,
             (_, _, Some(_)) => false,
             (None, Some(_), _) => is_user && !self.has_queue,
             (_, None, _) => is_user,
@@ -828,7 +832,7 @@ impl Transcript {
         };
         let queued = index.filter(|_| !is_sending).and_then(|index| self.queued.remove(index));
         let was_sending = self.phase == Phase::Sending;
-        self.turn = id.map(str::to_owned);
+        self.turn = id.cloned();
         self.phase = Phase::Working;
         self.segment = None;
         self.thinking = None;
@@ -839,7 +843,7 @@ impl Transcript {
         self.misses_question = false;
         if is_sending {
             let last = self.sending.take().map(|(_, key)| key);
-            self.asked = submission.map(str::to_owned).zip(last);
+            self.asked = submission.cloned().zip(last);
             self.begun = Some(Begun::new(last, true));
             return changes;
         }
@@ -881,7 +885,7 @@ impl Transcript {
         changes.extend(items.into_iter().map(|item| self.push(item)).collect::<Vec<_>>());
         let last = self.entries.last().map(|entry| entry.key);
         if !is_there && is_shown {
-            self.asked = submission.map(str::to_owned).zip(last);
+            self.asked = submission.cloned().zip(last);
         }
         self.begun = is_user.then(|| Begun::new(last, is_shown));
         changes
@@ -1253,7 +1257,7 @@ mod tests {
     fn follows_a_turn() {
         let mut chat = Transcript::default();
         assert_eq!(chat.activity(true), None);
-        chat.send("hi", "hi".into(), 1.);
+        chat.send(&"hi".into(), "hi".into(), 1.);
         assert_eq!(chat.activity(true).unwrap(), "Sending");
         chat.apply(&event("message.start", json!({"turn_id": "t"})));
         assert_eq!(chat.activity(true).unwrap(), "Thinking");
@@ -1290,7 +1294,7 @@ mod tests {
     #[test]
     fn drops_chunks_that_come_twice() {
         let mut chat = Transcript::default();
-        chat.send("hi", "hi".into(), 1.);
+        chat.send(&"hi".into(), "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&delta(0, 0, "🌴 a"));
         // The palm is two units, so this repeats all of it and adds one letter.
@@ -1306,7 +1310,7 @@ mod tests {
     #[test]
     fn text_goes_on_below_a_tool_call() {
         let mut chat = Transcript::default();
-        chat.send("hi", "hi".into(), 1.);
+        chat.send(&"hi".into(), "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&delta(0, 0, "one "));
         chat.apply(&event("tool.start", json!({"tool_id": "a", "name": "x"})));
@@ -1321,7 +1325,7 @@ mod tests {
     #[test]
     fn a_reply_without_chunks_is_shown_once() {
         let mut chat = Transcript::default();
-        chat.send("hi", "hi".into(), 1.);
+        chat.send(&"hi".into(), "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&event("message.interim", json!({"turn_id": "t", "segment": 0, "text": "Hello"})));
         chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
@@ -1339,7 +1343,7 @@ mod tests {
 
     pub fn working() -> Transcript {
         let mut chat = Transcript::default();
-        chat.send("one", "one".into(), 1.);
+        chat.send(&"one".into(), "one".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat
     }
@@ -1348,26 +1352,26 @@ mod tests {
     fn a_message_without_a_receipt_is_found_once_hermes_shows_it() {
         let lost = || {
             let mut chat = working();
-            chat.send("two", "two".into(), 2.);
-            assert!(chat.has("two") && !chat.has("three"));
-            chat.send_failed("two", "The connection is lost.".into());
-            assert!(!chat.has("two"));
+            chat.send(&"two".into(), "two".into(), 2.);
+            assert!(chat.has(&"two".into()) && !chat.has(&"three".into()));
+            chat.send_failed(&"two".into(), "The connection is lost.".into());
+            assert!(!chat.has(&"two".into()));
             chat
         };
         let mut chat = lost();
         chat.apply(&event("session.info", json!({"running": true, "pending": [waiting("two", "queued")]})));
-        assert!(chat.has("two"), "it waits");
+        assert!(chat.has(&"two".into()), "it waits");
         let mut chat = lost();
         let start = json!({"user_submission_id": "two", "user_text": "two"});
         chat.apply(&Event { message: Some("id-two".into()), ..event("message.start", start) });
-        assert!(chat.has("two"), "its turn runs");
+        assert!(chat.has(&"two".into()), "its turn runs");
         let row =
             |id: &str| json!({"role": "user", "text": "two", "display_metadata": {"submission_id": id}});
         // Another app sent the same words.
         for (id, is_it) in [("two", true), ("other", false)] {
             let mut chat = lost();
             chat.replace(&[row(id)]);
-            assert_eq!(chat.has("two"), is_it);
+            assert_eq!(chat.has(&"two".into()), is_it);
         }
     }
 
@@ -1406,7 +1410,7 @@ mod tests {
         }
         // It never waited here, and must not take the place of what the user sent.
         let mut chat = working();
-        chat.send("two", "two".into(), 2.);
+        chat.send(&"two".into(), "two".into(), 2.);
         chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
         chat.apply(&start(card));
         assert_eq!(items(&chat).pop(), Some(Item::Notice("Finished: make".into())));
@@ -1424,7 +1428,7 @@ mod tests {
         chat.apply(&event("message.complete", json!({"text": "It ended", "status": "complete"})));
         assert!(chat.is_stale);
         chat.apply(&running(json!([waiting("one", "queued")])));
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         chat.apply(&starts("id-one", ""));
         chat.apply(&running(json!([waiting("one", "started")])));
         assert_eq!(items(&chat), [ended.to_vec(), vec![Item::User("one".into())]].concat());
@@ -1435,7 +1439,7 @@ mod tests {
     pub fn sending() -> Transcript {
         let mut chat = Transcript::default();
         chat.join(&json!({"running": false, "pending": []}), &[], None);
-        chat.send("one", "one".into(), 1.);
+        chat.send(&"one".into(), "one".into(), 1.);
         chat
     }
 
@@ -1454,24 +1458,24 @@ mod tests {
         let mut chat = sending();
         chat.apply(&running(json!([waiting("one", "queued")])));
         chat.apply(&starts("id-one", ""));
-        assert_eq!(chat.accepted("one", "id-one"), []);
+        assert_eq!(chat.accepted(&"one".into(), &"id-one".into()), []);
         assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, false));
         // The receipt comes first.
         let mut chat = sending();
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         chat.apply(&starts("id-one", ""));
         assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, false));
         // An older gateway doesn't tell its queue.
         let mut chat = Transcript::default();
-        chat.send("one", "one".into(), 1.);
+        chat.send(&"one".into(), "one".into(), 1.);
         chat.apply(&starts("id-one", ""));
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, false));
         // The news about the queue came too late, so only the receipt says whose turn it is.
         let mut chat = sending();
         chat.apply(&starts("id-one", ""));
         assert_eq!((items(&chat).len(), chat.queued.len()), (0, 1));
-        assert_eq!(chat.accepted("one", "id-one"), [Change::Added]);
+        assert_eq!(chat.accepted(&"one".into(), &"id-one".into()), [Change::Added]);
         assert_eq!((items(&chat), chat.queued.len(), chat.is_stale), (one.to_vec(), 0, true));
     }
 
@@ -1481,9 +1485,9 @@ mod tests {
         for is_known in [false, true] {
             let mut chat = sending();
             if is_known {
-                chat.accepted("one", "id-one");
+                chat.accepted(&"one".into(), &"id-one".into());
             }
-            assert_eq!(chat.send("two", "two".into(), 2.), []);
+            assert_eq!(chat.send(&"two".into(), "two".into(), 2.), []);
             assert_eq!(chat.apply(&starts("id-other", "")), [Change::Removed(0)]);
             let own = is_known.then_some("id-one");
             assert_eq!(queue(&chat), [("one", own), ("two", None)]);
@@ -1491,7 +1495,7 @@ mod tests {
             // The stored rows are read when the turn ends, and don't have the message.
             chat.apply(&event("message.complete", json!({"text": "", "status": "complete"})));
             chat.replace(&[json!({"role": "user", "text": "other"})]);
-            chat.accepted("one", "id-one");
+            chat.accepted(&"one".into(), &"id-one".into());
             chat.apply(&starts("id-one", ""));
             assert_eq!(items(&chat), [Item::User("other".into()), Item::User("one".into())]);
             assert_eq!(queue(&chat), [("two", None)]);
@@ -1518,11 +1522,11 @@ mod tests {
         // The old connection says that it failed.
         let mut chat = sending();
         chat.join(&snapshot(json!([])), &[], None);
-        chat.send_failed("one", "No".into());
+        chat.send_failed(&"one".into(), "No".into());
         assert_eq!((items(&chat), chat.queued.len()), (vec![Item::Error("No".into())], 0));
         // Its turn has ended meanwhile, so the stored rows have it.
         let mut chat = sending();
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         chat.join(&snapshot(json!([])), &[], None);
         assert!(chat.queued.is_empty());
     }
@@ -1545,7 +1549,7 @@ mod tests {
             ([user.clone(), wake(), after.clone()], [said("@file:a two"), wake_line(), said("three")]),
         ] {
             let mut chat = working();
-            chat.send("two", "@file:a two".into(), 2.);
+            chat.send(&"two".into(), "@file:a two".into(), 2.);
             chat.apply(&running(order.clone().into()));
             assert_eq!(chat.queued.len(), 3);
             chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
@@ -1621,7 +1625,7 @@ mod tests {
         let info = rows([waiting("one", "queued"), wake(), waiting("three", "queued")]);
         let begin = [starts("id-one", ""), delta(0, 0, "I'll "), tool("tool.start")];
         follow(&mut chat, &begin);
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         follow(&mut chat, &[tool("tool.complete"), info, delta(1, 0, "Do"), delta(1, 2, "ne")]);
         assert_eq!(
             items(&chat)[..4],
@@ -1648,7 +1652,7 @@ mod tests {
         let mut chat = sending();
         chat.apply(&starts("id-wake", ""));
         chat.apply(&delta(0, 0, "I'll "));
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         // The message waits here as long as nobody has said that this turn answers it.
         assert_eq!((items(&chat).len(), chat.queued.len()), (1, 1));
         chat.apply(&info());
@@ -1666,7 +1670,7 @@ mod tests {
             chat.prepend(&[json!({"role": "user", "text": "older"})]);
             for (index, event) in [starts("id-one", ""), delta(0, 0, words), info()].iter().enumerate() {
                 if index == place {
-                    chat.accepted("one", "id-one");
+                    chat.accepted(&"one".into(), &"id-one".into());
                 }
                 chat.apply(event);
                 let own = items(&chat)
@@ -1676,7 +1680,7 @@ mod tests {
                 assert_eq!(own + chat.queued.len(), 1, "it is always there once: {place} {index}");
             }
             if place == 3 {
-                chat.accepted("one", "id-one");
+                chat.accepted(&"one".into(), &"id-one".into());
             }
             is_right(&chat, &[Item::User("older".into()), said("one"), wake_line(), assistant(words)]);
         }
@@ -1684,7 +1688,7 @@ mod tests {
         let mut chat = sending();
         chat.apply(&starts("id-one", ""));
         chat.apply(&delta(0, 0, words));
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         assert_eq!(items(&chat), [Item::User("one".into()), assistant(words)]);
         chat.prepend(&[json!({"role": "user", "text": "older"})]);
         chat.apply(&info());
@@ -1706,11 +1710,13 @@ mod tests {
         // The receipts, the start of the turn, the reply and what Hermes says about the queue come in any order.
         for place in 0..4 {
             let mut chat = sending();
-            chat.send("two", two.into(), 2.);
-            chat.send("three", "three".into(), 3.);
+            chat.send(&"two".into(), two.into(), 2.);
+            chat.send(&"three".into(), "three".into(), 3.);
             let accept = |chat: &mut Transcript, index: usize| {
                 if index == place {
-                    ["one", "two", "three"].iter().for_each(|it| _ = chat.accepted(it, &format!("id-{it}")));
+                    ["one", "two", "three"].iter().for_each(|it| {
+                        chat.accepted(&(*it).into(), &AdmissionId::new(format!("id-{it}")));
+                    });
                 }
             };
             let is_there_once = |chat: &Transcript, step: usize| {
@@ -1762,7 +1768,7 @@ mod tests {
         if !files.is_empty() {
             payload["user_attachment_refs"] = files.into();
         }
-        Event { message: Some(format!("id-{name}")), ..event("message.start", payload) }
+        Event { message: Some(AdmissionId::new(format!("id-{name}"))), ..event("message.start", payload) }
     }
 
     /// How often these words of the user are in the chat and in the queue.
@@ -1847,7 +1853,7 @@ mod tests {
             let mut chat = sending();
             assert_eq!(chat.apply(&start), [Change::Removed(0)]);
             assert_eq!((items(&chat).len(), queue(&chat)), (0, vec![("one", None)]));
-            assert_eq!(chat.accepted("one", "id-one"), [Change::Added]);
+            assert_eq!(chat.accepted(&"one".into(), &"id-one".into()), [Change::Added]);
             assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("one".into())], 0));
         }
     }
@@ -1874,14 +1880,14 @@ mod tests {
                     chat.entries.clear();
                 }
                 let own = "@image:`key/cat.png`\n\none";
-                chat.send("one", own.into(), 1.);
+                chat.send(&"one".into(), own.into(), 1.);
                 if is_queued {
                     chat.apply(&turn_ends());
                 }
                 for step in &order {
                     match step {
                         Step::Event(event) => follow(&mut chat, std::slice::from_ref(event)),
-                        Step::Answer => _ = chat.accepted("one", "id-one"),
+                        Step::Answer => _ = chat.accepted(&"one".into(), &"id-one".into()),
                     }
                     assert_eq!(count(&chat, "one"), 1, "{step:?} of {order:?}");
                 }
@@ -1912,11 +1918,11 @@ mod tests {
         for order in orders(&steps).into_iter().filter(is_sent) {
             for place in 0..=steps.len() {
                 let mut chat = idle();
-                chat.send("own", "Go on".into(), 1.);
+                chat.send(&"own".into(), "Go on".into(), 1.);
                 let mut has_other = false;
                 for (index, event) in order.iter().enumerate() {
                     if index == place {
-                        chat.accepted("own", "id-own");
+                        chat.accepted(&"own".into(), &"id-own".into());
                     }
                     follow(&mut chat, std::slice::from_ref(event));
                     // Before its turn starts, only the queue can say that there is another one.
@@ -1928,7 +1934,7 @@ mod tests {
                         "{place} {index} {order:?}"
                     );
                 }
-                chat.accepted("own", "id-own");
+                chat.accepted(&"own".into(), &"id-own".into());
                 assert_eq!((items(&chat).len(), chat.queued.len()), (1, 1));
                 // The own one is next.
                 follow(&mut chat, &[turn_ends(), starts_with("own", "Go on", &[])]);
@@ -1980,7 +1986,7 @@ mod tests {
         let mut chat = sending();
         chat.apply(&start);
         assert_eq!((count(&chat, "one"), chat.misses_question), (1, true));
-        chat.accepted("one", "id-one");
+        chat.accepted(&"one".into(), &"id-one".into());
         assert_eq!((items(&chat), chat.queued.len()), (vec![Item::User("one".into())], 0));
         let mut chat = idle();
         chat.apply(&start);
@@ -2011,7 +2017,7 @@ mod tests {
             row
         };
         let mut chat = working();
-        chat.send("two", "@file:a two".into(), 2.);
+        chat.send(&"two".into(), "@file:a two".into(), 2.);
         chat.apply(&running(json!([wake(), waiting("two", "queued")])));
         chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
         let info = running(json!([started(wake()), started(waiting("two", "queued"))]));
@@ -2029,7 +2035,7 @@ mod tests {
     fn a_turn_that_was_not_told_is_read_again() {
         for is_told in [true, false] {
             let mut chat = sending();
-            chat.accepted("one", "id-one");
+            chat.accepted(&"one".into(), &"id-one".into());
             chat.apply(&starts("id-one", ""));
             if is_told {
                 chat.apply(&running(json!([waiting("one", "started")])));
@@ -2042,10 +2048,10 @@ mod tests {
     #[test]
     fn failures_are_shown() {
         let mut chat = Transcript::default();
-        chat.send("one", "one".into(), 1.);
-        chat.send_failed("one", "No.".into());
+        chat.send(&"one".into(), "one".into(), 1.);
+        chat.send_failed(&"one".into(), "No.".into());
         assert_eq!((chat.phase, &items(&chat)[1]), (Phase::Idle, &Item::Error("No.".into())));
-        chat.send("two", "two".into(), 1.);
+        chat.send(&"two".into(), "two".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         chat.apply(&event("message.complete", json!({"text": "Out of credits", "status": "error"})));
         assert_eq!(items(&chat)[3], Item::Error("Out of credits".into()));
@@ -2054,7 +2060,7 @@ mod tests {
     #[test]
     fn asks_and_settles() {
         let mut chat = Transcript::default();
-        chat.send("hi", "hi".into(), 1.);
+        chat.send(&"hi".into(), "hi".into(), 1.);
         chat.apply(&event("message.start", json!({})));
         let ask = json!({"kind": "approval", "prompt_id": "p", "execution_generation": 7, "command": "rm x",
             "description": "deletes", "choices": ["once", "deny"]});
@@ -2114,7 +2120,7 @@ mod tests {
             chat.apply(&Event { kind: REQUEST.into(), payload, ..Event::default() });
         }
         assert!(chat.forget_commands() && !chat.forget_commands());
-        let left = chat.prompts.iter().map(|it| it.id.as_str()).collect::<Vec<_>>();
+        let left = chat.prompts.iter().map(|it| &*it.id).collect::<Vec<_>>();
         assert_eq!(left, ["srq-1"]);
     }
 
@@ -2135,7 +2141,7 @@ mod tests {
             chat.apply(&request("srq-1", "sudo"));
             chat.apply(&request("srq-2", "device.authorize"));
             chat.apply(&end);
-            let waiting: Vec<_> = chat.prompts.iter().map(|it| it.id.as_str()).collect();
+            let waiting: Vec<_> = chat.prompts.iter().map(|it| &*it.id).collect();
             assert_eq!((waiting, chat.phase), (vec!["srq-2"], Phase::Idle));
             chat.apply(&event("request.cancel", json!({"id": "srq-2", "reason": "interrupted"})));
             assert!(chat.prompts.is_empty());
@@ -2277,7 +2283,7 @@ mod tests {
         assert!(!chat.misses_question);
         // What was sent here is there already.
         chat.apply(&event("message.complete", json!({"text": "Hello", "status": "complete"})));
-        chat.send("two", "two".into(), 1.);
+        chat.send(&"two".into(), "two".into(), 1.);
         chat.apply(&event("message.start", json!({"turn_id": "v"})));
         assert!(!chat.misses_question);
     }
@@ -2307,7 +2313,7 @@ mod tests {
 
     pub fn stopped(row: i64) -> Transcript {
         let mut chat = Transcript::default();
-        chat.send("a", "@file:`/a.txt`\n\nRead it".into(), 1.);
+        chat.send(&"a".into(), "@file:`/a.txt`\n\nRead it".into(), 1.);
         chat.apply(&event("message.start", json!({"turn_id": "t"})));
         chat.apply(&stops_at_limit(row));
         chat.apply(&event("session.info", json!({"running": false, "pending": []})));
@@ -2331,7 +2337,7 @@ mod tests {
         // The user tries again, which forgets the message and sends it with its files, once.
         chat.rewind();
         assert!(chat.entries().is_empty());
-        chat.send("b", "@file:`/a.txt`\n\nRead it".into(), 2.);
+        chat.send(&"b".into(), "@file:`/a.txt`\n\nRead it".into(), 2.);
         assert_eq!((open(&chat), chat.entries().len()), (None, 1));
         chat.apply(&event("message.start", json!({"turn_id": "u"})));
         assert_eq!(open(&chat), None, "nothing can be sent while Hermes works");
@@ -2343,7 +2349,7 @@ mod tests {
 
         // It works at last.
         chat.rewind();
-        chat.send("c", "Read it".into(), 3.);
+        chat.send(&"c".into(), "Read it".into(), 3.);
         chat.apply(&event("message.start", json!({"turn_id": "v"})));
         chat.apply(&event("message.complete", json!({"text": "Done.", "status": "complete"})));
         assert_eq!(items(&chat), [Item::User("Read it".into()), assistant("Done.")]);
@@ -2352,7 +2358,7 @@ mod tests {
     #[test]
     fn what_comes_after_a_failure_closes_it() {
         let mut chat = stopped(4);
-        chat.send("b", "Another one".into(), 2.);
+        chat.send(&"b".into(), "Another one".into(), 2.);
         assert_eq!(open(&chat), None);
         chat.apply(&event("message.start", json!({"turn_id": "u"})));
         chat.apply(&event("message.complete", json!({"text": "Yes.", "status": "complete"})));
@@ -2402,7 +2408,7 @@ mod tests {
         assert_eq!(chat.entries().len(), 4);
         chat.rewind();
         assert_eq!(items(&chat), [Item::Notice("Background task finished".into()), assistant("Done")]);
-        chat.send("b", "Read it".into(), 2.);
+        chat.send(&"b".into(), "Read it".into(), 2.);
         assert_eq!(chat.entries().len(), 3);
     }
 

@@ -7,6 +7,7 @@ use super::{
 use crate::{
     ago::now,
     gateway::{self, Gateway},
+    ids::{ProfileId, RoomId},
     theme::{Theme, beside_text, icon_slot, loader, profile_dot, profile_hue, title_tooltip},
 };
 use gpui::{
@@ -33,8 +34,8 @@ pub struct Source {
     pub gateway: Option<Arc<Gateway>>,
     /// Its Hermes doesn't know groups.
     pub is_old: bool,
-    pub shown: Vec<SharedString>,
-    pub all: Vec<SharedString>,
+    pub shown: Vec<ProfileId>,
+    pub all: Vec<ProfileId>,
 }
 
 pub struct NewGroup {
@@ -46,7 +47,7 @@ pub struct NewGroup {
     /// What stands there if the user gives none.
     usual_name: String,
     /// The room of the group that is being made, or that was tried last.
-    room: String,
+    room: RoomId,
     is_busy: bool,
     error: Option<SharedString>,
     /// The same plan again, since the first try may have made the group.
@@ -93,7 +94,7 @@ impl NewGroup {
             picks: Vec::new(),
             name,
             usual_name: String::new(),
-            room: String::new(),
+            room: RoomId::default(),
             is_busy: false,
             error: None,
             again: None,
@@ -154,7 +155,7 @@ impl NewGroup {
             (None, Ok(draft)) => {
                 let name = Some(shorten(&self.name.read(cx).value())).filter(|name| !name.is_empty());
                 Plan {
-                    room: uuid::Uuid::new_v4().to_string(),
+                    room: RoomId::new(uuid::Uuid::new_v4().to_string()),
                     name: name.unwrap_or(draft.usual_name),
                     members: draft.members,
                     home: draft.home,
@@ -174,8 +175,8 @@ impl NewGroup {
         cx.notify();
     }
 
-    pub fn is_making(&self, room: &str) -> bool {
-        self.is_busy && self.room == room
+    pub fn is_making(&self, room: &RoomId) -> bool {
+        self.is_busy && self.room == *room
     }
 
     /// Says why there is no group. `again` is the plan if it can be tried once more, and `home` a machine that
@@ -223,7 +224,7 @@ impl NewGroup {
         let dimmed = |it: Div| if problem.is_some() && !is_picked { it.opacity(0.45) } else { it };
         let name = div().flex().flex_none().max_w(rems(11.)).items_center().gap_2();
         let name = name.child(beside_text().child(profile_dot(color)));
-        let name = dimmed(name.child(div().min_w_0().truncate().child(agent.place.profile.clone())));
+        let name = dimmed(name.child(div().min_w_0().truncate().child(agent.place.profile.text())));
         div()
             .id(("agent", index))
             .flex()

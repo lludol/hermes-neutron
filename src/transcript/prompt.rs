@@ -4,6 +4,7 @@ use super::{list, one_line, string};
 use crate::{
     device,
     effect::{self, Fact},
+    ids::RequestId,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -11,7 +12,7 @@ use std::collections::BTreeSet;
 /// Something that Hermes waits for the user to decide.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prompt {
-    pub id: String,
+    pub id: RequestId,
     pub generation: u64,
     pub kind: PromptKind,
     pub choices: Vec<String>,
@@ -114,13 +115,13 @@ impl Prompt {
     }
 
     fn of_request(request: &Value, kind: PromptKind) -> Option<Self> {
-        let id = request["id"].as_str()?.to_owned();
+        let id = RequestId::new(request["id"].as_str()?);
         Some(Self { id, generation: 0, kind, choices: Vec::new() })
     }
 
     /// What to send for a choice of an approval, or nothing if the user can't choose it now. `unticked` has the
     /// routines that the user doesn't want, each with the id of its prompt.
-    pub fn approval(&self, choice: &str, unticked: &BTreeSet<(String, u64)>) -> Option<Value> {
+    pub fn approval(&self, choice: &str, unticked: &BTreeSet<(RequestId, u64)>) -> Option<Value> {
         let answer = json!({"choice": choice});
         let PromptKind::Schedule { text, jobs, .. } = &self.kind else { return Some(answer) };
         if choice == "deny" {
@@ -157,7 +158,7 @@ impl Prompt {
             _ => return None,
         };
         Some(Self {
-            id: value["prompt_id"].as_str()?.to_owned(),
+            id: RequestId::new(value["prompt_id"].as_str()?),
             generation: value["execution_generation"].as_u64()?,
             kind,
             choices: list(&value["choices"]).filter_map(|it| Some(it.as_str()?.to_owned())).collect(),
@@ -225,8 +226,9 @@ mod tests {
 
     #[test]
     fn an_approval_names_routines_only_if_hermes_listed_them() {
-        let unticked =
-            |jobs: &[(&str, u64)]| jobs.iter().map(|(id, index)| (id.to_string(), *index)).collect();
+        let unticked = |jobs: &[(&str, u64)]| {
+            jobs.iter().map(|(id, index)| (RequestId::new(id.to_string()), *index)).collect()
+        };
         let (none, all) = (unticked(&[]), unticked(&[("p", 1), ("p", 2)]));
         let edit = approval(json!({"approval_kind": "schedule_edit", "choices": ["once", "deny"]}));
         for prompt in [approval(json!({})), edit, schedule(Value::Null)] {
@@ -264,7 +266,7 @@ mod tests {
             json!({"kind": "approval", "approval_kind": "schedule", "prompt_id": id, "execution_generation": 7,
                 "description": "Schedule these 2 jobs", "choices": ["once", "deny"], "jobs": two_jobs()})
         };
-        let unticked = BTreeSet::from([("p".to_owned(), 1)]);
+        let unticked = BTreeSet::from([("p".into(), 1)]);
         let included =
             |chat: &Transcript| chat.prompts[0].approval("once", &unticked).unwrap()["include"].clone();
         let mut chat = working();
@@ -310,6 +312,6 @@ mod tests {
         let open =
             json!([{"id": "srq-4", "method": "secret", "params": {"env_var": "KEY", "prompt": "The key"}}]);
         chat.join(&json!({"running": true, "open_requests": open}), &[], None);
-        assert_eq!(chat.prompts[0].id, "srq-4");
+        assert_eq!(chat.prompts[0].id, "srq-4".into());
     }
 }

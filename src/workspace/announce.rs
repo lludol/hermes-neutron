@@ -8,6 +8,7 @@ use crate::{
         mail::Item,
     },
     preferences::Preferences,
+    routines::RoutineKey,
     routines::job::Outcome,
     tiles::Tab,
 };
@@ -83,7 +84,11 @@ impl Workspace {
 
     /// The list of the inbox doesn't say whether a run failed, so the runs of the routine are asked for.
     fn announce_one(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
-        let routine = ChatKey { id: item.job.clone(), ..item.key.clone() };
+        let routine = RoutineKey {
+            id: item.job.clone(),
+            machine: item.key.machine.clone(),
+            profile: item.key.profile.clone(),
+        };
         let runs = self.routines.update(cx, |routines, cx| routines.runs(&routine, 5, cx));
         cx.spawn_in(window, async move |this, cx| {
             // Without an answer, the notification says only what the result says.
@@ -101,7 +106,7 @@ impl Workspace {
                 let (title, text) =
                     announce::one(&item, origin.as_deref(), preferences.notifies_text, has_failed);
                 // Not that of the chat, which has its own notifications if the user goes on with it.
-                let tag: SharedString = format!("{SUMMARY}/{}", tag(&item.key)).into();
+                let tag: SharedString = format!("{SUMMARY}/{}", tag(item.key.parts())).into();
                 this.announcer.remember(tag.clone(), item.chat());
                 this.notify(tag, title.into(), &text, cx);
             })
@@ -157,7 +162,11 @@ mod tests {
     fn only_the_last_notifications_are_remembered() {
         let mut announcer = Announcer::default();
         let chat = |id: usize| {
-            let key = ChatKey { machine: "m".into(), profile: "p".into(), id: id.to_string().into() };
+            let key = ChatKey {
+                machine: "m".into(),
+                profile: "p".into(),
+                id: crate::ids::ChatId::new(id.to_string()),
+            };
             ChatRef { key, title: "A".into() }
         };
         let tag = |id: usize| SharedString::from(id.to_string());

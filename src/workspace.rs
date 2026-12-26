@@ -16,18 +16,19 @@ use self::{
 };
 use crate::{
     api::{Refusal, Session},
-    chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Status, Unsent, resend::Resends},
+    chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, resend::Resends},
     config::{self, Machine},
     device::{self, Route},
     files::{self, Copies},
     gateway::{self, Gateway, Offer},
-    groups::{Groups, rooms::RoomRef},
+    groups::Groups,
+    ids::{ChatId, ProfileId, RequestId},
     inbox::{Inbox, InboxEvent},
     layout::Layout,
     limits::{Limits, Why},
     preferences::Preferences,
     routine::RoutineView,
-    routines::{RoutineRef, Routines},
+    routines::Routines,
     settings::{
         self, MachineState, SettingsEvent, SettingsView,
         defaults::{self, Defaults, DefaultsEvent},
@@ -329,8 +330,8 @@ impl Workspace {
         match (shortcut, active) {
             (Shortcut::NewChat, active) => {
                 let current = active.map(|tab| {
-                    let key = tab.key(cx);
-                    (key.machine.clone(), key.profile.clone())
+                    let (machine, profile, _) = tab.key(cx);
+                    (machine.clone(), profile.clone())
                 });
                 // A group can be open without its machine.
                 let current = current.filter(|(machine, _)| self.host(machine).is_some());
@@ -387,10 +388,7 @@ impl Workspace {
     fn restore_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = store::layout() else { return };
         let layout = layout.filter_map(|tab: TabRef| {
-            let (TabRef::Chat(ChatRef { key, .. })
-            | TabRef::Room(RoomRef { room: key, .. })
-            | TabRef::Routine(RoutineRef { routine: key, .. })) = &tab;
-            self.host(&key.machine)?;
+            self.host(tab.key().0)?;
             Some(match tab {
                 TabRef::Chat(chat) => Tab::Chat(self.new_chat(chat, window, cx)),
                 TabRef::Room(room) => Tab::Room(self.new_room(room, window, cx)),
@@ -476,7 +474,7 @@ impl Workspace {
                 self.ahead.retain(|ahead| ahead.key != *key);
                 self.drafts.remove(key);
                 Resends::retain(cx, |copy| copy.chat != *key || !copy.is_unsaved());
-                Copies::chat_left(&key.machine, &key.profile, None, &key.id, cx);
+                Copies::chat_left(key, cx);
                 self.chats_changed(&key.machine, cx);
             }
             SidebarEvent::Marked { key, is_unread } => {
@@ -518,11 +516,11 @@ impl Workspace {
     fn open_new(
         &mut self,
         machine: SharedString,
-        profile: SharedString,
+        profile: ProfileId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<ChatView>> {
-        let key = ChatKey { machine, profile, id: SharedString::default() };
+        let key = ChatKey { machine, profile, id: ChatId::default() };
         self.open(&ChatRef { key: key.clone(), title: "New chat".into() }, window, cx);
         self.find(&key, cx)
     }
@@ -922,8 +920,8 @@ impl Workspace {
     fn take_overviews(
         &mut self,
         id: &SharedString,
-        profiles: Vec<SharedString>,
-        answers: Vec<Option<HashMap<String, Counts>>>,
+        profiles: Vec<ProfileId>,
+        answers: Vec<Option<HashMap<ChatId, Counts>>>,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(host) = self.hosts.iter_mut().find(|host| host.machine.id == *id) else { return false };
@@ -1000,7 +998,7 @@ impl Workspace {
                 Route::Chat(index) => chats[index].update(cx, |chat, cx| chat.serve(event, cx)),
                 Route::Wait => waiting.push(event),
                 Route::Answer(answer) => {
-                    gateway.settle(request["id"].as_str().unwrap_or_default(), answer);
+                    gateway.settle(&RequestId::new(request["id"].as_str().unwrap_or_default()), answer);
                 }
             }
         }
@@ -1183,7 +1181,7 @@ impl Workspace {
                 ChatEvent::Asks => "Hermes needs your answer.",
             };
             if !window.is_window_active() {
-                let (tag, title) = (tag(&chat.read(cx).key), chat.read(cx).title().clone());
+                let (tag, title) = (tag(chat.read(cx).key.parts()), chat.read(cx).title().clone());
                 this.notify(tag, title, text, cx);
             }
         })
@@ -1208,7 +1206,7 @@ impl Workspace {
         if self.show_announced(notified, window, cx) {
             return;
         }
-        let is_notified = |chat: &&Entity<ChatView>| tag(&chat.read(cx).key) == *notified;
+        let is_notified = |chat: &&Entity<ChatView>| tag(chat.read(cx).key.parts()) == *notified;
         let open = self.tiles.read(cx).layout().tabs().find(|tab| tag(tab.key(cx)) == *notified).cloned();
         if let Some(tab) = open {
             self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
@@ -1357,12 +1355,12 @@ fn statuses(answer: &Value) -> Statuses {
         "starting" | "working" | "streaming" => Some(Status::Working),
         _ => None,
     };
-    chats.filter_map(|chat| Some((chat["session_key"].as_str()?.to_owned(), status(chat)?))).collect()
+    chats.filter_map(|chat| Some((ChatId::new(chat["session_key"].as_str()?), status(chat)?))).collect()
 }
 
 /// Reads what goes on in the chats of a profile besides their turns. There is none if Hermes is too old for it,
 /// and none inside if that failed.
-async fn read_overview(gateway: &Gateway, profile: &SharedString) -> Option<Option<HashMap<String, Counts>>> {
+async fn read_overview(gateway: &Gateway, profile: &ProfileId) -> Option<Option<HashMap<ChatId, Counts>>> {
     match gateway.call("subagent.roster", json!({"profile": profile})).await {
         Ok(answer) => Some(Some(work::overview(&answer))),
         Err(error) => (!gateway::is_unknown(&error)).then_some(None),
@@ -1407,8 +1405,8 @@ fn withdraw_computer(gateway: &Gateway) {
 }
 
 /// Names a chat's notification.
-fn tag(key: &ChatKey) -> SharedString {
-    format!("{}/{}/{}", key.machine, key.profile, key.id).into()
+fn tag((machine, profile, id): Parts) -> SharedString {
+    format!("{machine}/{profile}/{id}").into()
 }
 
 /// What the task needs that keeps one machine connected. The task ends when the machine is removed.

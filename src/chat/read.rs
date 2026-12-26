@@ -3,6 +3,7 @@
 use super::{ChatEvent, ChatKey, ChatView, Heard, Loading};
 use crate::{
     gateway::{Gateway, Refusal, Subscription},
+    ids::{ChatId, ProfileId},
     limits::Why,
     transcript::{self, Event, Item, Phase, Prompt, PromptKind},
 };
@@ -39,11 +40,7 @@ pub struct Page {
 impl Page {
     /// Reads the newest messages of a chat, without following it.
     pub async fn read_ahead(gateway: &Gateway, key: &ChatKey) -> Result<Self> {
-        read_page(
-            gateway,
-            newest_page(json!({"session_id": key.id.as_str(), "profile": key.profile.as_str()})),
-        )
-        .await
+        read_page(gateway, newest_page(json!({"session_id": key.id, "profile": key.profile}))).await
     }
 }
 
@@ -121,8 +118,8 @@ impl ChatView {
         let Opened { snapshot, subscription, page, events, missed, last_seq } = opened;
         self.loading = Loading::Done;
         if let Some(id) = snapshot["session_id"].as_str() {
-            self.session_id = id.to_owned();
-            self.files.update(cx, |files, _| files.set_chat(id));
+            self.session_id = ChatId::new(id);
+            self.files.update(cx, |files, _| files.set_chat(&self.session_id));
         }
         self.model.open(&snapshot);
         self.context_read(&snapshot, &page.rows, cx);
@@ -316,9 +313,10 @@ async fn read_chat(
     mut since: Value,
     heard: Heard,
 ) -> Result<Opened> {
-    let profile = resume["profile"].clone();
+    let id = |name: &str| resume[name].as_str().unwrap_or_default().to_owned();
+    let (session, profile) = (ChatId::new(id("session_id")), ProfileId::new(id("profile")));
     // The chat may be left, or end what it had, before the answer comes.
-    let _asking = Subscription::ask(gateway, &resume["session_id"], &profile);
+    let _asking = Subscription::ask(gateway, &session, &profile);
     // Both have to end even if one fails, since the first one subscribes.
     let (snapshot, page) = futures::join!(gateway.call("session.resume", resume), read_page(gateway, page));
     let snapshot = snapshot?;

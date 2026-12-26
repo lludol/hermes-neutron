@@ -8,6 +8,7 @@ use super::{
 use crate::{
     api::{Chat, Client, HAS_NEWS, Session},
     chat::{ChatKey, ChatRef, Status},
+    ids::{ChatId, ProfileId},
     seen::Reading,
     store,
     transcript::Event,
@@ -273,19 +274,19 @@ impl Sidebar {
         &mut self,
         id: &SharedString,
         session: Session,
-        mut changed: HashSet<(SharedString, String)>,
+        mut changed: HashSet<(ProfileId, ChatId)>,
         recent: &[Chat],
         cx: &mut Context<Self>,
     ) {
         for chat in recent {
-            changed.remove(&(chat.profile().to_owned().into(), chat.id.clone()));
+            changed.remove(&(chat.profile(), chat.id.clone()));
         }
         if changed.is_empty() {
             return;
         }
         // Most others are subagents and runs of routines.
         let is_changed = |row: &&Row| {
-            row.key.machine == *id && changed.contains(&(row.key.profile.clone(), row.key.id.to_string()))
+            row.key.machine == *id && changed.contains(&(row.key.profile.clone(), row.key.id.clone()))
         };
         let keys: Vec<_> = self.rows.iter().filter(is_changed).map(|row| row.key.clone()).collect();
         if keys.is_empty() {
@@ -344,12 +345,12 @@ impl Sidebar {
 }
 
 /// The profiles and ids of the chats that `sessions.changed` names. An older Hermes names none.
-fn changed_chats(payload: &Value) -> Vec<(SharedString, String)> {
+fn changed_chats(payload: &Value) -> Vec<(ProfileId, ChatId)> {
     let changes = payload["changes"].as_array().into_iter().flatten();
     let chats = changes.filter_map(|change| {
-        let profile: SharedString = change["profile"].as_str()?.to_owned().into();
+        let profile = ProfileId::new(change["profile"].as_str()?);
         let ids = change["session_ids"].as_array()?.iter().filter_map(Value::as_str);
-        Some(ids.map(move |id| (profile.clone(), id.to_owned())))
+        Some(ids.map(move |id| (profile.clone(), ChatId::new(id))))
     });
     chats.flatten().collect()
 }
@@ -372,10 +373,7 @@ mod tests {
             {"profile": "home", "seq": 2, "full_refresh": true},
             {"session_ids": ["d"]},
         ]});
-        assert_eq!(
-            changed_chats(&payload),
-            [("work".into(), "a".to_owned()), ("work".into(), "b".to_owned())]
-        );
+        assert_eq!(changed_chats(&payload), [("work".into(), "a".into()), ("work".into(), "b".into())]);
         assert_eq!(changed_chats(&json!({})), []);
         assert_eq!(changed_chats(&Value::Null), []);
     }

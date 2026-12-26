@@ -5,7 +5,11 @@
 //! The own files of the user, which he attached to a message, never get here.
 
 use super::transfer::{Transfer, cant_write};
-use crate::{ago::now, refs, store};
+use crate::{
+    ago::now,
+    ids::{ProfileId, RoomId},
+    refs, store,
+};
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::executor::block_on;
 use gpui::{App, BorrowAppContext, Global, SharedString};
@@ -35,24 +39,23 @@ const REMEMBERED: u64 = 90;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Source {
     machine: SharedString,
-    profile: SharedString,
+    profile: ProfileId,
     /// Only for a file of a group, which its id alone names: two connections can lead to the same one.
     #[serde(default)]
-    group: Option<SharedString>,
+    group: Option<RoomId>,
     /// The path on the machine, or the id of the file in the group.
     path: String,
     name: String,
 }
 
 impl Source {
-    pub fn in_chat(machine: &SharedString, profile: &SharedString, path: &str) -> Self {
+    pub fn in_chat(machine: &SharedString, profile: &ProfileId, path: &str) -> Self {
         let (machine, profile) = (machine.clone(), profile.clone());
         Self { machine, profile, group: None, path: path.to_owned(), name: refs::name(path).to_owned() }
     }
 
-    pub fn in_group(group: &SharedString, id: &str, name: &str) -> Self {
-        let (machine, profile, group) =
-            (SharedString::default(), SharedString::default(), Some(group.clone()));
+    pub fn in_group(group: &RoomId, id: &str, name: &str) -> Self {
+        let (machine, profile, group) = (SharedString::default(), ProfileId::default(), Some(group.clone()));
         Self { machine, profile, group, path: id.to_owned(), name: name.to_owned() }
     }
 
@@ -294,12 +297,12 @@ impl Copies {
     }
 
     /// A chat was archived or deleted, or a group was deleted. What only it had goes with the next cleaning.
-    pub(super) fn leave(&self, machine: &str, profile: &str, group: Option<&str>, chat: &str) {
+    pub(super) fn leave(&self, machine: &str, profile: &ProfileId, group: Option<&RoomId>, chat: &str) {
         let mut book = self.book();
         for entry in book.entries.values_mut() {
             let source = &entry.source;
-            let is_near = &*source.machine == machine && &*source.profile == profile;
-            if is_near && source.group.as_deref() == group {
+            let is_near = &*source.machine == machine && source.profile == *profile;
+            if is_near && source.group.as_ref() == group {
                 entry.chats.retain(|it| it != chat);
             }
         }
@@ -615,6 +618,18 @@ mod tests {
     }
 
     #[test]
+    fn the_record_of_earlier_versions_stays_the_same() {
+        let record = concat!(
+            r#"[{"machine":"m","profile":"work","group":null,"path":"/srv/a.txt","name":"a.txt","chats":["c1"],"#,
+            r#""shown_at":1,"copy":{"size":2,"changed":3},"opened_at":4,"is_moved":false,"saved":"/home/a.txt"},"#,
+            r#"{"machine":"","profile":"","group":"r1","path":"f1","name":"b.txt","chats":["r1"],"#,
+            r#""shown_at":1,"copy":null,"opened_at":0,"is_moved":false,"saved":null}]"#,
+        );
+        let read: Vec<Entry> = serde_json::from_str(record).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), record);
+    }
+
+    #[test]
     fn never_replaces_a_file() {
         let kit = Kit::new();
         let names = [0; 3].map(|_| free_path(&kit.root, "a.txt").unwrap().file_name().unwrap().to_owned());
@@ -625,13 +640,16 @@ mod tests {
     fn each_file_has_its_own_folder() {
         // Copies are found by it after an update of the app, so it must never change.
         assert_eq!(file(PATH).id(), "0e574cfa3fe77b29");
-        let (a, b, c) = ("a".into(), "b".into(), "ab".into());
+        let [a, b, c] = ["a", "b", "ab"].map(SharedString::from);
+        let in_chat = |machine: &SharedString, chat: &SharedString, path| {
+            Source::in_chat(machine, &ProfileId::new(chat.clone()), path)
+        };
         let ids = [
-            Source::in_chat(&a, &b, "/x"),
-            Source::in_chat(&c, &"".into(), "/x"),
-            Source::in_chat(&b, &a, "/x"),
-            Source::in_chat(&a, &b, "/y"),
-            Source::in_group(&a, "/x", "x"),
+            in_chat(&a, &b, "/x"),
+            in_chat(&c, &"".into(), "/x"),
+            in_chat(&b, &a, "/x"),
+            in_chat(&a, &b, "/y"),
+            Source::in_group(&RoomId::new(a.clone()), "/x", "x"),
         ];
         assert_eq!(ids.iter().map(Source::id).collect::<HashSet<_>>().len(), ids.len());
     }

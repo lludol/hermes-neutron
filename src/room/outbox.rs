@@ -5,7 +5,11 @@
 //! it leaves the box, it is on the disk too, with whether Hermes may have got it.
 
 use super::log::{Item, Kind, Log, PENDING, RoomFile};
-use crate::{attachment::Attachment, groups::rooms::RoomRef};
+use crate::{
+    attachment::Attachment,
+    groups::rooms::RoomRef,
+    ids::{EventId, RoomId},
+};
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +23,7 @@ const SETTLED: f64 = 60.;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Unsent {
     /// Hermes takes a message with the same id only once.
-    pub event: String,
+    pub event: EventId,
     pub payload: Value,
     /// The last event that the room had before.
     pub after: u64,
@@ -50,7 +54,7 @@ pub struct Message {
 /// What the message to a room was when a question about the room began.
 #[derive(Clone, Debug)]
 pub struct Mark {
-    event: String,
+    event: EventId,
     sent_at: f64,
     is_settled: bool,
 }
@@ -78,7 +82,7 @@ pub enum Answer {
 
 /// There is at most one message for each room, however many connections lead to it.
 #[derive(Default)]
-pub struct Outbox(HashMap<String, Message>);
+pub struct Outbox(HashMap<RoomId, Message>);
 
 impl Message {
     pub fn text(&self) -> &str {
@@ -141,7 +145,7 @@ impl Message {
 
 impl Outbox {
     /// Takes over what the app had begun when it ended.
-    pub fn load(saved: BTreeMap<String, Unsent>) -> Self {
+    pub fn load(saved: BTreeMap<RoomId, Unsent>) -> Self {
         let message = |unsent: Unsent| {
             let is_doubtful = !unsent.is_held;
             let stage = if is_doubtful { Stage::Unknown } else { Stage::Unsent };
@@ -151,17 +155,17 @@ impl Outbox {
     }
 
     /// What has to be on the disk.
-    pub fn saved(&self) -> BTreeMap<String, Unsent> {
+    pub fn saved(&self) -> BTreeMap<RoomId, Unsent> {
         let messages = self.0.iter().filter(|(_, message)| !matches!(message.stage, Stage::Arrived(_)));
         messages.map(|(room, message)| (room.clone(), message.unsent.clone())).collect()
     }
 
-    pub fn get(&self, room: &str) -> Option<&Message> {
+    pub fn get(&self, room: &RoomId) -> Option<&Message> {
         self.0.get(room)
     }
 
     /// All that can change of a message while it is here, to tell whether something did.
-    pub fn state(&self, room: &str) -> Option<impl PartialEq + use<>> {
+    pub fn state(&self, room: &RoomId) -> Option<impl PartialEq + use<>> {
         let message = self.get(room)?;
         let Message { unsent, stage, why, is_doubtful, is_checked, .. } = message;
         Some((unsent.clone(), *stage, why.clone(), *is_doubtful, *is_checked))
@@ -173,8 +177,15 @@ impl Outbox {
     }
 
     /// Takes a new message. There is no space for it while another one is here.
-    pub fn start(&mut self, room: RoomRef, event: &str, payload: Value, after: u64, files: Vec<Attachment>) {
-        let (id, event) = (room.room.id.to_string(), event.to_owned());
+    pub fn start(
+        &mut self,
+        room: RoomRef,
+        event: &EventId,
+        payload: Value,
+        after: u64,
+        files: Vec<Attachment>,
+    ) {
+        let (id, event) = (room.room.id.clone(), event.clone());
         let unsent = Unsent {
             event,
             payload,
@@ -191,7 +202,7 @@ impl Outbox {
 
     /// The user wants a message to be sent once more, with the same id. Returns the files that Hermes needs
     /// first.
-    pub fn again(&mut self, room: &str) -> Option<Vec<Attachment>> {
+    pub fn again(&mut self, room: &RoomId) -> Option<Vec<Attachment>> {
         let message = self.0.get_mut(room).filter(|message| message.is_whole())?;
         message.stage = match message.stage {
             Stage::Unknown => Stage::Going,
@@ -203,8 +214,8 @@ impl Outbox {
     }
 
     /// From now on, Hermes may have the message. Returns what to send.
-    pub fn go(&mut self, room: &str, event: &str, files: Vec<Value>, now: f64) -> Option<Value> {
-        let message = self.0.get_mut(room).filter(|message| message.unsent.event == event)?;
+    pub fn go(&mut self, room: &RoomId, event: &EventId, files: Vec<Value>, now: f64) -> Option<Value> {
+        let message = self.0.get_mut(room).filter(|message| message.unsent.event == *event)?;
         if !files.is_empty() {
             message.unsent.payload["attachments"] = files.into();
         }
@@ -215,8 +226,8 @@ impl Outbox {
 
     /// Takes over what came of a try. The answer can be late, and then says nothing about the message that is
     /// here now.
-    pub fn answer(&mut self, room: &str, event: &str, answer: Answer) {
-        let Some(message) = self.0.get_mut(room).filter(|message| message.unsent.event == event) else {
+    pub fn answer(&mut self, room: &RoomId, event: &EventId, answer: Answer) {
+        let Some(message) = self.0.get_mut(room).filter(|message| message.unsent.event == *event) else {
             return;
         };
         match answer {
@@ -236,14 +247,14 @@ impl Outbox {
     }
 
     /// Remembers what a question that begins now can say about a message.
-    pub fn mark(&self, room: &str, now: f64) -> Option<Mark> {
+    pub fn mark(&self, room: &RoomId, now: f64) -> Option<Mark> {
         let message = self.get(room).filter(|it| matches!(it.stage, Stage::Arrived(_) | Stage::Unknown))?;
         let sent_at = message.unsent.sent_at;
         Some(Mark { event: message.unsent.event.clone(), sent_at, is_settled: now - sent_at >= SETTLED })
     }
 
     /// Hermes had this last event when it was asked.
-    pub fn check(&mut self, room: &str, mark: &Mark, latest: u64) {
+    pub fn check(&mut self, room: &RoomId, mark: &Mark, latest: u64) {
         let is_same =
             |it: &&mut Message| (&it.unsent.event, it.unsent.sent_at) == (&mark.event, mark.sent_at);
         let Some(message) = self.0.get_mut(room).filter(is_same) else { return };
@@ -257,12 +268,12 @@ impl Outbox {
         }
     }
 
-    pub fn is_in(&self, room: &str, log: &Log) -> bool {
+    pub fn is_in(&self, room: &RoomId, log: &Log) -> bool {
         self.get(room).is_some_and(|message| message.is_in(log))
     }
 
     /// Gives a message away: to the log, which has it now, or back to the user.
-    pub fn take(&mut self, room: &str) -> Option<Message> {
+    pub fn take(&mut self, room: &RoomId) -> Option<Message> {
         self.0.remove(room)
     }
 }
@@ -285,12 +296,12 @@ mod tests {
 
     fn outbox(event: &str, text: &str, after: u64) -> Outbox {
         let mut outbox = Outbox::default();
-        outbox.start(at(ROOM), event, payload(text), after, Vec::new());
+        outbox.start(at(ROOM), &event.into(), payload(text), after, Vec::new());
         outbox
     }
 
     fn stage(outbox: &Outbox) -> Option<Stage> {
-        outbox.get(ROOM).map(|message| message.stage)
+        outbox.get(&ROOM.into()).map(|message| message.stage)
     }
 
     /// A log that was read after `start`, with these messages of the user.
@@ -316,27 +327,27 @@ mod tests {
         let mut outbox = outbox("a", "Hi", 5);
         // It waits for a permission, or for its files.
         assert_eq!(stage(&restart(&outbox)), Some(Stage::Unsent), "the words are lost");
-        outbox.go(ROOM, "a", Vec::new(), 1000.);
+        outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
         assert_eq!(stage(&restart(&outbox)), Some(Stage::Unknown));
-        outbox.answer(ROOM, "a", Answer::Unknown);
+        outbox.answer(&ROOM.into(), &"a".into(), Answer::Unknown);
         assert_eq!(stage(&restart(&outbox)), Some(Stage::Unknown));
-        outbox.answer(ROOM, "a", Answer::Arrived(Some(6)));
+        outbox.answer(&ROOM.into(), &"a".into(), Answer::Arrived(Some(6)));
         assert_eq!(stage(&restart(&outbox)), None, "Hermes has it, so the log shows it");
     }
 
     #[test]
     fn a_refused_message_stays_until_somebody_takes_it() {
         let mut outbox = outbox("a", "Hi", 5);
-        outbox.go(ROOM, "a", vec![json!({"attachment_id": "f"})], 1000.);
-        outbox.answer(ROOM, "a", Answer::Refused("No.".into()));
+        outbox.go(&ROOM.into(), &"a".into(), vec![json!({"attachment_id": "f"})], 1000.);
+        outbox.answer(&ROOM.into(), &"a".into(), Answer::Refused("No.".into()));
         // Nobody may look at the room, and the app can end.
         assert_eq!((stage(&outbox), stage(&restart(&outbox))), (Some(Stage::Unsent), Some(Stage::Unsent)));
-        assert!(!outbox.is_in(ROOM, &log(5, &["Hi"])), "another app wrote the same");
-        assert!(outbox.get(ROOM).unwrap().unsent.payload["attachments"].is_null());
+        assert!(!outbox.is_in(&ROOM.into(), &log(5, &["Hi"])), "another app wrote the same");
+        assert!(outbox.get(&ROOM.into()).unwrap().unsent.payload["attachments"].is_null());
         // It can go out again, as the same message.
-        assert!(outbox.again(ROOM).is_some());
+        assert!(outbox.again(&ROOM.into()).is_some());
         assert_eq!(
-            (stage(&outbox), outbox.go(ROOM, "a", vec![], 1000.)),
+            (stage(&outbox), outbox.go(&ROOM.into(), &"a".into(), vec![], 1000.)),
             (Some(Stage::Waiting), Some(payload("Hi")))
         );
     }
@@ -345,49 +356,52 @@ mod tests {
     fn a_late_answer_leaves_the_next_message_alone() {
         for late in [Answer::Arrived(Some(6)), Answer::Unknown, Answer::Refused("No.".into())] {
             let mut outbox = outbox("a", "Yes", 5);
-            outbox.go(ROOM, "a", Vec::new(), 1000.);
+            outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
             // The log has it before the answer comes, and the user writes the same once more.
-            assert!(outbox.is_in(ROOM, &log(5, &["Yes"])));
-            outbox.take(ROOM);
-            outbox.start(at(ROOM), "b", payload("Yes"), 6, Vec::new());
-            outbox.answer(ROOM, "a", late);
+            assert!(outbox.is_in(&ROOM.into(), &log(5, &["Yes"])));
+            outbox.take(&ROOM.into());
+            outbox.start(at(ROOM), &"b".into(), payload("Yes"), 6, Vec::new());
+            outbox.answer(&ROOM.into(), &"a".into(), late);
             assert_eq!(stage(&outbox), Some(Stage::Waiting));
-            assert!(outbox.go(ROOM, "a", Vec::new(), 1000.).is_none(), "only the new one can go out");
-            outbox.go(ROOM, "b", Vec::new(), 1000.);
-            assert!(!outbox.is_in(ROOM, &log(5, &["Yes"])), "that is the first one");
-            assert_eq!(outbox.saved()[ROOM].event, "b", "nobody would learn that it was lost");
-            assert!(outbox.is_in(ROOM, &log(5, &["Yes", "Yes"])));
+            assert!(
+                outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.).is_none(),
+                "only the new one can go out"
+            );
+            outbox.go(&ROOM.into(), &"b".into(), Vec::new(), 1000.);
+            assert!(!outbox.is_in(&ROOM.into(), &log(5, &["Yes"])), "that is the first one");
+            assert_eq!(outbox.saved()[ROOM].event, "b".into(), "nobody would learn that it was lost");
+            assert!(outbox.is_in(&ROOM.into(), &log(5, &["Yes", "Yes"])));
         }
     }
 
     #[test]
     fn finds_a_message_that_is_older_than_the_log_here() {
         let mut outbox = outbox("a", "Hi", 5);
-        outbox.go(ROOM, "a", Vec::new(), 1000.);
-        outbox.answer(ROOM, "a", Answer::Unknown);
+        outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
+        outbox.answer(&ROOM.into(), &"a".into(), Answer::Unknown);
         let late = log(300, &["Something else"]);
-        assert!(!outbox.is_in(ROOM, &late) && !outbox.get(ROOM).unwrap().is_covered(&late));
+        assert!(!outbox.is_in(&ROOM.into(), &late) && !outbox.get(&ROOM.into()).unwrap().is_covered(&late));
         // Hermes has it already, and says where.
-        outbox.again(ROOM);
-        outbox.go(ROOM, "a", Vec::new(), 1000.);
-        outbox.answer(ROOM, "a", Answer::Arrived(Some(6)));
-        assert!(outbox.is_in(ROOM, &late), "the message box is blocked");
+        outbox.again(&ROOM.into());
+        outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
+        outbox.answer(&ROOM.into(), &"a".into(), Answer::Arrived(Some(6)));
+        assert!(outbox.is_in(&ROOM.into(), &late), "the message box is blocked");
     }
 
     #[test]
     fn a_refusal_of_a_second_try_proves_nothing() {
         for is_restarted in [false, true] {
             let mut outbox = outbox("a", "Hi", 5);
-            outbox.go(ROOM, "a", Vec::new(), 1000.);
-            outbox.answer(ROOM, "a", Answer::Unknown);
+            outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
+            outbox.answer(&ROOM.into(), &"a".into(), Answer::Unknown);
             if is_restarted {
                 outbox = restart(&outbox);
             }
-            outbox.again(ROOM);
+            outbox.again(&ROOM.into());
             // The first one may be there, so this doesn't say that it isn't.
             assert_eq!(stage(&restart(&outbox)), Some(Stage::Unknown));
-            outbox.go(ROOM, "a", Vec::new(), 1000.);
-            outbox.answer(ROOM, "a", Answer::Refused("No.".into()));
+            outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
+            outbox.answer(&ROOM.into(), &"a".into(), Answer::Refused("No.".into()));
             assert_eq!(stage(&outbox), Some(Stage::Unknown));
         }
     }
@@ -395,43 +409,43 @@ mod tests {
     #[test]
     fn a_message_that_hermes_lost_again_is_not_forgotten() {
         let mut outbox = outbox("a", "Hi", 5);
-        outbox.go(ROOM, "a", Vec::new(), 1000.);
-        outbox.answer(ROOM, "a", Answer::Arrived(Some(6)));
-        let mark = outbox.mark(ROOM, 1000.).unwrap();
-        outbox.check(ROOM, &mark, 6);
+        outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
+        outbox.answer(&ROOM.into(), &"a".into(), Answer::Arrived(Some(6)));
+        let mark = outbox.mark(&ROOM.into(), 1000.).unwrap();
+        outbox.check(&ROOM.into(), &mark, 6);
         assert_eq!(stage(&outbox), Some(Stage::Arrived(6)));
         // The database of Hermes was restored from an old copy.
-        outbox.check(ROOM, &mark, 3);
+        outbox.check(&ROOM.into(), &mark, 3);
         assert_eq!((stage(&outbox), outbox.saved().len()), (Some(Stage::Unknown), 1));
     }
 
     #[test]
     fn a_question_that_says_nothing_new_changes_nothing() {
         let mut outbox = outbox("a", "Hi", 5);
-        outbox.go(ROOM, "a", Vec::new(), 1000.);
-        outbox.answer(ROOM, "a", Answer::Unknown);
+        outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
+        outbox.answer(&ROOM.into(), &"a".into(), Answer::Unknown);
         // Hermes is asked again and again while the room is in view.
         let mut ask = |now| {
-            let (before, mark) = (outbox.state(ROOM), outbox.mark(ROOM, now).unwrap());
-            outbox.check(ROOM, &mark, 5);
-            outbox.state(ROOM) != before
+            let (before, mark) = (outbox.state(&ROOM.into()), outbox.mark(&ROOM.into(), now).unwrap());
+            outbox.check(&ROOM.into(), &mark, 5);
+            outbox.state(&ROOM.into()) != before
         };
         assert!(!ask(1002.));
         assert!(ask(1000. + SETTLED), "it can be dismissed from now on");
         assert!(!ask(1002. + SETTLED));
-        let before = outbox.state(ROOM);
-        outbox.take(ROOM);
-        assert!(outbox.state(ROOM) != before);
+        let before = outbox.state(&ROOM.into());
+        outbox.take(&ROOM.into());
+        assert!(outbox.state(&ROOM.into()) != before);
     }
 
     #[test]
     fn there_is_one_message_for_each_room() {
         let mut outbox = outbox("a", "Hi", 5);
         // Another connection leads to the same room.
-        outbox.start(at(ROOM), "b", payload("Hi"), 5, Vec::new());
-        assert_eq!(outbox.get(ROOM).unwrap().unsent.event, "a");
-        assert!(outbox.again(ROOM).is_none(), "it is on its way already");
-        outbox.start(at("room-2"), "c", payload("Ho"), 0, Vec::new());
+        outbox.start(at(ROOM), &"b".into(), payload("Hi"), 5, Vec::new());
+        assert_eq!(outbox.get(&ROOM.into()).unwrap().unsent.event, "a".into());
+        assert!(outbox.again(&ROOM.into()).is_none(), "it is on its way already");
+        outbox.start(at("room-2"), &"c".into(), payload("Ho"), 0, Vec::new());
         assert_eq!(outbox.saved().len(), 2);
     }
 
@@ -439,14 +453,14 @@ mod tests {
     fn files_are_lost_with_the_app() {
         let file = Attachment::new("a.txt".into(), vec![1], None).unwrap();
         let mut outbox = Outbox::default();
-        outbox.start(at(ROOM), "a", payload(""), 5, vec![file]);
+        outbox.start(at(ROOM), &"a".into(), payload(""), 5, vec![file]);
         let mut again = restart(&outbox);
-        assert!(!again.get(ROOM).unwrap().is_whole() && again.again(ROOM).is_none());
+        assert!(!again.get(&ROOM.into()).unwrap().is_whole() && again.again(&ROOM.into()).is_none());
         // Once Hermes has them, the message only names them.
-        outbox.go(ROOM, "a", vec![json!({"attachment_id": "f"})], 1000.);
+        outbox.go(&ROOM.into(), &"a".into(), vec![json!({"attachment_id": "f"})], 1000.);
         let mut again = restart(&outbox);
-        assert_eq!(again.again(ROOM).map(|files| files.len()), Some(0));
-        assert!(!again.is_in(ROOM, &log(5, &[""])), "a message with other files");
+        assert_eq!(again.again(&ROOM.into()).map(|files| files.len()), Some(0));
+        assert!(!again.is_in(&ROOM.into(), &log(5, &[""])), "a message with other files");
     }
 
     /// Goes through all orders of what can happen, and looks where the words are after each step.
@@ -498,38 +512,38 @@ mod tests {
             for (index, step) in steps.iter().enumerate() {
                 match step {
                     Send if boxed && !is_stored => {
-                        outbox.start(at(ROOM), "a", payload("Hi"), 5, Vec::new());
-                        outbox.go(ROOM, "a", Vec::new(), now);
+                        outbox.start(at(ROOM), &"a".into(), payload("Hi"), 5, Vec::new());
+                        outbox.go(&ROOM.into(), &"a".into(), Vec::new(), now);
                         (boxed, is_calling, is_pending) = (false, true, true);
                     }
                     Store if is_pending => (is_stored, is_pending) = (true, false),
                     AnswerIsRight if is_calling && is_stored => {
-                        outbox.answer(ROOM, "a", Answer::Arrived(Some(6)));
+                        outbox.answer(&ROOM.into(), &"a".into(), Answer::Arrived(Some(6)));
                         is_calling = false;
                     }
                     AnswerIsLost if is_calling => {
-                        outbox.answer(ROOM, "a", Answer::Unknown);
+                        outbox.answer(&ROOM.into(), &"a".into(), Answer::Unknown);
                         is_calling = false;
                     }
                     Refuse if is_calling => {
                         // A second try can be refused although the first one arrived, or still will.
-                        let is_first = outbox.get(ROOM).is_some_and(|it| !it.is_doubtful);
+                        let is_first = outbox.get(&ROOM.into()).is_some_and(|it| !it.is_doubtful);
                         if is_first && is_stored {
                             return false;
                         }
                         is_pending &= !is_first;
-                        outbox.answer(ROOM, "a", Answer::Refused("No.".into()));
+                        outbox.answer(&ROOM.into(), &"a".into(), Answer::Refused("No.".into()));
                         is_calling = false;
                     }
-                    AskForLog if asked.is_none() => asked = Some((outbox.mark(ROOM, now), is_stored)),
+                    AskForLog if asked.is_none() => asked = Some((outbox.mark(&ROOM.into(), now), is_stored)),
                     ReadLog if asked.is_some() => {
                         let Some((mark, had)) = asked.take() else { return false };
                         here = log(5, if had { &["Hi"] } else { &[] });
                         if let Some(mark) = mark {
-                            outbox.check(ROOM, &mark, here.cursor());
+                            outbox.check(&ROOM.into(), &mark, here.cursor());
                         }
-                        if outbox.is_in(ROOM, &here) {
-                            outbox.take(ROOM);
+                        if outbox.is_in(&ROOM.into(), &here) {
+                            outbox.take(&ROOM.into());
                         }
                     }
                     Wait if is_pending || steps[index - 1] != Wait => {
@@ -539,16 +553,16 @@ mod tests {
                         outbox = restart(&outbox);
                         (is_calling, asked) = (false, None);
                     }
-                    Again if !is_calling && outbox.again(ROOM).is_some() => {
-                        is_calling = outbox.go(ROOM, "a", Vec::new(), now).is_some();
+                    Again if !is_calling && outbox.again(&ROOM.into()).is_some() => {
+                        is_calling = outbox.go(&ROOM.into(), &"a".into(), Vec::new(), now).is_some();
                         is_pending = !is_stored;
                     }
-                    TakeBack if outbox.get(ROOM).is_some_and(|it| it.can_be_taken(&here)) => {
-                        boxed = outbox.take(ROOM).is_some();
+                    TakeBack if outbox.get(&ROOM.into()).is_some_and(|it| it.can_be_taken(&here)) => {
+                        boxed = outbox.take(&ROOM.into()).is_some();
                     }
                     _ => return false,
                 }
-                let is_here = outbox.get(ROOM).is_some();
+                let is_here = outbox.get(&ROOM.into()).is_some();
                 // What Hermes surely has is shown when the log is read, and nothing else is needed for that.
                 let is_there = is_stored && !is_here;
                 let places = [boxed, is_here, is_there].iter().filter(|it| **it).count();
@@ -579,8 +593,8 @@ mod tests {
         for answer in [Answer::Unknown, Answer::Refused("No.".into())] {
             let mut outbox = outbox("a", "Hi", 5);
             assert_eq!(outbox.undecided().count(), 0, "it is on its way");
-            outbox.go(ROOM, "a", Vec::new(), 1000.);
-            outbox.answer(ROOM, "a", answer);
+            outbox.go(&ROOM.into(), &"a".into(), Vec::new(), 1000.);
+            outbox.answer(&ROOM.into(), &"a".into(), answer);
             // Its room can be missing in the list then, and no tab may be open.
             for outbox in [&outbox, &restart(&outbox)] {
                 let rooms: Vec<_> = outbox.undecided().map(|it| it.unsent.room.clone()).collect();

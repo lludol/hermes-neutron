@@ -441,7 +441,7 @@ impl RoomView {
             return lines.into_iter().map(IntoElement::into_any_element).collect();
         }
         let (waiting, working): (Vec<_>, Vec<_>) = self.state.activity.iter().partition(|it| it.is_waiting);
-        let is_asking = |id: &str| self.state.decisions.iter().any(|decision| decision.member == id);
+        let is_asking = |id: &str| self.state.decisions.iter().any(|decision| *decision.member == *id);
         for activity in working {
             let name = self.name(&activity.member);
             // An agent does nothing until the user answers, and the card says what it wants.

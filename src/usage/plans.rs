@@ -272,7 +272,7 @@ mod tests {
     }
 
     fn key(profile: &str) -> Key {
-        ("home".into(), profile.to_owned().into())
+        ("home".into(), profile.into())
     }
 
     fn users(plans: &[Plan]) -> Vec<(&str, Vec<&str>)> {

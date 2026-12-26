@@ -3,6 +3,7 @@
 use super::{Sidebar, Source};
 use crate::{
     chat::ChatKey,
+    ids::ProfileId,
     store,
     theme::{Theme, beside_text, filter_icon, icon_slot, profile_dot, profile_hue},
 };
@@ -16,7 +17,7 @@ use gpui_kit::component::{
 };
 
 /// A machine and a profile of it.
-pub(super) type Origin = (SharedString, SharedString);
+pub(super) type Origin = (SharedString, ProfileId);
 
 impl Sidebar {
     pub(super) fn is_shown(&self, key: &ChatKey) -> bool {
@@ -86,7 +87,7 @@ impl Sidebar {
                     .gap_2()
                     .child(icon_slot().when(is_shown, |slot| slot.child(check)))
                     .child(beside_text().child(profile_dot(theme.tag(profile_hue(&origin.1)))))
-                    .child(div().truncate().child(origin.1.clone()))
+                    .child(div().truncate().child(origin.1.text()))
                     .when(!is_shown, |name| name.text_color(theme.muted))
                     .when(!is_last, |name| {
                         let (this, origin) = (this.clone(), origin.clone());

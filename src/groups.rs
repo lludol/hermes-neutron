@@ -11,13 +11,14 @@ pub use change::add_group_menu;
 use self::{
     change::Changes,
     new::{NewGroup, NewGroupEvent},
-    rooms::{Room, RoomRef},
+    rooms::{Room, RoomKey, RoomRef},
     setup::{Calls, Failure, Guest, Machines, Place, Plan, Unsaved},
 };
 use crate::{
     ago::{ago, now},
-    chat::{ChatKey, Status},
+    chat::Status,
     gateway::{self, Gateway, Refusal},
+    ids::{MemberId, ProfileId, RoomId},
     room::outbox::{Message, Outbox, Stage, Unsent},
     seen::{Reading, Seen},
     sidebar::{Sidebar, notice_box},
@@ -74,13 +75,13 @@ pub enum GroupsEvent {
     /// A machine was connected or lost, or says something else about itself.
     MachinesChanged,
     /// Something happened to the message that is on its way to this room.
-    Sending(SharedString),
+    Sending(RoomId),
     /// This room is being renamed or deleted, or that ended.
-    Changed(SharedString),
+    Changed(RoomId),
     /// There is something else to say below the list.
     Noticed,
     /// Hermes has deleted this room, because the user wanted that here.
-    Deleted(ChatKey),
+    Deleted(RoomKey),
 }
 
 /// Whether what was just changed is on the disk. It is saved also if nobody waits for it.
@@ -93,11 +94,11 @@ pub struct Unfinished {
     /// Groups of several machines that may be incomplete.
     plans: Vec<Plan>,
     /// Messages that Hermes may not have, by their room.
-    unsent: BTreeMap<String, Unsent>,
+    unsent: BTreeMap<RoomId, Unsent>,
     /// When this app last let a room ask an agent of another machine, by both.
     seated: BTreeMap<String, f64>,
     /// When this app renamed a room, and the last change before that.
-    renamed: BTreeMap<String, (f64, f64)>,
+    renamed: BTreeMap<RoomId, (f64, f64)>,
 }
 
 impl Unfinished {
@@ -108,9 +109,9 @@ impl Unfinished {
         let mut part = |name| all.as_mut().and_then(|all| all.remove(name)).unwrap_or_default();
         let known = Self {
             plans: readable_list(part("plans"), &mut is_whole),
-            unsent: readable_map(part("unsent"), &mut is_whole),
-            seated: readable_map(part("seated"), &mut is_whole),
-            renamed: readable_map(part("renamed"), &mut is_whole),
+            unsent: readable_map(part("unsent"), RoomId::new, &mut is_whole),
+            seated: readable_map(part("seated"), |both| both, &mut is_whole),
+            renamed: readable_map(part("renamed"), RoomId::new, &mut is_whole),
         };
         // A later version may have saved more.
         (known, is_whole && all.is_some_and(|rest| rest.is_empty()))
@@ -125,9 +126,17 @@ fn readable_list<T: DeserializeOwned>(list: Value, is_whole: &mut bool) -> Vec<T
 }
 
 /// The same with names.
-fn readable_map<T: DeserializeOwned>(map: Value, is_whole: &mut bool) -> BTreeMap<String, T> {
+fn readable_map<Name: Ord, T: DeserializeOwned>(
+    map: Value,
+    name_of: impl Fn(String) -> Name,
+    is_whole: &mut bool,
+) -> BTreeMap<Name, T> {
     *is_whole &= map.is_object() || map.is_null();
-    let map = map.as_object().into_iter().flatten().map(|(name, it)| Ok((name.clone(), T::deserialize(it)?)));
+    let map = map
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, it)| Ok((name_of(name.clone()), T::deserialize(it)?)));
     map.inspect(|it: &serde_json::Result<_>| *is_whole &= it.is_ok()).flatten().collect()
 }
 
@@ -137,7 +146,7 @@ struct Machine {
     /// There is none while the machine isn't connected.
     gateway: Option<Arc<Gateway>>,
     /// The profiles that are shown.
-    shown: Vec<SharedString>,
+    shown: Vec<ProfileId>,
     /// Whether its Hermes knows groups, once that is known.
     has_groups: Option<bool>,
     /// Whether it can rename and delete them.
@@ -154,22 +163,21 @@ struct Machine {
 /// What Hermes should be asked about again.
 enum Changed {
     All,
-    Rooms(Vec<String>),
+    Rooms(Vec<RoomId>),
 }
 
 /// The rooms of a machine, as they were read.
 struct Listed {
     rooms: Vec<Room>,
     /// The rooms of these profiles couldn't be read.
-    unread: Vec<String>,
+    unread: Vec<ProfileId>,
 }
 
 impl Listed {
     /// Whether a room that was there before is gone now.
     fn has_no(&self, room: &Room) -> bool {
         // The rooms that couldn't be read aren't gone.
-        !self.unread.iter().any(|it| *it == *room.key.profile)
-            && !self.rooms.iter().any(|it| it.key.id == room.key.id)
+        !self.unread.contains(&room.key.profile) && !self.rooms.iter().any(|it| it.key.id == room.key.id)
     }
 }
 
@@ -180,21 +188,21 @@ pub struct Groups {
     /// The rooms of all machines, the most recent first.
     rows: Vec<Room>,
     /// What goes on in the rooms, by their id.
-    statuses: HashMap<SharedString, Status>,
+    statuses: HashMap<RoomId, Status>,
     /// The rooms in tiles, which ask for themselves.
-    open: HashSet<SharedString>,
-    in_view: HashSet<SharedString>,
+    open: HashSet<RoomId>,
+    in_view: HashSet<RoomId>,
     seen: Seen,
     unfinished: Unfinished,
     outbox: Outbox,
     /// The agents of other machines whose permission is being renewed, or when that failed, by room and member.
     renewals: HashMap<String, Option<f64>>,
     /// The plans that are being worked on.
-    active: HashSet<String>,
-    selected: Option<ChatKey>,
+    active: HashSet<RoomId>,
+    selected: Option<RoomKey>,
     changes: Changes,
     /// The room whose menu was opened last. Its tooltip would cover the menu.
-    menu: Option<SharedString>,
+    menu: Option<RoomId>,
     /// What didn't work, which is said below the list.
     notice: Option<SharedString>,
     new: Option<Entity<NewGroup>>,
@@ -312,7 +320,7 @@ impl Groups {
     /// Takes over the machines and their profiles that are shown.
     pub fn set_profiles(
         &mut self,
-        shown: Vec<(SharedString, SharedString, Vec<SharedString>)>,
+        shown: Vec<(SharedString, SharedString, Vec<ProfileId>)>,
         cx: &mut Context<Self>,
     ) {
         let mut has_changed = false;
@@ -360,9 +368,9 @@ impl Groups {
     /// Marks the active room, and takes over which ones are open and seen.
     pub fn set_open(
         &mut self,
-        active: Option<ChatKey>,
-        open: HashSet<SharedString>,
-        in_view: HashSet<SharedString>,
+        active: Option<RoomKey>,
+        open: HashSet<RoomId>,
+        in_view: HashSet<RoomId>,
         cx: &mut Context<Self>,
     ) {
         if (&self.selected, &self.open, &self.in_view) != (&active, &open, &in_view) {
@@ -389,7 +397,7 @@ impl Groups {
     pub fn update_soon(&mut self, id: &SharedString, payload: &Value) {
         let Some(machine) = self.machine(id) else { return };
         let changed = match payload["room_ids"].as_array() {
-            Some(ids) => Changed::Rooms(ids.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
+            Some(ids) => Changed::Rooms(ids.iter().filter_map(Value::as_str).map(RoomId::new).collect()),
             None => Changed::All,
         };
         machine.changed.try_send(changed).ok();
@@ -406,7 +414,7 @@ impl Groups {
     }
 
     /// Takes over what `groups.state` says about a room, whoever asked.
-    pub fn take_state(&mut self, key: &ChatKey, state: &Value, cx: &mut Context<Self>) {
+    pub fn take_state(&mut self, key: &RoomKey, state: &Value, cx: &mut Context<Self>) {
         if self.changes.is_deleted(&key.id) {
             return;
         }
@@ -431,7 +439,7 @@ impl Groups {
     }
 
     /// A room was ended. Other connections to the same machine have it no more either.
-    pub fn room_gone(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+    pub fn room_gone(&mut self, key: &RoomKey, cx: &mut Context<Self>) {
         let rooms = self.machines.iter().filter(|machine| machine.id == key.machine).flat_map(|it| &it.rooms);
         let Some(authority) = rooms.filter(|it| it.key.id == key.id).map(|it| it.authority.clone()).next()
         else {
@@ -445,7 +453,7 @@ impl Groups {
     }
 
     /// Whether the list has a room. Those of hidden profiles are hidden with them, wherever they are stored.
-    fn is_shown(&self, machine: &Machine, room: &Room, all: &[SharedString]) -> bool {
+    fn is_shown(&self, machine: &Machine, room: &Room, all: &[ProfileId]) -> bool {
         let own = room.members.iter().filter(|member| member.peer.is_none()).map(|member| &member.profile);
         let mut profiles = own.chain([&room.key.profile]).filter(|profile| all.contains(profile)).peekable();
         profiles.peek().is_none() && !machine.shown.is_empty()
@@ -467,8 +475,7 @@ impl Groups {
         self.changes.hold(&mut self.rows);
         change::keep_places(&mut self.rows, &self.unfinished.renamed);
         // The words of the user can be reached even if their room can't.
-        let is_known =
-            |id: &SharedString| self.machines.iter().flat_map(|it| &it.rooms).any(|it| it.key.id == *id);
+        let is_known = |id: &RoomId| self.machines.iter().flat_map(|it| &it.rooms).any(|it| it.key.id == *id);
         let lost = self.outbox.undecided().filter_map(|message| message.unsent.room.clone());
         let mut lost: Vec<_> = lost.filter(|it| !is_known(&it.room.id)).map(Room::lost).collect();
         lost.sort_by(|one, other| one.key.id.cmp(&other.key.id));
@@ -494,7 +501,7 @@ impl Groups {
                 machine.has_groups = Some(true);
                 // The rooms that couldn't be read aren't gone.
                 let old = std::mem::take(&mut machine.rooms);
-                let is_unread = |room: &Room| listed.unread.iter().any(|it| *it == *room.key.profile);
+                let is_unread = |room: &Room| listed.unread.contains(&room.key.profile);
                 machine.rooms = old.into_iter().filter(is_unread).collect();
                 machine.rooms.extend(listed.rooms);
                 if !listed.unread.is_empty() {
@@ -531,18 +538,18 @@ impl Groups {
 
     /// The rooms whose status is asked for: those that changed, or the most recent ones. The open ones ask
     /// for themselves.
-    fn to_look_at(&self, id: &SharedString, changed: Option<&HashSet<String>>) -> Vec<ChatKey> {
+    fn to_look_at(&self, id: &SharedString, changed: Option<&HashSet<RoomId>>) -> Vec<RoomKey> {
         let rooms =
             self.rows.iter().filter(|room| room.key.machine == *id && !self.open.contains(&room.key.id));
-        let rooms = rooms.filter(|room| changed.is_none_or(|changed| changed.contains(&*room.key.id)));
+        let rooms = rooms.filter(|room| changed.is_none_or(|changed| changed.contains(&room.key.id)));
         let rooms = rooms.filter(|room| !room.is_lost());
         rooms.take(LOOKED_AT).map(|room| room.key.clone()).collect()
     }
 
     /// The rooms of these that the list doesn't have.
-    fn unknown(&self, id: &SharedString, changed: &HashSet<String>) -> HashSet<String> {
+    fn unknown(&self, id: &SharedString, changed: &HashSet<RoomId>) -> HashSet<RoomId> {
         let machine = self.machines.iter().find(|machine| machine.id == *id);
-        let is_known = |id: &String| machine.is_some_and(|it| it.rooms.iter().any(|it| *it.key.id == **id));
+        let is_known = |id: &RoomId| machine.is_some_and(|it| it.rooms.iter().any(|it| it.key.id == *id));
         changed.iter().filter(|id| !is_known(id)).cloned().collect()
     }
 
@@ -553,7 +560,7 @@ impl Groups {
     /// Changes what is known of the message to a room that is on its way, on the disk too.
     pub fn change_outbox<T>(
         &mut self,
-        room: &SharedString,
+        room: &RoomId,
         change: impl FnOnce(&mut Outbox) -> T,
         cx: &mut Context<Self>,
     ) -> T {
@@ -568,7 +575,7 @@ impl Groups {
     /// what is in memory may have failed to get there before.
     pub fn keep_outbox<T>(
         &mut self,
-        room: &SharedString,
+        room: &RoomId,
         change: impl FnOnce(&mut Outbox) -> T,
         cx: &mut Context<Self>,
     ) -> (T, Saving) {
@@ -578,7 +585,7 @@ impl Groups {
 
     fn change_message<T>(
         &mut self,
-        room: &SharedString,
+        room: &RoomId,
         change: impl FnOnce(&mut Outbox) -> T,
         cx: &mut Context<Self>,
     ) -> T {
@@ -603,11 +610,11 @@ impl Groups {
     }
 
     /// When this app last let a room ask an agent of another machine.
-    pub fn seated_at(&self, room: &str, member: &str) -> f64 {
+    pub fn seated_at(&self, room: &RoomId, member: &MemberId) -> f64 {
         self.unfinished.seated.get(&format!("{room}/{member}")).copied().unwrap_or(0.)
     }
 
-    pub fn set_seated(&mut self, room: &str, member: &str) {
+    pub fn set_seated(&mut self, room: &RoomId, member: &MemberId) {
         let now = now();
         self.unfinished.seated.retain(|_, time| now - *time < 86_400.);
         self.unfinished.seated.insert(format!("{room}/{member}"), now);
@@ -711,9 +718,9 @@ impl Groups {
         self.save_unfinished()
     }
 
-    fn forget_plan(&mut self, room: &str) {
+    fn forget_plan(&mut self, room: &RoomId) {
         let before = self.unfinished.plans.len();
-        self.unfinished.plans.retain(|plan| plan.room != room);
+        self.unfinished.plans.retain(|plan| plan.room != *room);
         if self.unfinished.plans.len() != before {
             // If this is lost, `clean_up` looks at the group once more after the next start, and finds it done.
             drop(self.save_unfinished());
@@ -751,12 +758,17 @@ impl Groups {
 
     /// When the permission to ask an agent couldn't be renewed. The outer one is missing if that wasn't tried
     /// since, and the inner one while it is.
-    pub fn renewal(&self, room: &str, member: &str) -> Option<Option<f64>> {
+    pub fn renewal(&self, room: &RoomId, member: &MemberId) -> Option<Option<f64>> {
         self.renewals.get(&format!("{room}/{member}")).copied()
     }
 
     /// Renews the permission to ask an agent that is in the room already.
-    pub fn renew_seat(&mut self, room: Room, member: &str, cx: &mut Context<Self>) -> oneshot::Receiver<()> {
+    pub fn renew_seat(
+        &mut self,
+        room: Room,
+        member: &MemberId,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<()> {
         let key = format!("{}/{member}", room.key.id);
         self.renewals.insert(key.clone(), None);
         let seat = self.seat(room, member, false, cx);
@@ -776,7 +788,13 @@ impl Groups {
 
     /// Lets a room ask an agent of another machine, because the user wants that, or once more. If it
     /// `is_first`, the agent isn't in the room yet.
-    pub fn seat(&self, room: Room, member: &str, is_first: bool, cx: &mut Context<Self>) -> Task<Result<()>> {
+    pub fn seat(
+        &self,
+        room: Room,
+        member: &MemberId,
+        is_first: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let gateways = self.gateways();
         let home = gateways.get(&room.key.machine).cloned();
         let guest = room.member(member).and_then(|member| {
@@ -922,7 +940,7 @@ impl Groups {
             .child(div().truncate().text_xs().line_height(rems(1.)).text_color(theme.muted).child(about));
         let content = div()
             // The tooltip belongs to the room, and must go when another one moves here.
-            .id(ElementId::Name(room.key.id.clone()))
+            .id(ElementId::Name(room.key.id.text()))
             .when(self.menu.as_ref() != Some(&room.key.id), |it| it.tooltip(title_tooltip(tooltip)))
             .size_full()
             .flex()
@@ -1080,12 +1098,12 @@ async fn follow(
     let mut tries = 0;
     let mut can_list_all = true;
     // The profile that all rooms are asked for with.
-    let mut asked: Option<SharedString> = None;
+    let mut asked: Option<ProfileId> = None;
     // Rooms that change, but that the list can't have, such as those of another user.
-    let mut unlisted: HashSet<String> = HashSet::new();
+    let mut unlisted: HashSet<RoomId> = HashSet::new();
     // Hermes says when something changes, so what is known of a room stays right.
     let mut has_events = false;
-    let mut changed: Option<HashSet<String>> = None;
+    let mut changed: Option<HashSet<RoomId>> = None;
     loop {
         let has_unknown = match &changed {
             Some(changed) => {
@@ -1198,13 +1216,13 @@ async fn pause(seconds: Option<u64>, cx: &AsyncApp) {
     }
 }
 
-async fn read_state(gateway: &Arc<Gateway>, key: &ChatKey) -> Result<Value> {
+async fn read_state(gateway: &Arc<Gateway>, key: &RoomKey) -> Result<Value> {
     Calls::call(gateway, "groups.state", json!({"profile": key.profile, "room_id": key.id})).await
 }
 
 /// Finds a profile that this login can use, and what the Hermes of the machine says about itself. Some logins
 /// belong to one profile, and get no answer about the others.
-async fn reach(gateway: &impl Calls, profiles: &[SharedString]) -> Result<(SharedString, Value)> {
+async fn reach(gateway: &impl Calls, profiles: &[ProfileId]) -> Result<(ProfileId, Value)> {
     let mut refusal = None;
     for profile in profiles {
         match gateway.call("groups.capabilities", json!({"profile": profile})).await {
@@ -1222,11 +1240,11 @@ async fn reach(gateway: &impl Calls, profiles: &[SharedString]) -> Result<(Share
 async fn list(
     gateway: &impl Calls,
     machine: &SharedString,
-    profiles: &[SharedString],
-    asked: &SharedString,
+    profiles: &[ProfileId],
+    asked: &ProfileId,
     can_list_all: &mut bool,
 ) -> Result<Listed> {
-    let parse = |profile: &str, rows: Vec<Value>| -> Vec<Room> {
+    let parse = |profile: &ProfileId, rows: Vec<Value>| -> Vec<Room> {
         rows.iter().filter_map(|row| Room::parse(machine, profile, row)).collect()
     };
     if *can_list_all {
@@ -1251,7 +1269,7 @@ async fn list(
             // This Hermes doesn't run the profile, which says nothing about the others.
             Err(error) if is_refused(&error, "profile_mismatch") => {}
             Err(error) => {
-                listed.unread.push(profile.to_string());
+                listed.unread.push(profile.clone());
                 failure.get_or_insert(error);
             }
         }
@@ -1359,7 +1377,7 @@ mod tests {
         }));
         let listed = listed.unwrap();
         assert_eq!(&*listed.rooms[0].key.profile, "work", "and none of its members has that one");
-        assert_eq!(listed.unread, ["off"]);
+        assert_eq!(listed.unread, ["off".into()]);
     }
 
     #[test]
@@ -1377,7 +1395,7 @@ mod tests {
         }));
         let listed = listed.unwrap();
         assert_eq!((listed.rooms.len(), &*listed.rooms[0].key.profile), (1, "work"));
-        assert_eq!(listed.unread, ["default"]);
+        assert_eq!(listed.unread, ["default".into()]);
 
         let error = read(Fake(|_, _| refuse(-32601, "unknown method"))).err().unwrap();
         assert!(gateway::is_unknown(&error), "an older Hermes has no groups");

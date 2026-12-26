@@ -2,7 +2,7 @@
 
 use crate::{
     ask,
-    chat::{ChatKey, ChatRef, ChatView, Status},
+    chat::{ChatRef, ChatView, Parts, Status},
     groups::{add_group_menu, rooms::RoomRef},
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
     room::RoomView,
@@ -85,11 +85,11 @@ impl Tab {
         }
     }
 
-    pub fn key<'a>(&self, cx: &'a App) -> &'a ChatKey {
+    pub fn key<'a>(&self, cx: &'a App) -> Parts<'a> {
         match self {
-            Self::Chat(chat) => &chat.read(cx).key,
-            Self::Room(room) => &room.read(cx).key,
-            Self::Routine(routine) => &routine.read(cx).key,
+            Self::Chat(chat) => chat.read(cx).key.parts(),
+            Self::Room(room) => room.read(cx).key.parts(),
+            Self::Routine(routine) => routine.read(cx).key.parts(),
         }
     }
 
@@ -162,11 +162,11 @@ pub enum TabRef {
 }
 
 impl TabRef {
-    fn key(&self) -> &ChatKey {
+    pub fn key(&self) -> Parts<'_> {
         match self {
-            Self::Chat(chat) => &chat.key,
-            Self::Room(room) => &room.room,
-            Self::Routine(routine) => &routine.routine,
+            Self::Chat(chat) => chat.key.parts(),
+            Self::Room(room) => room.room.parts(),
+            Self::Routine(routine) => routine.routine.parts(),
         }
     }
 
@@ -599,7 +599,7 @@ impl Tiles {
     /// Opens the menu of the chat or group that is shown. The tabs scroll, and this stays.
     fn menu_button(&self, tab: &Tab, theme: Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let menu = tab_menu(tab, &self.sidebar, false)?;
-        let is_new = tab.key(cx).is_new();
+        let is_new = tab.key(cx).2.is_empty();
         let tooltip = if tab.room().is_some() { "Rename and delete" } else { "Archive, rename and more" };
         // An open menu stays with its id, and must go when something else is shown.
         let button = Button::new(("chat-menu", tab.id())).ghost().small().icon(IconName::Ellipsis);
@@ -631,7 +631,7 @@ impl Tiles {
         let (id, tab) = (tile.id, &tile.tabs[index]);
         let is_shown = tile.active == index;
         let (title, status) = (tab.title(cx), tab.status(cx));
-        let color = theme.tag(profile_hue(&tab.key(cx).profile));
+        let color = theme.tag(profile_hue(tab.key(cx).1));
         let icon = match status {
             Status::Working => loader(12., theme.accent).into_any_element(),
             Status::Waiting => {
@@ -649,7 +649,7 @@ impl Tiles {
         };
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet.
-        let menu = tab_menu(tab, &self.sidebar, true).filter(|_| !tab.key(cx).is_new());
+        let menu = tab_menu(tab, &self.sidebar, true).filter(|_| !tab.key(cx).2.is_empty());
         let (shown, middle, closed, id_of_menu) = (tab.clone(), tab.clone(), tab.clone(), tab.id());
         div()
             .id(("tab", tab.id()))

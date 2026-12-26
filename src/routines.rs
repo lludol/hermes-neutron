@@ -17,7 +17,8 @@ use self::{
 use crate::{
     ago::user_zone,
     api::{Request, Session},
-    chat::ChatKey,
+    chat::{ChatKey, Key},
+    ids::{ProfileId, RoutineId},
     inbox::{
         Inbox,
         mail::{self, Pace},
@@ -78,21 +79,24 @@ pub enum RoutinesEvent {
     /// The user wants to make one.
     New,
     /// Hermes doesn't have it any more.
-    Gone(ChatKey),
+    Gone(RoutineKey),
     /// The user wants everything to be tried again now.
     Refresh,
 }
 
+/// The profile is the one that has the routine.
+pub type RoutineKey = Key<RoutineId>;
+
 /// A routine that can be opened. The id of its key is the one of the job.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoutineRef {
-    pub routine: ChatKey,
+    pub routine: RoutineKey,
     pub title: SharedString,
 }
 
 /// What a profile has.
 struct Shelf {
-    profile: SharedString,
+    profile: ProfileId,
     /// It is here only for an open tile if not.
     is_shown: bool,
     routines: Vec<Routine>,
@@ -115,7 +119,7 @@ struct Shelf {
 }
 
 impl Shelf {
-    fn new(profile: SharedString, is_shown: bool) -> Self {
+    fn new(profile: ProfileId, is_shown: bool) -> Self {
         Self {
             profile,
             is_shown,
@@ -187,16 +191,16 @@ pub struct Routines {
     /// The page is where the list of chats can be.
     is_in_view: bool,
     /// Those in the tiles.
-    open: Vec<ChatKey>,
-    selected: Option<ChatKey>,
-    starts: HashMap<ChatKey, Start>,
-    switches: HashMap<ChatKey, Switch>,
+    open: Vec<RoutineKey>,
+    selected: Option<RoutineKey>,
+    starts: HashMap<RoutineKey, Start>,
+    switches: HashMap<RoutineKey, Switch>,
     /// The run of each routine that the user told Hermes to stop.
-    stops: HashMap<ChatKey, stop::Stop>,
+    stops: HashMap<RoutineKey, stop::Stop>,
     /// What is being deleted.
-    deleting: Vec<ChatKey>,
+    deleting: Vec<RoutineKey>,
     /// What didn't work, for the tile of the routine.
-    problems: HashMap<ChatKey, SharedString>,
+    problems: HashMap<RoutineKey, SharedString>,
     /// The same for a routine that isn't open, which is said below the list.
     notice: Option<SharedString>,
     pub zone: TimeZone,
@@ -247,11 +251,11 @@ impl Routines {
         self.machines.iter().find(|machine| machine.id == *id)
     }
 
-    fn shelf(&self, id: &SharedString, profile: &SharedString) -> Option<&Shelf> {
+    fn shelf(&self, id: &SharedString, profile: &ProfileId) -> Option<&Shelf> {
         self.machine(id)?.shelves.iter().find(|shelf| shelf.profile == *profile)
     }
 
-    fn shelf_mut(&mut self, id: &SharedString, profile: &SharedString) -> Option<&mut Shelf> {
+    fn shelf_mut(&mut self, id: &SharedString, profile: &ProfileId) -> Option<&mut Shelf> {
         let machine = self.machines.iter_mut().find(|machine| machine.id == *id)?;
         machine.shelves.iter_mut().find(|shelf| shelf.profile == *profile)
     }
@@ -265,17 +269,17 @@ impl Routines {
         &mut self.machines[index]
     }
 
-    pub fn routine(&self, key: &ChatKey) -> Option<&Routine> {
+    pub fn routine(&self, key: &RoutineKey) -> Option<&Routine> {
         self.shelf(&key.machine, &key.profile)?.routines.iter().find(|routine| routine.key == *key)
     }
 
-    fn routine_mut(&mut self, key: &ChatKey) -> Option<&mut Routine> {
+    fn routine_mut(&mut self, key: &RoutineKey) -> Option<&mut Routine> {
         let shelf = self.shelf_mut(&key.machine, &key.profile)?;
         shelf.routines.iter_mut().find(|routine| routine.key == *key)
     }
 
     /// Whether there is a routine, and why not if there is none.
-    pub fn presence(&self, key: &ChatKey) -> (Presence, Option<SharedString>) {
+    pub fn presence(&self, key: &RoutineKey) -> (Presence, Option<SharedString>) {
         if self.routine(key).is_some() {
             return (Presence::Here, None);
         }
@@ -300,7 +304,7 @@ impl Routines {
     }
 
     /// The profiles that a new routine can be for, with the name of the machine if there are several.
-    pub fn homes(&self, cx: &gpui::App) -> Vec<(SharedString, SharedString, Option<SharedString>)> {
+    pub fn homes(&self, cx: &gpui::App) -> Vec<(SharedString, ProfileId, Option<SharedString>)> {
         let has_machines = self.sidebar.read(cx).has_machines();
         let machines =
             self.machines.iter().filter(|it| it.session.is_some() && it.has_routines == Some(true));
@@ -316,10 +320,10 @@ impl Routines {
     }
 
     /// The profile that a new routine is for at first.
-    pub fn usual_home(&self, cx: &gpui::App) -> Option<(SharedString, SharedString)> {
+    pub fn usual_home(&self, cx: &gpui::App) -> Option<(SharedString, ProfileId)> {
         let homes = self.homes(cx);
         let usual = self.sidebar.read(cx).usual_profile();
-        let is_home = |(machine, profile): &(SharedString, SharedString)| {
+        let is_home = |(machine, profile): &(SharedString, ProfileId)| {
             homes.iter().any(|(id, name, _)| id == machine && name == profile)
         };
         usual.filter(is_home).or_else(|| homes.first().map(|(id, profile, _)| (id.clone(), profile.clone())))
@@ -332,7 +336,7 @@ impl Routines {
     /// Takes over the machines and their profiles that are shown, and asks for those that are new.
     pub fn set_profiles(
         &mut self,
-        shown: Vec<(SharedString, SharedString, Vec<SharedString>)>,
+        shown: Vec<(SharedString, SharedString, Vec<ProfileId>)>,
         cx: &mut Context<Self>,
     ) {
         let mut has_changed = false;
@@ -358,13 +362,7 @@ impl Routines {
         }
     }
 
-    fn add_shelf(
-        &mut self,
-        id: &SharedString,
-        profile: SharedString,
-        is_shown: bool,
-        cx: &mut Context<Self>,
-    ) {
+    fn add_shelf(&mut self, id: &SharedString, profile: ProfileId, is_shown: bool, cx: &mut Context<Self>) {
         let machine = self.known_machine(id);
         if !machine.shelves.iter().any(|shelf| shelf.profile == profile) {
             machine.shelves.push(Shelf::new(profile.clone(), is_shown));
@@ -400,7 +398,7 @@ impl Routines {
     }
 
     /// Takes over which routines are in the tiles, and which of them is the active one.
-    pub fn set_open(&mut self, open: Vec<ChatKey>, active: Option<ChatKey>, cx: &mut Context<Self>) {
+    pub fn set_open(&mut self, open: Vec<RoutineKey>, active: Option<RoutineKey>, cx: &mut Context<Self>) {
         if self.selected != active {
             self.selected = active;
             cx.notify();
@@ -428,7 +426,7 @@ impl Routines {
         }
     }
 
-    fn places(&self) -> Vec<(SharedString, SharedString)> {
+    fn places(&self) -> Vec<(SharedString, ProfileId)> {
         let places = self.machines.iter().flat_map(|machine| {
             machine.shelves.iter().map(|shelf| (machine.id.clone(), shelf.profile.clone()))
         });
@@ -436,12 +434,12 @@ impl Routines {
     }
 
     /// Whether the user can see routines of a profile now.
-    fn is_seen(&self, id: &SharedString, profile: &SharedString) -> bool {
+    fn is_seen(&self, id: &SharedString, profile: &ProfileId) -> bool {
         self.is_in_view || self.open.iter().any(|key| key.machine == *id && key.profile == *profile)
     }
 
     /// Asks again if something may have changed while nobody looked.
-    fn freshen(&mut self, id: &SharedString, profile: &SharedString, cx: &mut Context<Self>) {
+    fn freshen(&mut self, id: &SharedString, profile: &ProfileId, cx: &mut Context<Self>) {
         let Some(shelf) = self.shelf(id, profile).filter(|shelf| !shelf.is_asking) else { return };
         if shelf.is_outdated || shelf.asked_at.is_none_or(|asked_at| asked_at.elapsed() > FRESH) {
             self.ask(id, profile, Duration::ZERO, cx);
@@ -464,7 +462,7 @@ impl Routines {
     }
 
     /// Asks for the routines of a profile now.
-    pub fn load(&mut self, id: &SharedString, profile: &SharedString, cx: &mut Context<Self>) {
+    pub fn load(&mut self, id: &SharedString, profile: &ProfileId, cx: &mut Context<Self>) {
         if self.ask(id, profile, Duration::ZERO, cx)
             && let Some(shelf) = self.shelf_mut(id, profile)
         {
@@ -480,7 +478,7 @@ impl Routines {
         // A run is never among the chats, unless the user went on with it, and its id says nothing.
         let sidebar = self.sidebar.read(cx);
         let changed = mail::changed(payload, |profile, session| {
-            let (profile, session) = (profile.to_owned().into(), session.to_owned().into());
+            let (profile, session) = (profile.clone(), session.clone());
             sidebar.updated_at(&ChatKey { machine: id.clone(), profile, id: session }).is_none()
         });
         self.update_soon(
@@ -501,7 +499,7 @@ impl Routines {
     fn update_soon(
         &mut self,
         id: &SharedString,
-        has_changed: impl Fn(&SharedString) -> bool,
+        has_changed: impl Fn(&ProfileId) -> bool,
         cx: &mut Context<Self>,
     ) {
         if self.machine(id).is_none_or(|machine| machine.has_routines == Some(false)) {
@@ -524,7 +522,7 @@ impl Routines {
     fn ask(
         &mut self,
         id: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         delay: Duration,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -576,7 +574,7 @@ impl Routines {
     fn answered(
         &mut self,
         id: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         answer: Listed,
         asked_at: Instant,
         cx: &mut Context<Self>,
@@ -592,7 +590,7 @@ impl Routines {
                 machine.has_routines = Some(true);
                 let routines = jobs.iter().filter_map(|job| Routine::parse(id, profile, job, &zone, now));
                 let mut routines: Vec<_> = routines.collect();
-                let is_here = |key: &ChatKey| routines.iter().any(|routine| routine.key == *key);
+                let is_here = |key: &RoutineKey| routines.iter().any(|routine| routine.key == *key);
                 let old = shelf.routines.iter().map(|routine| &routine.key);
                 gone.extend(old.filter(|key| !is_here(key)).cloned());
                 self.switches.retain(|key, switch| {
@@ -649,7 +647,7 @@ impl Routines {
         Some(pause)
     }
 
-    fn forget(&mut self, key: &ChatKey) {
+    fn forget(&mut self, key: &RoutineKey) {
         self.starts.remove(key);
         self.switches.remove(key);
         self.stops.remove(key);
@@ -658,8 +656,8 @@ impl Routines {
     }
 
     /// Sees whether the runs that the user started began, also if Hermes never answers.
-    fn check_starts(&mut self, id: &SharedString, profile: &SharedString, asked_at: Instant) {
-        let of_shelf = |key: &&ChatKey| key.machine == *id && key.profile == *profile;
+    fn check_starts(&mut self, id: &SharedString, profile: &ProfileId, asked_at: Instant) {
+        let of_shelf = |key: &&RoutineKey| key.machine == *id && key.profile == *profile;
         let keys: Vec<_> = self.starts.keys().filter(of_shelf).cloned().collect();
         for key in keys {
             let (Some(routine), Some(start)) = (self.routine(&key), self.starts.get(&key)) else { continue };
@@ -678,7 +676,7 @@ impl Routines {
 
     /// Looks at a profile again while one of its routines runs, and after the next one was due. This ends when the
     /// user doesn't look at it any more.
-    fn watch(&mut self, id: &SharedString, profile: &SharedString, cx: &mut Context<Self>) {
+    fn watch(&mut self, id: &SharedString, profile: &ProfileId, cx: &mut Context<Self>) {
         let is_seen = self.is_seen(id, profile);
         let has_start = self.starts.keys().any(|key| key.machine == *id && key.profile == *profile);
         let changes_soon = self.changes_soon(id, profile);
@@ -743,7 +741,7 @@ impl Routines {
     /// The same for a request that changes a routine. `refuse` sees it as it is now, and can say why not to.
     fn change(
         &self,
-        key: &ChatKey,
+        key: &RoutineKey,
         request: Request,
         refuse: impl FnOnce(&Value) -> Option<String> + Send + 'static,
         cx: &mut Context<Self>,
@@ -756,37 +754,37 @@ impl Routines {
     }
 
     /// Whether the user has just started it, and the list doesn't show that yet.
-    pub fn is_starting(&self, key: &ChatKey) -> bool {
+    pub fn is_starting(&self, key: &RoutineKey) -> bool {
         self.starts.contains_key(key)
     }
 
     /// Whether Hermes is being told to change it.
-    pub fn is_changing(&self, key: &ChatKey) -> bool {
+    pub fn is_changing(&self, key: &RoutineKey) -> bool {
         self.deleting.contains(key) || self.switches.get(key).is_some_and(|it| it.known_at.is_none())
     }
 
-    pub fn problem(&self, key: &ChatKey) -> Option<&SharedString> {
+    pub fn problem(&self, key: &RoutineKey) -> Option<&SharedString> {
         self.problems.get(key)
     }
 
-    pub fn dismiss(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+    pub fn dismiss(&mut self, key: &RoutineKey, cx: &mut Context<Self>) {
         self.problems.remove(key);
         cx.notify();
     }
 
-    fn say(&mut self, key: &ChatKey, text: String) {
+    fn say(&mut self, key: &RoutineKey, text: String) {
         match self.open.contains(key) {
             true => _ = self.problems.insert(key.clone(), text.into()),
             false => self.notice = Some(text.into()),
         }
     }
 
-    fn title(&self, key: &ChatKey) -> SharedString {
+    fn title(&self, key: &RoutineKey) -> SharedString {
         self.routine(key).map_or("The routine".into(), |routine| routine.title.clone())
     }
 
     /// Runs a routine now, which costs money. It is sent once for each click, and never again by itself.
-    pub fn start(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+    pub fn start(&mut self, key: &RoutineKey, cx: &mut Context<Self>) {
         let Some(routine) = self.routine(key) else { return };
         if routine.is_running || self.is_starting(key) || self.is_changing(key) {
             return;
@@ -833,7 +831,7 @@ impl Routines {
     }
 
     /// Looks often again, since something is about to happen.
-    fn watch_anew(&mut self, id: &SharedString, profile: &SharedString, cx: &mut Context<Self>) {
+    fn watch_anew(&mut self, id: &SharedString, profile: &ProfileId, cx: &mut Context<Self>) {
         if let Some(shelf) = self.shelf_mut(id, profile) {
             shelf.watched = 0;
         }
@@ -841,7 +839,7 @@ impl Routines {
     }
 
     /// Says what became of a run that the user started, if it isn't there to see.
-    fn report(&mut self, key: &ChatKey, started: &Started) {
+    fn report(&mut self, key: &RoutineKey, started: &Started) {
         let title = self.title(key);
         let text = match started {
             Started::Done => return,
@@ -856,13 +854,13 @@ impl Routines {
     }
 
     /// Asks at once, after something that the user did. An answer that is still on its way would be too old.
-    fn ask_again(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+    fn ask_again(&mut self, key: &RoutineKey, cx: &mut Context<Self>) {
         self.ask(&key.machine, &key.profile, Duration::ZERO, cx);
     }
 
     /// Pauses a routine or lets it go on. The list shows it at once. Hermes may start a run then, and that `can_run`
     /// only if the user knows it.
-    pub fn switch(&mut self, key: &ChatKey, is_paused: bool, can_run: bool, cx: &mut Context<Self>) {
+    pub fn switch(&mut self, key: &RoutineKey, is_paused: bool, can_run: bool, cx: &mut Context<Self>) {
         if self.is_changing(key) || self.is_starting(key) {
             return;
         }
@@ -921,7 +919,7 @@ impl Routines {
     }
 
     /// Asks again when Hermes has had the time to start or skip a run that is due now, since it may not announce it.
-    fn ask_after_start(&self, key: &ChatKey, cx: &mut Context<Self>) {
+    fn ask_after_start(&self, key: &RoutineKey, cx: &mut Context<Self>) {
         let key = key.clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(START_TIME as u64)).await;
@@ -931,7 +929,7 @@ impl Routines {
     }
 
     /// Deletes a routine for good. The user was asked before.
-    pub fn delete(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+    pub fn delete(&mut self, key: &RoutineKey, cx: &mut Context<Self>) {
         if self.is_changing(key) {
             return;
         }
@@ -963,7 +961,7 @@ impl Routines {
         self.notice = Some(format!("Hermes doesn't have “{title}” any more.").into());
     }
 
-    fn gone(&mut self, key: &ChatKey, cx: &mut Context<Self>) {
+    fn gone(&mut self, key: &RoutineKey, cx: &mut Context<Self>) {
         if let Some(shelf) = self.shelf_mut(&key.machine, &key.profile) {
             shelf.routines.retain(|routine| routine.key != *key);
         }
@@ -976,17 +974,17 @@ impl Routines {
     pub fn create(
         &mut self,
         machine: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         fields: &Fields,
         cx: &mut Context<Self>,
     ) -> Task<Created> {
-        let key = ChatKey { machine: machine.clone(), profile: profile.clone(), id: SharedString::default() };
+        let key = RoutineKey { machine: machine.clone(), profile: profile.clone(), id: RoutineId::default() };
         let answer = self.send(machine, calls::create(profile, fields.to_new()), cx);
         cx.spawn(async move |this, cx| {
             let created = calls::created(answer.await);
             this.update(cx, |this, cx| {
                 if let Created::Done { id, job, .. } = &created {
-                    this.take_saved(&ChatKey { id: id.clone(), ..key.clone() }, job, cx);
+                    this.take_saved(&RoutineKey { id: id.clone(), ..key.clone() }, job, cx);
                 }
                 // If nobody knows whether it is there, the list says it.
                 this.ask_again(&key, cx);
@@ -999,7 +997,7 @@ impl Routines {
     /// Changes a routine. The error says why that didn't work. To try that again does no harm.
     pub fn save(
         &mut self,
-        key: &ChatKey,
+        key: &RoutineKey,
         changes: Value,
         can_run: bool,
         cx: &mut Context<Self>,
@@ -1037,7 +1035,7 @@ impl Routines {
     }
 
     /// Shows a routine as it was just saved. Hermes says nothing about its runs here.
-    fn take_saved(&mut self, key: &ChatKey, job: &Value, cx: &mut Context<Self>) {
+    fn take_saved(&mut self, key: &RoutineKey, job: &Value, cx: &mut Context<Self>) {
         let parsed = Routine::parse(&key.machine, &key.profile, job, &self.zone, Timestamp::now());
         let Some(mut routine) = parsed.filter(|routine| routine.key == *key) else { return };
         let Some(shelf) = self.shelf_mut(&key.machine, &key.profile) else { return };
@@ -1054,7 +1052,7 @@ impl Routines {
     /// Reads the last runs of a routine.
     pub fn runs(
         &self,
-        key: &ChatKey,
+        key: &RoutineKey,
         limit: usize,
         cx: &mut Context<Self>,
     ) -> Task<Result<Vec<Run>, SharedString>> {
@@ -1075,7 +1073,7 @@ impl Routines {
     pub fn targets(
         &self,
         machine: &SharedString,
-        profile: &SharedString,
+        profile: &ProfileId,
         cx: &mut Context<Self>,
     ) -> Task<Vec<Target>> {
         let answer = self.send(machine, calls::targets(profile), cx);

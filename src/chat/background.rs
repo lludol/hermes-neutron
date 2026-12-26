@@ -5,6 +5,7 @@ use super::{ChatEvent, ChatView, Loading, Phase, Status, cards::scroll_box, elap
 use crate::{
     ago::now,
     ask, gateway,
+    ids::ChatId,
     theme::{Theme, beside_text, icon_slot, loader, stop_icon, subagent_icon, terminal_icon, title_tooltip},
     transcript::Event,
     work::{self, Counts, Job, Kind, Work},
@@ -197,8 +198,8 @@ impl ChatView {
 
     /// Compares what is known with Hermes' overview of all chats. If something was missed, the lists are read
     /// again, but only once for the same difference. `read_work` goes on by itself if that fails.
-    pub fn compare_work(&mut self, overview: &HashMap<String, Counts>, cx: &mut Context<Self>) {
-        let counts = overview.get(&self.session_id).or_else(|| overview.get(self.key.id.as_str()));
+    pub fn compare_work(&mut self, overview: &HashMap<ChatId, Counts>, cx: &mut Context<Self>) {
+        let counts = overview.get(&self.session_id).or_else(|| overview.get(&self.key.id));
         let counts = counts.copied().unwrap_or_default();
         let before = self.background.status();
         if self.background.work.set_overview(counts) {

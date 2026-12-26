@@ -12,6 +12,7 @@ use crate::{
     ask,
     device::{self, Access, Candidate, Decision},
     gateway::{Gateway, Offer, Refusal},
+    ids::RequestId,
     preferences::Preferences,
     theme::{Theme, icon_slot, monitor_icon, title_tooltip},
     transcript::{Event, Phase, Prompt, PromptKind},
@@ -166,12 +167,13 @@ impl ChatView {
 
     /// Handles what Hermes wants from this computer for this chat.
     pub fn serve(&mut self, event: Event, cx: &mut Context<Self>) {
-        let (Some(gateway), Some(id)) = (self.gateway.clone(), event.payload["id"].as_str()) else { return };
+        let id = event.payload["id"].as_str().map(RequestId::new);
+        let (Some(gateway), Some(id)) = (self.gateway.clone(), id) else { return };
         match device::decide(self.access.as_ref(), &event.payload) {
-            Decision::Answer(answer) => gateway.settle(id, answer),
+            Decision::Answer(answer) => gateway.settle(&id, answer),
             Decision::Ask => self.receive(&[event], cx),
             Decision::Run(command) => {
-                let (Some(access), id) = (self.access.clone(), id.to_owned()) else { return };
+                let Some(access) = self.access.clone() else { return };
                 // The command can go on for longer than the connection. The answer is only for this one, and must
                 // not keep it open.
                 let gateway = Arc::downgrade(&gateway);
@@ -184,12 +186,12 @@ impl ChatView {
     }
 
     /// Whether Hermes still waits for an answer. The click may come from a frame that is out of date.
-    fn is_asked(&self, id: &str) -> bool {
-        self.transcript.prompts.iter().any(|prompt| prompt.id == id)
+    fn is_asked(&self, id: &RequestId) -> bool {
+        self.transcript.prompts.iter().any(|prompt| prompt.id == *id)
     }
 
     /// The user answered Hermes' question for the computer.
-    fn answer_access(&mut self, id: &str, is_allowed: bool, cx: &mut Context<Self>) {
+    fn answer_access(&mut self, id: &RequestId, is_allowed: bool, cx: &mut Context<Self>) {
         if self.has_computer() || !self.is_asked(id) {
             return;
         }

@@ -14,6 +14,7 @@ use crate::{
     api::{self, Session},
     attachment::Attachment,
     chat::ChatKey,
+    ids::{ChatId, ProfileId},
     picture::Picture,
     refs,
     theme::{Theme, file_name, image_icon, loader, title_tooltip},
@@ -50,7 +51,7 @@ pub struct Files {
     /// The chat in the list. It has no id before its first message.
     owner: ChatKey,
     /// The gateway's name for the chat, which decides what files it hands out.
-    chat: String,
+    chat: ChatId,
     files: HashMap<String, RemoteFile>,
 }
 
@@ -171,7 +172,7 @@ impl Files {
             this.drop_pictures(cx);
         })
         .detach();
-        Self { session: None, chat: owner.id.to_string(), owner, files: HashMap::new() }
+        Self { session: None, chat: owner.id.clone(), owner, files: HashMap::new() }
     }
 
     pub fn connected(&mut self, session: Session, cx: &mut Context<Self>) {
@@ -187,8 +188,8 @@ impl Files {
         cx.notify();
     }
 
-    pub fn set_chat(&mut self, chat: &str) {
-        self.chat = chat.to_owned();
+    pub fn set_chat(&mut self, chat: &ChatId) {
+        self.chat = chat.clone();
     }
 
     /// Hermes has the chat now, and this is its name in the list.
@@ -229,7 +230,7 @@ impl Files {
         let request = Request {
             session,
             source,
-            profile: self.owner.profile.to_string(),
+            profile: self.owner.profile.clone(),
             chat: self.chat.clone(),
             path: path.to_owned(),
             target,
@@ -305,7 +306,7 @@ impl Files {
         let Some(file) = self.files.get_mut(path) else { return };
         if file.own.is_none() && file.id.is_none() && !self.owner.is_new() {
             file.id = Some(source.id());
-            Copies::of(cx).show(&source, &self.owner.id, cx);
+            Copies::of(cx).show(&source, &self.owner.id.text(), cx);
         }
     }
 
@@ -439,7 +440,10 @@ pub fn look(cx: &mut App) {
 
 /// A picture that a click opens. While it is fetched for that, and if that fails, a box like the one of any
 /// other file is below it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a different part of the picture, and only two places draw one"
+)]
 pub fn shown_picture(
     id: SharedString,
     picture: &Picture,
@@ -570,8 +574,8 @@ impl Render for Files {
 struct Request {
     session: Session,
     source: Source,
-    profile: String,
-    chat: String,
+    profile: ProfileId,
+    chat: ChatId,
     path: String,
     target: Target,
     transfer: Transfer,

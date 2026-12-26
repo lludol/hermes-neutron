@@ -4,7 +4,12 @@
 //! A copy that was changed since its download is the work of the user. Only he deletes it, with “Clear now”.
 
 use super::copies::{Book, Copies, Entry, Stamp, is_part};
-use crate::{ago::now, preferences::Preferences};
+use crate::{
+    ago::now,
+    chat::ChatKey,
+    ids::{ProfileId, RoomId},
+    preferences::Preferences,
+};
 use gpui::{App, AppContext, SharedString};
 use std::{
     collections::HashMap,
@@ -322,9 +327,17 @@ impl Copies {
 
     /// Hermes has archived or deleted a chat, or deleted a group, and the user wanted it here. The files that nothing
     /// else shows go.
-    pub fn chat_left(machine: &str, profile: &str, group: Option<&str>, chat: &str, cx: &mut App) {
+    pub fn chat_left(chat: &ChatKey, cx: &mut App) {
+        Self::left(cx, |copies| copies.leave(&chat.machine, &chat.profile, None, &chat.id));
+    }
+
+    pub fn group_left(group: &RoomId, cx: &mut App) {
+        Self::left(cx, |copies| copies.leave("", &ProfileId::default(), Some(group), group));
+    }
+
+    fn left(cx: &mut App, leave: impl FnOnce(&Self)) {
         let copies = Self::of(cx);
-        copies.leave(machine, profile, group, chat);
+        leave(&copies);
         if std::mem::replace(&mut copies.book().is_leaving, true) {
             return;
         }
@@ -401,12 +414,12 @@ mod tests {
         kit.copies.note(&other, &"1".into(), today());
         kit.open(&other).unwrap();
         let later = today() + RECENT + 1;
-        kit.copies.leave("home", "work", None, "1");
+        kit.copies.leave("home", &"work".into(), None, "1");
         assert_eq!(goes(&kit, Rule::Left, today()), [""; 0], "it was opened just now");
         kit.copies.clean(Rule::Left, later);
         assert!(!kit.cached(&own).exists());
         assert!(kit.cached(&shared).exists() && kit.cached(&other).exists());
-        kit.copies.leave("home", "work", None, "2");
+        kit.copies.leave("home", &"work".into(), None, "2");
         // What had to stay for a moment goes with the cleaning of the day.
         kit.copies.clean(Rule::Due(30), later);
         assert!(!kit.cached(&shared).exists() && kit.cached(&other).exists());
@@ -419,9 +432,9 @@ mod tests {
         kit.copies.note(&source, &"earlier".into(), today());
         kit.restart();
         open(&kit, "/a.pdf", &["1"]);
-        kit.copies.leave("home", "work", None, "1");
+        kit.copies.leave("home", &"work".into(), None, "1");
         assert!(goes(&kit, Rule::Left, today() + DAY).is_empty());
-        kit.copies.leave("home", "work", None, "earlier");
+        kit.copies.leave("home", &"work".into(), None, "earlier");
         assert_eq!(goes(&kit, Rule::Left, today() + DAY), [source.id()]);
     }
 
@@ -431,10 +444,10 @@ mod tests {
         let source = Source::in_group(&"room".into(), "file-1", "notes.txt");
         kit.copies.note(&source, &"room".into(), today());
         kit.open(&source).unwrap();
-        kit.copies.leave("", "", None, "room");
-        kit.copies.leave("", "", Some("other"), "other");
+        kit.copies.leave("", &"".into(), None, "room");
+        kit.copies.leave("", &"".into(), Some(&"other".into()), "other");
         assert!(goes(&kit, Rule::Left, today() + DAY).is_empty());
-        kit.copies.leave("", "", Some("room"), "room");
+        kit.copies.leave("", &"".into(), Some(&"room".into()), "room");
         assert_eq!(goes(&kit, Rule::Left, today() + DAY), [source.id()]);
     }
 
@@ -447,7 +460,7 @@ mod tests {
         // A program put something beside this one.
         let beside = open(&kit, "/c.txt", &["1"]);
         std::fs::write(kit.cached(&beside).with_file_name("c.csv"), "mine").unwrap();
-        kit.copies.leave("home", "work", None, "1");
+        kit.copies.leave("home", &"work".into(), None, "1");
         let all = kit.copies.overview().0;
         assert_eq!((all.files, all.edited, all.unknown), (4, 2, 0));
         kit.copies.clean(Rule::Left, in_days(1));
@@ -521,7 +534,7 @@ mod tests {
         let source = open(&kit, "/a.txt", &["1"]);
         let saved = kit.save(&source).unwrap();
         std::fs::write(kit.cached(&source), "mine").unwrap();
-        kit.copies.leave("home", "work", None, "1");
+        kit.copies.leave("home", &"work".into(), None, "1");
         kit.copies.clean(Rule::Due(7), in_days(400));
         kit.copies.clean(UNEDITED, in_days(400));
         assert_eq!(read(&kit.cached(&source)), "mine");
@@ -597,7 +610,7 @@ mod tests {
                 kit.copies.write_down();
             }
             assert_eq!(read(&kit.root.join("state/files-unread.json")), damaged);
-            kit.copies.leave("home", "work", None, "1");
+            kit.copies.leave("home", &"work".into(), None, "1");
             kit.copies.clean(Rule::Left, in_days(1));
             let asked = kit.copies.clearing(in_days(400));
             assert!(asked.is_unsure && asked.edited.contains(&"edited.txt".to_owned()), "{asked:?}");
@@ -730,7 +743,7 @@ mod tests {
         let kit = Kit::new();
         let (seen, left) = (file("/seen.txt"), open(&kit, "/left.txt", &["1"]));
         kit.copies.note(&seen, &"2".into(), today());
-        kit.copies.leave("home", "work", None, "1");
+        kit.copies.leave("home", &"work".into(), None, "1");
         let known = |kit: &Kit| {
             let book = kit.copies.book();
             [&seen, &left].map(|it| book.entries.contains_key(&it.id()))

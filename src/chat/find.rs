@@ -422,6 +422,8 @@ fn may_have(markdown: &str, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::{self, with_cursor};
+    use proptest::prelude::*;
 
     #[test]
     fn finds_words() {
@@ -441,5 +443,17 @@ mod tests {
         assert!(may_have("[Here](https://example.com) it is", "here it"));
         assert!(may_have("a -> b", "->"));
         assert!(!may_have("Here is the fix", "other"));
+    }
+
+    proptest! {
+        #[test]
+        fn finds_what_is_there((text, start) in with_cursor(random::text(&["Straße", "I", "i\u{307}"])), length in 1..5_usize) {
+            let query = text[start..].chars().take(length).collect::<String>();
+            let hits = find(&text, &query);
+            prop_assert_eq!(hits.is_empty(), query.is_empty());
+            for hit in hits {
+                prop_assert!(folded(&text[hit]).0.contains(&folded(&query).0));
+            }
+        }
     }
 }

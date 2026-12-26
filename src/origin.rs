@@ -1,6 +1,9 @@
 //! The names of the machine and the profile before a title in a list.
 
-use crate::theme::{Theme, beside_text, profile_dot, scaled, small_text_width};
+use crate::{
+    ids::ProfileId,
+    theme::{Theme, beside_text, profile_dot, scaled, small_text_width},
+};
 use gpui::{AnyElement, App, FontWeight, Pixels, SharedString, Window, div, prelude::*, px};
 
 /// In a narrower list, a tag is only a dot, to leave room for the title.
@@ -29,19 +32,19 @@ impl OriginWidths {
     /// The widths of the names before all titles, so that each kind of name has its own column.
     pub fn new<'a>(
         machines: Option<impl Iterator<Item = &'a SharedString>>,
-        mut profiles: impl Iterator<Item = &'a SharedString>,
+        profiles: impl Iterator<Item = &'a ProfileId>,
         list: Pixels,
         window: &Window,
     ) -> Self {
-        let widest = |names: &mut dyn Iterator<Item = &'a SharedString>, weight| {
-            let widths = names.map(|name| small_text_width(name.clone(), weight, window));
+        let widest = |names: &mut dyn Iterator<Item = SharedString>, weight| {
+            let widths = names.map(|name| small_text_width(name, weight, window));
             // Rounded up, or the widest name could be cut off.
             widths.fold(px(0.), Pixels::max).ceil() + px(1.)
         };
         let max = list * MAX_ORIGIN;
-        let profile = widest(&mut profiles, Some(PROFILE_WEIGHT));
-        let Some(mut machines) = machines else { return Self { machine: None, profile: profile.min(max) } };
-        let machine = widest(&mut machines, None);
+        let profile = widest(&mut profiles.map(ProfileId::text), Some(PROFILE_WEIGHT));
+        let Some(machines) = machines else { return Self { machine: None, profile: profile.min(max) } };
+        let machine = widest(&mut machines.cloned(), None);
         // If there isn't enough space, each has at least its share, and what the other one leaves.
         let share = max * MACHINE_SHARE;
         let machine = machine.min(share.max(max - profile));
@@ -53,7 +56,7 @@ impl OriginWidths {
     pub fn draw(
         self,
         machine: Option<SharedString>,
-        profile: &SharedString,
+        profile: &ProfileId,
         hue: f32,
         is_narrow: bool,
         theme: Theme,
@@ -67,7 +70,7 @@ impl OriginWidths {
             .machine
             .map(|width| div().flex_none().w(width).truncate().text_color(theme.faint).children(machine));
         let name = div().flex_none().w(self.profile).truncate().font_weight(PROFILE_WEIGHT);
-        names.children(machine).child(name.text_color(color).child(profile.clone())).into_any_element()
+        names.children(machine).child(name.text_color(color).child(profile.text())).into_any_element()
     }
 }
 
@@ -80,7 +83,7 @@ pub fn is_narrow(list: Pixels, cx: &App) -> bool {
 pub fn full_title(
     title: &SharedString,
     machine: Option<&SharedString>,
-    profile: &SharedString,
+    profile: &ProfileId,
     is_narrow: bool,
 ) -> SharedString {
     match (is_narrow, machine) {

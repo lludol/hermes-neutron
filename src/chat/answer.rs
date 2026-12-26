@@ -6,6 +6,7 @@
 use super::{ChatView, guard::LOOK, rewrite::Editing};
 use crate::{
     attachment::Attachment,
+    ids::RequestId,
     refs::Kept,
     theme::{Theme, title_tooltip},
     transcript::Prompt,
@@ -22,17 +23,17 @@ pub(super) const NO_FILES: &str = "An answer can't have files. Attach them once 
 #[derive(Default)]
 pub(super) struct AnswerBox {
     /// The question that the box takes the answer for. Without one, it takes a message.
-    question: Option<String>,
+    question: Option<RequestId>,
     /// The question that was there when the chat was drawn last.
-    asked: Option<String>,
+    asked: Option<RequestId>,
     /// What was in the box before, which comes back after the answer.
     draft: Option<Draft>,
     /// The question that the user answered from the box, and the words of the answer until Hermes has it.
-    sent: Option<(String, Option<String>)>,
+    sent: Option<(RequestId, Option<String>)>,
     /// The question and the words of one that Hermes didn't take, which go back into the box.
-    returned: Option<(String, String)>,
+    returned: Option<(RequestId, String)>,
     /// The question whose answer Hermes may have, since no confirmation came.
-    unsure: Option<String>,
+    unsure: Option<RequestId>,
     /// The words of answers that Hermes may have, for questions that are over. They wait for the user.
     kept: String,
     /// What to know about the words in the box.
@@ -94,7 +95,7 @@ enum Step {
 }
 
 /// What the box does if it is for the question `current`, and the question `asked` waits now.
-fn next(current: Option<&str>, asked: Option<&str>, is_empty: bool) -> Step {
+fn next(current: Option<&RequestId>, asked: Option<&RequestId>, is_empty: bool) -> Step {
     match (current, asked) {
         (current, asked) if current == asked => Step::Stay,
         (_, Some(_)) if is_empty => Step::Take,
@@ -137,28 +138,28 @@ impl AnswerBox {
     }
 
     /// The user answered this question from the box.
-    pub fn send(&mut self, question: &str, words: &str) {
-        self.sent = Some((question.to_owned(), (!words.is_empty()).then(|| words.to_owned())));
+    pub fn send(&mut self, question: &RequestId, words: &str) {
+        self.sent = Some((question.clone(), (!words.is_empty()).then(|| words.to_owned())));
         self.note = None;
     }
 
     /// Hermes took the answer to this question, or not. Then its words go back to the user.
-    pub fn settle(&mut self, question: &str, receipt: Receipt) {
+    pub fn settle(&mut self, question: &RequestId, receipt: Receipt) {
         match receipt {
-            Receipt::Taken => _ = self.unsure.take_if(|id| id == question),
+            Receipt::Taken => _ = self.unsure.take_if(|id| *id == *question),
             // Another try may be refused only because the one before arrived.
             Receipt::Refused => {}
-            Receipt::Lost => self.unsure = Some(question.to_owned()),
+            Receipt::Lost => self.unsure = Some(question.clone()),
         }
-        let Some((_, words)) = self.sent.as_mut().filter(|(id, _)| id == question) else { return };
+        let Some((_, words)) = self.sent.as_mut().filter(|(id, _)| *id == *question) else { return };
         let words = words.take();
         if receipt != Receipt::Taken {
-            (self.sent, self.returned) = (None, words.map(|words| (question.to_owned(), words)));
+            (self.sent, self.returned) = (None, words.map(|words| (question.clone(), words)));
         }
     }
 
-    fn may_have(&self, question: &str) -> bool {
-        self.unsure.as_deref() == Some(question)
+    fn may_have(&self, question: &RequestId) -> bool {
+        self.unsure.as_ref() == Some(question)
     }
 
     fn keep(&mut self, words: &str) {
@@ -167,7 +168,7 @@ impl AnswerBox {
 
     /// The words that go back into the box now, while the question `asked` waits. Those that Hermes may have don't,
     /// if they would go out as a message, and none becomes the answer to another question.
-    fn take_returned(&mut self, asked: Option<&str>) -> Option<String> {
+    fn take_returned(&mut self, asked: Option<&RequestId>) -> Option<String> {
         let (question, words) = self.returned.take()?;
         let is_waiting = asked == Some(&question);
         let is_for_other = self.question.as_ref().is_some_and(|id| *id != question);
@@ -181,7 +182,7 @@ impl AnswerBox {
     }
 
     /// Keeps what is in the box out of it, if that is an answer to this question that Hermes may have.
-    fn holds_back(&mut self, question: &str, typed: &str) -> bool {
+    fn holds_back(&mut self, question: &RequestId, typed: &str) -> bool {
         let is_held = self.note == Some(Note::Returned) && self.may_have(question);
         if is_held {
             self.keep(typed);
@@ -226,12 +227,12 @@ impl ChatView {
             self.picks.clear();
             self.answer_box.asked = asked.clone();
         }
-        if let Some(words) = self.answer_box.take_returned(asked.as_deref()) {
+        if let Some(words) = self.answer_box.take_returned(asked.as_ref()) {
             let text = joined(&words, &self.composer.read(cx).value());
             self.write(text, window, cx);
         }
         let is_empty = self.is_box_empty(cx);
-        match next(self.answer_box.question.as_deref(), asked.as_deref(), is_empty) {
+        match next(self.answer_box.question.as_ref(), asked.as_ref(), is_empty) {
             Step::Stay => {}
             Step::Take => self.answer_box.question = asked,
             Step::End => self.end_answer(window, cx),
@@ -424,41 +425,41 @@ mod tests {
     #[test]
     fn an_empty_box_takes_the_answer() {
         assert_eq!(next(None, None, true), Step::Stay);
-        assert_eq!(next(None, Some("a"), true), Step::Take);
-        assert_eq!(next(Some("a"), Some("a"), true), Step::Stay);
-        assert_eq!(next(Some("a"), Some("a"), false), Step::Stay, "while the user types");
-        assert_eq!(next(Some("a"), None, true), Step::End);
-        assert_eq!(next(Some("a"), Some("b"), true), Step::Take, "the next question");
+        assert_eq!(next(None, Some(&"a".into()), true), Step::Take);
+        assert_eq!(next(Some(&"a".into()), Some(&"a".into()), true), Step::Stay);
+        assert_eq!(next(Some(&"a".into()), Some(&"a".into()), false), Step::Stay, "while the user types");
+        assert_eq!(next(Some(&"a".into()), None, true), Step::End);
+        assert_eq!(next(Some(&"a".into()), Some(&"b".into()), true), Step::Take, "the next question");
     }
 
     #[test]
     fn words_never_change_what_they_are_for() {
         // A draft doesn't become an answer.
-        assert_eq!(next(None, Some("a"), false), Step::Stay);
+        assert_eq!(next(None, Some(&"a".into()), false), Step::Stay);
         // An answer doesn't go to the next question.
-        assert_eq!(next(Some("a"), Some("b"), false), Step::End);
-        assert_eq!(next(Some("a"), None, false), Step::End);
+        assert_eq!(next(Some(&"a".into()), Some(&"b".into()), false), Step::End);
+        assert_eq!(next(Some(&"a".into()), None, false), Step::End);
     }
 
     #[test]
     fn an_answer_that_hermes_did_not_take_comes_back() {
         let mut answers = waiting("a");
-        answers.send("a", "Friday");
-        answers.settle("b", Receipt::Refused);
-        assert_eq!(answers.take_returned(Some("a")), None, "that was another question");
-        answers.settle("a", Receipt::Refused);
-        assert_eq!(answers.take_returned(Some("a")), Some("Friday".into()));
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"b".into(), Receipt::Refused);
+        assert_eq!(answers.take_returned(Some(&"a".into())), None, "that was another question");
+        answers.settle(&"a".into(), Receipt::Refused);
+        assert_eq!(answers.take_returned(Some(&"a".into())), Some("Friday".into()));
         assert_eq!((answers.sent.take(), &answers.note), (None, &Some(Note::Returned)));
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Taken);
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Taken);
         assert_eq!((answers.sent.take(), answers.take_returned(None)), (Some(("a".into(), None)), None));
         // Choices have no words.
-        answers.send("a", "");
-        answers.settle("a", Receipt::Refused);
-        assert_eq!(answers.take_returned(Some("a")), None);
+        answers.send(&"a".into(), "");
+        answers.settle(&"a".into(), Receipt::Refused);
+        assert_eq!(answers.take_returned(Some(&"a".into())), None);
         // Somebody else answered first, so Hermes surely doesn't have it.
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Refused);
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Refused);
         assert_eq!(answers.take_returned(None), Some("Friday".into()));
         assert!(matches!(answers.note, Some(Note::Late(_))) && answers.kept.is_empty());
     }
@@ -467,56 +468,56 @@ mod tests {
     fn an_answer_that_hermes_may_have_stays_out_of_the_box() {
         // Its confirmation is lost, and the question still seems to wait.
         let mut answers = waiting("a");
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Lost);
-        assert_eq!(answers.take_returned(Some("a")), Some("Friday".into()));
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Lost);
+        assert_eq!(answers.take_returned(Some(&"a".into())), Some("Friday".into()));
         assert!(answers.note == Some(Note::Returned) && answers.kept.is_empty());
         // It is sent again, and Hermes says that it is answered.
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Refused);
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Refused);
         assert_eq!((answers.take_returned(None), &*answers.kept), (None, "Friday"));
 
         // The question is over, or another one waits, before the user sends it again.
         let mut answers = waiting("a");
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Lost);
-        answers.take_returned(Some("a")).unwrap();
-        assert!(answers.holds_back("a", "Friday night"));
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Lost);
+        answers.take_returned(Some(&"a".into())).unwrap();
+        assert!(answers.holds_back(&"a".into(), "Friday night"));
         assert_eq!((&*answers.kept, &answers.note), ("Friday night", &None));
 
         // That is known before the words are back.
         let mut answers = waiting("a");
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Lost);
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Lost);
         answers.question = Some("b".into());
-        assert_eq!((answers.take_returned(Some("b")), &*answers.kept), (None, "Friday"));
+        assert_eq!((answers.take_returned(Some(&"b".into())), &*answers.kept), (None, "Friday"));
 
         // A choice was lost, and then words are typed.
         let mut answers = waiting("a");
-        answers.settle("a", Receipt::Lost);
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Refused);
+        answers.settle(&"a".into(), Receipt::Lost);
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Refused);
         assert_eq!((answers.take_returned(None), &*answers.kept), (None, "Friday"));
     }
 
     #[test]
     fn only_words_that_hermes_may_have_are_held_back() {
         let mut answers = waiting("a");
-        assert!(!answers.holds_back("a", "Friday"), "it never went out");
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Refused);
-        answers.take_returned(Some("a")).unwrap();
-        assert!(!answers.holds_back("a", "Friday"), "Hermes refused it");
+        assert!(!answers.holds_back(&"a".into(), "Friday"), "it never went out");
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Refused);
+        answers.take_returned(Some(&"a".into())).unwrap();
+        assert!(!answers.holds_back(&"a".into(), "Friday"), "Hermes refused it");
         // It arrived the second time, and what is typed after that is new.
-        answers.settle("a", Receipt::Lost);
-        answers.settle("a", Receipt::Taken);
+        answers.settle(&"a".into(), Receipt::Lost);
+        answers.settle(&"a".into(), Receipt::Taken);
         answers.note = Some(Note::Returned);
-        assert!(!answers.holds_back("a", "Thanks") && answers.kept.is_empty());
+        assert!(!answers.holds_back(&"a".into(), "Thanks") && answers.kept.is_empty());
         // The answer to one question never becomes that to the next one.
-        answers.send("a", "Friday");
-        answers.settle("a", Receipt::Refused);
+        answers.send(&"a".into(), "Friday");
+        answers.settle(&"a".into(), Receipt::Refused);
         answers.question = Some("b".into());
-        assert_eq!((answers.take_returned(Some("b")), &*answers.kept), (None, "Friday"));
+        assert_eq!((answers.take_returned(Some(&"b".into())), &*answers.kept), (None, "Friday"));
     }
 
     fn waiting(question: &str) -> AnswerBox {

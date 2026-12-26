@@ -1,2 +1,4 @@
 /target
 .env
+# What the tests with random text began with when one failed. Such a text becomes a plain test.
+/proptest-regressions

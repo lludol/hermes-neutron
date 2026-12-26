@@ -7,6 +7,7 @@ use crate::{
     },
     config::Machine,
     groups,
+    ids::ProfileId,
     layout::Layout,
     preferences::Preferences,
     seen::Seen,
@@ -269,20 +270,20 @@ pub fn save_pins_closed(are_closed: bool) {
 }
 
 /// The machines and profiles whose chats aren't listed.
-pub fn hidden_profiles() -> Vec<(SharedString, SharedString)> {
+pub fn hidden_profiles() -> Vec<(SharedString, ProfileId)> {
     state_file("hidden-profiles.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
 }
 
-pub fn save_hidden_profiles(hidden: Vec<(SharedString, SharedString)>) {
+pub fn save_hidden_profiles(hidden: Vec<(SharedString, ProfileId)>) {
     save(state_file("hidden-profiles.json"), hidden);
 }
 
 /// The machines, providers and profiles of the sign-ins that the user doesn't want to hear about for now.
-pub fn dismissed_sign_ins() -> Vec<(SharedString, SharedString, SharedString)> {
+pub fn dismissed_sign_ins() -> Vec<(SharedString, SharedString, ProfileId)> {
     state_file("dismissed-sign-ins.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
 }
 
-pub fn save_dismissed_sign_ins(dismissed: Vec<(SharedString, SharedString, SharedString)>) {
+pub fn save_dismissed_sign_ins(dismissed: Vec<(SharedString, SharedString, ProfileId)>) {
     save(state_file("dismissed-sign-ins.json"), dismissed);
 }
 
@@ -448,7 +449,8 @@ fn write_bytes(file: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

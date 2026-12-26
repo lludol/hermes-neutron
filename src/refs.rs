@@ -45,9 +45,21 @@ pub fn without_files(text: &str) -> String {
 
 /// A line outside of a block of code. What is between backticks stays as it is.
 fn without_images(line: &str) -> String {
-    let part = |(index, part): (usize, &str)| match index % 2 {
-        0 => part.replace("![", "["),
-        _ => part.to_owned(),
+    let count = line.split('`').count();
+    let part = |(index, part): (usize, &str)| {
+        // After the last sign without another one, it isn't code.
+        if index % 2 == 1 && index + 1 < count {
+            return part.to_owned();
+        }
+        // Another `!` before it would make an image again.
+        let mut links = String::with_capacity(part.len());
+        for letter in part.chars() {
+            if letter == '[' {
+                links.truncate(links.trim_end_matches('!').len());
+            }
+            links.push(letter);
+        }
+        links
     };
     line.split('`').enumerate().map(part).collect::<Vec<_>>().join("`")
 }
@@ -158,7 +170,8 @@ fn find_tag(line: &str) -> Option<usize> {
 fn media_path(value: &str, is_alone: bool) -> Option<(&str, &str)> {
     let line = value.trim_end();
     if let Some((path, after)) = quoted(line) {
-        return is_absolute(path).then_some((path, after));
+        // The end of the line belongs to the text after it.
+        return is_absolute(path).then_some((path, &value[line.len() - after.len()..]));
     }
     if !is_absolute(line) {
         return None;
@@ -169,7 +182,8 @@ fn media_path(value: &str, is_alone: bool) -> Option<(&str, &str)> {
     // A path can have spaces, and then its first word has no extension.
     let is_spaced = is_alone && !has_extension(&line[..token]) && has_extension(&line[..whole]);
     let end = if is_spaced { whole } else { token };
-    Some((&line[..end], &line[end..]))
+    let (path, after) = value.split_at(end);
+    is_absolute(path).then_some((path, after))
 }
 
 /// A line that is only a Markdown image.
@@ -267,12 +281,19 @@ fn reference(text: &str) -> Option<(&str, &str)> {
 
 /// Names an image in a message, as `split_message` reads it.
 pub fn image_reference(path: &str) -> String {
-    format!("@image:`{path}`")
+    let quote = quote_for(path).unwrap_or('`');
+    format!("@image:{quote}{path}{quote}")
 }
 
 /// Names another file in a message, as `split_message` reads it.
 pub fn file_reference(path: &str) -> String {
-    format!("@file:`{path}`")
+    let quote = quote_for(path).unwrap_or('`');
+    format!("@file:{quote}{path}{quote}")
+}
+
+/// The first sign that can stand around a path, since the path doesn't have it.
+fn quote_for(path: &str) -> Option<char> {
+    ['`', '"', '\''].into_iter().find(|quote| !path.contains(*quote))
 }
 
 /// A file or folder, as Hermes reads it anywhere in a message: `parse_context_references` in
@@ -293,7 +314,7 @@ pub fn path_reference(is_folder: bool, path: &str) -> Option<String> {
     } else if is_bare {
         Some(format!("@{kind}:{path}"))
     } else {
-        let quote = ['`', '"', '\''].into_iter().find(|quote| !path.contains(*quote))?;
+        let quote = quote_for(path)?;
         Some(format!("@{kind}:{quote}{path}{quote}"))
     }
 }
@@ -461,6 +482,8 @@ impl Parts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::{self, letters};
+    use proptest::prelude::*;
 
     #[test]
     fn shows_no_files_of_others() {
@@ -469,6 +492,36 @@ mod tests {
         let shown =
             "[a](https://a.example/x.png) and `![b](c)`\nMEDIA:/etc/passwd\n```\n![c](d)\n```\n[e](f)";
         assert_eq!(without_files(text), shown);
+    }
+
+    #[test]
+    fn an_image_of_others_cannot_hide() {
+        assert_eq!(without_files("Hi !![a](b) and !!![c](d)"), "Hi [a](b) and [c](d)");
+        assert_eq!(without_files("One ` and ![a](b)"), "One ` and [a](b)", "that isn't code");
+        assert_eq!(without_files("`![a](b)` and `![c](d)"), "`![a](b)` and `[c](d)");
+    }
+
+    #[test]
+    fn the_line_after_a_file_stays_a_line() {
+        let file = || Part::File("/a.png".into());
+        let expected = [text("See "), file(), text(" for it\nThen more")];
+        assert_eq!(split_reply("See MEDIA:/a.png for it\nThen more", false), expected);
+        assert_eq!(split_reply("See MEDIA:`/a.png` for it\nThen more", false), expected);
+    }
+
+    #[test]
+    fn a_lone_slash_is_no_file() {
+        for line in ["Use MEDIA:/ for the root", "MEDIA:/... or so"] {
+            assert_eq!(split_reply(line, false), [text(line)]);
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_backtick_is_read_again() {
+        for write in [file_reference, image_reference] {
+            let message = write("/srv/a`b.png") + " Look";
+            assert_eq!(split_message(&message), (vec!["/srv/a`b.png".into()], "Look".into()));
+        }
     }
 
     #[test]
@@ -640,5 +693,106 @@ mod tests {
         assert!(["/a/b.PDF", "c.jpg", "d.docx"].into_iter().all(can_open));
         assert!(!["a.sh", "b.desktop", "c.exe", "d", "e.pdf.js", ".pdf/x"].into_iter().any(can_open));
         assert_eq!((name("/a/b.txt"), name(r"C:\x\y.z"), name("/")), ("b.txt", "y.z", "file"));
+    }
+
+    /// The signs of this file.
+    const MARKS: &[&str] = &[
+        "MEDIA:",
+        "MEDIA:/srv/a.png",
+        "MEDIA:`/srv/my a.png`",
+        "MEDIA:~/é.pdf",
+        "@file:",
+        "@image:",
+        "@folder:",
+        "@file:`a b`",
+        "@image:\"é\"",
+        "\n[Image attached at: /a.png]\n",
+        "[image]",
+        "[screenshot]",
+        "```rust\n",
+        "~~~",
+        "# ",
+        "- ",
+        "1. ",
+        "---",
+        " --- ",
+        "Attached Context ---",
+        "\n\n--- Attached Context ---\n\n",
+        "\n\n--- Context Warnings ---\n- ",
+        "📄 ",
+        "...",
+    ];
+
+    /// The letters in any order, without these marks.
+    fn sorted(text: &str, marks: &[&str]) -> Vec<char> {
+        let text = marks.iter().fold(text.to_owned(), |text, mark| text.replace(mark, ""));
+        let mut letters = letters(&text).chars().collect::<Vec<_>>();
+        letters.sort_unstable();
+        letters
+    }
+
+    proptest! {
+        #[test]
+        fn a_reply_loses_only_marks(text in random::text(MARKS)) {
+            split_reply(&text, true);
+            // The words beside an image that is alone on its line aren't shown.
+            let text = text.replace("![", "");
+            // These end a path, or stand around it.
+            let words = |text: &str| {
+                let text = text.replace("MEDIA", " ").replace(|it| ".,;:!?()[]{}<>*`\"'-".contains(it), " ");
+                text.split_whitespace().map(str::to_owned).collect::<Vec<_>>()
+            };
+            let parts = split_reply(&text, false).into_iter().map(|part| match part {
+                Part::Text(text) => text,
+                Part::File(path) | Part::Remote(path) => format!(" {path} "),
+            });
+            prop_assert_eq!(words(&parts.collect::<String>()), words(&text));
+        }
+
+        #[test]
+        fn a_message_loses_only_marks(text in random::text(MARKS)) {
+            const SIGNS: [&str; 9] =
+                ["@file:", "@image:", "[Image attached at:", "[image", "[screenshot", "]", "`", "\"", "'"];
+            let (files, words) = split_message(&text);
+            prop_assert_eq!(sorted(&(files.concat() + &words), &SIGNS), sorted(&text, &SIGNS));
+            let (kept, own) = split_kept(&text);
+            prop_assert_eq!((kept.len(), &own), (files.len(), &words));
+            prop_assert!(!files.is_empty() || words == text.lines().collect::<Vec<_>>().join("\n").trim());
+            _ = (summary(&text), readable(&text), code_blocks(&text));
+        }
+
+        #[test]
+        fn blocks_are_the_whole_text(text in random::text(MARKS)) {
+            let text = text.repeat(1 + 3 * MIN_BLOCK / text.len().max(1));
+            prop_assert_eq!(split_blocks(&text).concat(), text);
+        }
+
+        #[test]
+        fn a_path_is_read_as_it_was_written(path in random::text(MARKS), words in random::text(MARKS)) {
+            let is_one_line = !path.contains(['\n', '\r']) && !path.is_empty();
+            let has_quote = ['`', '"', '\''].iter().any(|quote| !path.contains(*quote));
+            let written = [path_reference(false, &path), Some(file_reference(&path)), Some(image_reference(&path))];
+            for written in written.into_iter().flatten().filter(|_| is_one_line && has_quote) {
+                let (files, _) = split_message(&format!("{written} {words}"));
+                prop_assert_eq!(files.first(), Some(&path));
+            }
+        }
+
+        #[test]
+        fn others_name_no_image(text in random::text(MARKS)) {
+            let shown = without_files(&text);
+            prop_assert_eq!(shown.replace('!', ""), text.replace('!', ""));
+            let text = text.replace("~~~", "").replace("```", "").replace('`', "");
+            prop_assert!(!without_files(&text).contains("!["));
+        }
+
+        #[test]
+        fn what_hermes_added_is_after_the_message(text in random::text(MARKS)) {
+            let own = authored(&text);
+            prop_assert!(own == text || text.contains("\n\n--- "));
+            prop_assert!(matches!(&own, Cow::Owned(_)) || text.starts_with(&*own));
+            prop_assert!(text.starts_with(authored_preview(&text)));
+            names_files(&text);
+        }
     }
 }

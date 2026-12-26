@@ -3,12 +3,12 @@
 use super::log::RoomFile;
 use crate::{
     attachment::readable_size,
-    chat::ChatKey,
     files::{
         Copies, Download, Fetched, Source, Target, Transfer, busy_buttons, file_box, file_buttons, open_copy,
         reveal, saved_note, shown_picture,
     },
     gateway::Gateway,
+    groups::rooms::RoomKey,
     picture::Picture,
     refs,
     theme::Theme,
@@ -38,7 +38,7 @@ struct Known {
 
 /// It is only a store that the room draws from.
 pub struct RoomFiles {
-    room: ChatKey,
+    room: RoomKey,
     gateway: Option<Arc<Gateway>>,
     files: HashMap<String, Known>,
 }
@@ -50,7 +50,7 @@ impl Render for RoomFiles {
 }
 
 impl RoomFiles {
-    pub fn new(room: ChatKey, cx: &mut Context<Self>) -> Self {
+    pub fn new(room: RoomKey, cx: &mut Context<Self>) -> Self {
         Copies::observe(cx, |_, cx| cx.notify());
         // The window keeps the pixels of images until it is told otherwise.
         cx.on_release(|this, cx| {
@@ -171,7 +171,7 @@ impl RoomFiles {
         let known = self.files.entry(file.id.clone()).or_default();
         if known.id.is_none() {
             known.id = Some(source.id());
-            Copies::of(cx).show(&source, &self.room.id, cx);
+            Copies::of(cx).show(&source, &self.room.id.text(), cx);
         }
         let saved = known.id.as_ref().and_then(|id| Copies::of(cx).saved(id));
         let id = SharedString::from(format!("{}-{}", file.event, file.id));

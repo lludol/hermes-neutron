@@ -370,7 +370,8 @@ fn output(text: String, code: i32, is_cut: bool) -> Value {
     json!({"output": text, "exit_code": code, "truncated": is_cut})
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
+#[cfg(unix)]
 mod tests {
     use super::*;
 

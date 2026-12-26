@@ -21,13 +21,14 @@ use self::{
 use crate::{
     ago::now,
     attachment::Attachment,
-    chat::{ChatKey, Reply, Status, Unsent},
+    chat::{Reply, Status, Unsent},
     gateway::{self, Gateway},
     groups::{
         Groups, GroupsEvent, is_final, reason,
-        rooms::{Room, RoomRef},
+        rooms::{Room, RoomKey, RoomRef},
     },
     highlight,
+    ids::MemberId,
     preferences::Preferences,
     refs::{self, Part},
 };
@@ -72,7 +73,7 @@ pub enum RoomEvent {
 }
 
 pub struct RoomView {
-    pub key: ChatKey,
+    pub key: RoomKey,
     title: SharedString,
     groups: Entity<Groups>,
     gateway: Option<Arc<Gateway>>,
@@ -112,7 +113,7 @@ pub struct RoomView {
     /// The question whose answer is on its way.
     answering: Option<String>,
     /// The agents of other machines that the room is being connected to, or why that didn't work.
-    seating: HashMap<String, Option<SharedString>>,
+    seating: HashMap<MemberId, Option<SharedString>>,
     ticking: Option<Task<()>>,
 }
 
@@ -267,7 +268,7 @@ impl RoomView {
     }
 
     /// Another connection can lead to the same room, for which this one has another name.
-    pub fn move_to(&mut self, key: ChatKey, cx: &mut Context<Self>) {
+    pub fn move_to(&mut self, key: RoomKey, cx: &mut Context<Self>) {
         if self.key != key {
             self.files = cx.new(|cx| RoomFiles::new(key.clone(), cx));
             cx.observe(&self.files, |this, _, cx| this.redraw(cx)).detach();
@@ -556,8 +557,8 @@ impl RoomView {
 
     /// The parameters that name this room, and `more`.
     fn params(&self, mut more: Value) -> Value {
-        more["profile"] = self.key.profile.as_str().into();
-        more["room_id"] = self.key.id.as_str().into();
+        more["profile"] = (*self.key.profile).into();
+        more["room_id"] = (*self.key.id).into();
         more
     }
 
@@ -639,7 +640,7 @@ impl RoomView {
     }
 
     /// Lets the room ask an agent of another machine again.
-    fn seat(&mut self, member: String, cx: &mut Context<Self>) {
+    fn seat(&mut self, member: MemberId, cx: &mut Context<Self>) {
         let Some(room) = self.room.clone() else { return };
         let is_first = room.member(&member).is_some_and(|it| self.state.route(it) == state::Route::Missing);
         self.seating.insert(member.clone(), None);
@@ -717,7 +718,7 @@ fn is_missing(error: &Error) -> bool {
 /// Reads the events after `since`, up to `end`. All of them are there, or there is an error.
 async fn read_pages(
     gateway: &Gateway,
-    key: &ChatKey,
+    key: &RoomKey,
     epoch: u64,
     since: u64,
     end: u64,
