@@ -10,8 +10,8 @@
 use crate::preferences::Preferences;
 use gpui::{
     AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, FontWeight, Global, Hsla, Pixels, Rems,
-    Rgba, SharedString, StyleRefinement, Svg, TextAlign, TextStyle, TimedTransformation, Transformation,
-    Window, WindowAppearance, canvas, div, font, hsla, point, prelude::*, px, rems, rgb, svg,
+    Rgba, ShapedLine, SharedString, StyleRefinement, Svg, TextAlign, TextStyle, TimedTransformation,
+    Transformation, Window, WindowAppearance, canvas, div, font, hsla, point, prelude::*, px, rems, rgb, svg,
 };
 use gpui_kit::{
     base::{SelectableText, TextViewStyle},
@@ -24,7 +24,12 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::RangeInclusive,
+    sync::Arc,
+    time::Duration,
+};
 
 /// The bars at the top of the list and of the chats, which form one line.
 pub const BAR_HEIGHT: Rems = rems(2.5);
@@ -46,6 +51,9 @@ const CODE_BUTTON_INSET: Rems = rems(0.5);
 
 /// An `xsmall` button.
 const CODE_BUTTON: Rems = rems(1.25);
+
+/// The line of `main_number`, and of the numbers beside it.
+pub const NUMBER_HEIGHT: Rems = rems(2.25);
 
 const LOADER_TURN: Duration = Duration::from_millis(900);
 
@@ -144,10 +152,19 @@ pub fn mention_icon() -> Icon {
 
 /// How wide a text is in `text_xs`, and in a weight if it has its own.
 pub fn small_text_width(text: SharedString, weight: Option<FontWeight>, window: &Window) -> Pixels {
-    let size = rems(0.75).to_pixels(window.rem_size());
     let style = window.text_style();
-    let run = TextStyle { font_weight: weight.unwrap_or(style.font_weight), ..style }.to_run(text.len());
-    window.text_system().shape_line(text, size, &[run], None).width
+    small_line(text, TextStyle { font_weight: weight.unwrap_or(style.font_weight), ..style }, window).width
+}
+
+/// A line of details in `text_xs`, for what a canvas draws by itself.
+pub fn detail_line(text: SharedString, theme: Theme, window: &Window) -> ShapedLine {
+    small_line(text, TextStyle { color: theme.muted, ..window.text_style() }, window)
+}
+
+fn small_line(text: SharedString, style: TextStyle, window: &Window) -> ShapedLine {
+    let size = rems(0.75).to_pixels(window.rem_size());
+    let run = style.to_run(text.len());
+    window.text_system().shape_line(text, size, &[run], None)
 }
 
 /// Where the user writes a message. While it is empty, it says the first of the two texts, or the second where the
@@ -238,6 +255,16 @@ pub fn status_dot(color: Hsla) -> Div {
 /// A square dot for a profile.
 pub fn profile_dot(color: Hsla) -> Div {
     div().flex_none().size(rems(0.5)).rounded(px(2.)).bg(color)
+}
+
+/// The one number that a page is about. No other text is as large.
+pub fn main_number(number: impl Into<SharedString>) -> Div {
+    div().text_3xl().line_height(NUMBER_HEIGHT).font_weight(FontWeight::SEMIBOLD).child(number.into())
+}
+
+/// Stands where a text comes later, as wide as that is about, in rems. It is as high as the letters and not as their line.
+pub fn placeholder(width: f32, theme: Theme) -> Div {
+    div().flex_none().w(rems(width)).max_w_full().h(rems(0.75)).rounded_sm().bg(theme.raised)
 }
 
 /// The place of a small icon before a line of text, so that such lines start at the same place.
@@ -582,6 +609,13 @@ impl Theme {
         }
     }
 
+    /// An area in the color of a profile, such as a bar, a little lighter in light mode, where the color is made
+    /// for text and too heavy. `same` counts the machines before this one that have a profile of this name.
+    pub fn area(&self, hue: f32, same: usize) -> Hsla {
+        let shade = if self.is_dark { 1. } else { 0.75 };
+        self.tag(hue).opacity(shade * [1., 0.6, 0.35][same.min(2)])
+    }
+
     /// Behind what a search found, for letters with the color `text`.
     pub fn hit(self) -> Hsla {
         self.highlight.opacity(0.25)
@@ -745,6 +779,66 @@ pub fn profile_hue(name: &str) -> f32 {
     (hash % 360) as f32 / 360.
 }
 
+/// Profiles whose hues are closer look nearly the same, also if there are many.
+const PROFILES_APART: f32 = 0.1;
+
+/// How far apart two hues are, on the circle that they are on.
+fn distance(one: f32, other: f32) -> f32 {
+    let distance = (one - other).abs();
+    distance.min(1. - distance)
+}
+
+/// The least that is between the hues of so many.
+fn least_distance(count: usize) -> f32 {
+    match count {
+        0..=3 => 0.25,
+        // As far as the middle of the largest gap always is.
+        count => 1. / (2. * (count - 1) as f32),
+    }
+}
+
+/// Moves hues apart that are too close. Each keeps its own if it can, so that an agent mostly has the same
+/// color everywhere.
+pub fn spread(hues: &[f32]) -> Vec<f32> {
+    spread_by(hues, least_distance(hues.len()))
+}
+
+fn spread_by(hues: &[f32], least: f32) -> Vec<f32> {
+    let mut taken: Vec<f32> = Vec::new();
+    for hue in hues {
+        let is_free = taken.iter().all(|it| distance(*it, *hue) >= least);
+        taken.push(if is_free { *hue } else { middle_of_gap(&taken) });
+    }
+    taken
+}
+
+/// The hues of profiles that are seen together, far apart. Those that can keep their own do, also if one
+/// before them has to move, so that it can't move onto them.
+pub fn hues_apart<'a>(names: impl IntoIterator<Item = &'a str>) -> BTreeMap<&'a str, f32> {
+    let names: BTreeSet<_> = names.into_iter().collect();
+    let least = least_distance(names.len()).max(PROFILES_APART);
+    let mut kept: Vec<f32> = Vec::new();
+    let (mut order, moved): (Vec<_>, Vec<_>) = names.into_iter().partition(|name| {
+        let hue = profile_hue(name);
+        let is_free = kept.iter().all(|it| distance(*it, hue) >= least);
+        kept.extend(is_free.then_some(hue));
+        is_free
+    });
+    order.extend(moved);
+    let hues = spread_by(&order.iter().map(|name| profile_hue(name)).collect::<Vec<_>>(), least);
+    order.into_iter().zip(hues).collect()
+}
+
+/// The hue that is as far as possible from all others.
+fn middle_of_gap(taken: &[f32]) -> f32 {
+    let mut sorted = taken.to_vec();
+    sorted.sort_by(f32::total_cmp);
+    let next = sorted.iter().skip(1).copied().chain(sorted.first().map(|first| first + 1.));
+    let gaps = sorted.iter().copied().zip(next);
+    let largest = gaps.max_by(|one, other| (one.1 - one.0).total_cmp(&(other.1 - other.0)));
+    largest.map_or(0., |(start, end)| (start + end) / 2. % 1.)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -767,6 +861,69 @@ mod tests {
     /// Rows that are under the pointer or chosen.
     fn rows(theme: Theme) -> [Hsla; 2] {
         [theme.hover, theme.panel.blend(theme.accent.opacity(0.14))]
+    }
+
+    #[test]
+    fn hues_are_far_apart() {
+        for count in 2..=6_usize {
+            let least = if count <= 3 { 0.25 } else { 0.5 / (count - 1) as f32 };
+            for start in 0..40 {
+                let close: Vec<_> = (0..count).map(|it| (start * 9 + it) as f32 / 360.).collect();
+                let hues = spread(&close);
+                assert_eq!(hues[0], close[0]);
+                for (index, hue) in hues.iter().enumerate() {
+                    let nearest = hues[..index].iter().map(|it| distance(*it, *hue)).fold(1., f32::min);
+                    assert!(nearest >= least - 0.001, "{hues:?}");
+                }
+            }
+        }
+        assert_eq!(spread(&[0.1, 0.5]), [0.1, 0.5], "what is far apart stays");
+    }
+
+    #[test]
+    fn profiles_keep_their_hue_if_they_can() {
+        let of = |names: &[&'static str]| hues_apart(names.iter().copied());
+        let names = ["work", "default", "research", "ludolerus", "coach", "work"];
+        let hues = of(&names);
+        for name in ["default", "ludolerus", "coach", "work"] {
+            assert_eq!(hues[name], profile_hue(name), "{name}");
+        }
+        assert!(distance(hues["work"], hues["research"]) >= 1. / 8., "{hues:?}");
+        let more = of(&["default", "personal", "work", "research", "server", "backup", "writer", "ops"]);
+        assert!(distance(more["work"], more["research"]) >= PROFILES_APART, "{more:?}");
+        let mut turned = names;
+        turned.reverse();
+        assert_eq!(of(&turned), hues, "the order says nothing");
+        // Also with many, all are far apart, and who is far from all others stays.
+        let many: Vec<String> = (0..12).map(|it| format!("agent{it}")).collect();
+        for count in 1..=many.len() {
+            let names = &many[..count];
+            let hues = hues_apart(names.iter().map(String::as_str));
+            let least = least_distance(count);
+            for name in names {
+                let others = names.iter().filter(|it| *it != name);
+                assert!(others.clone().all(|it| distance(hues[&**it], hues[&**name]) >= least - 0.001));
+                let close = least.max(PROFILES_APART);
+                if others.clone().all(|it| distance(profile_hue(it), profile_hue(name)) >= close) {
+                    assert_eq!(hues[&**name], profile_hue(name), "{name} of {count}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shades_of_a_profile_can_be_told_apart() {
+        let mut least = [f32::MAX; 3];
+        for (_, theme) in themes() {
+            for hue in (0..360).map(|it| it as f32 / 360.) {
+                let shades = [0, 1, 2].map(|same| theme.panel.blend(theme.area(hue, same)));
+                least[0] = least[0].min(contrast(shades[0], shades[1]));
+                least[1] = least[1].min(contrast(shades[1], shades[2]));
+                least[2] = least[2].min(contrast(shades[2], theme.panel));
+            }
+        }
+        // Areas count as told apart from 1.2 on.
+        assert!(least.iter().all(|it| *it >= 1.4), "{least:?}");
     }
 
     #[test]

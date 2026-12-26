@@ -6,7 +6,7 @@
 
 use crate::{
     chat::{ChatKey, Status, is_hidden},
-    theme::profile_hue,
+    theme::{profile_hue, spread},
 };
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
@@ -185,36 +185,6 @@ fn member(row: &Value) -> Option<Member> {
     })
 }
 
-/// Moves hues apart that are too close. Each keeps its own if it can, so that an agent mostly has the same
-/// color everywhere.
-fn spread(hues: &[f32]) -> Vec<f32> {
-    let least = match hues.len() {
-        0..=3 => 0.25,
-        // As far as the middle of the largest gap always is.
-        count => 1. / (2. * (count - 1) as f32),
-    };
-    let distance = |one: f32, other: f32| {
-        let distance = (one - other).abs();
-        distance.min(1. - distance)
-    };
-    let mut taken: Vec<f32> = Vec::new();
-    for hue in hues {
-        let is_free = taken.iter().all(|it| distance(*it, *hue) >= least);
-        taken.push(if is_free { *hue } else { middle_of_gap(&taken) });
-    }
-    taken
-}
-
-/// The hue that is as far as possible from all others.
-fn middle_of_gap(taken: &[f32]) -> f32 {
-    let mut sorted = taken.to_vec();
-    sorted.sort_by(f32::total_cmp);
-    let next = sorted.iter().skip(1).copied().chain(sorted.first().map(|first| first + 1.));
-    let gaps = sorted.iter().copied().zip(next);
-    let largest = gaps.max_by(|one, other| (one.1 - one.0).total_cmp(&(other.1 - other.0)));
-    largest.map_or(0., |(start, end)| (start + end) / 2. % 1.)
-}
-
 /// One or two letters for each name, and numbers if that doesn't tell them apart.
 fn initials(names: &[&str]) -> Vec<String> {
     let first = |name: &str| {
@@ -339,23 +309,6 @@ pub mod tests {
         assert_eq!((&*home.called, &*server.called), ("@hermes", "@hermes-server"));
         assert_eq!((&*home.initials, &*server.initials), ("H", "HS"));
         assert_eq!(&*self::room().members[1].called, "Hermes · Server");
-    }
-
-    #[test]
-    fn hues_are_far_apart() {
-        for count in 2..=6_usize {
-            let least = if count <= 3 { 0.25 } else { 0.5 / (count - 1) as f32 };
-            for start in 0..40 {
-                let close: Vec<_> = (0..count).map(|it| (start * 9 + it) as f32 / 360.).collect();
-                let hues = spread(&close);
-                assert_eq!(hues[0], close[0]);
-                for (index, hue) in hues.iter().enumerate() {
-                    let nearest = hues[..index].iter().map(|it| distance(*it, *hue)).fold(1., f32::min);
-                    assert!(nearest >= least - 0.001, "{hues:?}");
-                }
-            }
-        }
-        assert_eq!(spread(&[0.1, 0.5]), [0.1, 0.5], "what is far apart stays");
     }
 
     #[test]

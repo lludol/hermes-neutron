@@ -1,13 +1,14 @@
-//! The limits of the plans at the top of the page of the usage. Each plan is there once, also if several profiles use it.
+//! The card with the limits of the plans on the page of the usage. Each plan is there once, also if several profiles use
+//! it.
 //!
-//! Hermes can take seconds to know them. What comes after the page was drawn would push it down under the pointer, so it
-//! waits for a click on a button in the bar. New numbers for what is there already take the place of the old ones.
+//! Hermes can take seconds to know them. What comes after the page was drawn would move the other cards under the pointer,
+//! so it waits for a click on a button in the bar. New numbers for what is there already take the place of the old ones.
 
-use super::Usage;
+use super::{Usage, page::titled};
 use crate::{
     ago,
     limits::{self, Key, Limit},
-    routine::heading,
+    settings::card,
     theme::{Theme, title_tooltip},
 };
 use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, relative, rems};
@@ -17,8 +18,11 @@ use gpui_kit::component::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 
-const ABOUT: &str = "These limits count all that uses a plan, also outside of Hermes. The tokens below are only from \
-    Hermes.";
+const ABOUT: &str = "The limits of your plans count all that uses a plan, also outside of Hermes, and don't go by the \
+    chosen time. The tokens are only from Hermes.";
+
+/// The least that a limit needs, in rems.
+const LIMIT_WIDTH: f32 = 11.;
 
 /// What the profiles say about their plans.
 pub type Readings = Vec<(Key, Vec<limits::Usage>)>;
@@ -60,7 +64,7 @@ impl Plan {
     }
 }
 
-/// A part at the top of the page, which can come after the rest.
+/// A part of the page that can come after the rest.
 pub struct Late<T> {
     pub shown: Vec<T>,
     /// They need another height than those that are shown, so they wait for the user.
@@ -112,26 +116,43 @@ impl Usage {
     pub(super) fn limits_button(&self, cx: &mut Context<Self>) -> Option<Button> {
         let has_bills = self.bills.waiting.is_some() && (self.provider.is_none() || self.is_openrouter());
         let (label, about) = match (self.plans.is_waiting(self.provider.as_ref()), has_bills) {
-            (true, false) => ("Show limits", "Show the new limits of your plans at the top of the page"),
-            (false, true) => ("Show spending", "Show what you spent at OpenRouter at the top of the page"),
-            (true, true) => ("Show more", "Show your limits, and what you spent, at the top of the page"),
+            (true, false) => ("Show limits", "Show the new limits of your plans"),
+            (false, true) => ("Show spending", "Show what you spent at OpenRouter"),
+            (true, true) => ("Show more", "Show the limits of your plans, and what you spent"),
             (false, false) => return None,
         };
         let button = Button::new("show-limits").ghost().small().label(label).tooltip(about);
-        Some(button.on_click(cx.listener(|this, _, _, cx| this.show_limits(cx))))
+        Some(button.on_click(cx.listener(|this, _, _, cx| this.show_waiting(cx))))
     }
 
-    pub(super) fn limits(&self, theme: Theme) -> Option<Div> {
+    /// The width is that of the card, in rems.
+    pub(super) fn limits(&self, width: f32, theme: Theme) -> Option<Div> {
         let (now, zone) = (Timestamp::now(), ago::user_zone());
-        let plans =
-            self.plans.list.shown.iter().filter(|plan| plan.is_of(self.provider.as_ref())).enumerate();
-        let plans: Vec<_> = plans.map(|(index, plan)| self.plan(index, plan, theme, now, &zone)).collect();
-        let about = div().text_xs().text_color(theme.muted).child(ABOUT);
-        let page = div().flex().flex_col().gap_3().child(heading("Limits of your plans"));
-        (!plans.is_empty()).then(|| page.children(plans).child(about))
+        let plans = || self.plans.list.shown.iter().filter(|plan| plan.is_of(self.provider.as_ref()));
+        // As many beside each other as there is space for, but no empty places if there are only a few.
+        let most = plans().flat_map(Plan::sizes).max().unwrap_or(0).clamp(2, 4);
+        let columns = ((width - 2.) / LIMIT_WIDTH).clamp(1., most as f32) as u16;
+        let plans = plans().enumerate();
+        let plans = plans.map(|(index, plan)| self.plan(index, plan, columns, theme, now, &zone));
+        let plans: Vec<_> = plans.collect();
+        let title = titled("Limits of your plans", "All use, also outside of Hermes", theme);
+        (!plans.is_empty()).then(|| card(theme).flex().flex_col().gap_4().child(title).children(plans))
     }
 
-    fn plan(&self, index: usize, plan: &Plan, theme: Theme, now: Timestamp, zone: &TimeZone) -> Div {
+    pub(super) fn about_plans(&self) -> Option<String> {
+        let has_any = self.plans.list.shown.iter().any(|plan| plan.is_of(self.provider.as_ref()));
+        has_any.then(|| ABOUT.into())
+    }
+
+    fn plan(
+        &self,
+        index: usize,
+        plan: &Plan,
+        columns: u16,
+        theme: Theme,
+        now: Timestamp,
+        zone: &TimeZone,
+    ) -> Div {
         let usage = &plan.usage;
         let age = usage.age(now).map(|age| format!("Read {age}"));
         let limits = |account: usize, limits: &[Limit]| {
@@ -139,7 +160,7 @@ impl Usage {
             let limits = limits.map(|(limit, it)| {
                 draw(format!("limit-{index}-{account}-{limit}").into(), it, theme, now, zone)
             });
-            div().flex().flex_wrap().gap_x_5().gap_y_2().children(limits)
+            div().grid().grid_cols(columns).gap_x_5().gap_y_2().children(limits)
         };
         let accounts = usage.accounts.iter().enumerate().map(|(number, account)| {
             let title = line(
@@ -190,7 +211,6 @@ pub fn line(
         .children(age.map(|age| small().flex_none().child(age)))
 }
 
-/// All have the same width, so that they stand in columns.
 fn draw(id: SharedString, limit: &Limit, theme: Theme, now: Timestamp, zone: &TimeZone) -> Stateful<Div> {
     let is_current = limit.is_current(now);
     let percent = if is_current { limit.percent() } else { 0 };
@@ -218,8 +238,7 @@ fn draw(id: SharedString, limit: &Limit, theme: Theme, now: Timestamp, zone: &Ti
         .flex()
         .flex_col()
         .gap_1()
-        .w(rems(12.))
-        .max_w_full()
+        .min_w_0()
         .tooltip(title_tooltip(about.into()))
         .child(
             div()

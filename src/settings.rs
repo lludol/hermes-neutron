@@ -652,6 +652,7 @@ fn choices<T: SearchableListItem + 'static, V: 'static>(
     list
 }
 
-fn card(theme: Theme) -> Div {
+/// A box with a part of a page.
+pub fn card(theme: Theme) -> Div {
     div().p_4().rounded_md().border_1().border_color(theme.border).bg(theme.panel)
 }
