@@ -36,6 +36,7 @@ mod seen;
 mod settings;
 mod shell;
 mod sidebar;
+mod sign_ins;
 mod snippet;
 mod store;
 mod suggest;

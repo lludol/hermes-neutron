@@ -267,7 +267,7 @@ fn failed(row: &Value, turn: Turn) -> Item {
     let text = [error, words].into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join("\n\n");
     match Failure::parse(known, text.clone(), row["timestamp"].as_f64().unwrap_or(0.)) {
         Some(failure) => Item::Failure(Box::new(failure.of(turn))),
-        None if !error.is_empty() => Item::Error(text),
+        None if !error.is_empty() => super::error(known, text),
         // An older Hermes doesn't store why.
         None => notice(words),
     }
@@ -673,6 +673,11 @@ mod tests {
         let refused = json!({"layer": "provider", "code": "format_error", "retryable": false});
         chat.replace(&[question(4, "Hi"), stored_failure(6, refused)]);
         assert!(matches!(&items(&chat)[1], Item::Error(text) if text.starts_with("HTTP 429")));
+        assert_eq!(chat.failed_provider(), None);
+        let sign_in = json!({"layer": "auth", "code": "auth", "retryable": false, "provider": "nous"});
+        chat.replace(&[question(4, "Hi"), stored_failure(6, sign_in)]);
+        assert!(chat.has_failed() && open(&chat).is_none());
+        assert_eq!(chat.failed_provider().map(|(_, provider)| provider), Some("nous"));
         let mut old = stored_failure(6, Value::Null);
         old["display_metadata"] = Value::Null;
         chat.replace(&[question(4, "Hi"), old]);

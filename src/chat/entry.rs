@@ -234,9 +234,13 @@ impl ChatView {
                 div().flex().justify_center().child(line).into_any_element()
             }
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
-            Item::Error(text) => card(theme.error)
+            Item::Error(text) | Item::Refused { text, .. } => card(theme.error)
+                .flex()
+                .flex_col()
+                .gap_3()
                 .text_color(theme.error)
                 .child(selectable(("error", key), text.clone()))
+                .children(self.renew_button(key).map(|button| div().flex().justify_end().child(button)))
                 .into_any_element(),
         };
         let older = if index == 0 { self.older_failure(theme, cx) } else { None };

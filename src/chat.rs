@@ -21,6 +21,7 @@ mod rewrite;
 mod run;
 mod schedule;
 mod send;
+mod sign_in;
 mod space;
 mod todo;
 mod waiting;
@@ -39,6 +40,7 @@ use crate::{
     projects::Home,
     refs::{self, Kept},
     secret::Fields,
+    sign_ins::SignIns,
     store,
     theme::{Theme, icon_slot, loader, message_box, paperclip_icon, stop_icon},
     transcript::{Change, Event, Item, Phase, Transcript},
@@ -200,6 +202,8 @@ pub struct ChatView {
     looking: Option<Task<()>>,
     /// The failure that the chat stopped at, as it is drawn.
     card: Option<retry::Card>,
+    /// The same if a new sign-in is what is missing.
+    renewal: Option<sign_in::Renewal>,
     /// Keeps the time until a limit ends right.
     card_timer: Option<Task<()>>,
     /// How many times it became another one.
@@ -348,6 +352,8 @@ impl ChatView {
         cx.observe_global::<Resends>(|this, cx| this.copy_changed(cx)).detach();
         let limits = Limits::of(cx);
         cx.observe(&limits, |_, _, cx| cx.notify()).detach();
+        let sign_ins = SignIns::of(cx);
+        cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
         // What the user made of a waiting message is only here until it is saved.
         cx.on_release(|this, cx| this.keep_edit(cx)).detach();
         cx.on_app_quit(|this, cx| {
@@ -391,6 +397,7 @@ impl ChatView {
             taken_back: None,
             looking: None,
             card: None,
+            renewal: None,
             card_timer: None,
             has_asked_names: false,
             origin: run::Origin::default(),
@@ -992,6 +999,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let parts = [
+            self.sign_in_line(theme, cx),
             self.work_line(share.work, theme, window, cx),
             self.kept_line(theme, cx),
             self.answer_line(theme),

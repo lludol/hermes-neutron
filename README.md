@@ -26,7 +26,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
 | **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
-| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept | A warning before a sign-in ends |
+| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it (needs Hermes 1.1.0) | |
 
 ## Roadmap
 
@@ -73,10 +73,6 @@ Routines:
 - Start from a template (`/api/cron/blueprints`).
 - Change the model and the skills of a routine.
 
-Settings:
-
-- Warn before the sign-in of a provider ends, and renew it (`provider.auth.status`, `provider.auth.refresh`, event `provider.auth.changed`, new in 1.1.0).
-
 Chats:
 
 - Follow what a subagent does live, and send it a correction (`subagent.tail`, `subagent.steer`).
@@ -91,6 +87,7 @@ Groups:
 
 #### Later
 
+- Sign in to Nous and OpenAI Codex within the app, with a device code (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`). Hermes doesn't let other apps do that for Anthropic.
 - Delete the copies in `vendor/` when a release of GPUI uses the first Wayland seat ([zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205)) and doesn't read all fonts at the start ([zed-industries/gpui#92](https://github.com/zed-industries/gpui/issues/92)), see [`vendor/README.md`](vendor/README.md).
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
 - After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
@@ -144,6 +141,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `prompt.steer_queued` | Pushing the first message of the queue into the running turn |
 | `prompt.replace_queued` | Changing the text of the last message of the queue |
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
+| `provider.auth.status`, `provider.auth.refresh` | Saying when the sign-in of a provider stopped working, with the event `provider.auth.changed`, and checking it again after you renewed it. The app only shows the command for that, and never runs it |
 | `model.options`, `session.mutate` | Changing the model of a chat |
 | `session.mutate` | Editing your last message, or sending it again |
 | `approval.respond`, `clarify.respond` | Permissions, new routines that Hermes suggests, and questions |
@@ -218,6 +216,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
 - **Colors, light or dark mode, fonts, text size**, whether steps are shown, whether Hermes may ask for your computer and what a notification of a new result says are in `~/.config/hermes-neutron/preferences.json`.
 - **Open chats, groups and routines** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
+- **Which notices about a sign-in you dismissed** is in `dismissed-sign-ins.json` in the same folder.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 
 `cargo test` runs the tests, which need no gateway. Only Linux is tested, also on GitHub for each pull request. Dependencies are only updated to versions that are at least a week old: `.cargo/config.toml`.

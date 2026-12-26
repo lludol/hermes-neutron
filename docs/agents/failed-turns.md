@@ -17,3 +17,4 @@ Read this before you change the card of a failed turn, how a message is sent, ch
 - Once a tool ran, Hermes marks each failure as one not to send again, and leaves out when a limit ends. That is about doing things twice, so the card stays, with “Retry” only for what can pass (`PASSING`), and says that tools were used.
 - While Hermes tries again by itself, the line of what it does says so, and there is no button.
 - A page to pay on is opened only if Hermes gives one, and only with `https`.
+- If a provider refused the sign-in (`layer: auth`), the same message would only fail again, so there is no “Retry”: `Item::Refused`. If the sign-in of the provider is known to be stale, the card that the chat stopped at has “How to renew”, whatever the failure was, and a card of another failure says why: [sign-ins.md](sign-ins.md).

@@ -8,7 +8,7 @@ mod stored;
 
 use crate::{
     ago::now,
-    failure::{Failure, Turn},
+    failure::{self, Failure, Turn},
 };
 use edited::Edited;
 pub use edited::Fate;
@@ -92,6 +92,11 @@ pub enum Item {
         whole: String,
     },
     Error(String),
+    /// A provider refused the sign-in that Hermes has for it.
+    Refused {
+        provider: String,
+        text: String,
+    },
     /// Why a turn failed, if Hermes says enough about it to go on from there.
     Failure(Box<Failure>),
 }
@@ -584,7 +589,18 @@ impl Transcript {
 
     /// Whether the chat stopped at an error.
     pub fn has_failed(&self) -> bool {
-        matches!(self.end(), Some((_, Item::Failure(_) | Item::Error(_))))
+        matches!(self.end(), Some((_, Item::Failure(_) | Item::Error(_) | Item::Refused { .. })))
+    }
+
+    /// The key of the entry that the chat stopped at, and the provider that didn't answer, if Hermes says which.
+    pub fn failed_provider(&self) -> Option<(u64, &str)> {
+        let (index, item) = self.end()?;
+        let provider = match item {
+            Item::Failure(failure) => failure.provider.as_deref()?,
+            Item::Refused { provider, .. } => provider,
+            _ => return None,
+        };
+        Some((self.entries[index].key, provider))
     }
 
     /// The last entry of the last turn, if none goes on. What is said about it, or by a task in the background,
@@ -951,7 +967,7 @@ impl Transcript {
     /// Why the current turn failed, from the event that ends it.
     fn failure(&self, payload: &Value, text: String) -> Item {
         let Some(failure) = Failure::parse(payload, text.clone(), now()) else {
-            return Item::Error(text);
+            return error(payload, text);
         };
         // What the turn read on its way is no start.
         let is_taken = |entry: &Entry| self.taken.iter().any(|it| it.entry == Some(entry.key));
@@ -1172,6 +1188,14 @@ fn readable_result(result: &Value) -> String {
         }
     }
     text.trim().to_owned()
+}
+
+/// An error that Hermes says too little about to go on from there.
+fn error(value: &Value, text: String) -> Item {
+    match failure::refused_by(value) {
+        Some(provider) => Item::Refused { provider, text },
+        None => Item::Error(text),
+    }
 }
 
 pub fn one_line(text: &str) -> String {
