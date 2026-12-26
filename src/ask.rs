@@ -4,8 +4,10 @@ use gpui::{App, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{
     WindowExt,
     button::ButtonVariant,
+    checkbox::Checkbox,
     input::{Input, InputState},
 };
+use std::{cell::Cell, rc::Rc};
 
 /// How many chats a question names, and how many letters of a title it shows.
 const MAX_NAMED: usize = 5;
@@ -20,19 +22,43 @@ pub fn confirm(
     cx: &mut App,
     act: impl Fn(&mut App) + Clone + 'static,
 ) {
+    confirm_with(title, text, None, agree, window, cx, move |_, cx| act(cx));
+}
+
+/// The same with something `more` that the user can tick, and that isn't meant without that.
+pub fn confirm_with(
+    title: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    more: Option<SharedString>,
+    agree: &'static str,
+    window: &mut Window,
+    cx: &mut App,
+    act: impl Fn(bool, &mut App) + Clone + 'static,
+) {
     let (title, text) = (title.into(), text.into());
+    let is_ticked = Rc::new(Cell::new(false));
     window.open_alert_dialog(cx, move |dialog, _, _| {
-        let act = act.clone();
+        let (act, ticked) = (act.clone(), is_ticked.clone());
+        let more = more.clone().map(|more| {
+            let ticked = is_ticked.clone();
+            let checkbox = Checkbox::new("more").checked(ticked.get()).label(more);
+            let checkbox = checkbox.on_click(move |is_ticked, window, _| {
+                ticked.set(*is_ticked);
+                window.refresh();
+            });
+            div().pt_3().child(checkbox)
+        });
         dialog
             .confirm()
             .centered()
             .p_6()
             .title(div().text_xl().child(title.clone()))
             .description(text.clone())
+            .children(more)
             .ok_text(agree)
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, _, cx| {
-                act(cx);
+                act(ticked.get(), cx);
                 true
             })
     });

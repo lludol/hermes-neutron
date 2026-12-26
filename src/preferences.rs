@@ -8,6 +8,30 @@ use gpui::{App, Global, SharedString};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+/// How long something is kept. Other times aren't possible, since a wrong one in the file would delete too much.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub enum Keep {
+    #[serde(rename = "7 days")]
+    Week,
+    #[default]
+    #[serde(rename = "30 days")]
+    Month,
+    #[serde(rename = "90 days")]
+    Quarter,
+}
+
+impl Keep {
+    pub const ALL: [Self; 3] = [Self::Week, Self::Month, Self::Quarter];
+
+    pub fn days(self) -> u64 {
+        match self {
+            Self::Week => 7,
+            Self::Month => 30,
+            Self::Quarter => 90,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -19,6 +43,9 @@ pub struct Preferences {
     pub notifies: bool,
     /// Such a notification has the start of the result.
     pub notifies_text: bool,
+    /// How long the copies of files stay that the user opened.
+    #[serde(deserialize_with = "known")]
+    pub keeps_opened: Keep,
     #[serde(deserialize_with = "known")]
     pub palette: Palette,
     #[serde(deserialize_with = "known")]
@@ -37,6 +64,7 @@ impl Default for Preferences {
             offers_computer: true,
             notifies: true,
             notifies_text: true,
+            keeps_opened: Keep::default(),
             palette: Palette::default(),
             mode: Mode::default(),
             main_font: None,
@@ -81,7 +109,7 @@ impl Preferences {
 
 #[cfg(test)]
 mod tests {
-    use super::{Mode, Palette, Preferences};
+    use super::{Keep, Mode, Palette, Preferences};
 
     #[test]
     fn missing_ones_have_their_defaults() {
@@ -92,6 +120,7 @@ mod tests {
             some.offers_computer && some.notifies && some.notifies_text,
             "files of earlier versions don't have them"
         );
+        assert_eq!(some.keeps_opened, Keep::Month);
         assert!(!some.shows_steps && some.code_font.is_some() && some.main_font.is_none());
     }
 
@@ -108,6 +137,10 @@ mod tests {
             let some = read(&text);
             assert_eq!((some.palette, some.mode), (Palette::Ink, Mode::Auto), "{unknown}");
             assert_eq!((some.main_font.as_deref(), some.font_size), (Some("Sans"), 16), "{unknown}");
+        }
+        assert_eq!(read(r#"{"keeps_opened": "7 days"}"#).keeps_opened.days(), 7);
+        for unknown in ["0", r#""0 days""#, "null"] {
+            assert_eq!(read(&format!(r#"{{"keeps_opened": {unknown}}}"#)).keeps_opened.days(), 30);
         }
     }
 }

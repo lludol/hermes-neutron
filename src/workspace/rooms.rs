@@ -3,6 +3,7 @@
 use super::{Workspace, tag};
 use crate::{
     chat::{ChatKey, Unsent},
+    files::{self, Copies},
     groups::{Groups, GroupsEvent, rooms::RoomRef},
     room::{RoomEvent, RoomView},
     tiles::Tab,
@@ -49,6 +50,7 @@ impl Workspace {
             self.tiles.update(cx, |tiles, cx| tiles.remove(&room.into(), window, cx));
         }
         self.drafts.remove(&draft_key(key));
+        Copies::chat_left("", "", Some(&key.id), &key.id, cx);
         cx.notify();
     }
 
@@ -87,6 +89,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<RoomView> {
+        files::look(cx);
         let draft = self.drafts.remove(&draft_key(&room.room));
         let groups = self.groups.clone();
         let room = cx.new(|cx| RoomView::new(room, groups, window, cx));

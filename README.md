@@ -20,13 +20,13 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, see at once what you write in another app, send and get files, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
+| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, see at once what you write in another app, send and get files, with one copy of each, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read | |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
 | **Your computer** | Commands and the screen, only after you allow it | |
 | **Usage** | A page of its own, across the window beside the icons, with the tokens of this month or the last 7, 30 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
-| **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size | A warning before a sign-in ends |
+| **Settings** | Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept | A warning before a sign-in ends |
 
 ## Roadmap
 
@@ -210,7 +210,9 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Passwords** are in the keyring of the OS only: the Secret Service on Linux (GNOME Keyring, KWallet or KeePassXC), the Keychain on macOS, and the Credential Manager on Windows. Without a keyring, the app says so and saves no password.
 - **Machines**, without their passwords, are in `~/.config/hermes-neutron/machines.json`.
 - **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
-- **Files that you open** are copied to `~/.cache/hermes-neutron/files` and stay there until you delete them. Files that you save go to your downloads, and a chat that you save as a file goes where you say.
+- **Files that you open** are copied to `~/.cache/hermes-neutron/files`. A copy is deleted when you didn't open it for 30 days, or 7 or 90 if you choose that in the settings, and when you archive or delete the last chat that shows the file. “Clear now” in the settings deletes all of them. A copy that you edited is only deleted there, and only if you say so.
+- **Files that you save** go to the folder `Hermes` in your downloads. The copy moves there if there is one, and the app never deletes anything there. A chat that you save as a file goes where you say.
+- **Which files you opened or saved**, and which chats show them, is in `~/.local/state/hermes-neutron/files.json`.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes is told which chats you read, so that its other apps know it too.
 - **When you last saw which group** is in `seen-groups.json` in the same folder. A message to a group that wasn't sent or may not have arrived, and groups of several machines that aren't complete yet, are in `groups.json` there, until that is settled. When you renamed a group is there too, so that a new name doesn't count as news.
 - **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
