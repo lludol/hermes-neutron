@@ -20,7 +20,7 @@ use crate::{
     gateway::{self, Gateway, Refusal},
     room::outbox::{Message, Outbox, Stage, Unsent},
     seen::{Reading, Seen},
-    sidebar::Sidebar,
+    sidebar::{Sidebar, notice_box},
     store,
     theme::{BAR_HEIGHT, Theme, title_tooltip},
     tiles::{DragLabel, Dragged},
@@ -954,10 +954,7 @@ impl Groups {
             this.notice = None;
             cx.notify();
         }));
-        let notice = div().flex().flex_none().flex_col().gap_2().px_4().py_3().border_t_1();
-        let notice =
-            notice.border_color(theme.border).text_xs().child(div().text_color(theme.error).child(text));
-        Some(notice.child(div().flex().justify_end().child(close)))
+        Some(notice_box(theme, div().text_color(theme.error).child(text), vec![close]))
     }
 
     /// What is there instead of a list without rooms.

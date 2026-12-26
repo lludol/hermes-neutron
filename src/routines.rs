@@ -23,7 +23,7 @@ use crate::{
         mail::{self, Pace},
     },
     origin::{self, OriginWidths},
-    sidebar::Sidebar,
+    sidebar::{Sidebar, notice_box},
     theme::{BAR_HEIGHT, Theme, icon_slot, loader, title_tooltip},
     tiles::{DragLabel, Dragged},
 };
@@ -1267,10 +1267,8 @@ impl Routines {
             this.notice = None;
             cx.notify();
         }));
-        let notice = div().flex().flex_none().flex_col().gap_2().px_4().py_3().border_t_1();
         let text = div().line_clamp(4).text_ellipsis().text_color(theme.error).child(text);
-        let notice = notice.border_color(theme.border).text_xs().child(text);
-        Some(notice.child(div().flex().justify_end().child(close)))
+        Some(notice_box(theme, text, vec![close]))
     }
 }
 

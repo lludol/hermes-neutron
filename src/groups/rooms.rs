@@ -7,6 +7,7 @@
 use crate::{
     chat::{ChatKey, Status, is_hidden},
     theme::{profile_hue, spread},
+    transcript::string,
 };
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
@@ -54,9 +55,9 @@ impl Room {
         };
         Some(Self {
             key,
-            name: clean(text(room, "name")).unwrap_or_else(|| "Group without a name".into()).into(),
+            name: clean(string(room, "name")).unwrap_or_else(|| "Group without a name".into()).into(),
             members: members(&room["members"]),
-            authority: text(room, "authority_gateway_id").to_owned(),
+            authority: string(room, "authority_gateway_id").to_owned(),
             epoch: room["authority_epoch"].as_u64().unwrap_or(0),
             updated_at: room["updated_at"].as_f64().unwrap_or(0.),
             latest: room["latest_seq"].as_u64().unwrap_or(0),
@@ -125,10 +126,6 @@ pub struct Peer {
     pub digest: String,
 }
 
-fn text<'a>(value: &'a Value, name: &str) -> &'a str {
-    value[name].as_str().unwrap_or_default()
-}
-
 /// A name on one line, without anything that can't be seen. There is none if nothing is left.
 pub fn clean(name: &str) -> Option<String> {
     let name: String = name.chars().map(|it| if it.is_whitespace() { ' ' } else { it }).collect();
@@ -160,18 +157,18 @@ pub fn members(rows: &Value) -> Vec<Member> {
 }
 
 fn member(row: &Value) -> Option<Member> {
-    let profile = text(row, "profile");
+    let profile = string(row, "profile");
     // Older rooms only name the profile.
-    let id = Some(text(row, "member_id")).filter(|it| !it.is_empty()).unwrap_or(profile);
+    let id = Some(string(row, "member_id")).filter(|it| !it.is_empty()).unwrap_or(profile);
     if id.is_empty() {
         return None;
     }
-    let handle = clean(text(row, "handle")).unwrap_or_else(|| profile.to_owned());
-    let name = clean(text(row, "display_name")).or(clean(profile)).unwrap_or(handle.clone());
+    let handle = clean(string(row, "handle")).unwrap_or_else(|| profile.to_owned());
+    let name = clean(string(row, "display_name")).or(clean(profile)).unwrap_or(handle.clone());
     let target = &row["target"];
     let peer = (target["kind"] == "peer").then(|| Peer {
-        installation: text(target, "installation_id").to_owned(),
-        digest: text(target, "capability_digest").to_owned(),
+        installation: string(target, "installation_id").to_owned(),
+        digest: string(target, "capability_digest").to_owned(),
     });
     Some(Member {
         id: id.to_owned(),

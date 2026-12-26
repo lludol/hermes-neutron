@@ -4,6 +4,7 @@ use super::{
     rooms::clean,
     setup::{Guest, Place},
 };
+use crate::words;
 use gpui::SharedString;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -297,13 +298,10 @@ fn slug(name: &str) -> String {
 }
 
 fn usual_name(names: &[String]) -> String {
-    let name = match names {
-        [] => String::new(),
-        [one] => one.clone(),
-        [first @ .., last] if names.len() <= 3 => format!("{} and {last}", first.join(", ")),
-        names => format!("{} and {} more", names[..2].join(", "), names.len() - 2),
-    };
-    shorten(&name)
+    shorten(&match names.len() {
+        0..=3 => words::names(names),
+        count => format!("{} and {} more", names[..2].join(", "), count - 2),
+    })
 }
 
 /// The name of a group as Hermes takes it.

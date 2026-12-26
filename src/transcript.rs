@@ -1124,11 +1124,13 @@ fn skip_utf16(text: &str, count: u64) -> &str {
     ""
 }
 
-fn string<'a>(value: &'a Value, key: &str) -> &'a str {
+/// The text that an object of Hermes has under this name, or an empty one.
+pub fn string<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
 }
 
-fn list(value: &Value) -> impl Iterator<Item = &Value> {
+/// The entries of a list of Hermes, or none if it is no list.
+pub fn list(value: &Value) -> impl Iterator<Item = &Value> {
     value.as_array().into_iter().flatten()
 }
 

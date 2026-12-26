@@ -18,6 +18,7 @@ use crate::{
     sidebar::notice_box,
     store,
     theme::Theme,
+    words,
 };
 use anyhow::Error;
 use gpui::{App, AsyncApp, Context, Div, Entity, SharedString, WeakEntity, Window, div, prelude::*};
@@ -225,15 +226,6 @@ fn why(error: &Error, home: &str, guests: &str) -> String {
     }
 }
 
-/// “A”, “A and B” or “A, B and C”.
-fn list(names: &[SharedString]) -> String {
-    match names {
-        [] => String::new(),
-        [name] => name.to_string(),
-        [names @ .., last] => format!("{} and {last}", names.join(", ")),
-    }
-}
-
 /// Says what is lost with a group. There is no status if nobody knows what its agents do, and `message` says whether
 /// the one that the user wrote surely wasn't sent, if there is one.
 fn what_is_lost(
@@ -242,7 +234,7 @@ fn what_is_lost(
     status: Option<Status>,
     message: Option<bool>,
 ) -> String {
-    let places = if places.is_empty() { String::new() } else { format!(" on {}", list(places)) };
+    let places = if places.is_empty() { String::new() } else { format!(" on {}", words::names(places)) };
     let mut text = format!(
         "This deletes “{name}” and its whole history for you and its agents{places}. Files and notes that the agents \
          made elsewhere stay. This can't be undone."
@@ -474,7 +466,7 @@ impl Groups {
         }
         // What the user saw of it. If only the name is new, that is nothing new.
         let before = (home.room.latest, self.shown_at(&room.room.id).unwrap_or(home.room.updated_at));
-        let guests = list(&self.guests(&home.room));
+        let guests = words::names(&self.guests(&home.room));
         let event = uuid::Uuid::new_v4().to_string();
         let at = room.clone();
         cx.spawn(async move |this, cx| {
@@ -535,7 +527,7 @@ impl Groups {
         if !self.begin(&room.room.id, Change::Delete, cx) {
             return;
         }
-        let guests = list(&self.guests(&home.room));
+        let guests = words::names(&self.guests(&home.room));
         let title = self.title_of(room);
         let cancel = uuid::Uuid::new_v4().to_string();
         cx.spawn(async move |this, cx| {
@@ -824,7 +816,6 @@ mod tests {
         assert!(
             text.contains("If its agents are working") && text.ends_with("Your unsent message is lost too.")
         );
-        assert_eq!(list(&["A".into(), "B".into(), "C".into()]), "A, B and C");
     }
 
     #[test]

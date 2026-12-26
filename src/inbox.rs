@@ -15,7 +15,7 @@ use crate::{
     chat::{ChatKey, ChatRef},
     gateway::{Gateway, Refusal},
     origin::{self, OriginWidths},
-    sidebar::Sidebar,
+    sidebar::{Sidebar, notice_box},
     theme::{BAR_HEIGHT, Theme, title_tooltip},
     tiles::{DragLabel, Dragged},
 };
@@ -781,7 +781,6 @@ impl Inbox {
             this.notices.clear();
             cx.notify();
         }));
-        let notice = div().flex().flex_none().flex_col().gap_2().px_4().py_3().border_t_1();
         let lines = self.notices.iter().enumerate().map(|(index, (text, is_error))| {
             let color = if *is_error { theme.error } else { theme.text };
             let line = div().id(("notice", index)).line_clamp(6).text_ellipsis().text_color(color);
@@ -789,9 +788,7 @@ impl Inbox {
         });
         // Several machines can fail at once, and the list needs its space.
         let texts = div().id("notices").flex().flex_col().gap_1().max_h(rems(14.)).overflow_y_scroll();
-        let texts = texts.children(lines);
-        let notice = notice.border_color(theme.border).text_xs().child(texts);
-        Some(notice.child(div().flex().justify_end().child(close)))
+        Some(notice_box(theme, texts.children(lines), vec![close]))
     }
 }
 

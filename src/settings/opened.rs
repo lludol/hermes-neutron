@@ -9,6 +9,7 @@ use crate::{
     preferences::{Keep, Preferences},
     store,
     theme::{Theme, loader},
+    words,
 };
 use gpui::{Context, Entity, SharedString, Task, Window, div, prelude::*, rems};
 use gpui_kit::component::{
@@ -129,10 +130,7 @@ fn named(names: &[String]) -> String {
     if names.len() > MAX_NAMED {
         parts.push(format!("{} more", names.len() - MAX_NAMED));
     }
-    match parts.split_last() {
-        Some((last, others)) if !others.is_empty() => format!("{} and {last}", others.join(", ")),
-        _ => parts.concat(),
-    }
+    words::names(&parts)
 }
 
 /// What the user has to know before the copies are deleted, and what he can choose then.

@@ -4,7 +4,7 @@
 //! Hermes tells what subagents do in events, but nothing about when a command starts or ends. So both lists
 //! are also read from it, and what they don't have any more is over, even if the event was lost.
 
-use crate::transcript::{Event, one_line};
+use crate::transcript::{Event, list, one_line, string};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -130,10 +130,15 @@ impl Work {
     pub fn apply(&mut self, event: &Event, now: f64) -> bool {
         let Some(name) = event.kind.strip_prefix("subagent.") else { return false };
         let payload = &event.payload;
-        let id = match text(payload, "subagent_id") {
+        let id = match string(payload, "subagent_id") {
             // Hermes numbers the subagents that start together.
             "" => {
-                format!("{}/{}/{}", text(payload, "parent_id"), payload["task_index"], text(payload, "goal"))
+                format!(
+                    "{}/{}/{}",
+                    string(payload, "parent_id"),
+                    payload["task_index"],
+                    string(payload, "goal")
+                )
             }
             id => id.to_owned(),
         };
@@ -152,7 +157,7 @@ impl Work {
         }
         let count = self.count;
         let is_queued = name == "spawn_requested";
-        let tool = Some(text(payload, "tool_name")).filter(|tool| !tool.is_empty()).map(str::to_owned);
+        let tool = Some(string(payload, "tool_name")).filter(|tool| !tool.is_empty()).map(str::to_owned);
         if let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) {
             (job.changed, job.heard_at) = (count, now);
             let has_started = job.started_at.is_none() && !is_queued;
@@ -171,7 +176,7 @@ impl Work {
         self.jobs.push(Job {
             id,
             kind: Kind::Subagent,
-            text: one_line(text(payload, "goal")),
+            text: one_line(string(payload, "goal")),
             last_tool: tool,
             started_at: (!is_queued).then_some(now),
             is_awaited: false,
@@ -186,7 +191,7 @@ impl Work {
 
     /// Whether this event shows a command that isn't known here. That is said once for each.
     pub fn finds_command(&mut self, event: &Event) -> bool {
-        let id = text(&event.payload, "process_id");
+        let id = string(&event.payload, "process_id");
         event.kind == "agent.terminal.output"
             && !id.is_empty()
             && !self.jobs.iter().any(|job| job.id == id)
@@ -307,11 +312,11 @@ impl Work {
 impl Job {
     fn of_subagent(row: &Value, now: f64) -> Option<Self> {
         // One that waits for a free slot hasn't started, whatever its time says.
-        let is_queued = text(row, "status") == "queued";
+        let is_queued = string(row, "status") == "queued";
         Some(Self {
             id: row["subagent_id"].as_str()?.to_owned(),
             kind: Kind::Subagent,
-            text: one_line(text(row, "goal")),
+            text: one_line(string(row, "goal")),
             last_tool: row["last_tool"].as_str().filter(|tool| !tool.is_empty()).map(str::to_owned),
             started_at: (!is_queued).then(|| row["started_at"].as_f64().unwrap_or(now)),
             is_awaited: false,
@@ -324,10 +329,10 @@ impl Job {
 
     /// Hermes also lists commands that have ended.
     fn of_process(row: &Value, now: f64) -> Option<Self> {
-        if text(row, "status") != "running" {
+        if string(row, "status") != "running" {
             return None;
         }
-        let command = text(row, "command");
+        let command = string(row, "command");
         let end = if command.chars().count() < MAX_COMMAND { "" } else { "…" };
         Some(Self {
             id: row["session_id"].as_str()?.to_owned(),
@@ -381,14 +386,6 @@ impl Overviews {
     pub fn of(&self, profile: &str) -> Option<&HashMap<String, Counts>> {
         self.0.get(profile).map(|(chats, _)| chats)
     }
-}
-
-fn text<'a>(value: &'a Value, key: &str) -> &'a str {
-    value[key].as_str().unwrap_or_default()
-}
-
-fn list(value: &Value) -> impl Iterator<Item = &Value> {
-    value.as_array().into_iter().flatten()
 }
 
 #[cfg(test)]

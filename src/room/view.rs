@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     ago::now,
-    attachment::readable_size,
+    attachment::{from_paths, readable_size},
     chat::{
         ReplyPart, Status, UnsentCard, card,
         cards::{Asking, card_area, card_button, card_buttons, card_parts, card_title},
@@ -693,7 +693,7 @@ impl Render for RoomView {
                 false => style,
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.attach_paths(paths.paths().to_vec(), cx);
+                this.attach(from_paths(paths.paths().to_vec()), cx);
                 this.focus(window, cx);
             }))
             .child(body)
