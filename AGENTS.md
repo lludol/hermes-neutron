@@ -38,6 +38,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/usage.rs`, `src/usage/`, `src/workspace/usage.rs` | [usage.md](docs/agents/usage.md) | the page of the usage |
 | `src/settings.rs`, `src/settings/`, `src/page.rs` | [settings.md](docs/agents/settings.md) | the settings, their pages, or a page of its own beside the rail |
 | `src/limits.rs`, `src/chat/limits.rs`, `src/usage/plans.rs` | [limits.md](docs/agents/limits.md) | the limits of a plan, also on the page of the usage |
+| `src/context.rs`, `src/chat/context.rs`, `src/chat/limits.rs` | [context.md](docs/agents/context.md) | how full the context of a chat is, or compressing a chat |
 | `src/groups.rs`, `src/groups/`, `src/room.rs`, `src/room/`, `src/workspace/rooms.rs`, `src/store.rs` | [groups.md](docs/agents/groups.md) | groups, their agents, or the files with the arrangement of the tabs |
 | `src/files.rs`, `src/files/`, `src/refs.rs`, `src/suggest.rs`, `src/attachment.rs`, `src/chat/files_at.rs`, `src/room/files.rs`, `src/settings/opened.rs` | [files.md](docs/agents/files.md) | files in messages, or what is opened, saved or deleted on this computer |
 | `src/device.rs`, `src/screen.rs`, `src/shell.rs`, `src/chat/access.rs`, `src/workspace/closing.rs` | [computer.md](docs/agents/computer.md) | anything that Hermes can do on the user's computer |

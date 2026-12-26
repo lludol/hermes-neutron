@@ -4,6 +4,7 @@ mod access;
 mod answer;
 mod background;
 pub mod cards;
+mod context;
 mod entry;
 mod files_at;
 mod find;
@@ -264,6 +265,8 @@ pub struct ChatView {
     background: Background,
     /// The to-do list of Hermes.
     plan: todo::Plan,
+    /// How full its context is.
+    context: context::State,
     /// How high its parts were, which decides how high they can get.
     sizes: space::Drawn,
     /// How many lines the message box has at most now.
@@ -429,6 +432,7 @@ impl ChatView {
             is_stopping: false,
             background: Background::default(),
             plan: todo::Plan::default(),
+            context: context::State::default(),
             sizes: space::Drawn::default(),
             rows: space::MOST_ROWS,
         }
@@ -439,7 +443,8 @@ impl ChatView {
     }
 
     pub fn status(&self) -> Status {
-        self.turn_status().max(self.background.status())
+        let compressing = if self.context.is_compressing() { Status::Working } else { Status::Idle };
+        self.turn_status().max(self.background.status()).max(compressing)
     }
 
     fn turn_status(&self) -> Status {
@@ -527,7 +532,7 @@ impl ChatView {
 
     /// Whether an elapsed time is shown.
     fn is_timed(&self) -> bool {
-        self.transcript.phase != Phase::Idle || self.background.is_timed()
+        self.transcript.phase != Phase::Idle || self.background.is_timed() || self.context.is_compressing()
     }
 
     /// Keeps the elapsed times right while Hermes works.
@@ -650,6 +655,7 @@ impl ChatView {
             has_failed |= event.kind == "error" || event.payload["status"] == "error";
             changes.extend(self.transcript.apply(event));
             self.model.follow(event);
+            self.follow_context(event);
         }
         self.end_todos();
         if is_ours {
@@ -760,7 +766,7 @@ impl ChatView {
     }
 
     fn is_ready(&self) -> bool {
-        self.is_live() && !self.is_preparing && self.attaching == 0
+        self.is_live() && !self.is_preparing && self.attaching == 0 && !self.context.is_compressing()
     }
 
     /// Sends the composer's text, as an answer if Hermes waits for one.
@@ -780,6 +786,7 @@ impl ChatView {
         if self.is_changing_queued() {
             return self.save_queued(text, window, cx);
         }
+        self.context.error = None;
         cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
             self.answer_box.send(&prompt.id, &text);
@@ -896,11 +903,14 @@ impl ChatView {
             })
         } else if self.is_stopping {
             Some("Stopping".into())
+        } else if self.context.is_compressing() {
+            Some("Compressing the chat".into())
         } else {
             self.transcript.activity(Preferences::of(cx).shows_steps)
         }?;
         let is_timed = !is_offline && self.transcript.lost.is_none();
-        let elapsed = self.transcript.started_at.filter(|_| is_timed).map(|start| elapsed(now() - start));
+        let since = self.context.since().or(self.transcript.started_at);
+        let elapsed = since.filter(|_| is_timed).map(|start| elapsed(now() - start));
         let row = div()
             .flex()
             .items_center()
@@ -916,6 +926,7 @@ impl ChatView {
                 Status::Waiting => {
                     Some(Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element())
                 }
+                _ if self.context.is_compressing() => Some(loader(12., theme.accent).into_any_element()),
                 Status::Working => Some(loader(12., theme.accent).into_any_element()),
                 Status::Idle | Status::Running => None,
             }))
@@ -1126,6 +1137,7 @@ impl ChatView {
                 .icon(if is_changing { IconName::Check } else { IconName::ArrowUp })
                 .tooltip(match () {
                     _ if is_question => "Send your answer (Enter)",
+                    _ if self.context.is_compressing() => "You can send again once the chat is compressed",
                     _ if is_changing => "Save the waiting message (Enter)",
                     _ => "Send (Enter)",
                 })
@@ -1201,6 +1213,7 @@ impl Render for ChatView {
             &self.model.error,
             &self.rewrite_error,
             &self.access_error,
+            &self.context.error,
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));

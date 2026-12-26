@@ -125,6 +125,7 @@ impl ChatView {
             self.files.update(cx, |files, _| files.set_chat(id));
         }
         self.model.open(&snapshot);
+        self.context_read(&snapshot, &page.rows, cx);
         self.subscription = subscription.map(Arc::new);
         self.look_after(&snapshot, cx);
         self.answering = None;
@@ -152,6 +153,7 @@ impl ChatView {
                 self.follow_todos(&event);
                 self.transcript.apply(&event);
                 self.model.follow(&event);
+                self.follow_context(&event);
             }
         }
         self.end_todos();
@@ -204,7 +206,7 @@ impl ChatView {
         self.search_again(cx);
     }
 
-    fn page_params(&self, cursor: Option<&str>) -> Value {
+    pub(super) fn page_params(&self, cursor: Option<&str>) -> Value {
         let mut params = newest_page(self.params(json!({})));
         if let Some(cursor) = cursor {
             params["cursor"] = cursor.into();

@@ -5,6 +5,7 @@ mod ask;
 mod attachment;
 mod chat;
 mod config;
+mod context;
 mod device;
 mod effect;
 mod failure;

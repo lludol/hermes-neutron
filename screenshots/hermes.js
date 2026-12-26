@@ -94,7 +94,8 @@ const GROUP = { room_id: "demo-group", name: "Release of the shop", profile: "wo
 
 const MODEL = { model: "claude-sonnet-5-6", provider: "anthropic" };
 const state = { running: false, last_sequence: 0, replay_epoch: "demo", revision: 1, execution_generation: 0,
-  pending: [], prompts: [], info: MODEL };
+  pending: [], prompts: [],
+  info: { ...MODEL, usage: { calls: 3, context_used: 84000, context_max: 200000, context_estimated: false, compressions: 0 } } };
 const methods = {
   "client.capabilities": () => ({}),
   "gateway.ping": () => ({}),

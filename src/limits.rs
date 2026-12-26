@@ -47,6 +47,15 @@ const MOST_MISSES: u8 = 3;
 const WARNING: u8 = 75;
 const DANGER: u8 = 90;
 
+/// The color of a percentage that fills up, if it needs one. The context of a chat has the same.
+pub fn color(percent: u8, theme: Theme) -> Option<Hsla> {
+    match percent {
+        DANGER.. => Some(theme.error),
+        WARNING.. => Some(theme.warning),
+        _ => None,
+    }
+}
+
 /// Stands for all providers of a profile.
 const ANY: SharedString = SharedString::new_static("");
 
@@ -403,11 +412,7 @@ impl Limit {
     }
 
     pub fn color(&self, theme: Theme) -> Option<Hsla> {
-        match self.percent() {
-            DANGER.. => Some(theme.error),
-            WARNING.. => Some(theme.warning),
-            _ => None,
-        }
+        color(self.percent(), theme)
     }
 }
 
@@ -466,6 +471,11 @@ impl Line {
     }
 }
 
+fn needed(parts: &[Part], gap: Pixels, width: impl Fn(&SharedString) -> Pixels) -> Pixels {
+    let texts = parts.iter().fold(Pixels::ZERO, |sum, it| sum + width(&it.text) + width(&it.more));
+    texts + gap * parts.len().saturating_sub(1) as f32
+}
+
 /// The first of the ways that fits, or else the last one.
 fn fitting(
     mut ways: Vec<Vec<Part>>,
@@ -473,12 +483,8 @@ fn fitting(
     gap: Pixels,
     width: impl Fn(&SharedString) -> Pixels,
 ) -> Vec<Part> {
-    let needed = |parts: &[Part]| {
-        let texts = parts.iter().fold(Pixels::ZERO, |sum, it| sum + width(&it.text) + width(&it.more));
-        texts + gap * parts.len().saturating_sub(1) as f32
-    };
     let last = ways.pop().unwrap_or_default();
-    ways.into_iter().find(|parts| needed(parts) <= space).unwrap_or(last)
+    ways.into_iter().find(|parts| needed(parts, gap, &width) <= space).unwrap_or(last)
 }
 
 impl Usage {
@@ -618,6 +624,16 @@ impl Usage {
             }))
             .child(note(about.into()))
             .into_any_element()
+    }
+
+    /// How much space the line needs to say everything, and at least, so that nothing of it is cut off.
+    pub fn widths(&self, model: &str, window: &Window) -> Option<(Pixels, Pixels)> {
+        let (now, zone) = (Timestamp::now(), ago::user_zone());
+        let ways = self.line(model, now)?.ways(now, &zone);
+        let gap = rems(0.75).to_pixels(window.rem_size());
+        let width =
+            |way: &Vec<Part>| needed(way, gap, |text| small_text_width(text.clone(), None, window).ceil());
+        Some((width(ways.first()?), width(ways.last()?)))
     }
 
     /// The line for a model, in as much space as there is.

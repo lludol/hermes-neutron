@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, see at once what you write in another app, send and get files, with one copy of each, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
+| **Chats** | Write, queue, edit and retry messages, bring back earlier ones with Up, change the last waiting message, push the first one into the running work, see at once what you write in another app, send and get files, with one copy of each, `@` suggests the files and folders where the chat works, search, pin, archive, projects, tags, several chats side by side, switch the model, see and stop subagents and background commands, save a chat as a Markdown file, follow the to-do list of Hermes live, see how full the context of a chat is and what fills it, and compress it, answer questions and permissions, cards for limits, shared read state | Commands with `/`, voice |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read | |
 | **Groups** | Talk with agents of several machines, `@`, permissions, make, rename and delete a group | Change the agents, shared notes, search |
 | **Routines** | Make, change, run, stop, pause and delete them, see earlier runs | Templates, model and skills |
@@ -47,7 +47,7 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
 
 - Commands: typing `/` suggests them (`commands.catalog`, `complete.slash`). Not now, but this is decided:
   - It is the same list as for `@`, with the commands first and then the skills. The Enter that chooses only writes the command, and a second one runs it.
-  - What the app can do already, such as a new chat, stop, the model and the title, uses that. The others go through `slash.exec` or `command.dispatch`, and `/compress` through its own method, since it takes long.
+  - What the app can do already, such as a new chat, stop, the model, the title and compressing, uses that. The others go through `slash.exec` or `command.dispatch`.
   - A skill starts a turn, and the chat shows its short text (`display`), not what it expands to.
   - Commands that change the machine, such as an update or a restart, and those for a terminal or a messenger are left out.
   - A text that only begins with `/`, such as a path, is still a normal message.
@@ -146,6 +146,8 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
 | `model.options`, `session.mutate` | Changing the model of a chat |
 | `session.mutate` | Editing your last message, or sending it again |
+| `session.context_breakdown`, event `session.usage` | How full the context of a chat is, and what fills it. The first one is only asked while its popup is open |
+| `session.mutate` | Compressing a chat, only after a click on “Compress now”. This has a connection of its own, since Hermes answers nothing else on it meanwhile |
 | `approval.respond`, `clarify.respond` | Permissions, new routines that Hermes suggests, and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |

@@ -29,6 +29,8 @@ const MAX_SILENCE: Duration = Duration::from_secs(45);
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Calls that carry a file take longer.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Hermes gives itself ten minutes to sum up a chat, and the official app waits as long as this.
+const WORK_TIMEOUT: Duration = Duration::from_secs(660);
 
 /// The code of the gateway for a method that it doesn't know.
 const UNKNOWN_METHOD: i64 = -32601;
@@ -336,6 +338,11 @@ impl Gateway {
     /// Like `call`, for parameters that hold a file.
     pub async fn transfer(&self, method: &str, params: Value) -> Result<Value> {
         self.call_within(TRANSFER_TIMEOUT, method, params).await
+    }
+
+    /// Like `call`, for what a model has to work for.
+    pub async fn work(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_within(WORK_TIMEOUT, method, params).await
     }
 
     async fn call_within(&self, timeout: Duration, method: &str, params: Value) -> Result<Value> {

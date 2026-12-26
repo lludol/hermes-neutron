@@ -318,6 +318,14 @@ impl Transcript {
         self.add_result(id, vec![Item::Notice(title.into()), item], at);
     }
 
+    /// Adds a line about what came of something, after `rows`, which are the last ones of the chat. Its time is one of
+    /// theirs, since the clock of the machine can differ.
+    pub fn add_note(&mut self, text: String, rows: &[Value]) {
+        let last = rows.iter().filter_map(|row| row["timestamp"].as_f64()).reduce(f64::max);
+        let at = last.map_or_else(now, f64::next_up);
+        self.add_result(String::new(), vec![Item::Notice(text)], at);
+    }
+
     /// The event of a result can come twice.
     fn add_result(&mut self, id: String, items: Vec<Item>, at: f64) {
         if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
@@ -1198,6 +1206,22 @@ mod tests {
 
     pub fn assistant(text: &str) -> Item {
         Item::Assistant(text.into())
+    }
+
+    #[test]
+    fn a_note_stays_after_the_rows_that_it_is_about() {
+        let row = |role: &str, text: &str, time: f64| json!({"role": role, "text": text, "timestamp": time});
+        // The clock of the machine is far behind the one here.
+        let mut rows = vec![row("user", "One", 1.), row("assistant", "Two", 2.)];
+        let mut chat = Transcript::default();
+        chat.add_note("Compressed".into(), &rows);
+        chat.replace(&rows);
+        rows.extend([row("user", "Three", 3.), row("assistant", "Four", 4.)]);
+        chat.replace(&rows);
+        let note = Item::Notice("Compressed".into());
+        let all =
+            [Item::User("One".into()), assistant("Two"), note, Item::User("Three".into()), assistant("Four")];
+        assert_eq!(items(&chat), all);
     }
 
     /// A turn with a thought, a tool call between two parts of the reply, and its end.
