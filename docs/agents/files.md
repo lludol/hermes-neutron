@@ -1,0 +1,24 @@
+# Files
+
+Read this before you change files in messages, or what is opened, saved or deleted on this computer.
+
+## Files in a message
+
+- In a chat, `@` lists the files and folders where the chat works: `src/chat/files_at.rs`. It is the list of the agents of a group, and both are in `src/suggest.rs`.
+- It offers only what Hermes reads as a file or a folder, and writes it as `refs::path_reference` does. The other kinds that Hermes completes need their own look at what Hermes does with them.
+- Enter takes what is in the list and never sends. Right after typing, it waits a moment for the answer of Hermes: `FileList` in `src/chat/files_at.rs`.
+- The list never covers a card above the message box. A card closes it at once, and there is none while one is there. For the moment that a card takes no click, Enter and Tab do nothing, since they were meant for the list.
+- Hermes stores what it read behind the words of the user. `refs::authored` cuts it off, so that a message is always shown, changed and sent again as it was written.
+
+## Files that are opened and saved
+
+- A file that the user opens is temporary, and one that he saves is his. There is one copy: “Open” takes the saved file, then the copy in the cache, and only then downloads it. “Save” moves the copy to `Hermes` in the downloads, and downloads only without one. `Copies` in `src/files/copies.rs` does all of it, for chats and groups alike, and keeps the record.
+- Each row asks the record what it shows, so all tabs agree at once. The record is in memory and drawing never looks at the disk. The app looks there in the background when a chat opens or the window gets the focus, and at each click.
+- What is done to a copy is done by the one who holds it (`begin`), so a download, a move and a deletion never meet. What takes long never holds the lock of the record.
+- `what_goes` in `src/files/clean.rs` is the only place that decides what is deleted, and `delete` beside it the only one that does it. Nothing else deletes a copy, and nothing at all deletes in the downloads. Only files in a folder with 16 hexadecimal digits in the cache go, one by one, no link is followed, and what was written or opened in the last 10 minutes stays.
+- The place of a copy is always computed, and never read from the record (`Source::id`). So a wrong record can't lead to another file. The hash in it must never change, or all copies become unknown.
+- Before this rule, the folder of a group's file had the id that Hermes gave it, in no fixed form. The app can't tell such a folder from something else, so it stays.
+- A copy whose size or time of change isn't that of the download was edited, and so was one with something else beside it. It only goes with “Clear now”, and only if the user ticks that.
+- “Clear now” always asks. The question counts only what goes, names the edited files, and says that saved ones stay. Exactly what it counted is deleted, and what changed or came since stays: `Clearing` in `src/files/clean.rs`.
+- After “Save”, a program can still have the copy open and write to its old place. So the empty folder stays there until it is old. If a file comes back, it is newer than the saved one: “Open” opens it, “Save” is there again and gives it a name of its own, and it counts as edited.
+- What the user attached is his own file, and is never recorded, moved or deleted: `RemoteFile::own`.
