@@ -220,7 +220,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Open chats, groups and routines** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 
-`cargo test` runs the tests, which need no gateway. Only Linux is tested.
+`cargo test` runs the tests, which need no gateway. Only Linux is tested, also on GitHub for each pull request. Dependencies are only updated to versions that are at least a week old: `.cargo/config.toml`.
 
 ## License
 
