@@ -27,6 +27,8 @@ mod page;
 mod picture;
 mod preferences;
 mod projects;
+#[cfg(test)]
+mod random;
 mod refs;
 mod room;
 mod routine;

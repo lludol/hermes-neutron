@@ -329,6 +329,8 @@ impl Suggests for RoomView {
 mod tests {
     use super::*;
     use crate::groups::rooms::{members, tests::room};
+    use crate::random::{self, with_cursor};
+    use proptest::{prelude::*, sample::select};
     use serde_json::json;
 
     #[test]
@@ -416,5 +418,24 @@ mod tests {
         assert_eq!(put("Ask @her|mes. Then"), "Ask @hermes |. Then", "the point isn't a part of the handle");
         assert_eq!(put("Ask @her|mes-server: go"), "Ask @hermes |: go");
         assert_eq!(put("Ask @hermes-|"), "Ask @hermes |", "nothing before the cursor stays");
+    }
+
+    proptest! {
+        #[test]
+        fn the_message_names_whom_the_user_took(
+            (text, cursor) in with_cursor(random::text(&["@", "@her", "@hermes-server", "@all", "hermes", "-", "_"])),
+            handle in select(&["hermes", "hermes-server", "all"]),
+        ) {
+            let members = room().members;
+            let Some((start, query)) = word_at(&text, cursor) else { return Ok(()) };
+            fitting(&members, query);
+            let (range, new) = insertion(&members, &text, start, cursor, handle);
+            // More of the text goes only if it is the rest of a handle, or a space that is there again.
+            let more = text[cursor..range.end].trim_end_matches(' ');
+            prop_assert!(range.start == start && more.chars().all(is_in_handle), "{more:?}");
+            let result = format!("{}{new}{}", &text[..start], &text[range.end..]);
+            let named = start..start + 1 + handle.len();
+            prop_assert!(mentions(&members, &result).iter().any(|(range, _)| *range == named), "{result:?}");
+        }
     }
 }

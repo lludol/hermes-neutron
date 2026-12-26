@@ -16,6 +16,8 @@ cargo test
 
 What can panic or end the app isn't allowed outside of tests, nor is writing to a terminal: `[lints.clippy]` in `Cargo.toml`. A lint is not silenced to get a change through. An exception is an `#[expect(.., reason = "..")]` at the one place that needs it, and its reason says why the rule is wrong there. `vendor/` keeps its own rules.
 
+Code that cuts text at a position has a test with random text, from `src/random.rs`: nothing panics, and nothing of the text is lost where that should hold. What such a test finds becomes a plain test too.
+
 GitHub also looks for known security problems in the dependencies, with `deny.toml`, in the job `advisories`. A problem is never ignored there to get a change through. `.cargo/config.toml` says how a fix comes in before it is a week old.
 
 After a change that can be seen, look at it in the running app: light and dark mode, a narrow list, a narrow tile, a long title, and the loading, empty and error states. Compare it with what is next to it.

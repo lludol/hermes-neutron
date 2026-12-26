@@ -460,6 +460,8 @@ impl Suggests for ChatView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::random::{self, with_cursor};
+    use proptest::{prelude::*, sample::select};
 
     /// The word where the line is.
     fn at(text: &str) -> (String, usize, Option<Word>) {
@@ -582,5 +584,26 @@ mod tests {
         assert_eq!(put("@my|", "my dir/"), "@folder:`my dir/`|");
         assert_eq!(put("@folder:`my dir/`n|", "my dir/n.txt"), "@file:`my dir/n.txt` |");
         assert_eq!(put("@file:`my d|` now", "my dir/n.txt"), "@file:`my dir/n.txt` |now");
+    }
+
+    proptest! {
+        #[test]
+        fn a_reference_takes_only_the_word_at_the_cursor(
+            (text, cursor) in with_cursor(random::text(&["@", "@file:", "@folder:", "@folder:`my dir/`", "src/", "main.rs"])),
+            path in select(&["a.rs", "src/main.rs", "my dir/é.txt", "src/", "it's/"]),
+        ) {
+            let Some(word) = word_at(&text, cursor) else { return Ok(()) };
+            _ = (word.ask(), word.parts());
+            let is_folder = path.ends_with('/');
+            let reference = refs::path_reference(is_folder, path).unwrap();
+            let found = Found { path: path.to_owned(), is_folder, reference };
+            let (range, new, back) = insertion(&text, &word, cursor, &found);
+            prop_assert!(range.start == word.start && text[range.start..].starts_with('@') && back <= new.len());
+            // More of the text goes only if it is the rest of this name, or a space or a quote that is there again.
+            let more = text[cursor..range.end].trim_end_matches(' ');
+            prop_assert!(path.ends_with(more) || word.quote.is_some_and(|quote| more == quote.to_string()), "{more:?}");
+            let result = format!("{}{new}{}", &text[..range.start], &text[range.end..]);
+            prop_assert!(refs::names_files(&result));
+        }
     }
 }

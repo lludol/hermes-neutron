@@ -161,6 +161,8 @@ fn shorten(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::inbox::mail::parse;
+    use crate::random;
+    use proptest::prelude::*;
     use serde_json::json;
 
     /// A result, unread and over, of a machine.
@@ -296,5 +298,24 @@ mod tests {
         let items = [a, item("m", "b", 1.)];
         assert_eq!(many(&items, true), ("2 new results".into(), "R＆D ‹news›, B".into()));
         assert_eq!(many(&items, false).1, "");
+    }
+
+    proptest! {
+        #[test]
+        fn a_notification_has_no_markup_and_no_address(
+            text in random::text(&["[a](https://a.example)", "![", "**", "__", "~~", "www.a.example", "://", "- ", "# ", "&"]),
+        ) {
+            let words = plain(&text);
+            prop_assert!(!words.contains(['<', '>', '&', '\n']) && !words.contains("://"), "{words:?}");
+            let short = shorten(&words);
+            prop_assert!(short.chars().count() <= LENGTH + 1);
+            prop_assert!(words.starts_with(short.strip_suffix('…').unwrap_or(&short)));
+            prop_assert!(short == words || words.chars().count() > LENGTH);
+        }
+
+        #[test]
+        fn plain_words_stay(words in proptest::collection::vec("[a-zé日👍🏽.,:!?()]{1,8}", 0..20)) {
+            prop_assert_eq!(plain(&words.join("\n")), words.join(" "));
+        }
     }
 }
