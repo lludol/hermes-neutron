@@ -6,6 +6,7 @@ mod closing;
 mod rail;
 mod rooms;
 mod routines;
+mod sign_ins;
 mod usage;
 
 use self::{
@@ -32,6 +33,7 @@ use crate::{
         defaults::{self, Defaults, DefaultsEvent},
     },
     sidebar::{Sidebar, SidebarEvent, Statuses},
+    sign_ins::{SignIns, notices as sign_in_notices},
     store,
     theme::{self, Theme},
     tiles::{Tab, TabRef, Tiles, TilesEvent},
@@ -205,6 +207,7 @@ impl Workspace {
             this.routines.update(cx, |routines, cx| routines.set_profiles(shown.clone(), cx));
             this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
             this.update_usage(cx);
+            this.update_sign_ins(cx);
             this.count(cx);
             this.update_defaults(cx);
             if this.section != Section::Chats {
@@ -217,6 +220,9 @@ impl Workspace {
         cx.observe(&groups, |this, _, cx| this.count(cx)).detach();
         cx.observe(&routines, |this, _, cx| this.count(cx)).detach();
         cx.observe(&usage, |this, _, cx| this.count(cx)).detach();
+
+        let sign_ins = SignIns::of(cx);
+        cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
 
         // This comes each minute while there are limits.
         let limits = Limits::of(cx);
@@ -403,6 +409,7 @@ impl Workspace {
             for chat in self.chats_of(&machine.id, cx) {
                 chat.update(cx, |chat, cx| chat.lose_access(MOVED, cx));
             }
+            SignIns::of(cx).update(cx, |sign_ins, cx| sign_ins.forget(&machine.id, cx));
         }
         self.disconnected(&machine.id, None, cx);
         let (wake, woken) = async_channel::bounded(1);
@@ -623,7 +630,9 @@ impl Workspace {
                 self.inbox.update(cx, |inbox, cx| inbox.remove_machine(id, cx));
                 self.groups.update(cx, |groups, cx| groups.remove_machine(id, cx));
                 self.routines.update(cx, |routines, cx| routines.remove_machine(id, cx));
+                SignIns::of(cx).update(cx, |sign_ins, cx| sign_ins.forget(id, cx));
                 self.update_usage(cx);
+                self.update_sign_ins(cx);
             }
             SettingsEvent::ComputerSwitched => self.switch_computer(cx),
             SettingsEvent::Turned(page) => self.settings_page = *page,
@@ -1250,6 +1259,7 @@ impl Workspace {
         self.groups.update(cx, |groups, cx| groups.set_gateway(id, Some(gateway.clone()), cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, Some(session), cx));
         self.update_usage(cx);
+        self.update_sign_ins(cx);
         self.ask_statuses(id, gateway.clone(), cx);
         self.ask_work(id, gateway, cx);
         self.read_recent_ahead(cx);
@@ -1274,6 +1284,7 @@ impl Workspace {
         self.groups.update(cx, |groups, cx| groups.set_gateway(id, None, cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, None, cx));
         self.update_usage(cx);
+        self.update_sign_ins(cx);
         for room in self.rooms_of(id, cx) {
             room.update(cx, |room, cx| room.disconnected(problem.clone(), cx));
         }
@@ -1305,6 +1316,9 @@ impl Workspace {
         self.rooms_changed(id, &events, cx);
         if events.iter().any(|event| event.kind == "projects.changed") {
             self.sidebar.update(cx, |sidebar, cx| sidebar.read_projects(id, cx));
+        }
+        for event in events.iter().filter(|event| event.kind == "provider.auth.changed") {
+            SignIns::of(cx).update(cx, |sign_ins, cx| sign_ins.heard(id, &event.payload, cx));
         }
         // A request comes after what happened before it, so the order stays.
         let is_request = |event: &Event| event.kind == REQUEST && device::is_request(&event.payload);
@@ -1493,7 +1507,7 @@ impl Connection {
 
 impl Workspace {
     /// The list of a section, and its edge for resizing.
-    fn list(&self, section: Section, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn list(&self, section: Section, theme: Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let width = self.sidebar.read(cx).width(window);
         // A cached view is drawn again only when it changes. It can't measure itself, so it needs a size.
         let list_style = StyleRefinement::default().flex_none().h_full().w(width);
@@ -1517,7 +1531,8 @@ impl Workspace {
             .bg(theme.panel)
             .child(div().flex_1().min_h_0().child(page))
             .children(of_chats.flatten())
-            .children(of_groups.flatten());
+            .children(of_groups.flatten())
+            .children(sign_in_notices(self.hosts.len() > 1, theme, window, cx));
         div().relative().flex_none().h_full().child(list).child(edge)
     }
 }

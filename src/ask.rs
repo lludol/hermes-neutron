@@ -1,6 +1,7 @@
-//! What the app asks in a dialog: whether something that can't be taken back is meant, and for a name.
+//! What the app asks in a dialog: whether something that can't be taken back is meant, and for a name. It also opens
+//! those that only explain something.
 
-use gpui::{App, SharedString, Window, div, prelude::*};
+use gpui::{App, Entity, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{
     WindowExt,
     button::ButtonVariant,
@@ -61,6 +62,20 @@ pub fn confirm_with(
                 act(ticked.get(), cx);
                 true
             })
+    });
+}
+
+/// Opens a dialog with something to read. It has its own buttons, of which one closes it, as Escape does.
+pub fn show<V: Render>(
+    title: impl Into<SharedString>,
+    content: Entity<V>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = title.into();
+    window.open_dialog(cx, move |dialog, _, _| {
+        let title = div().text_xl().child(title.clone());
+        dialog.centered().close_button(false).p_6().title(title).child(content.clone())
     });
 }
 
