@@ -14,6 +14,8 @@ cargo test
 
 `tests/style.rs` and the tests in `src/theme.rs` enforce the rules that can be measured. If one fails, change your code and not the test. A new color, corner or text size needs a reason that holds for the whole app, and then goes into `src/theme.rs` and into this file, or into `docs/agents/colors.md` for a color.
 
+What can panic or end the app isn't allowed outside of tests, nor is writing to a terminal: `[lints.clippy]` in `Cargo.toml`. A lint is not silenced to get a change through. An exception is an `#[expect(.., reason = "..")]` at the one place that needs it, and its reason says why the rule is wrong there. `vendor/` keeps its own rules.
+
 After a change that can be seen, look at it in the running app: light and dark mode, a narrow list, a narrow tile, a long title, and the loading, empty and error states. Compare it with what is next to it.
 
 When a feature is done, move it from "Planned" to "Works" in the table of the README, and delete it from the roadmap there, in the same pull request.

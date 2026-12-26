@@ -439,7 +439,10 @@ pub fn look(cx: &mut App) {
 
 /// A picture that a click opens. While it is fetched for that, and if that fails, a box like the one of any
 /// other file is below it.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each is a different part of the picture, and only two places draw one"
+)]
 pub fn shown_picture(
     id: SharedString,
     picture: &Picture,

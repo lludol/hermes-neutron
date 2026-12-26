@@ -164,6 +164,7 @@ mod tests {
 
     #[test]
     #[ignore = "prints the fonts of this computer"]
+    #[expect(clippy::print_stdout, reason = "somebody runs it to read what it prints")]
     fn show_installed() {
         let start = std::time::Instant::now();
         let fonts = installed();
