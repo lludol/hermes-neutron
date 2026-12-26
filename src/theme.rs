@@ -82,6 +82,10 @@ pub fn chats_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/message-square.svg"))
 }
 
+pub fn machines_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/server.svg"))
+}
+
 pub fn monitor_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/monitor.svg"))
 }

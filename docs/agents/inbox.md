@@ -2,7 +2,7 @@
 
 Read this before you change the rail, the inbox, notifications, or what deletes results.
 
-- The rail chooses what is in the place of the list, and the open chats stay. Only the usage takes the place of both. A list of the rail is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
+- The rail chooses what is in the place of the list, and the open chats stay. Only the usage and the settings take the place of both. A list of the rail is a `Section` in `src/workspace/rail.rs`. There is no icon for what no connected Hermes has, except for the groups while a message in them waits for the user.
 - A count on an icon is the number of round dots in its list, and never something else. The routines have none, since what they bring is counted in the inbox.
 - A notification is only for a result that came while the app runs and that the user doesn't see: `src/inbox/announce.rs` decides what is new, and those that come together are one. Nothing that was there at the start, or when a machine or profile was added, is told, and nothing that is read. It has plain text without markup or addresses, and can leave out what Hermes wrote. Nothing of it gets into a log.
 - Hermes is asked for the inbox only when it says that a session changed that isn't one of the chats, and then only for that profile. A question that failed is asked again a few times. Never ask from time to time.

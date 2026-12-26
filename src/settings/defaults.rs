@@ -423,7 +423,7 @@ impl Render for Defaults {
             return div();
         }
         let card = card(theme).flex().flex_col().gap_3().children(lines);
-        div().pt_4().flex().flex_col().gap_4().child(section("Default model", Some(ABOUT), theme)).child(card)
+        div().flex().flex_col().gap_4().child(section("Default model", Some(ABOUT), theme)).child(card)
     }
 }
 

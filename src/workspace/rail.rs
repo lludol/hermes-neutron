@@ -38,9 +38,9 @@ impl Section {
     }
 }
 
-/// The section whose list is there. The page of the usage has its place too.
-fn listed(section: Section, is_in_usage: bool) -> Option<Section> {
-    (!is_in_usage).then_some(section)
+/// The section whose list is there. A page of its own, such as the settings, has its place too.
+fn listed(section: Section, is_covered: bool) -> Option<Section> {
+    (!is_covered).then_some(section)
 }
 
 /// How much is unread in each section.
@@ -98,7 +98,7 @@ impl Workspace {
         }
     }
 
-    /// Whether another page is in front of the tiles.
+    /// Whether a page of its own is in front of the list and the tiles.
     pub(super) fn is_covered(&self) -> bool {
         self.settings.is_some() || self.is_in_usage
     }
@@ -116,7 +116,7 @@ impl Workspace {
     }
 
     pub(super) fn listed(&self) -> Option<Section> {
-        listed(self.section, self.is_in_usage)
+        listed(self.section, self.is_covered())
     }
 
     /// Tells the routines whether their list is there, since they only ask for what the user can see.
@@ -216,7 +216,7 @@ mod tests {
     use super::{Section, listed, short};
 
     #[test]
-    fn the_page_of_the_usage_has_no_list() {
+    fn a_page_of_its_own_has_no_list() {
         assert_eq!(listed(Section::Inbox, false), Some(Section::Inbox));
         assert_eq!(listed(Section::Inbox, true), None);
     }
