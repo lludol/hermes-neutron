@@ -13,6 +13,7 @@ use crate::{
     gateway::{self, Gateway, Refusal},
     groups::{Saving, reason, setup::Calls},
     ids::EventId,
+    voice::Dictates,
 };
 use anyhow::{Context as _, Error, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -84,6 +85,9 @@ impl RoomView {
     }
 
     pub(super) fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_by_enter(false, window, cx) {
+            return;
+        }
         // An `@` that only the button wrote isn't a part of the message.
         self.leave_picker(window, cx);
         let text = self.composer.read(cx).value().trim().to_owned();

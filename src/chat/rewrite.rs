@@ -4,7 +4,6 @@
 use super::{
     ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, UnsentCard, Upload,
     cards::card_button,
-    dictate::Meant,
     model::mutate,
     read::{newest_page, read_page},
     reply,
@@ -24,6 +23,7 @@ use crate::{
     store,
     theme::{Theme, pencil_icon, retry_icon},
     transcript::{self, Phase},
+    voice::Meant,
 };
 use anyhow::{Result, anyhow, bail};
 use gpui::{

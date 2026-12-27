@@ -3,7 +3,7 @@
 //! The same goes for a message that is still on its way to Hermes, for one that only the app has, since it couldn't be
 //! saved, and for a question on the side without an answer. It also asks before results are deleted from the inbox.
 
-use super::{Section, Workspace};
+use super::{Section, Workspace, rooms::draft_key};
 use crate::{
     ask,
     chat::{
@@ -14,6 +14,7 @@ use crate::{
     groups::Unfinished,
     inbox::clean::Question as Cleaning,
     store,
+    voice::Dictates,
 };
 use futures::{FutureExt, select_biased};
 use gpui::{App, Context, Task, Window};
@@ -179,7 +180,11 @@ impl Workspace {
         let asks = asks.map(|titles| ask::what_is_not_answered(&titles, act));
         // A new chat, or one that was closed long ago, isn't kept, but what was said there still is.
         let left = self.drafts.iter().filter(|(key, _)| is_it(key)).filter_map(|(_, it)| it.title_if_said());
-        let said = titles(|chat, _| chat.has_words()).into_iter().flatten().chain(left).collect::<Vec<_>>();
+        let rooms = self.tiles.read(cx).rooms().into_iter().map(|room| room.read(cx));
+        let rooms = rooms.filter(|room| room.has_words() && is_it(&draft_key(&room.key)));
+        let rooms = rooms.map(|room| room.title().clone());
+        let said = titles(|chat, _| chat.has_words()).into_iter().flatten().chain(rooms).chain(left);
+        let said = said.collect::<Vec<_>>();
         let said = (!said.is_empty()).then(|| ask::what_was_said(&said));
         let lost = ends.into_iter().chain(sends).chain(starts).chain(asks).chain(said).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))

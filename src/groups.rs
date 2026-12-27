@@ -8,7 +8,7 @@ mod notes;
 pub mod rooms;
 pub mod setup;
 
-pub use change::add_group_menu;
+pub use change::{add_group_menu, ask_to_delete};
 pub use members::what_changed;
 
 use self::{
@@ -75,6 +75,8 @@ const TICK: Duration = Duration::from_secs(30);
 
 pub enum GroupsEvent {
     Open(RoomRef),
+    /// The user wants to delete this room, and is to be asked first.
+    Delete(RoomRef),
     /// The user wants everything to be tried again now.
     Refresh,
     /// A machine was connected or lost, or says something else about itself.
@@ -310,6 +312,17 @@ impl Groups {
 
     pub fn name_of(&self, id: &SharedString) -> Option<SharedString> {
         self.machines.iter().find(|machine| machine.id == *id).map(|machine| machine.name.clone())
+    }
+
+    /// The name of a machine, if the app has others too, or `has_others` says that there are some.
+    pub fn name_among_others(
+        &self,
+        id: &SharedString,
+        has_others: bool,
+        cx: &gpui::App,
+    ) -> Option<SharedString> {
+        let has_others = has_others || self.sidebar.read(cx).has_machines();
+        self.name_of(id).filter(|name| has_others && !name.is_empty())
     }
 
     /// The name of the machine that an agent is on, if this app knows it.

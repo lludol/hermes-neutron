@@ -4,26 +4,30 @@
 //! What was said stays in memory until it is text or the user throws it away, whatever goes wrong. Hermes gets it only
 //! by a click or a key for that, once for each, since it can cost money.
 
-use super::{ChatEvent, ChatView, elapsed, guard::LOOK};
+use super::{
+    Failure, Holder, Service, Speaks, Voice,
+    aloud::ReadsAloud,
+    record::{LONGEST, Recorder, Take, Why},
+    write_down,
+};
 use crate::{
     aside::About,
+    chat::{elapsed, guard::LOOK},
     ids::{AdmissionId, RequestId},
     theme::{Theme, icon_slot, loader, title_tooltip},
-    voice::{
-        self, Failure, Service, Voice,
-        record::{LONGEST, Recorder, Take, Why},
-        words,
-    },
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, EntityInputHandler, SharedString, Task, Window, div, prelude::*,
+    AnyElement, App, Context, Div, Entity, EntityInputHandler, SharedString, Task, Window, div, prelude::*,
 };
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::TextareaState,
 };
-use std::time::{Duration, Instant};
+use std::{
+    ops::Range,
+    time::{Duration, Instant},
+};
 
 /// How often the line of a recording is drawn again. The microphone goes off if it isn't.
 const TICK: Duration = Duration::from_millis(500);
@@ -52,7 +56,7 @@ const COSTS: &str = "It may have been written down all the same, so another try 
 
 /// What the words are for. It is what the user saw when the recording began.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(super) enum Meant {
+pub enum Meant {
     #[default]
     Message,
     /// A question of Hermes.
@@ -66,7 +70,7 @@ pub(super) enum Meant {
 }
 
 #[derive(Default)]
-pub(super) struct Dictation {
+pub struct Dictation {
     stage: Stage,
     meant: Meant,
     /// Why the last recording didn't become text.
@@ -99,7 +103,7 @@ pub struct Said {
     note: Option<SharedString>,
     /// Hermes was asked to write it down before.
     was_sent: bool,
-    /// What it is for, while the chat isn't open.
+    /// What it is for, while the chat or the group isn't open.
     meant: Meant,
 }
 
@@ -200,22 +204,23 @@ impl Dictation {
     }
 }
 
-impl ChatView {
+/// Dictating in a chat or a group.
+pub trait Dictates: Speaks {
     /// Whether something that the user said is only here.
-    pub fn has_words(&self) -> bool {
-        self.speech.dictation.has_words()
+    fn has_words(&self) -> bool {
+        self.speech().dictation.has_words()
     }
 
-    pub fn is_listening(&self) -> bool {
-        self.speech.dictation.is_on()
+    fn is_listening(&self) -> bool {
+        self.speech().dictation.is_on()
     }
 
     /// The user pressed the key for it.
-    pub fn dictate_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn dictate_by_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        let before = self.speech.dictation.key_at.replace(now);
+        let before = self.speech_mut().dictation.key_at.replace(now);
         if before.is_none_or(|before| now - before > KEY_REPEATS) {
-            let is_aside = self.is_in_side_field(window, cx);
+            let is_aside = self.is_typing_aside(window, cx);
             self.dictate(is_aside, window, cx);
         }
     }
@@ -223,7 +228,7 @@ impl ChatView {
     /// Does the next step: turns the microphone on, or has what was said written down.
     /// Only a key in the field for questions on the side is for that. All else is for the message box.
     fn dictate(&mut self, is_aside: bool, window: &mut Window, cx: &mut Context<Self>) {
-        match self.speech.dictation.stage {
+        match self.speech().dictation.stage {
             Stage::Off => {
                 let meant = if is_aside { Meant::Aside } else { self.box_is_for() };
                 self.start_listening(meant, cx);
@@ -232,34 +237,28 @@ impl ChatView {
             Stage::Held(_) => self.write_down(window, cx),
             Stage::Starting { .. } | Stage::Writing(..) | Stage::Ready(_) => {}
         }
-        match is_aside || self.speech.dictation.has_words() && self.speech.dictation.is_for(true) {
-            true => self.open_side(window, cx),
-            false => self.focus(window, cx),
-        }
+        let dictation = &self.speech().dictation;
+        let is_aside = is_aside || dictation.has_words() && dictation.is_for(true);
+        self.focus_field(is_aside, window, cx);
     }
 
     /// Enter ends a recording for its field, and sends nothing as long as words are missing there. Returns whether it did
     /// that.
-    pub(super) fn finish_by_enter(
-        &mut self,
-        is_aside: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if !self.speech.dictation.is_for(is_aside) {
+    fn finish_by_enter(&mut self, is_aside: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.speech().dictation.is_for(is_aside) {
             return false;
         }
-        if matches!(self.speech.dictation.stage, Stage::On(..)) {
+        if matches!(self.speech().dictation.stage, Stage::On(..)) {
             self.finish_dictation(window, cx);
             return true;
         }
-        let dictation = &self.speech.dictation;
+        let dictation = &self.speech().dictation;
         dictation.blocks_sending(is_aside).is_some() || dictation.has_just_ended()
     }
 
     /// Only for a click or a key. There is one microphone, and nothing is read aloud into it.
     fn start_listening(&mut self, meant: Meant, cx: &mut Context<Self>) {
-        if self.speech.offer.dictates.is_none() || !self.is_connected() {
+        if self.speech().offer.dictates.is_none() || !self.can_listen(cx) {
             return;
         }
         self.quiet(cx);
@@ -269,20 +268,20 @@ impl ChatView {
             let recorder = recorder.await;
             this.update(cx, |this, cx| {
                 match recorder {
-                    Ok(recorder) => this.speech.dictation.stage = Stage::On(recorder, this.watch(cx)),
+                    Ok(recorder) => this.speech_mut().dictation.stage = Stage::On(recorder, this.watch(cx)),
                     Err(_) => {
-                        this.speech.dictation.stage = Stage::Off;
-                        this.speech.dictation.error = Some(NO_START.into());
+                        this.speech_mut().dictation.stage = Stage::Off;
+                        this.speech_mut().dictation.error = Some(NO_START.into());
                     }
                 }
                 this.voice_changed(cx);
             })
             .ok();
         });
-        let key_at = self.speech.dictation.key_at;
-        self.speech.dictation =
+        let key_at = self.speech().dictation.key_at;
+        self.speech_mut().dictation =
             Dictation { stage: Stage::Starting { _task: starting }, meant, key_at, ..Default::default() };
-        Voice::listen(cx.weak_entity(), cx);
+        Voice::listen(Holder::of(cx), cx);
         self.voice_changed(cx);
     }
 
@@ -292,7 +291,7 @@ impl ChatView {
             loop {
                 cx.background_executor().timer(TICK).await;
                 let is_on = this.update(cx, |this, cx| {
-                    let Stage::On(recorder, _) = &this.speech.dictation.stage else { return false };
+                    let Stage::On(recorder, _) = &this.speech().dictation.stage else { return false };
                     let over = recorder.over();
                     if let Some(why) = over {
                         this.listening_ended(why, cx);
@@ -308,7 +307,7 @@ impl ChatView {
     }
 
     fn listening_ended(&mut self, why: Why, cx: &mut Context<Self>) {
-        let dictation = &mut self.speech.dictation;
+        let dictation = &mut self.speech_mut().dictation;
         let Stage::On(recorder, looking) = std::mem::take(&mut dictation.stage) else { return };
         // This is what runs now.
         looking.detach();
@@ -322,42 +321,41 @@ impl ChatView {
     }
 
     /// Turns the microphone off without the user, who can still have it written down.
-    pub fn stop_listening(&mut self, note: &str, cx: &mut Context<Self>) {
+    fn stop_listening(&mut self, note: &str, cx: &mut Context<Self>) {
         if self.is_listening() {
-            self.speech.dictation.stop(note);
+            self.speech_mut().dictation.stop(note);
             self.voice_changed(cx);
         }
     }
 
     fn throw_away(&mut self, cx: &mut Context<Self>) {
-        self.speech.dictation.stage = Stage::Off;
-        self.speech.dictation.error = None;
+        self.speech_mut().dictation.stage = Stage::Off;
+        self.speech_mut().dictation.error = None;
         self.voice_changed(cx);
     }
 
     /// The user has said everything. A recording with nothing in it isn't sent, since it could cost money.
     fn finish_dictation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.speech.dictation.stop("Not written down yet");
+        self.speech_mut().dictation.stop("Not written down yet");
         if self.has_words() {
             self.write_down(window, cx);
         } else {
-            self.speech.dictation.error = Some(NOTHING.into());
+            self.speech_mut().dictation.error = Some(NOTHING.into());
         }
         self.voice_changed(cx);
     }
 
     /// Has Hermes write down what was said, once. Only for a click or a key.
     fn write_down(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone().filter(|_| self.is_connected()) else { return };
-        let dictation = &mut self.speech.dictation;
+        let (Some(session), (_, profile)) = (self.voice_session().cloned(), self.voice_key()) else { return };
+        let dictation = &mut self.speech_mut().dictation;
         let said = match std::mem::take(&mut dictation.stage) {
             Stage::Held(said) => Said { was_sent: true, ..said },
             other => return dictation.stage = other,
         };
         dictation.error = None;
-        let (take, profile) = (said.take.clone(), self.key.profile.clone());
-        let answer =
-            session.aside(About::Dictation, move |session| voice::write_down(session, &profile, &take));
+        let take = said.take.clone();
+        let answer = session.aside(About::Dictation, move |session| write_down(session, &profile, &take));
         let writing = cx.spawn_in(window, async move |this, cx| {
             let lost = |_| Err(Failure { why: "There was no answer.".into(), may_have_cost: true });
             let answer = answer.await.unwrap_or_else(lost);
@@ -368,12 +366,12 @@ impl ChatView {
     }
 
     fn written_down(&mut self, answer: Result<String, Failure>, window: &mut Window, cx: &mut Context<Self>) {
-        let dictation = &mut self.speech.dictation;
+        // On the machine of Hermes, nobody asks for money.
+        let is_free = self.speech().offer.dictates == Some(Service::Machine);
+        let dictation = &mut self.speech_mut().dictation;
         let Stage::Writing(said, writing) = std::mem::take(&mut dictation.stage) else { return };
         // This is what runs now.
         writing.detach();
-        // On the machine of Hermes, nobody asks for money.
-        let is_free = self.speech.offer.dictates == Some(Service::Machine);
         dictation.ended_at = answer.as_ref().map_or(true, String::is_empty).then(Instant::now);
         match answer {
             Ok(text) if text.is_empty() => {
@@ -391,37 +389,31 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Puts what was written down at the cursor, in one step for “Undo”. While the text of the box is being sent or
-    /// saved, it waits. Words for a question on the side bring its card back if the user has closed it.
-    pub(super) fn insert_dictated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_aside = self.speech.dictation.meant == Meant::Aside;
-        let is_waiting = self.is_preparing && !is_aside;
-        if is_waiting || !matches!(self.speech.dictation.stage, Stage::Ready(_)) {
+    /// Puts what was written down where it belongs, or waits until that is possible.
+    fn insert_dictated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dictation = &self.speech().dictation;
+        if !matches!(dictation.stage, Stage::Ready(_)) || !self.has_place_for(&dictation.meant) {
             return;
         }
-        let Stage::Ready(said) = std::mem::take(&mut self.speech.dictation.stage) else { return };
-        let meant = std::mem::take(&mut self.speech.dictation.meant);
-        if is_aside {
-            let field = self.show_side(window, cx);
-            insert(&field, &said, window, cx);
-        } else if self.takes_dictated(&meant, &said) {
-            insert(&self.composer.clone(), &said, window, cx);
-        }
+        let dictation = &mut self.speech_mut().dictation;
+        let Stage::Ready(words) = std::mem::take(&mut dictation.stage) else { return };
+        let meant = std::mem::take(&mut dictation.meant);
+        self.place_words(&meant, &words, window, cx);
         cx.notify();
     }
 
-    pub(super) fn dictate_button(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Button> {
-        let (place, _) = self.speech.offer.dictates.as_ref()?.hears();
-        let dictation = &self.speech.dictation;
+    fn dictate_button(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Button> {
+        let (place, _) = self.speech().offer.dictates.as_ref()?.hears(self.voice_machine(cx).as_ref());
+        let dictation = &self.speech().dictation;
         let (tooltip, color) = match dictation.stage {
             Stage::On(..) => (format!("Write it down ({KEY})"), Some(theme.warning)),
             Stage::Held(_) => (FIRST.into(), None),
-            _ => (format!("Dictate, {place} ({KEY})"), None),
+            _ => (format!("Dictates, {place} ({KEY})"), None),
         };
         let icon = Icon::new(IconName::Mic);
         // The microphone can always be turned off, also without a connection.
         let is_on = matches!(dictation.stage, Stage::On(..));
-        let is_waiting = dictation.has_words() || !self.is_connected();
+        let is_waiting = dictation.has_words() || !self.can_listen(cx);
         let button = Button::new("dictate").small().ghost().flex_none().tooltip(tooltip);
         Some(
             button
@@ -432,21 +424,21 @@ impl ChatView {
     }
 
     /// Says that the microphone is on, or what is with something that was said.
-    pub(super) fn dictation_line(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
+    fn dictation_line(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
         let microphone = |color| Icon::new(IconName::Mic).xsmall().text_color(color).into_any_element();
         let act = |label: &'static str, tooltip: SharedString, cx: &mut Context<Self>| {
             let button =
                 Button::new("write-down").outline().xsmall().flex_none().label(label).tooltip(tooltip);
             button
-                .disabled(!self.is_connected() && !self.is_listening())
+                .disabled(self.voice_session().is_none() && !self.is_listening())
                 .on_click(cx.listener(|this, _, window, cx| this.dictate(false, window, cx)))
         };
-        let service = self.speech.offer.dictates.as_ref().unwrap_or(&Service::Other);
-        let (place, about) = service.hears();
+        let service = self.speech().offer.dictates.as_ref().unwrap_or(&Service::Other);
+        let (place, about) = service.hears(self.voice_machine(cx).as_ref());
         let time = |length: Duration| Some(elapsed(length.as_secs_f64()));
         let mut color = theme.muted;
         let (icon, time, text, whole, button): (AnyElement, _, SharedString, SharedString, _) =
-            match &self.speech.dictation.stage {
+            match &self.speech().dictation.stage {
                 Stage::Off => return None,
                 Stage::Starting { .. } => {
                     let text = SharedString::from("Turning the microphone on");
@@ -457,7 +449,7 @@ impl ChatView {
                     recorder.seen();
                     color = theme.warning;
                     let (length, is_heard) = recorder.progress();
-                    let place = match self.speech.dictation.meant {
+                    let place = match self.speech().dictation.meant {
                         Meant::Aside => format!("a question on the side, {place}"),
                         _ => place.to_string(),
                     };
@@ -502,18 +494,22 @@ impl ChatView {
         // It stays in its place when the other one goes, or a second click on that would throw the words away.
         Some(line.child(text).children(button).child(throw))
     }
-
-    /// The tab shows who has the microphone or the voice.
-    pub(super) fn voice_changed(&mut self, cx: &mut Context<Self>) {
-        self.redraw(cx);
-        cx.emit(ChatEvent::Changed);
-    }
 }
 
-fn insert(field: &Entity<TextareaState>, said: &str, window: &mut Window, cx: &mut Context<ChatView>) {
+impl<T: Speaks> Dictates for T {}
+
+/// Puts words that were said at the cursor of a field, in one step for “Undo”. `insertion` gets its text, the cursor and
+/// the words, and says what to replace, and with what.
+pub fn insert(
+    field: &Entity<TextareaState>,
+    said: &str,
+    insertion: fn(&str, usize, &str) -> (Range<usize>, String),
+    window: &mut Window,
+    cx: &mut App,
+) {
     field.update(cx, |field, cx| {
         field.unmark_text(window, cx);
-        let (range, new) = words::insertion(&field.value(), field.cursor(), said);
+        let (range, new) = insertion(&field.value(), field.cursor(), said);
         let cursor = range.start + new.len();
         field.begin_undo_group();
         field.set_selected_range(range, cx);
@@ -525,7 +521,8 @@ fn insert(field: &Entity<TextareaState>, said: &str, window: &mut Window, cx: &m
 
 #[cfg(test)]
 mod tests {
-    use super::{super::answer::Unsent, *};
+    use super::*;
+    use crate::chat::Unsent;
 
     #[test]
     fn the_line_says_what_matters_most() {
