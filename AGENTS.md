@@ -22,7 +22,7 @@ GitHub also looks for known security problems in the dependencies, with `deny.to
 
 After a change that can be seen, look at it in the running app: light and dark mode, a narrow list, a narrow tile, a long title, and the loading, empty and error states. Compare it with what is next to it.
 
-When a feature is done, move it from "Planned" to "Works" in the table of the README, and delete it from the roadmap there, in the same pull request.
+When a feature is done, add it to the table "What it can do" of the README, correct the comparison with the official app below it, and delete it from the roadmap there, in the same pull request.
 
 If the app looks different after your change, run `screenshots/take.sh`, which makes the two pictures of the README again with a fake Hermes. Keep it at these two, and look at them before you commit.
 
