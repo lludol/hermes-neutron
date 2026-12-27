@@ -17,6 +17,8 @@ pub enum About {
     Usage,
     Limits,
     SignIns,
+    /// What a routine can be made with: templates, models and skills.
+    Choices,
 }
 
 type Work = Box<dyn FnOnce() + Send>;

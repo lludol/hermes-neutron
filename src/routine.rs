@@ -1,7 +1,10 @@
 //! A single routine in a tile: what it does, when, and what came of it. It has no state of its own about the
 //! routine, which is in the list.
 
+mod choices;
 mod form;
+mod picker;
+mod template;
 
 use self::form::Form;
 use crate::{
@@ -136,6 +139,7 @@ impl RoutineView {
             let home = this.routines.read(cx).usual_home(cx);
             this.form = Some(Form::new(None, home, &this.routines, window, cx));
             this.ask_targets(window, cx);
+            this.ask_choices(cx);
         }
         this.follow(cx);
         this
@@ -182,6 +186,7 @@ impl RoutineView {
             (self.title, self.status) = (title, status);
             cx.emit(RoutineEvent::Changed);
         }
+        self.reconnect_choices(cx);
         if has_stop.is_some_and(|has_stop| self.run_place.see(has_stop, Instant::now())) {
             self.settling = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(SETTLE).await;
@@ -222,6 +227,7 @@ impl RoutineView {
         let home = Some((self.key.machine.clone(), self.key.profile.clone()));
         self.form = Some(Form::new(Some(&routine), home, &self.routines, window, cx));
         self.ask_targets(window, cx);
+        self.ask_choices(cx);
         self.focus(window, cx);
         cx.notify();
     }

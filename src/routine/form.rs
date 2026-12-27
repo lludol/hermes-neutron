@@ -1,12 +1,16 @@
 //! Where the user makes a routine or changes one. Only what changed goes to Hermes, so a routine keeps what this
 //! form doesn't know.
 
-use super::{RoutineEvent, RoutineView};
+use super::{
+    RoutineEvent, RoutineView,
+    choices::{Filled, Offers},
+};
 use crate::{
     ago::{WEEKDAYS, until, when},
     ask,
     chat::column,
     ids::ProfileId,
+    models,
     routines::{
         Created, Routines,
         due::Change,
@@ -36,9 +40,9 @@ const MAX_WITHOUT_SEARCH: usize = 15;
 
 /// One of several things that the user can choose.
 #[derive(Clone)]
-struct Choice<T> {
-    value: T,
-    title: SharedString,
+pub(super) struct Choice<T> {
+    pub value: T,
+    pub title: SharedString,
 }
 
 impl<T: Clone + PartialEq + 'static> SearchableListItem for Choice<T> {
@@ -53,7 +57,7 @@ impl<T: Clone + PartialEq + 'static> SearchableListItem for Choice<T> {
     }
 }
 
-type Choices<T> = SelectState<SearchableVec<Choice<T>>>;
+pub(super) type Choices<T> = SelectState<SearchableVec<Choice<T>>>;
 
 /// How often a routine runs.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,20 +83,69 @@ impl Kind {
     }
 }
 
+/// What the fields for the schedule show.
+struct When {
+    kind: Kind,
+    time: String,
+    days: [bool; 7],
+    minute: usize,
+    date: Option<Date>,
+    custom: String,
+}
+
+impl When {
+    fn new(schedule: &Simple) -> Self {
+        let mut when = Self {
+            kind: Kind::Daily,
+            time: "09:00".into(),
+            days: [false; 7],
+            minute: 0,
+            date: None,
+            custom: String::new(),
+        };
+        let clock = |hour: usize, minute: usize| format!("{hour:02}:{minute:02}");
+        match schedule {
+            Simple::Daily { hour, minute } => when.time = clock(*hour, *minute),
+            Simple::Weekly { days, hour, minute } => {
+                (when.kind, when.days, when.time) = (Kind::Weekly, *days, clock(*hour, *minute));
+            }
+            Simple::Hourly { minute } => (when.kind, when.minute) = (Kind::Hourly, *minute),
+            Simple::Once(at) => {
+                (when.kind, when.date) = (Kind::Once, Some(Date::Single(Some(at.date()))));
+                when.time = clock(at.hour() as usize, at.minute() as usize);
+            }
+            Simple::Custom(text) => (when.kind, when.custom) = (Kind::Custom, text.clone()),
+        }
+        when
+    }
+}
+
+/// What a template fills in, to see whether the user changed it.
+#[derive(PartialEq)]
+struct Draft {
+    name: SharedString,
+    prompt: SharedString,
+    schedule: Result<Simple, &'static str>,
+    skills: Vec<String>,
+}
+
 /// A machine and a profile on it.
-type Home = (SharedString, ProfileId);
+pub(super) type Home = (SharedString, ProfileId);
 
 pub struct Form {
     /// The fields as they are in Hermes, for a routine that is there already.
-    old: Option<Fields>,
+    pub(super) old: Option<Fields>,
     /// The schedule that the form showed at first. As long as it is the same, Hermes keeps its own text.
     first: Simple,
     /// The clock that the times are for.
     clock: Clock,
     /// Hermes needs the zone of the user to know what the times mean.
     needs_zone: bool,
-    is_script: bool,
-    home: Option<Home>,
+    /// It asks no agent, so there is nothing to choose for one.
+    pub(super) is_script: bool,
+    /// The model is at an address of its own, which only belongs to it.
+    pub(super) has_address: bool,
+    pub(super) home: Option<Home>,
     homes: Entity<Choices<Home>>,
     name: Entity<InputState>,
     prompt: Entity<TextareaState>,
@@ -105,10 +158,19 @@ pub struct Form {
     date: Entity<DatePickerState>,
     custom: Entity<InputState>,
     deliver: String,
+    /// Where the template sends the results, until that is offered or the user chooses.
+    wanted: Option<String>,
     targets: Vec<Target>,
     places: Entity<Choices<SharedString>>,
     asking: Task<()>,
-    is_saving: bool,
+    pub(super) skills: Vec<String>,
+    pub(super) model: Option<models::Choice>,
+    pub(super) offers: Offers,
+    /// The template that it began with, and the answers to its questions.
+    pub(super) filled: Option<Filled>,
+    /// What a new form had before the user changed anything.
+    untouched: Option<Draft>,
+    pub(super) is_saving: bool,
     pub error: Option<SharedString>,
     /// A try to make it may have worked.
     is_uncertain: bool,
@@ -117,12 +179,12 @@ pub struct Form {
 }
 
 /// Makes a list to choose from, and calls `choose` with what the user chose.
-fn choices<T: Clone + PartialEq + 'static>(
+pub(super) fn choices<T: Clone + PartialEq + 'static>(
     all: Vec<Choice<T>>,
     current: Option<&T>,
     window: &mut Window,
     cx: &mut Context<RoutineView>,
-    choose: fn(&mut RoutineView, T, &mut Window, &mut Context<RoutineView>),
+    choose: impl Fn(&mut RoutineView, T, &mut Window, &mut Context<RoutineView>) + 'static,
 ) -> Entity<Choices<T>> {
     let has_search = all.len() > MAX_WITHOUT_SEARCH;
     let list = cx.new(|cx| {
@@ -172,22 +234,9 @@ impl Form {
         let user = routines.read(cx).zone.clone();
         let first = routine.map(|routine| Simple::from(&routine.schedule, &user));
         let first = first.unwrap_or(Simple::Daily { hour: 9, minute: 0 });
-        let (mut kind, mut time, mut minute, mut days) = (Kind::Daily, (9, 0), 0, [false; 7]);
         let tomorrow = Timestamp::now().to_zoned_datetime(user.clone()).date();
-        let mut date = tomorrow.tomorrow().unwrap_or(tomorrow);
-        let mut custom = String::new();
-        match &first {
-            Simple::Daily { hour, minute } => time = (*hour, *minute),
-            Simple::Weekly { days: old, hour, minute } => {
-                (kind, days, time) = (Kind::Weekly, *old, (*hour, *minute));
-            }
-            Simple::Hourly { minute: old } => (kind, minute) = (Kind::Hourly, *old),
-            Simple::Once(at) => {
-                (kind, date) = (Kind::Once, at.date());
-                time = (at.hour() as usize, at.minute() as usize);
-            }
-            Simple::Custom(text) => (kind, custom) = (Kind::Custom, text.clone()),
-        }
+        let when = When::new(&first);
+        let date = when.date.unwrap_or(Date::Single(Some(tomorrow.tomorrow().unwrap_or(tomorrow))));
         let old_schedule = routine.and_then(|routine| Schedule::parse(&routine.schedule));
         // What says nothing about a clock says nothing about whose clock it is.
         let has_clock = routine.is_some() && old_schedule.is_none_or(|schedule| schedule.is_clock());
@@ -201,6 +250,8 @@ impl Form {
             schedule: routine.schedule.clone(),
             deliver: routine.deliver.clone(),
             zone: None,
+            skills: routine.skills.clone(),
+            model: routine.model.clone(),
         });
         let fields = old.clone().unwrap_or_default();
 
@@ -226,7 +277,7 @@ impl Form {
         cx.subscribe_in(&date, window, |_, _, DatePickerEvent::Change(_), _, cx| cx.notify()).detach();
 
         let all = Kind::ALL.map(|kind| Choice { value: kind, title: kind.title().into() });
-        let kinds = choices(all.to_vec(), Some(&kind), window, cx, |this, kind, _, _| {
+        let kinds = choices(all.to_vec(), Some(&when.kind), window, cx, |this, kind, _, _| {
             this.change_form(|form| form.kind = kind);
         });
         let homes = routines.read(cx).homes(cx).into_iter().map(|(id, profile, machine)| {
@@ -241,35 +292,102 @@ impl Form {
             // Another machine may know the zone.
             this.change_form(|form| (form.home, form.is_without_zone) = (Some(home), false));
             this.ask_targets(window, cx);
+            // Another profile has other models, skills and templates.
+            this.ask_choices(cx);
         });
         let places = choices(Vec::new(), None, window, cx, |this, place: SharedString, _, _| {
-            this.change_form(|form| form.deliver = place.to_string());
+            this.change_form(|form| (form.deliver, form.wanted) = (place.to_string(), None));
         });
-        Self {
+        let mut form = Self {
             old,
             first,
             clock,
             needs_zone: !has_clock,
             is_script: routine.is_some_and(|routine| routine.script.is_some()),
+            has_address: routine.is_some_and(|routine| routine.has_address),
             home,
             homes,
             name: input(fields.name, "The start of the instruction, if this is empty", window, cx),
             prompt,
-            kind,
+            kind: when.kind,
             kinds,
-            time: input(format!("{:02}:{:02}", time.0, time.1), "09:00", window, cx),
-            days,
-            minute: input(minute.to_string(), "0", window, cx),
+            time: input(when.time, "09:00", window, cx),
+            days: when.days,
+            minute: input(when.minute.to_string(), "0", window, cx),
             date,
-            custom: input(custom, "0 9 1 * *", window, cx),
+            custom: input(when.custom, "0 9 1 * *", window, cx),
             deliver: fields.deliver,
+            wanted: None,
             targets: Vec::new(),
             places,
             asking: Task::ready(()),
+            skills: fields.skills,
+            model: fields.model,
+            offers: Offers::default(),
+            filled: None,
+            untouched: None,
             is_saving: false,
             error: None,
             is_uncertain: false,
             is_without_zone: false,
+        };
+        form.remember_draft(cx);
+        form
+    }
+
+    fn draft(&self, cx: &gpui::App) -> Draft {
+        Draft {
+            name: self.name.read(cx).value(),
+            prompt: self.instruction(cx),
+            schedule: self.schedule(cx),
+            skills: self.skills.clone(),
+        }
+    }
+
+    /// Takes what is in the form now for what the user didn't touch.
+    pub(super) fn remember_draft(&mut self, cx: &gpui::App) {
+        self.untouched = self.old.is_none().then(|| self.draft(cx));
+    }
+
+    /// Whether a template would replace something of the user.
+    pub(super) fn has_own_draft(&self, cx: &gpui::App) -> bool {
+        self.untouched.as_ref() != Some(&self.draft(cx))
+    }
+
+    pub(super) fn instruction(&self, cx: &gpui::App) -> SharedString {
+        self.prompt.read(cx).value()
+    }
+
+    pub(super) fn set_instruction(&self, text: String, window: &mut Window, cx: &mut Context<RoutineView>) {
+        self.prompt.update(cx, |prompt, cx| prompt.set_value(text, window, cx));
+    }
+
+    pub(super) fn set_name(&self, text: String, window: &mut Window, cx: &mut Context<RoutineView>) {
+        self.name.update(cx, |name, cx| name.set_value(text, window, cx));
+    }
+
+    /// Sends the results there, if the profile offers it.
+    pub(super) fn want_place(&mut self, place: Option<String>) {
+        self.wanted = place;
+    }
+
+    /// Shows this schedule in the fields.
+    pub(super) fn set_schedule(
+        &mut self,
+        schedule: &Simple,
+        window: &mut Window,
+        cx: &mut Context<RoutineView>,
+    ) {
+        let when = When::new(schedule);
+        (self.kind, self.days) = (when.kind, when.days);
+        self.kinds.update(cx, |kinds, cx| kinds.set_selected_value(&when.kind, window, cx));
+        for (field, text) in
+            [(&self.time, when.time), (&self.minute, when.minute.to_string()), (&self.custom, when.custom)]
+        {
+            field.update(cx, |field, cx| field.set_value(text, window, cx));
+        }
+        if let Some(date) = when.date {
+            self.date.update(cx, |field, cx| field.set_date(date, window, cx));
         }
     }
 
@@ -278,7 +396,7 @@ impl Form {
     }
 
     /// The schedule in the fields, or what is missing.
-    fn schedule(&self, cx: &gpui::App) -> Result<Simple, &'static str> {
+    pub(super) fn schedule(&self, cx: &gpui::App) -> Result<Simple, &'static str> {
         let time = parse_clock(&self.time.read(cx).value()).ok_or("Enter a time, such as 09:00.");
         match self.kind {
             Kind::Daily => time.map(|(hour, minute)| Simple::Daily { hour, minute }),
@@ -316,8 +434,13 @@ impl Form {
         let name = self.name.read(cx).value().split_whitespace().collect::<Vec<_>>().join(" ");
         let prompt = self.prompt.read(cx).value().trim().to_owned();
         let old = self.old.as_ref();
-        // A skill or a script can be enough, but only a routine that is there already has one.
-        if prompt.is_empty() && old.is_none_or(|old| !old.prompt.is_empty()) {
+        if self.lacks_answer(cx) {
+            return Err("Fill in what the template asks for.");
+        }
+        // A skill or a script can be enough, for a routine that is there already without an instruction.
+        let is_enough =
+            |old: &Fields| old.prompt.is_empty() && (old.skills.is_empty() || !self.skills.is_empty());
+        if prompt.is_empty() && !old.is_some_and(is_enough) {
             return Err("Write what Hermes should do.");
         }
         let schedule = self.schedule(cx)?;
@@ -348,6 +471,8 @@ impl Form {
             schedule: text,
             deliver: self.deliver.clone(),
             zone: zone.map(str::to_owned),
+            skills: self.skills.clone(),
+            model: self.model.clone(),
         })
     }
 
@@ -358,7 +483,8 @@ impl Form {
         }
         let Some(old) = &self.old else {
             let has_text = !self.name.read(cx).value().trim().is_empty();
-            return has_text || !self.prompt.read(cx).value().trim().is_empty();
+            let has_choice = !self.skills.is_empty() || self.model.is_some();
+            return has_text || has_choice || !self.prompt.read(cx).value().trim().is_empty();
         };
         // What isn't complete yet was changed.
         self.fields(user, cx).map_or(true, |fields| fields.changes(old).is_some())
@@ -411,8 +537,18 @@ fn clock_time(hour: usize, minute: usize) -> Time {
     Time::new(hour as i8, minute as i8, 0, 0).unwrap_or_default()
 }
 
+/// A part of the form, below what it is called.
+pub(super) fn field(label: impl Into<SharedString>, theme: Theme) -> Div {
+    let label = div().text_xs().text_color(theme.muted).child(label.into());
+    div().flex().flex_col().gap_1().child(label)
+}
+
+pub(super) fn hint(text: SharedString, theme: Theme) -> Div {
+    div().text_xs().text_color(theme.muted).child(text)
+}
+
 impl RoutineView {
-    fn change_form(&mut self, change: impl FnOnce(&mut Form)) {
+    pub(super) fn change_form(&mut self, change: impl FnOnce(&mut Form)) {
         if let Some(form) = &mut self.form {
             change(form);
             form.error = None;
@@ -441,7 +577,7 @@ impl RoutineView {
         }
     }
 
-    fn offer_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn offer_places(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
         let machine = form.home.as_ref().map(|(machine, _)| machine.clone());
         let has_inbox = machine.is_some_and(|machine| self.routines.read(cx).has_inbox(&machine, cx));
@@ -450,6 +586,9 @@ impl RoutineView {
         ids.extend((has_inbox && !form.is_script).then(|| INBOX.into()));
         ids.push(NOWHERE.into());
         ids.extend(form.targets.iter().map(|target| target.id.clone()));
+        if let Some(wanted) = form.wanted.take_if(|wanted| ids.iter().any(|id| *id == **wanted)) {
+            form.deliver = wanted;
+        }
         if form.old.is_none() && !ids.iter().any(|id| *id == *form.deliver) {
             form.deliver = ids[0].to_string();
         }
@@ -634,10 +773,7 @@ impl RoutineView {
     pub(super) fn draw_form(&self, form: &Form, theme: Theme, cx: &mut Context<Self>) -> Div {
         let user = self.routines.read(cx).zone.clone();
         let is_new = form.old.is_none();
-        let field = |label: &'static str| {
-            div().flex().flex_col().gap_1().child(div().text_xs().text_color(theme.muted).child(label))
-        };
-        let hint = |text: SharedString| div().text_xs().text_color(theme.muted).child(text);
+        let (field, hint) = (|label| field(label, theme), |text| hint(text, theme));
         let routine = self.routines.read(cx).routine(&self.key);
         let preview = form.preview(routine, &user, cx);
         let examples = (form.kind == Kind::Custom).then(|| {
@@ -652,9 +788,16 @@ impl RoutineView {
             )),
             false => field("Instruction").child(Textarea::new(&form.prompt).disabled(form.is_saving)),
         };
-        let keeps = self.routines.read(cx).routine(&self.key).filter(|routine| !routine.extras.is_empty());
-        let keeps = keeps.map(|routine| {
-            let names: Vec<_> = routine.extras.iter().map(|(label, _)| label.to_lowercase()).collect();
+        let is_shown = |label: &str| match label {
+            "Skills" => form.shows_skills(),
+            "Model" => form.shows_model(),
+            _ => false,
+        };
+        let keeps = self.routines.read(cx).routine(&self.key).map(|routine| {
+            let names = routine.extras.iter().filter(|(label, _)| !is_shown(label));
+            names.map(|(label, _)| label.to_lowercase()).collect::<Vec<_>>()
+        });
+        let keeps = keeps.filter(|names| !names.is_empty()).map(|names| {
             hint(format!("What this form doesn't show stays as it is: {}.", names.join(", ")).into())
         });
         let missing = form.fields(&user, cx).err();
@@ -678,16 +821,27 @@ impl RoutineView {
             .flex()
             .flex_col()
             .gap_4()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(match is_new {
-                true => "New routine",
-                false => "Edit routine",
-            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child(match is_new {
+                        true => "New routine",
+                        false => "Edit routine",
+                    }))
+                    .children(is_new.then(|| self.templates_button(form, cx)).flatten()),
+            )
             .when(is_new, |page| {
                 let homes = Select::new(&form.homes).small().placeholder("Profile").disabled(form.is_saving);
                 page.child(field("Profile").child(div().max_w(rems(20.)).child(homes)))
             })
             .child(field("Name").child(Input::new(&form.name).small().disabled(form.is_saving)))
+            .children(self.questions(form, false, theme, cx))
             .child(prompt)
+            .children(self.questions(form, true, theme, cx))
             .child(
                 field("When")
                     .child(self.schedule_fields(form, cx))
@@ -697,6 +851,8 @@ impl RoutineView {
             .child(field("Results go to").child(
                 div().max_w(rems(20.)).child(Select::new(&form.places).small().disabled(form.is_saving)),
             ))
+            .children(form.shows_model().then(|| self.model_field(form, theme, cx)))
+            .children(form.shows_skills().then(|| self.skills_field(form, theme, cx)))
             .children(keeps)
             .children(form.error.clone().map(|error| div().text_color(theme.error).child(error)))
             .child(

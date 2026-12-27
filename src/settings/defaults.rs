@@ -440,7 +440,8 @@ fn question(profile: &ProfileId, machine: Option<&str>, model: &str, words: &str
     (title, format!("Model: {model}\n\n{words}"))
 }
 
-fn options(profile: &ProfileId) -> Request {
+/// Asks for the models of a profile, and which of them is its default.
+pub fn options(profile: &ProfileId) -> Request {
     let path = format!("/api/model/options?profile={}", escape(profile));
     Request { method: Method::GET, path, body: None, patience: Some(READ_PATIENCE) }
 }
