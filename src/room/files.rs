@@ -4,8 +4,9 @@ use super::log::RoomFile;
 use crate::{
     attachment::readable_size,
     files::{
-        Copies, Download, Fetched, Source, Target, Transfer, busy_buttons, file_box, file_buttons, open_copy,
-        reveal, saved_note, shown_picture,
+        Action, COPIED, Copies, Download, Facts, Fetched, Label, NOT_HERE, Place, Sign, Source, Takes,
+        Target, Told, Transfer, busy_buttons, file_box, file_buttons, fill_menu, follow, give, open_copy,
+        read_for_clipboard, reveal, saved_note, shown_picture,
     },
     gateway::Gateway,
     groups::rooms::RoomKey,
@@ -16,8 +17,12 @@ use crate::{
 use anyhow::{Context as _, Result, anyhow};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use futures::{channel::oneshot, executor::block_on};
-use gpui::{AnyElement, Context, Render, SharedString, Window, div, prelude::*};
-use gpui_kit::component::{Sizable, button::Button};
+use gpui::{AnyElement, ClipboardItem, Context, Render, SharedString, Window, div, prelude::*};
+use gpui_kit::component::{
+    Sizable,
+    button::Button,
+    menu::{ContextMenuExt, PopupMenu},
+};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::Path, sync::Arc, thread};
 
@@ -34,6 +39,9 @@ struct Known {
     download: Option<Download>,
     was_asked: bool,
     error: Option<SharedString>,
+    is_copied: bool,
+    /// See [`Label::menus`].
+    menus: usize,
 }
 
 /// It is only a store that the room draws from.
@@ -71,12 +79,16 @@ impl RoomFiles {
     }
 
     fn fetch(&mut self, file: &RoomFile, target: Target, cx: &mut Context<Self>) {
-        let Some(gateway) = self.gateway.clone() else { return };
+        let gateway = self.gateway.clone();
+        // What is on this computer needs no connection.
+        if gateway.is_none() && target == Target::Message {
+            return;
+        }
         let known = self.files.entry(file.id.clone()).or_default();
         if known.is_busy {
             return;
         }
-        (known.is_busy, known.was_asked, known.error) = (true, true, None);
+        (known.is_busy, known.was_asked, known.error, known.is_copied) = (true, true, None, false);
         let params = json!({
             "profile": self.room.profile, "room_id": self.room.id, "event_id": file.event,
             "attachment_id": file.id,
@@ -92,9 +104,10 @@ impl RoomFiles {
         }
         let (sender, result) = oneshot::channel();
         let asking = async move {
-            let answer = gateway.transfer("groups.attachment.download", params).await;
+            let answer = gateway.context(NOT_HERE)?.transfer("groups.attachment.download", params).await;
             content(&answer.map_err(|error| anyhow!(crate::groups::reason(&error)))?)
         };
+        let source = self.source(file);
         if target == Target::Message {
             let show = async move {
                 let picture = asking.await.and_then(|bytes| Picture::decode(&bytes));
@@ -102,7 +115,8 @@ impl RoomFiles {
             };
             cx.background_spawn(show).detach();
         } else {
-            let (source, copies, running) = (self.source(file), Copies::of(cx), transfer.clone());
+            let (source, copies, running) = (source.clone(), Copies::of(cx), transfer.clone());
+            let takes = Takes::of(cx);
             // It can wait long, and must not keep the threads of the app from others.
             thread::spawn(move || {
                 // A file that is here already isn't asked for.
@@ -111,10 +125,18 @@ impl RoomFiles {
                     running.copy(Some(bytes.len() as u64), &mut &bytes[..], &mut running.open(part)?)
                 };
                 let file = match target {
-                    Target::Downloads => copies.save(&source, &running, load),
-                    _ => copies.open(&source, &running, load),
+                    Target::Downloads | Target::Folder => {
+                        copies.save(&source, &running, load).map(Fetched::File)
+                    }
+                    Target::Clipboard => {
+                        let read = |path: &Path| read_for_clipboard(path, takes);
+                        copies.use_file(&source, &running, load, read).map(Fetched::Item)
+                    }
+                    Target::Program | Target::Message => {
+                        copies.open(&source, &running, load).map(Fetched::File)
+                    }
                 };
-                sender.send(file.map(Fetched::File)).ok();
+                sender.send(file).ok();
             });
         }
         cx.spawn(async move |this, cx| {
@@ -122,6 +144,9 @@ impl RoomFiles {
             if target != Target::Message {
                 // Also for the others that show this file.
                 cx.update(Copies::changed);
+            }
+            if let (Target::Downloads | Target::Folder, Ok(Fetched::File(path))) = (target, &result) {
+                cx.update(|cx| follow(&source, path, cx));
             }
             this.update(cx, |this, cx| {
                 let Some(known) = this.files.get_mut(&id) else { return };
@@ -133,6 +158,8 @@ impl RoomFiles {
                 match result {
                     Ok(Fetched::Picture(picture)) => known.picture = Some(picture),
                     Ok(Fetched::File(path)) if target == Target::Program => cx.open_with_system(&path),
+                    Ok(Fetched::File(path)) if target == Target::Folder => cx.reveal_path(&path),
+                    Ok(Fetched::Item(item)) => this.give(id, item, cx),
                     // The record has its place.
                     Ok(Fetched::File(_)) => {}
                     Err(error) => known.error = Some(format!("{error:#}").into()),
@@ -143,6 +170,44 @@ impl RoomFiles {
         })
         .detach();
         cx.notify();
+    }
+
+    fn give(&mut self, id: String, item: ClipboardItem, cx: &mut Context<Self>) {
+        give(item, cx, move |this, told, cx| {
+            let Some(known) = this.files.get_mut(&id) else { return };
+            known.is_copied = matches!(told, Told::Copied);
+            // The user may be doing something else with it since.
+            if let (Told::Failed(why), false) = (told, known.is_busy) {
+                known.error = Some(why);
+            }
+            cx.notify();
+        });
+    }
+
+    /// What the menu that opens now depends on.
+    fn facts(&mut self, file: &RoomFile, cx: &mut Context<Self>) -> Option<Facts> {
+        self.files.get_mut(&file.id)?.menus += 1;
+        cx.notify();
+        let known = self.files.get(&file.id)?;
+        let (copies, id) = (Copies::of(cx), self.source(file).id());
+        Some(Facts {
+            place: Place::Theirs { is_here: copies.is_here(&id), is_saved: copies.saved(&id).is_some() },
+            can_open: refs::can_open(&file.name),
+            is_picture: file.is_image,
+            is_busy: known.is_busy,
+            can_fetch: self.gateway.is_some(),
+            takes: Takes::of(cx),
+        })
+    }
+
+    /// Does what the user chose in the menu of a file.
+    fn act(&mut self, file: &RoomFile, action: Action, cx: &mut Context<Self>) {
+        match action {
+            Action::Open => self.open(file, cx),
+            Action::Copy => self.fetch(file, Target::Clipboard, cx),
+            Action::Save => self.fetch(file, Target::Downloads, cx),
+            Action::Show => self.fetch(file, Target::Folder, cx),
+        }
     }
 
     fn source(&self, file: &RoomFile) -> Source {
@@ -174,7 +239,19 @@ impl RoomFiles {
             Copies::of(cx).show(&source, &self.room.id.text(), cx);
         }
         let saved = known.id.as_ref().and_then(|id| Copies::of(cx).saved(id));
-        let id = SharedString::from(format!("{}-{}", file.event, file.id));
+        // An open menu is kept by this name, so it has the group too.
+        let id = SharedString::from(format!("{}-{}-{}", self.room.id.text(), file.event, file.id));
+        let menu = {
+            let (this, file) = (cx.weak_entity(), file.clone());
+            move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+                let facts = this.update(cx, |this, cx| this.facts(&file, cx));
+                let Ok(Some(facts)) = facts else { return menu };
+                let (this, file) = (this.clone(), file.clone());
+                fill_menu(menu, facts, move |action, _, cx| {
+                    this.update(cx, |this, cx| this.act(&file, action, cx)).ok();
+                })
+            }
+        };
         let act = |target| {
             let file = file.clone();
             cx.listener(move |this, _, _, cx| this.fetch(&file, target, cx))
@@ -190,14 +267,16 @@ impl RoomFiles {
         // Hermes sends it in one piece, so nobody knows how much of it is there.
         let size = || format!("Loading {}", readable_size(file.size)).into();
         let is_slow = known.download.as_ref().is_some_and(Download::is_slow);
+        let label = Label { name: file.name.clone(), is_image: file.is_image, menus: known.menus };
         if let Some(picture) = &known.picture {
             let note = match &known.error {
                 _ if known.is_busy => is_slow.then(|| (size(), theme.muted)),
                 error => error.clone().map(|error| (error, theme.error)),
             };
-            let (name, download) = (file.name.clone(), known.download.as_ref());
+            let download = known.download.as_ref();
             let (open, cancel) = (open_file(), cancel_file());
-            return shown_picture(id, picture, name, note, download, known.is_busy, open, cancel, theme);
+            let sign = Sign::of(known.is_busy, known.is_copied);
+            return shown_picture(id, picture, label, note, download, sign, open, cancel, menu, theme);
         }
         let button = |name: &str, label: &'static str| {
             Button::new(SharedString::from(format!("{name}-{id}"))).xsmall().outline().label(label)
@@ -216,11 +295,13 @@ impl RoomFiles {
         let note = match (&known.error, saved) {
             _ if known.is_busy => is_slow.then(|| (size(), theme.muted)),
             (Some(error), _) => Some((error.clone(), theme.error)),
+            (None, _) if known.is_copied => Some((COPIED.into(), theme.success)),
             (None, Some(path)) => Some((saved_note(&path), theme.success)),
             (None, None) => None,
         };
         let is_error = !known.is_busy && known.error.is_some();
-        file_box(id, file.is_image, file.name.clone(), note, is_error, buttons, theme).into_any_element()
+        let row = file_box(id, label, note, is_error, buttons, theme);
+        row.context_menu(menu).into_any_element()
     }
 }
 

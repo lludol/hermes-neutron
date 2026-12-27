@@ -51,7 +51,10 @@ pub struct Source {
 impl Source {
     pub fn in_chat(machine: &SharedString, profile: &ProfileId, path: &str) -> Self {
         let (machine, profile) = (machine.clone(), profile.clone());
-        Self { machine, profile, group: None, path: path.to_owned(), name: refs::name(path).to_owned() }
+        // What follows the path of an address on the web isn't a part of the name.
+        let place = if path.starts_with("https://") { path.split(['?', '#']).next() } else { None };
+        let name = refs::name(place.unwrap_or(path)).to_owned();
+        Self { machine, profile, group: None, path: path.to_owned(), name }
     }
 
     pub fn in_group(group: &RoomId, id: &str, name: &str) -> Self {
@@ -153,6 +156,8 @@ pub(super) struct Book {
     pub(super) is_leaving: bool,
     /// Why files couldn't be deleted the last time.
     pub(super) problem: Option<SharedString>,
+    /// The file that the app gave to the clipboard last. Another program may have replaced it there since.
+    clipped: Option<PathBuf>,
 }
 
 pub struct Copies {
@@ -266,6 +271,26 @@ impl Copies {
     pub fn saved(&self, id: &str) -> Option<PathBuf> {
         let book = self.book();
         book.entries.get(id).filter(|entry| entry.is_saved).and_then(|entry| entry.saved.clone())
+    }
+
+    /// Whether the file is on this computer, as far as the app knows. It doesn't look at the disk.
+    pub fn is_here(&self, id: &str) -> bool {
+        self.book().entries.get(id).is_some_and(|entry| entry.is_saved || entry.copy.is_some())
+    }
+
+    pub fn set_clipped(&self, path: &Path) {
+        self.book().clipped = Some(path.to_owned());
+    }
+
+    /// The place of the copy in the cache, if that is what the clipboard got last.
+    pub fn clipped(&self, source: &Source) -> Option<PathBuf> {
+        let copy = self.folder.as_ref()?.join(source.id()).join(safe_name(&source.name));
+        self.book().clipped.clone().filter(|path| *path == copy)
+    }
+
+    /// Whether a file is in the cache. Its folder is never shown to the user.
+    pub fn has(&self, path: &Path) -> bool {
+        self.folder.as_ref().is_some_and(|folder| path.starts_with(folder))
     }
 
     /// Remembers that a chat or group shows a file, so that its copy stays as long as one of them does.
@@ -414,6 +439,17 @@ impl Copies {
         transfer: &Transfer,
         load: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
+        self.use_file(source, transfer, load, |path| Ok(path.to_owned()))
+    }
+
+    /// Like [`Self::open`], and nothing else happens to the file before `act` is done with it.
+    pub fn use_file<T>(
+        &self,
+        source: &Source,
+        transfer: &Transfer,
+        load: impl FnOnce(&Path) -> Result<()>,
+        act: impl FnOnce(&Path) -> Result<T>,
+    ) -> Result<T> {
         let _busy = self.begin(&source.id(), transfer)?;
         let path = match self.find_source(source) {
             Place::Saved(path) | Place::Copy(path) => path,
@@ -442,7 +478,7 @@ impl Copies {
         };
         self.change(source, |entry| entry.opened_at = now() as u64);
         self.write_down();
-        Ok(path)
+        act(&path)
     }
 
     /// Puts the file into the downloads. The copy moves there as it is, and only without one, `load` downloads it.
@@ -605,9 +641,61 @@ fn is_saved_as(path: &Path, folder: Option<&Path>, name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::files::kit::{Kit, SENT, edit, file, read};
+    use crate::files::{
+        clean::Rule,
+        clip::{self, Takes},
+    };
     use std::thread;
 
     const PATH: &str = "/srv/out/report.pdf";
+
+    #[test]
+    fn a_copied_file_counts_as_used() {
+        let kit = Kit::new();
+        let source = file(PATH);
+        let load = |part: &Path| kit.load(part);
+        let item = || {
+            kit.copies
+                .use_file(&source, &Transfer::new(), load, |path| clip::read(path, Takes::Files))
+                .unwrap()
+        };
+        // A file that no chat shows goes sooner.
+        kit.copies.note(&source, &"chat".into(), now() as u64);
+        assert!(!kit.copies.is_here(&source.id()));
+        assert_eq!(clip::path_in(&item()), Some(&*kit.cached(&source)));
+        assert!(kit.copies.is_here(&source.id()) && kit.copies.has(&kit.cached(&source)));
+        // It stays where the clipboard says for as long as one that was opened.
+        kit.copies.clean(Rule::Due(1), now() as u64 + DAY - 60);
+        assert!(kit.cached(&source).exists());
+        kit.copies.clean(Rule::Due(1), now() as u64 + DAY + 60);
+        assert!(!kit.cached(&source).exists());
+        // There is only one download for all that is done with it, and the saved file is copied from its place.
+        item();
+        let saved = kit.save(&source).unwrap();
+        assert_eq!(clip::path_in(&item()), Some(&*saved));
+        assert!(kit.loads.get() == 2 && !kit.copies.has(&saved));
+    }
+
+    #[test]
+    fn knows_whether_the_clipboard_has_a_copy() {
+        let kit = Kit::new();
+        let (source, other) = (file(PATH), file("/srv/out/other.pdf"));
+        let copy = kit.open(&source).unwrap();
+        assert_eq!(kit.copies.clipped(&source), None);
+        kit.copies.set_clipped(&copy);
+        assert_eq!((kit.copies.clipped(&source), kit.copies.clipped(&other)), (Some(copy), None));
+        // The saved file stays where it is.
+        kit.copies.set_clipped(&kit.save(&source).unwrap());
+        assert_eq!(kit.copies.clipped(&source), None);
+    }
+
+    #[test]
+    fn an_image_on_the_web_has_a_plain_name() {
+        let names = ["https://a.example/b/c.png?w=2&x=/y#z", "https://a.example/c.png", "/srv/c?#1.png"];
+        assert_eq!(names.map(|it| file(it).file_name()), ["c.png", "c.png", "c_#1.png"]);
+        // Two sizes of it are still two files.
+        assert_ne!(file("https://a.example/c.png?w=1").id(), file("https://a.example/c.png?w=2").id());
+    }
 
     #[test]
     fn names_are_safe() {

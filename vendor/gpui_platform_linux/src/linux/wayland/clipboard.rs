@@ -13,10 +13,10 @@ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection
 use crate::linux::platform::{PIPE_READ_TIMEOUT, read_fd_with_timeout};
 use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 
-/// Text mime types that we'll offer to other programs.
-pub(crate) const TEXT_MIME_TYPES: [&str; 3] =
-    ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
-pub(crate) const FILE_LIST_MIME_TYPE: &str = "text/uri-list";
+// Changed: what is offered to other programs, and sent to them, is in a file of its own.
+mod offer;
+use offer::content_for;
+pub(crate) use offer::{FILE_LIST_MIME_TYPE, TEXT_MIME_TYPES, offered_mime_types};
 
 /// Text mime types that we'll accept from other programs.
 pub(crate) const ALLOWED_TEXT_MIME_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "UTF8_STRING"];
@@ -135,6 +135,17 @@ impl<T: ReceiveData> DataOffer<T> {
     }
 }
 
+/// Changed: lets a write to a full pipe return at once.
+fn set_non_blocking(fd: &OwnedFd) -> std::io::Result<()> {
+    let fd = fd.as_raw_fd();
+    // SAFETY: `fd` is open as long as it is borrowed, and these calls only read and set its flags.
+    let is_set = unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        flags != -1 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) != -1
+    };
+    if is_set { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
 impl Clipboard {
     pub fn new(connection: Connection, loop_handle: LoopHandle<'static, ()>) -> Self {
         Self {
@@ -174,9 +185,11 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        // Changed: sends what was asked for, and not always the text.
+        let contents = self.contents.as_ref();
+        if let Some(bytes) = contents.and_then(|contents| content_for(contents, &mime_type)) {
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -227,6 +240,12 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        // Changed: a pipe takes 64 KB at once. Without this, the write of a picture waits for the other program, and the
+        // whole app with it.
+        if let Err(err) = set_non_blocking(&fd) {
+            log::error!("error preparing clipboard pipe: {err:?}");
+            return;
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(

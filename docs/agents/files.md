@@ -23,3 +23,20 @@ Read this before you change files in messages, or what is opened, saved or delet
 - “Clear now” always asks. The question counts only what goes, names the edited files, and says that saved ones stay. Exactly what it counted is deleted, and what changed or came since stays: `Clearing` in `src/files/clean.rs`.
 - After “Save”, a program can still have the copy open and write to its old place. So the empty folder stays there until it is old. If a file comes back, it is newer than the saved one: “Open” opens it, “Save” is there again and gives it a name of its own, and it counts as edited.
 - What the user attached is his own file, and is never recorded, moved or deleted: `RemoteFile::own`.
+
+## The menu of a file
+
+- A right click on a picture or on the box of a file has one menu, in chats and groups alike: `src/files/menu.rs`. `entries` decides what is in it: what can never work isn't there, and what can't be done just now is disabled. A chat and a group only say what they know of the file (`Facts`), and do what was chosen.
+- The menu is kept under the name of its box, so that has the chat or group, the message and the file in it.
+- “Show in folder” shows the saved file, and saves it first if it isn't. The folder of the cache is never shown, also not for a file that the user copied from there and attached: `Copies::has`. For the user's own file, it is the folder where he has it.
+- An image on the web is copied or saved only after the user loaded it, and only then is its address in the record.
+
+## Copying a file
+
+- “Copy” gives the original and never the picture that is drawn: its bytes, and the file with its name. It takes the one copy that there is, as “Open” does, and reads it while it holds it (`Copies::use_file`), off the UI thread.
+- Other programs ask for the file long after that. So copying counts as opening: the copy stays in the cache for as long as one that was opened. The rules of what is deleted know nothing of the clipboard, so after “Clear now”, or once its last chat is gone, a file manager finds nothing any more. A picture is still in memory then.
+- “Save” moves the copy away from where the clipboard says that it is. So the clipboard gets the new place, if it still has this file: `follow` in `src/files/clip.rs`.
+- The desktop takes something for the clipboard only from the window that the user is in, only after a click that is newer than what was copied last, and it doesn't say when it refuses. So `give` looks whether it is there, and says “Copied” only then.
+- A file is offered without any text, not even its path. Programs that see a text paste it instead of the picture.
+- The app reads its own item back with both parts, and attaches it once: `from_clipboard` in `src/attachment.rs`.
+- What the clipboard takes depends on the system (`Takes`), and “Copy” is only there where it works. On Wayland that is all, with our copy of `gpui_platform_linux`. GPUI writes only text on X11. On macOS and Windows it writes no files, and on macOS a picture only if nothing else is with it.
