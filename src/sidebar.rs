@@ -94,6 +94,8 @@ pub enum SidebarEvent {
     Open(ChatRef),
     /// The user wants a new chat on a machine, with a profile, and maybe in a project.
     New(SharedString, ProfileId, Option<Home>),
+    /// The user wants a terminal on a machine.
+    Terminal,
     /// The pointer rests on a chat, which the user may open next.
     Hovered(ChatKey),
     /// The user wants to archive a chat, or to delete it.
@@ -1224,7 +1226,8 @@ impl Sidebar {
             .child(self.new_chat_button(cx))
     }
 
-    /// A button that opens a list of profiles, where a click starts a new chat.
+    /// A button that opens a list of profiles, where a click starts a new chat. A terminal is for now and then, so it is
+    /// below them.
     fn new_chat_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let choices = self.choices();
         let this = cx.weak_entity();
@@ -1246,7 +1249,11 @@ impl Sidebar {
                     }));
                 }
             }
-            menu
+            let is_one = matches!(&choices[..], [(_, _, profiles)] if profiles.len() == 1);
+            let this = this.clone();
+            menu.separator().item(terminal_item(is_one).on_click(move |_, _, cx| {
+                this.update(cx, |_, cx| cx.emit(SidebarEvent::Terminal)).ok();
+            }))
         })
     }
 
@@ -1499,9 +1506,24 @@ impl Render for Sidebar {
 
 /// A profile in a menu, which asks for its color each time, since the colors can change while it is open.
 fn profile_item(profile: ProfileId) -> PopupMenuItem {
+    PopupMenuItem::element(move |_, cx| profile_line(&profile, cx))
+}
+
+/// The name of a profile after its dot, for where the user chooses one.
+pub fn profile_line(profile: &ProfileId, cx: &App) -> Div {
+    let dot = profile_dot(Theme::of(cx).tag(profile_hue(profile)));
+    let name = div().min_w_0().truncate().child(profile.text());
+    div().flex().items_center().gap_2().child(beside_text().child(dot)).child(name)
+}
+
+/// Opens a terminal. If there `is_one` place for it, it does so without a question.
+fn terminal_item(is_one: bool) -> PopupMenuItem {
     PopupMenuItem::element(move |_, cx| {
-        let dot = profile_dot(Theme::of(cx).tag(profile_hue(&profile)));
-        div().flex().items_center().gap_2().child(beside_text().child(dot)).child(profile.text())
+        let sign = terminal_icon().xsmall().flex_none().text_color(Theme::of(cx).muted);
+        // As wide as the dot of a profile, so that the texts line up.
+        let sign = beside_text().child(div().w(rems(0.5)).flex().justify_center().child(sign));
+        let label = if is_one { "Open a terminal" } else { "Open a terminal…" };
+        div().flex().items_center().gap_2().child(sign).child(label)
     })
 }
 

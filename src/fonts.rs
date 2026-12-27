@@ -1,4 +1,4 @@
-//! The fonts on this computer, of which the user can pick one for text and one for code.
+//! The fonts on this computer, of which the user can pick one for text, one for code and one for the terminal.
 
 use gpui::{App, IntoElement, ParentElement, SharedString, Styled, Window, div};
 use gpui_kit::component::searchable_list::SearchableListItem;
@@ -24,11 +24,18 @@ pub enum Kind {
 pub struct Font {
     name: Option<SharedString>,
     kind: Option<Kind>,
+    /// What the one without a name is called.
+    unnamed: &'static str,
 }
 
 impl Font {
     pub fn is(&self, kind: Kind) -> bool {
         self.kind.is_none_or(|it| it == kind)
+    }
+
+    /// Calls the one without a name so, for a list in which no choice means something else.
+    pub fn unnamed_as(self, unnamed: &'static str) -> Self {
+        Self { unnamed, ..self }
     }
 }
 
@@ -36,7 +43,7 @@ impl SearchableListItem for Font {
     type Value = Option<SharedString>;
 
     fn title(&self) -> SharedString {
-        self.name.clone().unwrap_or(DEFAULT.into())
+        self.name.clone().unwrap_or(self.unnamed.into())
     }
 
     /// Each name shows what its font looks like.
@@ -120,8 +127,12 @@ fn sorted(faces: impl Iterator<Item = (String, Kind)>) -> Vec<Font> {
     for (name, kind) in faces.filter(|(name, _)| !name.starts_with('.')) {
         names.entry((name.to_lowercase(), name)).or_insert(kind);
     }
-    let named = names.into_iter().map(|((_, name), kind)| Font { name: Some(name.into()), kind: Some(kind) });
-    std::iter::once(Font { name: None, kind: None }).chain(named).collect()
+    let named = names.into_iter().map(|((_, name), kind)| Font {
+        name: Some(name.into()),
+        kind: Some(kind),
+        unnamed: DEFAULT,
+    });
+    std::iter::once(Font { name: None, kind: None, unnamed: DEFAULT }).chain(named).collect()
 }
 
 #[cfg(test)]
@@ -145,6 +156,8 @@ mod tests {
         assert_eq!(names(Kind::Sans), ["Default", "Sans"]);
         assert_eq!(names(Kind::Mono), ["Default", "mono", "Mono B"]);
         assert_eq!(names(Kind::Other), ["Default"]);
+        assert_eq!(fonts[0].clone().unnamed_as("Same as code").title(), "Same as code");
+        assert_eq!(fonts[1].clone().unnamed_as("Same as code").title(), "mono");
     }
 
     #[test]

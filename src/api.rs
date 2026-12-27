@@ -680,6 +680,23 @@ impl Client {
         // `http` becomes `ws`, and `https` becomes `wss`.
         Ok(format!("{}/api/ws?ticket={}", self.url.replacen("http", "ws", 1), answer.ticket))
     }
+
+    /// The address of the terminals, and a ticket for connecting to it once within 30 seconds. There is none if this
+    /// Hermes has no terminals.
+    pub fn terminal_ticket(&self) -> Result<Option<(String, String)>, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Ticket {
+            ticket: String,
+        }
+        let url = format!("{}/api/webapp/socket-ticket?socket=host-terminal", self.url);
+        let mut answer = match self.agent.post(url).send_empty() {
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            answer => answer?,
+        };
+        let answer: Ticket = answer.body_mut().read_json()?;
+        let address = format!("{}/api/host-terminal", self.url.replacen("http", "ws", 1));
+        Ok(Some((address, answer.ticket)))
+    }
 }
 
 /// The login of one machine, which clones share. It signs in when it has to.

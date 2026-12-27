@@ -1,8 +1,8 @@
 //! The dialog that says how to sign in again on the machine of Hermes, and has Hermes check whether that worked. The
-//! app never runs the command itself.
+//! app never runs the command itself, and doesn't type it: a terminal is one click away, where the user pastes it.
 
 use super::{
-    DEFAULT, Id, Known, Said, SignIns, State, check, name,
+    DEFAULT, Id, Known, OpenTerminal, Said, SignIns, State, check, name,
     replace::{self, Old, Step, is_replaceable, step},
 };
 use crate::{
@@ -190,13 +190,25 @@ impl Renewal {
         div().grid().grid_cols(1).child(space).children(shown.map(cell))
     }
 
-    fn part(&self, index: usize, id: &Id, theme: Theme, cx: &App) -> Div {
+    /// Opens a terminal where the command belongs. It closes the dialog, which would be in front of it.
+    fn terminal_button(&self, index: usize, id: &Id) -> Button {
+        let (sign_ins, id) = (self.sign_ins.clone(), id.clone());
+        let button = Button::new(("open-terminal", index)).xsmall().outline().label("Open terminal");
+        button.on_click(move |_, window, cx| {
+            window.close_dialog(cx);
+            let Id { machine, provider, profile } = id.clone();
+            sign_ins.update(cx, |_, cx| cx.emit(OpenTerminal { machine, profile, provider }));
+        })
+    }
+
+    fn part(&self, index: usize, id: &Id, is_connected: bool, theme: Theme, cx: &App) -> Div {
         let known = self.known(id, cx);
         let profile = (self.ids.len() > 1 || &*id.profile != DEFAULT).then(|| {
             let color = theme.tag(profile_hue(&id.profile));
             div().min_w_0().truncate().text_xs().text_color(color).child(id.profile.text())
         });
         let command = known.map(|known| known.command.clone()).filter(|command| !command.is_empty());
+        let has_command = command.is_some();
         let command = match command {
             Some(command) => self.command(index, id, &command, theme, cx),
             None => div().text_color(theme.muted).child("Hermes doesn't say which command renews it."),
@@ -217,7 +229,9 @@ impl Renewal {
             let text = div().flex_1().min_w_0().text_color(color).child(text);
             div().flex().gap_2().text_xs().children(icon).child(text)
         });
-        div().flex().flex_col().gap_1().children(profile).child(command).children(line)
+        let is_needed = has_command && is_connected && state != Some(State::Healthy);
+        let button = is_needed.then(|| div().flex().py_1().child(self.terminal_button(index, id)));
+        div().flex().flex_col().gap_1().children(profile).child(command).children(button).children(line)
     }
 }
 
@@ -242,7 +256,8 @@ impl Render for Renewal {
                 "Hermes notices the new sign-in by itself after a while, or at once if you check.".into(),
             ),
         };
-        let parts = self.ids.iter().enumerate().map(|(index, id)| self.part(index, id, theme, cx));
+        let parts =
+            self.ids.iter().enumerate().map(|(index, id)| self.part(index, id, is_connected, theme, cx));
         let parts = parts.collect::<Vec<_>>();
         let sign = is_checking.then(|| beside_text().child(loader(12., theme.accent)));
         let close = Button::new("close").small().outline().label("Close");

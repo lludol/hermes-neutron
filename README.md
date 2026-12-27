@@ -26,8 +26,9 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud |
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
 | **Your computer** | Commands and the screen, only after you allow it |
+| **Terminal** | A shell on the machine of Hermes in a tab, beside your chats and without SSH, such as for `hermes auth add anthropic`. Choose the machine and the profile. Colors, programs with the whole screen, the mouse, long links with Ctrl+click, and the same shell again after a lost connection |
 | **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box |
-| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it (needs Hermes 1.1.0) |
+| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts (also one of its own for the terminal) and text size, how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it and a terminal to paste it into (needs Hermes 1.1.0) |
 
 ### Compared with the official app
 
@@ -42,7 +43,8 @@ As of Hermes 1.1.1. Both talk to the same Hermes, so you can use them side by si
 | **Your computer** | Commands and the screen, allowed for each chat | A saved permission for each agent |
 | **Voice** | Dictating and reading aloud | Live voice chat |
 | **Setting up Hermes** | Machines and default models | Skills, tools, plugins, connected apps, MCP servers, API keys, passwords, profiles, memory, messengers, signing in to other providers than Anthropic |
-| **Other parts** | | Terminal, browser preview, projects (this app only shows them), pets |
+| **Terminal** | A shell on the machine of Hermes, only after a click | Agents can read it. A terminal on your own computer |
+| **Other parts** | | Browser preview, projects (this app only shows them), pets |
 
 What is missing is left out on purpose, see the [roadmap](#roadmap).
 
@@ -71,7 +73,9 @@ Decided against:
 - Branching a chat, and undoing changes of files (`session.branch`, `rollback.*`).
 - Cleaning up empty and old chats at once (`/api/sessions/empty`, `/api/sessions/prune`): Hermes deletes old ones by itself, if you turn that on there (`sessions.auto_prune`, `retention_days`).
 - Stopping and going on with a message in one step (`session.redirect`): stopping already begins the message that waits, and keeps its files.
-- Signing in to Nous and OpenAI Codex within the app (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`): not needed for now, and Hermes doesn't let other apps do it for Anthropic.
+- Signing in to Anthropic within the app: Anthropic doesn't permit other apps to offer that. The app shows the command and opens a terminal, and does nothing in it.
+- Signing in to Nous and OpenAI Codex within the app (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`): not needed for now.
+- Agents that read or write the terminal (`terminal.*`): it is a shell with all rights, and only for you.
 
 Whole areas that the app doesn't have, compared by the names in the API only:
 
@@ -85,7 +89,6 @@ Whole areas that the app doesn't have, compared by the names in the API only:
 | Memory, and what Hermes learned | `learning.*` |
 | Messengers and webhooks | event `platforms.changed`, and pages of the official app |
 | Browser preview | `preview.*`, `browser.manage` |
-| Terminal | `terminal.*`, `shell.exec` |
 | Changing projects | `projects.*` (the app only shows them) |
 | Billing of Nous | `billing.*`, `subscription.*` |
 | Pets, themes of Hermes, onboarding | `pet.*`, `theme.*`, `onboarding.*` |
@@ -121,6 +124,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, choosing the model of a routine, and how much of its plans is used (`usage`, `plan_usage`). The page of the usage takes the names of the providers from it too |
 | `GET /api/credentials/pool` | Which old sign-in for Anthropic a new one replaces, for the command that the app shows. Only asked when you open “How to renew”, and after “Check again” if it still doesn't work. Only the ids are kept |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
+| `POST /api/webapp/socket-ticket?socket=host-terminal` | A ticket for one connection of a terminal, only after you opened one |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
 
 | WebSocket | For |
@@ -160,6 +164,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `session.mutate` | Compressing a chat, only after a click on “Compress now”. This has a connection of its own, since Hermes answers nothing else on it meanwhile |
 | `approval.respond`, `clarify.respond` | Permissions, new routines that Hermes suggests, and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
+| `/api/host-terminal` | A terminal: what you type, what the shell writes, and its size. A socket of its own for each one, which also ends the shell when you close the tab or the app |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |
 
 </details>

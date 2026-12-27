@@ -53,6 +53,8 @@ pub struct Preferences {
     /// Without one, it is that of the system.
     pub main_font: Option<SharedString>,
     pub code_font: Option<SharedString>,
+    /// Without one, a terminal has the font for code.
+    pub terminal_font: Option<SharedString>,
     /// The size of most text, in pixels. Everything else grows with it.
     pub font_size: u8,
 }
@@ -69,6 +71,7 @@ impl Default for Preferences {
             mode: Mode::default(),
             main_font: None,
             code_font: None,
+            terminal_font: None,
             font_size: TEXT_SIZE,
         }
     }
@@ -91,6 +94,15 @@ impl Preferences {
         cx.global::<Self>().clone()
     }
 
+    /// The font of a terminal. The one that the user chose may have been removed since.
+    pub fn terminal_font_or(
+        &self,
+        code: &SharedString,
+        is_installed: impl Fn(&SharedString) -> bool,
+    ) -> SharedString {
+        self.terminal_font.as_ref().filter(|name| is_installed(name)).unwrap_or(code).clone()
+    }
+
     /// Changes some of them everywhere, and keeps them for the next launch.
     pub fn change(cx: &mut App, change: impl FnOnce(&mut Self)) {
         let old = Self::of(cx);
@@ -110,6 +122,7 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::{Keep, Mode, Palette, Preferences};
+    use gpui::SharedString;
 
     #[test]
     fn missing_ones_have_their_defaults() {
@@ -122,6 +135,26 @@ mod tests {
         );
         assert_eq!(some.keeps_opened, Keep::Month);
         assert!(!some.shows_steps && some.code_font.is_some() && some.main_font.is_none());
+    }
+
+    #[test]
+    fn a_terminal_has_its_own_font_or_that_for_code() {
+        let read = |text: &str| serde_json::from_str::<Preferences>(text).unwrap();
+        let is_installed = |name: &SharedString| name != "Removed";
+        let used = |preferences: &Preferences, code: &'static str| {
+            preferences.terminal_font_or(&code.into(), is_installed)
+        };
+        let missing = read(r#"{"code_font": "Code"}"#);
+        assert_eq!(missing.terminal_font, None, "files of earlier versions don't have it");
+        assert_eq!(used(&missing, "Code"), "Code");
+        let chosen = read(r#"{"terminal_font": "Terminal"}"#);
+        assert_eq!(used(&chosen, "Code"), "Terminal");
+        assert_eq!(used(&chosen, "Another"), "Terminal");
+        assert_eq!(read(&serde_json::to_string(&chosen).unwrap()), chosen);
+        assert_eq!(used(&read(r#"{"terminal_font": "Removed"}"#), "Code"), "Code");
+        // “Same as code” is kept as nothing, so it follows also a later change.
+        let same = read(r#"{"terminal_font": null}"#);
+        assert_eq!((used(&same, "Code"), used(&same, "Another")), ("Code".into(), "Another".into()));
     }
 
     #[test]

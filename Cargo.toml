@@ -9,6 +9,7 @@ repository = "https://github.com/lludol/hermes-neutron"
 publish = false
 
 [dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 anyhow = "1.0.105"
 async-channel = "2.5.0"
 async-io = "2.7.0"

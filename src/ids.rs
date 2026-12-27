@@ -89,6 +89,8 @@ ids! {
     RequestId,
     /// What Hermes calls a question on the side that it works on.
     TaskId,
+    /// A terminal, by a name that the app made up. What Hermes calls its shell is a secret, and stays with the connection.
+    TerminalId,
 }
 
 texts!(ProfileId ChatId RoomId);
