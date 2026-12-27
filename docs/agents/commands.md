@@ -5,7 +5,8 @@ Read this before you change the list after `/`, what a command does, or how its 
 ## Which commands there are
 
 - What Hermes has comes from `commands.catalog`, asked each time the list opens, since a skill can be new. Which of its built-in commands work here, and how, is only in `KNOWN` in `src/commands.rs`. A new command of Hermes is left out until somebody puts it there. The user's own commands, those of plugins and the skills are taken as they come.
-- What the app can do itself is done by the app, also for a command: a new chat, stop, the model, the title, compressing, the context and the usage. Never run two ways for one thing.
+- What the app can do itself is done by the app, also for a command: a new chat, stop, the model, the title, compressing, the context, the usage, a question on the side and a goal or a loop. Never run two ways for one thing.
+- `/btw` asks on the side with its text, or opens the card without one: `ask_words_aside` in `src/chat/side.rs`. `/goal` and `/loop` only fill the form, and never start anything: `fill_goal_form` in `src/chat/goal_form.rs`. They are suggested only if Hermes can do it in this chat.
 - Left out is what changes a profile, the approvals or the machine, what is only for a terminal or a messenger, and what goes on by itself and costs money. Whoever types one gets a sentence, and it is never sent, neither as a command nor as a message.
 - An older Hermes has no `commands.catalog`. Then there is no list, and every text is a message, as it is without an answer.
 
@@ -24,6 +25,7 @@ Read this before you change the list after `/`, what a command does, or how its 
 
 ## Commands that become a message
 
+- A command is never a reply, since Hermes would get the reply with its long text. With a begun reply, such a command, and `/btw`, stay in the box with the reason. All other commands run, and leave the reply for the next message. A command and its output have no “Reply”: `is_of_command` in `src/transcript.rs`.
 - For a skill, `/plan`, `/learn` and `/init`, Hermes answers with a long text, which the app sends as a message. The chat always shows what the user typed: `Item::Said`. Hermes says the short form only for a skill that is stored, so `src/transcript/prompted.rs` finds it for the others and for the queue. A text that isn't exactly in that form stays whole, since what a person wrote is never hidden.
 - Files are named after the long text, and not before it as in other messages. Hermes knows a skill only by the start of the text.
 - Such a message can't be edited, pushed or sent again, since the app doesn't have its long text any more. So the card of a failed turn has “Continue” in the place of “Retry”.

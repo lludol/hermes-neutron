@@ -3,7 +3,9 @@
 Read this before you change how the user asks something about a chat while Hermes goes on with its work.
 
 - The card “On the side” has a field of its own, and Enter asks on the side only there. The message box always sends a message or an answer to Hermes, and its draft, its history and the queue have nothing to do with the card. The field that takes Enter has a frame in `accent`.
-- The way in is a button at the end of the line that says what Hermes does, and Ctrl+B (Cmd+B on macOS), which also works while Hermes rests. In a narrow tile the button has only its sign.
+- The way in is a button at the end of the line that says what Hermes does, `/btw`, and Ctrl+B (Cmd+B on macOS), which also works while Hermes rests. In a narrow tile the button has only its sign.
+- In a low tile, where the cards scroll, opening the card brings its field into view, and closing it brings back the question of Hermes: `View` in `src/chat/side.rs`.
+- A begun reply is for the next message only, and the card says so. Words that are dictated in its field go there: [voice.md](voice.md).
 - It is offered only where it can work. Once for each connection, a chat that is shown asks `prompt.btw` with an empty text. All versions that know the method refuse that before anything else, so it is free: `is_offered` in `src/side.rs`. Never ask this with anything that a later Hermes could take for a question. That a chat can only be read is known only from the first question, which is refused and costs nothing.
 - Each question costs money, and Hermes keeps neither it nor its answer. So it goes out once for each Enter or click, and never again by itself. “Use again” only puts the words into the field.
 - Closing the card, its tab or the chat's view loses nothing. The card comes back with the next answer, and as long as something is in it, its button is there too. A question goes away only with its own cross. Nothing of it is written to the disk.

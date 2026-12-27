@@ -10,12 +10,14 @@ Hermes turns speech into text and text into speech, with the service that is set
 - It is on only as long as the user can see that. `dictation_line` says so each time it is drawn (`Recorder::seen`), and without that the microphone goes off after a few seconds. So it also goes off if the chat is covered or in another tab. Never call `seen` from anywhere else, and never hide the line, also not in a tight tile.
 - It also goes off after `LONGEST`, if the computer slept, and with the tab, the window and the app. The thread that reads the sound looks after the time, so that a busy window can't keep it on.
 - There is one microphone and one voice in the whole app: `ChatView::quiet`. The one ends the other, so that the app never listens to itself.
+- The button is directly left of the one that sends or stops, also in a tight tile, and stays there while it records.
 
 ## What was said
 
 - It stays in memory, and is never written to the disk, into a log or an error. It goes only once Hermes has written it down, or the user throws it away. Whatever else ends a recording keeps it, with a way to go on. It goes with the chat into `Unsent`, and the app asks before it closes the window, also for a chat that is closed.
 - Each click or key sends it to Hermes once, since that can cost money. After a lost answer, or if Hermes doesn't say that the service itself refused, the app says that another try can cost again, and never tries by itself. A recording with nothing in it isn't sent.
-- The words go into the message box at the cursor, and are never sent by themselves. Enter ends a recording, and sends nothing until the words are there, also if the recording ended by itself (`Dictation::blocks_sending`). Only after Hermes couldn't write it down can the rest go out without it.
+- The words go where the box was when the recording began, at the cursor: a message or a reply, an answer to a question, a changed message, or the question on the side. `Meant` in `src/chat/dictate.rs` keeps which one, and never guesses. If that is over, they go into the box with a line that says so, or wait until the box is free. The key follows the field of the card “On the side”, and the button is always for the message box.
+- They are never sent by themselves. Enter ends a recording, and sends nothing until the words are there, also if the recording ended by itself (`Dictation::blocks_sending`). Only after Hermes couldn't write it down can the rest go out without it.
 - Words belong to the question they were said for, or to a message, also if the chat was closed meanwhile (`place` in `src/chat/answer.rs`). They never become the answer to another question, and those for one that is over go into the box with a line that says so.
 - The button that throws away stays in its place when “Done” goes, so that a second click on “Done” can't hit it.
 
