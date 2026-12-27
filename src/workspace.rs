@@ -2,6 +2,7 @@
 //! connection to each machine. The page of the usage has all beside the rail.
 
 mod announce;
+mod cleanup;
 mod closing;
 mod rail;
 mod rooms;
@@ -17,6 +18,7 @@ use self::{
 use crate::{
     api::{Refusal, Session},
     chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, resend::Resends},
+    cleanup::Cleanup,
     config::{self, Machine},
     device::{self, Route},
     files::{self, Copies},
@@ -132,6 +134,8 @@ pub struct Workspace {
     is_in_usage: bool,
     /// The default models in the settings, where a change goes on if they are closed.
     defaults: Entity<Defaults>,
+    /// The clean-up of the chats, which goes on in the same way.
+    cleanup: Entity<Cleanup>,
     /// Why the machines can't be saved or read.
     problem: Option<SharedString>,
     /// The file of machines can't be read, so it must not be replaced.
@@ -211,6 +215,7 @@ impl Workspace {
             this.update_sign_ins(cx);
             this.count(cx);
             this.update_defaults(cx);
+            this.update_cleanup(cx);
             if this.section != Section::Chats {
                 // Below the other pages is what the list says.
                 cx.notify();
@@ -254,6 +259,9 @@ impl Workspace {
         Self::listen_to_close(window, cx);
         let defaults = cx.new(|_| Defaults::new(window));
         cx.subscribe(&defaults, Self::defaults_event).detach();
+        let guard = Self::cleanup_guard(cx.weak_entity());
+        let cleanup = cx.new(|_| Cleanup::new(guard));
+        cx.subscribe(&cleanup, Self::cleanup_event).detach();
         let mut this = Self {
             window: window.window_handle(),
             hosts: Vec::new(),
@@ -270,6 +278,7 @@ impl Workspace {
             settings_page: settings::Page::default(),
             is_in_usage: false,
             defaults,
+            cleanup,
             problem: None,
             is_file_broken: false,
             kept: Vec::new(),
@@ -660,14 +669,15 @@ impl Workspace {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let defaults = self.defaults.clone();
+        let (defaults, cleanup) = (self.defaults.clone(), self.cleanup.clone());
         // What was read before may have changed elsewhere.
         defaults.update(cx, |defaults, _| defaults.reset());
+        cleanup.update(cx, |cleanup, _| cleanup.reset());
         let is_first = self.hosts.is_empty();
         let needs_user = is_first || self.problem.is_some() || self.hosts.iter().any(|host| host.needs_user);
         // Only there can the user do something about it.
         let page = if needs_user { settings::Page::Machines } else { self.settings_page };
-        let settings = cx.new(|cx| SettingsView::new(page, is_first, defaults, window, cx));
+        let settings = cx.new(|cx| SettingsView::new(page, is_first, defaults, cleanup, window, cx));
         cx.subscribe_in(&settings, window, Self::settings_event).detach();
         self.show_usage(false, cx);
         self.settings = Some(settings);
@@ -685,6 +695,7 @@ impl Workspace {
     }
 
     fn update_settings(&mut self, cx: &mut Context<Self>) {
+        self.update_cleanup(cx);
         let Some(settings) = &self.settings else { return };
         let state = |host: &Host| match (&host.connection, &host.problem) {
             (Some(_), _) => MachineState::Connected,

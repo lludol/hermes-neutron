@@ -38,7 +38,7 @@ const MAX_HITS: usize = 30;
 
 /// Runs that nobody chats in: editors, scheduled and scripted runs, and workers. The official app leaves
 /// them out of its list too.
-const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
+pub const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
 
 /// Files can be large, and connections slow.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -203,6 +203,12 @@ fn outcome(mut answer: Response<Body>) -> Result<Result<Value, String>, ureq::Er
     }
     let answer: Value = answer.body_mut().read_json().unwrap_or_default();
     Ok(Err(answer["detail"].as_str().map_or_else(|| format!("error {}", status.as_u16()), str::to_owned)))
+}
+
+/// Such as “Sun, 27 Dec 2026 10:00:00 GMT”, in seconds since the Unix epoch.
+fn http_date(date: &str) -> Option<f64> {
+    let time = jiff::fmt::rfc2822::DateTimeParser::new().parse_timestamp(date).ok()?;
+    Some(time.as_second() as f64)
 }
 
 /// An older Hermes may ignore that a chat is marked.
@@ -551,6 +557,20 @@ impl Client {
         Ok(outcome(answer)?.map(drop))
     }
 
+    /// The time of the machine, in seconds since the Unix epoch, if its Hermes can find and delete old chats. Hermes
+    /// refuses this question before it reads anything. One that is too old doesn't know the filter, and answers.
+    pub fn clean_up_clock(&self) -> Result<Option<f64>, ureq::Error> {
+        let url = format!("{}/api/profiles/sessions", self.url);
+        let request = self.agent.get(url).query("limit", "0").query("max_messages", "-1");
+        let answer = request.config().http_status_as_error(false).build().call()?;
+        match answer.status().as_u16() {
+            401 => Err(ureq::Error::StatusCode(401)),
+            422 => Ok(answer.headers().get("date").and_then(|date| http_date(date.to_str().ok()?))),
+            status @ 500.. => Err(ureq::Error::StatusCode(status)),
+            _ => Ok(None),
+        }
+    }
+
     /// Sends a request once, and returns the status with the answer, which is empty if it can't be read. An ended
     /// login stays an error.
     pub fn send(&self, request: &Request) -> Result<(u16, Value), ureq::Error> {
@@ -811,6 +831,14 @@ mod tests {
 
     fn chat(json: &str) -> Chat {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn reads_the_clock_of_a_machine() {
+        assert_eq!(http_date("Sun, 27 Dec 2026 10:00:00 GMT"), Some(1_798_365_600.));
+        for bad in ["", "now", "2026-12-27", "Sun, 27 Dec 2026"] {
+            assert_eq!(http_date(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub use self::machines::MachineState;
 use self::{appearance::Appearance, defaults::Defaults, machines::Form, opened::Opened};
 use crate::{
     api::Session,
+    cleanup::Cleanup,
     config::Machine,
     page,
     preferences::Preferences,
@@ -100,6 +101,7 @@ pub struct SettingsView {
     has_inbox: bool,
     form: Option<Form>,
     defaults: Entity<Defaults>,
+    cleanup: Entity<Cleanup>,
     /// The page of the chats was shown, so the models are needed from here on.
     needs_models: bool,
     /// These read fonts and files, so they are missing until their page is shown.
@@ -117,6 +119,7 @@ impl SettingsView {
         page: Page,
         is_first_machine: bool,
         defaults: Entity<Defaults>,
+        cleanup: Entity<Cleanup>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -129,6 +132,7 @@ impl SettingsView {
             has_inbox: false,
             form: None,
             defaults,
+            cleanup,
             needs_models: false,
             appearance: None,
             opened: None,
@@ -182,7 +186,10 @@ impl SettingsView {
     fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.page {
             Page::Machines => {}
-            Page::Chats => self.needs_models = true,
+            Page::Chats => {
+                self.needs_models = true;
+                self.cleanup.update(cx, |cleanup, cx| cleanup.show(window, cx));
+            }
             Page::Appearance => {
                 self.appearance.get_or_insert_with(|| cx.new(|cx| Appearance::new(window, cx)));
             }
@@ -223,7 +230,11 @@ impl SettingsView {
         let page = div().flex_1().min_w_0().flex().flex_col();
         match self.page() {
             Page::Machines => page.gap_4().children(self.machines_page(theme, cx)),
-            Page::Chats => page.gap_8().child(chats::steps(theme, cx)).child(self.defaults.clone()),
+            Page::Chats => page
+                .gap_8()
+                .child(chats::steps(theme, cx))
+                .child(self.defaults.clone())
+                .child(self.cleanup.clone()),
             Page::Appearance => page.children(self.appearance.clone()),
             Page::Computer => page
                 .gap_8()
@@ -301,14 +312,14 @@ impl Render for SettingsView {
 }
 
 /// The start of a part of the page.
-fn section(title: &'static str, about: Option<&str>, theme: Theme) -> Div {
+pub fn section(title: &'static str, about: Option<&str>, theme: Theme) -> Div {
     let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
     let about = about.map(|about| div().text_color(theme.muted).child(about.to_owned()));
     div().flex().flex_col().gap_1().child(title).children(about)
 }
 
 /// Something that the user can choose, with what it means below its name.
-fn choice(name: &'static str, about: impl IntoElement, control: impl IntoElement, theme: Theme) -> Div {
+pub fn choice(name: &'static str, about: impl IntoElement, control: impl IntoElement, theme: Theme) -> Div {
     let about = div().text_xs().text_color(theme.muted).child(about);
     // In a narrow window, the control goes below the text.
     let text = div().flex_1().min_w(rems(10.)).flex().flex_col().gap_1().child(name).child(about);

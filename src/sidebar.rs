@@ -886,6 +886,22 @@ impl Sidebar {
         choices.filter(|(_, _, profiles)| !profiles.is_empty()).collect()
     }
 
+    /// What Hermes does in a chat, which may not be in the list.
+    pub fn status_of(&self, key: &ChatKey) -> Status {
+        let Some(source) = self.sources.iter().find(|source| source.id == key.machine) else {
+            return Status::Idle;
+        };
+        let known =
+            [&source.statuses, &source.work].into_iter().filter_map(|it| it.get(&key.profile)?.get(&key.id));
+        let followed = source.followed.get(key).map(|(status, _)| status);
+        known.chain(followed).copied().max().unwrap_or(Status::Idle)
+    }
+
+    /// Whether a chat has something that the user hasn't seen, as the dot in the list says.
+    pub fn is_unread(&self, key: &ChatKey, updated_at: f64, reading: Reading) -> bool {
+        self.reads.is_missed(key, updated_at, reading, false)
+    }
+
     /// The chats of a machine that changed last.
     pub fn recent(&self, machine: &SharedString, count: usize) -> Vec<ChatKey> {
         let keys =

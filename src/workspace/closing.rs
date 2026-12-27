@@ -108,7 +108,7 @@ impl Workspace {
     }
 
     /// Whether the user wrote something in a chat that Hermes doesn't have.
-    fn has_draft(&self, key: &ChatKey, cx: &App) -> bool {
+    pub(super) fn has_draft(&self, key: &ChatKey, cx: &App) -> bool {
         let open = self.tiles.read(cx).chats();
         let mut views = open.iter().chain(&self.kept).map(|chat| chat.read(cx)).filter(|it| it.key == *key);
         views.any(|chat| chat.has_unsent(cx))

@@ -18,7 +18,7 @@ const MAX_TITLE: usize = 60;
 pub fn confirm(
     title: impl Into<SharedString>,
     text: impl Into<SharedString>,
-    agree: &'static str,
+    agree: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
     act: impl Fn(&mut App) + Clone + 'static,
@@ -31,12 +31,12 @@ pub fn confirm_with(
     title: impl Into<SharedString>,
     text: impl Into<SharedString>,
     more: Option<SharedString>,
-    agree: &'static str,
+    agree: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
     act: impl Fn(bool, &mut App) + Clone + 'static,
 ) {
-    let (title, text) = (title.into(), text.into());
+    let (title, text, agree) = (title.into(), text.into(), agree.into());
     let is_ticked = Rc::new(Cell::new(false));
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let (act, ticked) = (act.clone(), is_ticked.clone());
@@ -56,7 +56,7 @@ pub fn confirm_with(
             .title(div().text_xl().child(title.clone()))
             .description(text.clone())
             .children(more)
-            .ok_text(agree)
+            .ok_text(agree.clone())
             .ok_variant(ButtonVariant::Danger)
             .on_ok(move |_, _, cx| {
                 act(ticked.get(), cx);
