@@ -2,7 +2,7 @@
 
 use crate::{
     api::{Request, Session, escape},
-    ids::{ProfileId, RoutineId},
+    ids::{ChatId, ProfileId, RoutineId},
     routines::RoutineKey,
     transcript::one_line,
 };
@@ -125,6 +125,13 @@ pub fn update(key: &RoutineKey, changes: Value) -> Request {
 
 pub fn delete(key: &RoutineKey) -> Request {
     request(Method::DELETE, &format!("/jobs/{}", escape(&key.id)), &key.profile, None)
+}
+
+/// Deletes what Hermes has just made in this chat, and lets Hermes know it there with the next message. An older one
+/// only deletes it.
+pub fn undo(key: &RoutineKey, chat: &ChatId) -> Request {
+    let request = delete(key);
+    Request { path: format!("{}&undo_session={}", request.path, escape(chat)), ..request }
 }
 
 fn act(key: &RoutineKey, what: &str) -> Request {
@@ -321,6 +328,8 @@ mod tests {
         assert_eq!(switch(&key, true).path, "/api/cron/jobs/a%2F1/pause?profile=my%20work");
         assert_eq!(start(&key).path, "/api/cron/jobs/a%2F1/trigger?profile=my%20work");
         assert_eq!(cancel(&key).path, "/api/cron/jobs/a%2F1/cancel?profile=my%20work");
+        let undo = undo(&key, &"c&1".into());
+        assert_eq!(undo.path, "/api/cron/jobs/a%2F1?profile=my%20work&undo_session=c%261");
         assert!(start(&key).patience.is_some() && list(&"work".into()).patience.is_none());
         assert_eq!(update(&key, json!({"name": "A"})).body, Some(json!({"updates": {"name": "A"}})));
     }

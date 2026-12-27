@@ -1,6 +1,6 @@
 //! Turns the stored rows of a chat into its entries, and finds out what they say about a turn that failed.
 
-use super::{Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, string};
+use super::{Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, routine::Calls, string};
 use crate::{
     failure::{Failure, Turn},
     ids::SubmissionId,
@@ -23,6 +23,7 @@ impl Transcript {
             _ => None,
         });
         self.read_stored(rows);
+        let mut calls = Calls { known: self.known_calls(), question: None };
         let failed = self.entries.drain(..).rev().find_map(|entry| match entry.item {
             Item::Failure(failure) => Some(failure),
             _ => None,
@@ -42,8 +43,9 @@ impl Transcript {
                 self.push_result(result);
             }
             reader.place = self.entries.len();
+            calls.follow(row);
             for item in reader.read(row) {
-                self.push(item);
+                self.push(calls.place(item));
             }
             let submission = string(&row["display_metadata"], "submission_id");
             let is_start = string(row, "role") == "user" && string(row, "display_kind") != "steer";
@@ -97,8 +99,14 @@ impl Transcript {
     /// Adds older rows at the start, and returns the number of new entries.
     pub fn prepend(&mut self, rows: &[Value]) -> usize {
         let mut reader = Reader::default();
-        let older: Vec<_> =
-            rows.iter().flat_map(|row| reader.read(row)).map(|item| self.entry(item)).collect();
+        let mut calls = Calls::default();
+        let items = rows.iter().flat_map(|row| {
+            calls.follow(row);
+            reader.read(row).into_iter().map(|item| calls.place(item)).collect::<Vec<_>>()
+        });
+        let older: Vec<_> = items.map(|item| self.entry(item)).collect();
+        // Those that a page began with, whose question is only here now.
+        self.entries.iter_mut().for_each(|entry| calls.ask(&mut entry.item));
         let count = older.len();
         self.entries.splice(0..0, older);
         for index in [self.segment.as_mut().and_then(|it| it.entry.as_mut()), self.thinking.as_mut()]

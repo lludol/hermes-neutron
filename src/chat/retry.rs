@@ -205,8 +205,12 @@ impl ChatView {
 
     /// These entries have another height now.
     pub(super) fn remeasure(&self, keys: [Option<u64>; 2], cx: &mut Context<Self>) {
+        self.remeasure_all(&keys.into_iter().flatten().collect::<Vec<_>>(), cx);
+    }
+
+    pub(super) fn remeasure_all(&self, keys: &[u64], cx: &mut Context<Self>) {
         let entries = self.transcript.entries().iter().enumerate();
-        let places = entries.filter(|(_, entry)| keys.contains(&Some(entry.key))).map(|(index, _)| index);
+        let places = entries.filter(|(_, entry)| keys.contains(&entry.key)).map(|(index, _)| index);
         let places = places.collect::<Vec<_>>();
         self.scroller.update(cx, |scroller, cx| {
             for index in places {

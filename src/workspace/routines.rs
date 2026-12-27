@@ -38,7 +38,7 @@ impl Workspace {
     }
 
     /// Shows a routine, in a new tab if it isn't open.
-    fn open_routine(&mut self, routine: &RoutineRef, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_routine(&mut self, routine: &RoutineRef, window: &mut Window, cx: &mut Context<Self>) {
         self.wake_all();
         self.close_settings(cx);
         let tab = Tab::Routine(self.routine(routine, window, cx));

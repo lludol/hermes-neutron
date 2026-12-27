@@ -165,10 +165,12 @@ impl ChatView {
             self.load_older(cx);
         }
         self.format_above(index, cx);
+        self.ask_about_routine(index, cx);
         let Some(entry) = self.transcript.entries().get(index) else { return div().into_any_element() };
         let key = entry.key;
         let shows_steps = Preferences::of(cx).shows_steps;
-        if !shows_steps && is_step(&entry.item) {
+        let saved = entry.item.saved();
+        if !shows_steps && is_step(&entry.item) && saved.is_none() {
             let older = if index == 0 { self.older_failure(theme, cx) } else { None };
             return column().children(older).into_any_element();
         }
@@ -227,7 +229,11 @@ impl ChatView {
                 LazyColumn::new(reply.heights.clone(), block).into_any_element()
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, cx),
-            Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
+            Item::Tool(tool) => {
+                let row = shows_steps.then(|| self.tool(index, key, tool, theme, cx));
+                let saved = saved.map(|saved| self.saved_routine(key, saved, theme, cx));
+                div().flex().flex_col().gap_2().children(row).children(saved).into_any_element()
+            }
             Item::Notice(line) | Item::News { line, .. } => {
                 let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
                 let row = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
@@ -248,14 +254,16 @@ impl ChatView {
         // Tools and thoughts that follow each other are lines of one list. The space depends on what is
         // above and not below, so that a new entry doesn't move the one before it.
         let entries = self.transcript.entries();
-        let is_line_here = is_step(&entries[index].item);
-        let is_after_line = shows_steps && index > 0 && is_step(&entries[index - 1].item);
+        let is_line = |item: &Item| is_step(item) && item.saved().is_none();
+        let is_line_here = is_line(&entries[index].item);
+        let is_after_line = shows_steps && index > 0 && is_line(&entries[index - 1].item);
         let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
         column()
             .when(!is_line_here, |it| it.pb_3())
             // Each question starts a new part of the chat.
             .when(is_question && !is_after_line, |it| it.pt_3())
-            .when(!is_line_here && is_after_line, |it| it.pt_3())
+            // A row with a box below it is still one of the list.
+            .when(!is_step(&entries[index].item) && is_after_line, |it| it.pt_3())
             .when(is_line_here && self.expanded.contains(&key), |it| it.pb_2())
             .children(older)
             .child(content)
