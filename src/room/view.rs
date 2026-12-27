@@ -103,7 +103,7 @@ fn line(theme: Theme) -> Div {
 
 impl RoomView {
     fn name(&self, member: &str) -> SharedString {
-        let member = self.room.as_ref().and_then(|room| room.member(member));
+        let member = self.author(member);
         member.map_or("An agent".into(), |member| member.called.clone())
     }
 
@@ -164,7 +164,7 @@ impl RoomView {
 
     /// Who says something, above the first of its messages.
     fn speaker(&self, id: &str, key: u64, theme: Theme, cx: &gpui::App) -> AnyElement {
-        let member = self.room.as_ref().and_then(|room| room.member(id));
+        let member = self.author(id);
         let color = member.map_or(theme.muted, |member| theme.tag(member.hue));
         let name = member.map_or_else(|| self.name(id), |member| member.name.clone());
         let handle = member.map(|member| SharedString::from(format!("@{}", member.handle)));
@@ -213,7 +213,7 @@ impl RoomView {
             let line = div().id(("tools", key)).truncate().text_xs().text_color(theme.muted);
             line.tooltip(title_tooltip(tools.clone())).child(tools)
         });
-        let member = self.room.as_ref().and_then(|room| room.member(&message.member));
+        let member = self.author(&message.member);
         let picture = match is_first {
             true => avatar(member, theme),
             false => div().flex_none().w(rems(1.5)),
@@ -425,8 +425,8 @@ impl RoomView {
             };
             return vec![line(theme).child(busy(theme.warning)).child(text(problem)).into_any_element()];
         }
-        if self.groups.read(cx).is_deleting(&self.key.id) {
-            let line = line(theme).child(busy(theme.accent)).child(text("Deleting this group".into()));
+        if let Some(blocker) = self.blocker(cx) {
+            let line = line(theme).child(busy(theme.accent)).child(text(blocker.into()));
             return vec![line.into_any_element()];
         }
         if !self.is_read {
@@ -469,8 +469,7 @@ impl RoomView {
 
     /// Says that the agents stopped at the limit of a discussion.
     fn paused(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let discussion =
-            self.pause(cx).filter(|_| self.is_live() && !self.groups.read(cx).is_deleting(&self.key.id))?;
+        let discussion = self.pause(cx).filter(|_| self.is_live() && self.blocker(cx).is_none())?;
         let button = Button::new("continue")
             .xsmall()
             .outline()

@@ -58,6 +58,57 @@ pub struct NewGroup {
 
 impl EventEmitter<NewGroupEvent> for NewGroup {}
 
+/// The box around the agents that can be chosen.
+pub(super) fn agent_list(window: &Window) -> Stateful<Div> {
+    // The rest of the box and the bar above it need space too.
+    let free = window.viewport_size().height - rems(18.).to_pixels(window.rem_size());
+    let height = free.min(rems(30.).to_pixels(window.rem_size())).max(px(120.));
+    div().id("agents").flex().flex_col().max_h(height).overflow_y_scroll()
+}
+
+/// An agent that can be chosen, and in a few words what has to be known about it, such as why it can't be.
+pub(super) fn agent_row(
+    index: usize,
+    profile: &ProfileId,
+    is_picked: bool,
+    is_loading: bool,
+    about: Option<SharedString>,
+    can_click: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    let color = theme.tag(profile_hue(profile));
+    let name = div().flex().flex_none().max_w(rems(11.)).items_center().gap_2();
+    let name = name.child(beside_text().child(profile_dot(color)));
+    let name = name.child(div().min_w_0().truncate().child(profile.text()));
+    let name = if about.is_some() && !is_picked { name.opacity(0.45) } else { name };
+    div()
+        .id(("agent", index))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .h(rems(1.875))
+        .px_2()
+        .rounded_md()
+        .when(can_click, |row| row.cursor_pointer().hover(|style| style.bg(theme.hover)))
+        .child(icon_slot().map(|slot| match (is_picked, is_loading) {
+            (true, _) => slot.child(Icon::new(IconName::Check).xsmall().text_color(theme.accent)),
+            (false, true) => slot.child(loader(12., theme.muted)),
+            (false, false) => slot,
+        }))
+        .child(name)
+        .child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .justify_end()
+                .text_xs()
+                .text_color(theme.muted)
+                .children(about.map(|about| div().min_w_0().truncate().child(about))),
+        )
+}
+
 impl NewGroup {
     pub fn new(sources: Vec<Source>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
@@ -220,50 +271,14 @@ impl NewGroup {
         let is_loading = problem.is_none();
         let problem = problem.flatten().map(SharedString::from);
         let can_click = !self.is_fixed() && !is_loading && (problem.is_none() || is_picked);
-        let color = theme.tag(profile_hue(&agent.place.profile));
-        let dimmed = |it: Div| if problem.is_some() && !is_picked { it.opacity(0.45) } else { it };
-        let name = div().flex().flex_none().max_w(rems(11.)).items_center().gap_2();
-        let name = name.child(beside_text().child(profile_dot(color)));
-        let name = dimmed(name.child(div().min_w_0().truncate().child(agent.place.profile.text())));
-        div()
-            .id(("agent", index))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .h(rems(1.875))
-            .px_2()
-            .rounded_md()
-            .when(can_click, |row| {
-                row.cursor_pointer()
-                    .hover(|style| style.bg(theme.hover))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx)))
-            })
-            .when_some(problem.clone(), |row, problem| row.tooltip(title_tooltip(problem)))
-            .child(icon_slot().map(|slot| match (is_picked, is_loading) {
-                (true, _) => slot.child(Icon::new(IconName::Check).xsmall().text_color(theme.accent)),
-                (false, true) => slot.child(loader(12., theme.muted)),
-                (false, false) => slot,
-            }))
-            .child(name)
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .justify_end()
-                    .text_xs()
-                    .text_color(theme.muted)
-                    .children(problem.map(|problem| div().min_w_0().truncate().child(problem))),
-            )
+        agent_row(index, &agent.place.profile, is_picked, is_loading, problem.clone(), can_click, theme)
+            .when(can_click, |row| row.on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))))
+            .when_some(problem, |row, problem| row.tooltip(title_tooltip(problem)))
     }
 
     /// The agents that can be chosen, by their machines.
     fn list(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
-        // The rest of the box and the bar above it need space too.
-        let free = window.viewport_size().height - rems(18.).to_pixels(window.rem_size());
-        let height = free.min(rems(30.).to_pixels(window.rem_size())).max(px(120.));
-        let mut list = div().id("agents").flex().flex_col().max_h(height).overflow_y_scroll();
+        let mut list = agent_list(window);
         let mut machine = None;
         for (index, agent) in self.agents.iter().enumerate().filter(|(_, agent)| !agent.is_hidden) {
             // Two connections can lead to the same Hermes.

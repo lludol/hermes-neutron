@@ -2,13 +2,16 @@
 
 pub mod agents;
 mod change;
+mod members;
 mod new;
 pub mod rooms;
 pub mod setup;
 
 pub use change::add_group_menu;
+pub use members::what_changed;
 
 use self::{
+    agents::{LEAST, MOST},
     change::Changes,
     new::{NewGroup, NewGroupEvent},
     rooms::{Room, RoomKey, RoomRef},
@@ -76,7 +79,7 @@ pub enum GroupsEvent {
     MachinesChanged,
     /// Something happened to the message that is on its way to this room.
     Sending(RoomId),
-    /// This room is being renamed or deleted, or that ended.
+    /// This room is being renamed, changed or deleted, or that ended.
     Changed(RoomId),
     /// There is something else to say below the list.
     Noticed,
@@ -97,7 +100,7 @@ pub struct Unfinished {
     unsent: BTreeMap<RoomId, Unsent>,
     /// When this app last let a room ask an agent of another machine, by both.
     seated: BTreeMap<String, f64>,
-    /// When this app renamed a room, and the last change before that.
+    /// When this app renamed a room or gave it other agents, and the last change before that.
     renamed: BTreeMap<RoomId, (f64, f64)>,
 }
 
@@ -149,8 +152,9 @@ struct Machine {
     shown: Vec<ProfileId>,
     /// Whether its Hermes knows groups, once that is known.
     has_groups: Option<bool>,
-    /// Whether it can rename and delete them.
+    /// Whether it can rename and delete them, and change their agents.
     can_change: bool,
+    can_change_agents: bool,
     installation: String,
     rooms: Vec<Room>,
     /// Why the last question failed. The rooms are older then.
@@ -282,6 +286,7 @@ impl Groups {
                 shown: Vec::new(),
                 has_groups: None,
                 can_change: false,
+                can_change_agents: false,
                 installation: String::new(),
                 rooms: Vec::new(),
                 error: None,
@@ -1124,6 +1129,7 @@ async fn follow(
                             let installation = capabilities["authority_gateway_id"].as_str();
                             machine.installation = installation.unwrap_or_default().to_owned();
                             machine.can_change = change::can_change(&capabilities);
+                            machine.can_change_agents = members::can_change(&capabilities);
                             // The page is there while the groups are still being read.
                             machine.has_groups.get_or_insert(true);
                             this.clean_up(&id, cx);

@@ -25,7 +25,7 @@ use crate::{
     gateway::{self, Gateway},
     groups::{
         Groups, GroupsEvent, is_final, reason,
-        rooms::{Room, RoomKey, RoomRef},
+        rooms::{Member, Room, RoomKey, RoomRef},
     },
     highlight,
     ids::MemberId,
@@ -81,6 +81,8 @@ pub struct RoomView {
     problem: Option<SharedString>,
     /// Who takes part, once that is known.
     room: Option<Room>,
+    /// The agents that left it, as far as the log says who they were.
+    former: Vec<Member>,
     state: State,
     log: Log,
     items: Vec<Item>,
@@ -190,6 +192,7 @@ impl RoomView {
             gateway: None,
             problem: None,
             room: None,
+            former: Vec::new(),
             state: State::default(),
             log: Log::default(),
             items: Vec::new(),
@@ -216,6 +219,12 @@ impl RoomView {
             seating: HashMap::new(),
             ticking: None,
         }
+    }
+
+    /// Who said something here, also if this agent has left.
+    fn author(&self, id: &str) -> Option<&Member> {
+        let now = self.room.as_ref().and_then(|room| room.member(id));
+        now.or_else(|| self.former.iter().find(|member| *member.id == *id))
     }
 
     pub fn groups(&self) -> &Entity<Groups> {
@@ -463,6 +472,7 @@ impl RoomView {
         }
         let Some(room) = &self.room else { return };
         let paused = self.pause(cx);
+        self.former = self.log.former(room);
         let mut items = self.log.items(room, paused.as_deref());
         items.extend(self.sending(cx).and_then(Message::item));
         let (old, new) = difference(&self.items, &items);
