@@ -9,10 +9,10 @@
 
 use crate::preferences::Preferences;
 use gpui::{
-    AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, FontWeight, Global, Hsla, Pixels, Rems,
-    Rgba, ShapedLine, SharedString, Stateful, StyleRefinement, Svg, TextAlign, TextStyle,
-    TimedTransformation, Transformation, Window, WindowAppearance, canvas, div, font, hsla, point,
-    prelude::*, px, relative, rems, rgb, svg,
+    AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, Font, FontFeatures, FontStyle,
+    FontWeight, Global, Hsla, Pixels, Rems, Rgba, ShapedLine, SharedString, Stateful, StyleRefinement, Svg,
+    TextAlign, TextRun, TextStyle, TimedTransformation, Transformation, Window, WindowAppearance, canvas,
+    div, font, hsla, point, prelude::*, px, relative, rems, rgb, svg,
 };
 use gpui_kit::{
     base::{SelectableText, TextViewStyle},
@@ -255,6 +255,11 @@ pub fn install_text(cx: &mut App) {
         theme.font_family = main_font.unwrap_or(default.font_family);
         theme.mono_font_family = code_font.unwrap_or(default.mono_font_family);
     });
+}
+
+/// The font of a terminal. Only a terminal and its sample in the settings have it.
+pub fn terminal_font(cx: &App) -> SharedString {
+    Preferences::of(cx).terminal_font_or(&cx.theme().mono_font_family, |name| is_installed(name, cx))
 }
 
 /// Whether there is a font with this name. Others are drawn in the same font as a name that nothing has.
@@ -539,6 +544,18 @@ pub struct Theme {
 
 impl Global for Theme {}
 
+/// A color of a terminal, as a program asks for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    /// The one of letters without a color.
+    Text,
+    /// The one behind them.
+    Back,
+    /// One of the 256. The first 16 are from the theme.
+    Index(u8),
+    Rgb(u8, u8, u8),
+}
+
 impl Palette {
     pub const ALL: [Self; 3] = [Self::Ink, Self::Paper, Self::Sheet];
 
@@ -696,6 +713,80 @@ impl Theme {
         rgb(0x11111b).into()
     }
 
+    /// A color of a terminal, for an area. The first 8 are black, red, green, yellow, blue, magenta, cyan and white, and
+    /// the next 8 the same but brighter.
+    pub fn ink(self, ink: Ink) -> Hsla {
+        let white = Hsla::from(rgb(0xffffff));
+        let index = match ink {
+            Ink::Text => return self.text,
+            Ink::Back => return self.background,
+            Ink::Rgb(r, g, b) => {
+                return Rgba {
+                    r: f32::from(r) / 255.,
+                    g: f32::from(g) / 255.,
+                    b: f32::from(b) / 255.,
+                    a: 1.,
+                }
+                .into();
+            }
+            Ink::Index(index) => index,
+        };
+        let cyan = if self.is_dark { rgb(0x8bdcdb) } else { rgb(0x0b6470) };
+        let bright = |color: Hsla| if index > 8 { color.blend(white.opacity(0.2)) } else { color };
+        match index {
+            0 => {
+                if self.is_dark {
+                    self.hover
+                } else {
+                    self.text
+                }
+            }
+            7 => {
+                if self.is_dark {
+                    self.muted
+                } else {
+                    self.border
+                }
+            }
+            8 => self.faint,
+            15 => white,
+            1 | 9 => bright(self.error),
+            2 | 10 => bright(self.success),
+            3 | 11 => bright(self.warning),
+            4 | 12 => bright(self.accent),
+            5 | 13 => bright(self.code),
+            6 | 14 => bright(cyan.into()),
+            // A cube of 6 steps for each part, and then 24 grays, which are the same everywhere.
+            16..=231 => {
+                let index = index - 16;
+                let part = |it: u8| if it == 0 { 0 } else { 55 + 40 * it };
+                self.ink(Ink::Rgb(part(index / 36), part(index / 6 % 6), part(index % 6)))
+            }
+            232.. => {
+                let gray = 8 + 10 * (index - 232);
+                self.ink(Ink::Rgb(gray, gray, gray))
+            }
+        }
+    }
+
+    /// A letter of a terminal on this background. Those in one of the colors of the theme can always be read, and a
+    /// program that names its color itself gets that one.
+    pub fn letter(self, ink: Ink, back: Hsla) -> Hsla {
+        let color = self.ink(ink);
+        if matches!(ink, Ink::Rgb(..) | Ink::Index(16..)) {
+            return color;
+        }
+        // A little more than text needs, for what rounding takes.
+        const CONTRAST: f32 = 4.6;
+        let (own, behind) = (luminance(color), luminance(back));
+        if (own.max(behind) + 0.05) / (own.min(behind) + 0.05) >= CONTRAST {
+            return color;
+        }
+        let (lighter, darker) = (CONTRAST * (behind + 0.05) - 0.05, (behind + 0.05) / CONTRAST - 0.05);
+        let is_lighter = if own > behind { lighter <= 1. } else { darker < 0. };
+        with_luminance(color, if is_lighter { lighter.min(1.) } else { darker.max(0.) })
+    }
+
     /// The style of Markdown whose words have the color `text`.
     ///
     /// GPUI Kit's own style has one mistake: it reckons with cells whose padding is that of the usual text
@@ -818,6 +909,61 @@ impl Theme {
     }
 }
 
+/// The parts of a color, for a program that asks for it.
+pub fn parts(color: Hsla) -> [u8; 3] {
+    let Rgba { r, g, b, .. } = color.to_rgb();
+    [r, g, b].map(|part| (part * 255.).round() as u8)
+}
+
+/// The letters of a terminal. Each has a cell of the same size, so none may be joined with the next one.
+pub struct Letters {
+    /// Plain, bold, italic, and both.
+    fonts: [Font; 4],
+    size: Pixels,
+    pub cell: gpui::Size<Pixels>,
+}
+
+impl Letters {
+    pub fn new(window: &Window, cx: &App) -> Self {
+        let plain = Font {
+            features: FontFeatures(Arc::new(["calt", "liga", "clig"].map(|it| (it.to_owned(), 0)).to_vec())),
+            ..font(terminal_font(cx))
+        };
+        let bold = Font { weight: FontWeight::BOLD, ..plain.clone() };
+        let slanted = |font: &Font| Font { style: FontStyle::Italic, ..font.clone() };
+        let fonts = [plain.clone(), bold.clone(), slanted(&plain), slanted(&bold)];
+        let (text, size) = (window.text_system(), cx.theme().mono_font_size);
+        let font = text.resolve_font(&plain);
+        let width = text.advance(font, size, 'm').map_or(size * 0.6, |it| it.width);
+        // The lines of boxes meet if there is nothing between two rows.
+        let height = text.ascent(font, size) + text.descent(font, size).abs();
+        let cell = gpui::size(width.max(px(1.)), height.ceil().max(px(1.)));
+        Self { fonts, size, cell }
+    }
+
+    /// A line of letters, each `columns` wide. Without that, they are as wide as the font has them.
+    pub fn line(
+        &self,
+        text: SharedString,
+        (is_bold, is_italic): (bool, bool),
+        color: Hsla,
+        columns: Option<usize>,
+        window: &Window,
+    ) -> ShapedLine {
+        let font = self.fonts[usize::from(is_bold) + 2 * usize::from(is_italic)].clone();
+        let run = TextRun {
+            len: text.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let width = columns.map(|columns| self.cell.width * columns as f32);
+        window.text_system().shape_line(text, self.size, &[run], width)
+    }
+}
+
 /// How bright a color is, from 0 to 1, as WCAG defines it.
 fn luminance(color: Hsla) -> f32 {
     let Rgba { r, g, b, .. } = color.to_rgb();
@@ -931,6 +1077,32 @@ mod tests {
     /// Rows that are under the pointer or chosen.
     fn rows(theme: Theme) -> [Hsla; 2] {
         [theme.hover, theme.panel.blend(theme.accent.opacity(0.14))]
+    }
+
+    #[test]
+    fn the_colors_of_a_terminal_can_be_read() {
+        for (name, theme) in themes() {
+            let inks = (0..16).map(Ink::Index).chain([Ink::Text, Ink::Back]).collect::<Vec<_>>();
+            for back in inks.iter().copied().chain((16..=255).map(Ink::Index)) {
+                let selected = theme.ink(back).blend(theme.accent.opacity(0.3));
+                for ink in &inks {
+                    for back in [theme.ink(back), selected] {
+                        let contrast = contrast(theme.letter(*ink, back), back);
+                        assert!(contrast >= 4.5, "{ink:?} on {back:?} of {name} has {contrast}");
+                    }
+                }
+            }
+            // The colors stay apart from each other, and from letters without one.
+            let own = [1, 2, 3, 4, 5, 6].map(|index| theme.letter(Ink::Index(index), theme.background));
+            for (index, color) in own.iter().enumerate() {
+                assert!(own[..index].iter().chain([&theme.text]).all(|other| other != color), "{name}");
+            }
+            // What a program names itself stays.
+            let gray = Ink::Rgb(128, 128, 128);
+            assert_eq!(parts(theme.letter(gray, theme.ink(gray))), [128; 3]);
+            assert_eq!(parts(theme.ink(Ink::Index(196))), [255, 0, 0]);
+            assert_eq!(parts(theme.ink(Ink::Index(244))), [128; 3]);
+        }
     }
 
     #[test]

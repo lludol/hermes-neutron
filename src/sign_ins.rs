@@ -20,8 +20,8 @@ use crate::{
 };
 use anyhow::Result;
 use gpui::{
-    App, AppContext, AsyncApp, Context, Div, Entity, Global, SharedString, Task, WeakEntity, Window, div,
-    prelude::*, rems,
+    App, AppContext, AsyncApp, Context, Div, Entity, EventEmitter, Global, SharedString, Task, WeakEntity,
+    Window, div, prelude::*, rems,
 };
 use gpui_kit::component::{Icon, IconName, Sizable, button::Button, button::ButtonVariants};
 use serde_json::{Value, json};
@@ -32,7 +32,7 @@ use std::{
 };
 
 /// Hermes leaves out the name of this profile.
-const DEFAULT: &str = "default";
+pub const DEFAULT: &str = "default";
 
 /// How long to wait before a question that failed is asked again. After the last one, only the next connection asks.
 const PAUSES: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(120)];
@@ -215,6 +215,15 @@ pub struct SignIns {
     book: Book,
     machines: Vec<Machine>,
 }
+
+/// The user wants a terminal where the sign-in of a provider can be renewed.
+pub struct OpenTerminal {
+    pub machine: SharedString,
+    pub profile: ProfileId,
+    pub provider: SharedString,
+}
+
+impl EventEmitter<OpenTerminal> for SignIns {}
 
 struct Shared(Entity<SignIns>);
 

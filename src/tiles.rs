@@ -9,6 +9,7 @@ use crate::{
     routine::RoutineView,
     routines::RoutineRef,
     sidebar::{Sidebar, add_chat_menu, add_read_item},
+    terminal::TerminalView,
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
         profile_hue, routines_icon, terminal_icon, title_tooltip, voice_icon,
@@ -44,6 +45,7 @@ pub enum Tab {
     Chat(Entity<ChatView>),
     Room(Entity<RoomView>),
     Routine(Entity<RoutineView>),
+    Terminal(Entity<TerminalView>),
 }
 
 impl From<Entity<ChatView>> for Tab {
@@ -64,25 +66,38 @@ impl From<Entity<RoutineView>> for Tab {
     }
 }
 
+impl From<Entity<TerminalView>> for Tab {
+    fn from(terminal: Entity<TerminalView>) -> Self {
+        Self::Terminal(terminal)
+    }
+}
+
 impl Tab {
     pub fn chat(&self) -> Option<&Entity<ChatView>> {
         match self {
             Self::Chat(chat) => Some(chat),
-            Self::Room(_) | Self::Routine(_) => None,
+            Self::Room(_) | Self::Routine(_) | Self::Terminal(_) => None,
         }
     }
 
     pub fn room(&self) -> Option<&Entity<RoomView>> {
         match self {
             Self::Room(room) => Some(room),
-            Self::Chat(_) | Self::Routine(_) => None,
+            Self::Chat(_) | Self::Routine(_) | Self::Terminal(_) => None,
         }
     }
 
     pub fn routine(&self) -> Option<&Entity<RoutineView>> {
         match self {
             Self::Routine(routine) => Some(routine),
-            Self::Chat(_) | Self::Room(_) => None,
+            Self::Chat(_) | Self::Room(_) | Self::Terminal(_) => None,
+        }
+    }
+
+    pub fn terminal(&self) -> Option<&Entity<TerminalView>> {
+        match self {
+            Self::Terminal(terminal) => Some(terminal),
+            Self::Chat(_) | Self::Room(_) | Self::Routine(_) => None,
         }
     }
 
@@ -91,6 +106,7 @@ impl Tab {
             Self::Chat(chat) => chat.read(cx).key.parts(),
             Self::Room(room) => room.read(cx).key.parts(),
             Self::Routine(routine) => routine.read(cx).key.parts(),
+            Self::Terminal(terminal) => terminal.read(cx).key.parts(),
         }
     }
 
@@ -99,6 +115,7 @@ impl Tab {
             Self::Chat(chat) => chat.read(cx).title().clone(),
             Self::Room(room) => room.read(cx).title().clone(),
             Self::Routine(routine) => routine.read(cx).title().clone(),
+            Self::Terminal(terminal) => terminal.read(cx).title().clone(),
         }
     }
 
@@ -107,6 +124,7 @@ impl Tab {
             Self::Chat(chat) => chat.read(cx).status(),
             Self::Room(room) => room.read(cx).sign(cx),
             Self::Routine(routine) => routine.read(cx).status(),
+            Self::Terminal(terminal) => terminal.read(cx).status(),
         }
     }
 
@@ -115,6 +133,7 @@ impl Tab {
             Self::Chat(chat) => chat.entity_id(),
             Self::Room(room) => room.entity_id(),
             Self::Routine(routine) => routine.entity_id(),
+            Self::Terminal(terminal) => terminal.entity_id(),
         }
     }
 
@@ -124,6 +143,7 @@ impl Tab {
             Self::Chat(chat) => chat.clone().into_any_element(),
             Self::Room(room) => room.clone().into_any_element(),
             Self::Routine(routine) => routine.clone().into_any_element(),
+            Self::Terminal(terminal) => terminal.clone().into_any_element(),
         };
         let view = div().size_full().child(view).on_mouse_down(MouseButton::Left, |_, window, cx| {
             // Buttons, links and inputs keep a press for themselves. Any other begins a selection of text.
@@ -139,8 +159,15 @@ impl Tab {
             Self::Chat(chat) => chat.update(cx, |chat, cx| chat.focus(window, cx)),
             Self::Room(room) => room.update(cx, |room, cx| room.focus(window, cx)),
             Self::Routine(routine) => routine.update(cx, |routine, cx| routine.focus(window, cx)),
+            Self::Terminal(terminal) => terminal.update(cx, |terminal, cx| terminal.focus(window, cx)),
         }
     }
+}
+
+/// Whether a tab gets the cursor when it is shown. The user may be typing elsewhere when a tab goes by itself, and the shell
+/// of a terminal would get the rest, and run it with Enter.
+fn may_focus(is_terminal: bool, is_user: bool) -> bool {
+    is_user || !is_terminal
 }
 
 /// Marks nothing in the input with the cursor any more, or it would be what gets copied, and not the text that
@@ -297,6 +324,10 @@ impl Tiles {
         self.layout.tabs().filter_map(Tab::routine).cloned().collect()
     }
 
+    pub fn terminals(&self) -> Vec<Entity<TerminalView>> {
+        self.layout.tabs().filter_map(Tab::terminal).cloned().collect()
+    }
+
     /// What is shown in the active tile.
     pub fn active(&self) -> Option<&Tab> {
         self.layout.shown()
@@ -335,6 +366,12 @@ impl Tiles {
         self.changed(window, cx);
     }
 
+    /// The same, but it takes the place of nothing.
+    pub fn add(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.layout.add(tab);
+        self.changed(window, cx);
+    }
+
     /// Opens a tab beside the one that is shown, which the user goes on with.
     pub fn open_behind(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.layout.add_behind(tab);
@@ -355,15 +392,18 @@ impl Tiles {
         self.changed(window, cx);
     }
 
-    /// Closes a tab, after a question if this ends something that its chat does on the computer. A message that is being
+    /// Closes a tab, after a question if this ends something that its chat does on the computer, or a program in a
+    /// terminal. A message that is being
     /// sent goes on without the tab, and the one of a chat comes back if that fails. A group has no access to the
     /// computer.
     pub fn close(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
-        let chat = tab.chat().map(|chat| chat.read(cx));
-        let Some(chat) = chat.filter(|chat| chat.is_using_computer()) else {
-            return self.close_now(tab, window, cx);
+        let text = match tab {
+            Tab::Chat(chat) if chat.read(cx).is_using_computer() => ask::what_ends(&[tab.title(cx)]),
+            Tab::Terminal(terminal) if terminal.read(cx).may_lose() => {
+                ask::what_shells_end(&[tab.title(cx)], "close it")
+            }
+            _ => return self.close_now(tab, window, cx),
         };
-        let text = ask::what_ends(&[chat.title().clone()]);
         let (this, tab, handle) = (cx.weak_entity(), tab.clone(), window.window_handle());
         ask::confirm("Close this tab?", text, "Close", window, cx, move |cx| {
             let (this, tab) = (this.clone(), tab.clone());
@@ -380,21 +420,26 @@ impl Tiles {
     fn close_now(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         // It may be gone since the question.
         if self.layout.tabs().any(|it| it == tab) {
-            self.remove(tab, window, cx);
+            self.layout.close(tab);
+            self.changed(window, cx);
             cx.emit(TilesEvent::Closed(tab.clone()));
         }
     }
 
-    /// Closes what is gone for good.
+    /// Closes what is gone for good, which can happen at any time.
     pub fn remove(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.layout.close(tab);
-        self.changed(window, cx);
+        self.changed_by(false, window, cx);
     }
 
     fn changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.changed_by(true, window, cx);
+    }
+
+    fn changed_by(&mut self, is_user: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.target = None;
         self.reveal_tabs();
-        if let Some(tab) = self.layout.shown() {
+        if let Some(tab) = self.layout.shown().filter(|tab| may_focus(tab.terminal().is_some(), is_user)) {
             tab.focus(window, cx);
         }
         cx.emit(TilesEvent::Changed);
@@ -646,12 +691,15 @@ impl Tiles {
             Status::Idle if tab.routine().is_some() => {
                 routines_icon().xsmall().text_color(theme.muted).into_any_element()
             }
+            Status::Idle if tab.terminal().is_some() => {
+                terminal_icon().xsmall().text_color(theme.muted).into_any_element()
+            }
             Status::Idle => profile_dot(color).into_any_element(),
         };
         let (is_listening, is_speaking) = match tab {
             Tab::Chat(chat) => (chat.read(cx).is_listening(), chat.read(cx).is_reading_aloud()),
             Tab::Room(room) => (room.read(cx).is_listening(), room.read(cx).is_reading_aloud()),
-            Tab::Routine(_) => (false, false),
+            Tab::Routine(_) | Tab::Terminal(_) => (false, false),
         };
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet.
@@ -776,7 +824,7 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
                 add_group_menu(menu, &groups, &named, cx)
             }));
         }
-        Tab::Routine(_) => return None,
+        Tab::Routine(_) | Tab::Terminal(_) => return None,
     };
     Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
@@ -819,6 +867,13 @@ impl Render for Tiles {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_terminal_takes_the_cursor_only_from_the_user() {
+        assert!(may_focus(true, true));
+        assert!(!may_focus(true, false), "what is typed elsewhere would go to its shell");
+        assert!(may_focus(false, true) && may_focus(false, false));
+    }
 
     fn chat(id: &str) -> TabRef {
         let key = json!({"machine": "m", "profile": "default", "id": id});
@@ -885,6 +940,26 @@ mod tests {
         let tabs: Vec<_> = merged.tabs().cloned().collect();
         assert_eq!(tabs, [chat("1"), room("a"), room("b"), routine("r")]);
         assert_eq!(merged.shown(), Some(&room("b")));
+    }
+
+    /// A tab with a terminal is left out where the arrangement is saved, so an earlier version never meets one.
+    #[test]
+    fn an_earlier_version_reads_what_was_beside_a_terminal() {
+        let mut open = Layout::default();
+        [Some(chat("1")), None, Some(room("a"))].into_iter().for_each(|tab| open.add(tab));
+        open.add_behind(None);
+        let first = open.active();
+        open.place(None, first, Place::Side(Side::Right));
+        let saved = serde_json::to_value(open.filter_map(|tab| tab)).unwrap();
+        assert!(!saved.to_string().contains("null"), "{saved}");
+        let read: Layout<EarlierTab> = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read.tabs().count(), 2);
+        assert_eq!(serde_json::from_value::<Layout<TabRef>>(saved).unwrap().tabs().count(), 2);
+        // Only a terminal was open.
+        let mut open = Layout::default();
+        open.add(None::<TabRef>);
+        let saved = serde_json::to_value(open.filter_map(|tab| tab)).unwrap();
+        assert_eq!(serde_json::from_value::<Layout<EarlierTab>>(saved).unwrap().tabs().count(), 0);
     }
 
     #[test]

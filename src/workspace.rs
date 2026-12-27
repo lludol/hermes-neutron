@@ -7,6 +7,7 @@ mod rail;
 mod rooms;
 mod routines;
 mod sign_ins;
+mod terminals;
 mod usage;
 
 use self::{
@@ -38,7 +39,7 @@ use crate::{
     },
     sidebar::{Sidebar, SidebarEvent, Statuses},
     sign_ins::{SignIns, notices as sign_in_notices},
-    store,
+    store, terminal,
     theme::{self, Theme},
     tiles::{Tab, TabRef, Tiles, TilesEvent},
     transcript::{Event, REQUEST},
@@ -50,7 +51,7 @@ use anyhow::Result;
 use async_channel::{Receiver, Sender};
 use futures::{FutureExt, future::join_all, select_biased};
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, Context, Div, Entity, KeyBinding, MouseButton, SharedString,
+    AnyWindowHandle, App, AsyncApp, Context, Div, Entity, KeyBinding, MouseButton, NoAction, SharedString,
     StyleRefinement, SystemNotification, Task, WeakEntity, Window, div, prelude::*,
 };
 use gpui_kit::component::WindowExt;
@@ -82,6 +83,19 @@ fn keys(is_mac: bool) -> [&'static str; 7] {
     }
 }
 
+/// More keys for two of them, which a terminal leaves to the app.
+const WITH_SHIFT: [&str; 2] = ["ctrl-shift-w", "ctrl-shift-n"];
+
+/// The keys of a terminal: to copy and paste, to paste as in older programs, and to scroll by a page or to an end.
+fn terminal_keys(is_mac: bool) -> [&'static str; 7] {
+    let [copy, paste] = if is_mac { ["cmd-c", "cmd-v"] } else { ["ctrl-shift-c", "ctrl-shift-v"] };
+    [copy, paste, "shift-insert", "shift-pageup", "shift-pagedown", "shift-home", "shift-end"]
+}
+
+/// What the app or GPUI Kit does with a key elsewhere, and what the shell gets in a terminal.
+const KEYS_OF_A_SHELL: [&str; 8] =
+    ["ctrl-w", "ctrl-n", "ctrl-f", "ctrl-b", "ctrl-c", "tab", "shift-tab", "shift-f10"];
+
 pub fn bind_keys(cx: &mut App) {
     let [next, previous, close, new, find, aside, dictate] = keys(cfg!(target_os = "macos"));
     cx.bind_keys([
@@ -94,6 +108,22 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(find, Find, Some("Input")),
         KeyBinding::new(aside, AskAside, None),
         KeyBinding::new(dictate, Dictate, None),
+    ]);
+    if !cfg!(target_os = "macos") {
+        let [close, new] = WITH_SHIFT;
+        cx.bind_keys([KeyBinding::new(close, CloseTab, None), KeyBinding::new(new, NewChat, None)]);
+    }
+    let here = Some(terminal::CONTEXT);
+    let [copy, paste, insert, up, down, top, bottom] = terminal_keys(cfg!(target_os = "macos"));
+    cx.bind_keys(KEYS_OF_A_SHELL.map(|key| KeyBinding::new(key, NoAction, here)));
+    cx.bind_keys([
+        KeyBinding::new(copy, terminal::Copy, here),
+        KeyBinding::new(paste, terminal::Paste, here),
+        KeyBinding::new(insert, terminal::Paste, here),
+        KeyBinding::new(up, terminal::PageUp, here),
+        KeyBinding::new(down, terminal::PageDown, here),
+        KeyBinding::new(top, terminal::Top, here),
+        KeyBinding::new(bottom, terminal::Bottom, here),
     ]);
 }
 
@@ -238,6 +268,7 @@ impl Workspace {
 
         let sign_ins = SignIns::of(cx);
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(&sign_ins, window, Self::open_to_renew).detach();
 
         // This comes each minute while there are limits.
         let limits = Limits::of(cx);
@@ -384,9 +415,9 @@ impl Workspace {
             (Shortcut::Go { is_before }, Some(_)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
-            (Shortcut::Find, Some(Tab::Routine(_)))
-            | (Shortcut::AskAside, Some(Tab::Room(_) | Tab::Routine(_)))
-            | (Shortcut::Dictate, Some(Tab::Routine(_)))
+            (Shortcut::Find, Some(Tab::Routine(_) | Tab::Terminal(_)))
+            | (Shortcut::AskAside, Some(Tab::Room(_) | Tab::Routine(_) | Tab::Terminal(_)))
+            | (Shortcut::Dictate, Some(Tab::Routine(_) | Tab::Terminal(_)))
             | (_, None) => {}
         }
     }
@@ -441,6 +472,9 @@ impl Workspace {
                 chat.update(cx, |chat, cx| chat.lose_access(MOVED, cx));
             }
             SignIns::of(cx).update(cx, |sign_ins, cx| sign_ins.forget(&machine.id, cx));
+            for terminal in self.terminals_of(&machine.id, cx) {
+                terminal.update(cx, |terminal, cx| terminal.moved(cx));
+            }
         }
         self.disconnected(&machine.id, None, cx);
         let (wake, woken) = async_channel::bounded(1);
@@ -465,6 +499,7 @@ impl Workspace {
             Some(old) => *old = host,
             None => self.hosts.push(host),
         }
+        self.name_terminals(cx);
     }
 
     fn sidebar_event(
@@ -491,6 +526,7 @@ impl Workspace {
                     chat.update(cx, |chat, cx| chat.set_home(home.clone(), cx));
                 }
             }
+            SidebarEvent::Terminal => self.choose_terminal(window, cx),
             SidebarEvent::Hovered(key) => {
                 if let Some(reading) = self.read_ahead(key.clone(), cx) {
                     reading.detach();
@@ -586,6 +622,7 @@ impl Workspace {
             }
             TilesEvent::Closed(Tab::Room(room)) => self.leave_room(room, cx),
             TilesEvent::Closed(Tab::Routine(routine)) => self.leave_routine(routine, cx),
+            TilesEvent::Closed(Tab::Terminal(terminal)) => terminal.update(cx, |it, cx| it.leave(cx)),
             // A message that is on its way still has a place to come back to if it fails, and so has an answer on the side.
             TilesEvent::Closed(Tab::Chat(chat))
                 if !chat.read(cx).can_be_kept()
@@ -671,6 +708,8 @@ impl Workspace {
                     self.tiles.update(cx, |tiles, cx| tiles.remove(&room.into(), window, cx));
                 }
                 self.remove_routines_of(id, window, cx);
+                self.remove_terminals_of(id, window, cx);
+                self.name_terminals(cx);
                 self.kept.retain(|chat| chat.read(cx).key.machine != *id);
                 self.ahead.retain(|ahead| ahead.key.machine != *id);
                 self.drafts.retain(|key, _| key.machine != *id);
@@ -809,6 +848,8 @@ impl Workspace {
                         let saved = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
                         (!saved.key.is_new()).then_some(TabRef::Chat(saved))
                     }
+                    // A shell opens only with a click, and never with the app.
+                    Tab::Terminal(_) => None,
                 })
             });
             if let Ok(layout) = layout {
@@ -832,8 +873,8 @@ impl Workspace {
             drawn.retain(|tab| match tab {
                 Tab::Chat(chat) => chat.read(cx).shows_newest(cx),
                 Tab::Room(room) => room.read(cx).is_live(),
-                // Nothing in it counts as read or unread.
-                Tab::Routine(_) => false,
+                // Nothing in them counts as read or unread.
+                Tab::Routine(_) | Tab::Terminal(_) => false,
             });
         }
         if self.drawn != drawn {
@@ -863,7 +904,7 @@ impl Workspace {
         let (chat, room) = match tiles.active() {
             Some(Tab::Chat(chat)) => (Some(chat.read(cx).key.clone()), None),
             Some(Tab::Room(room)) => (None, Some(room.read(cx).key.clone())),
-            Some(Tab::Routine(_)) | None => (None, None),
+            Some(Tab::Routine(_) | Tab::Terminal(_)) | None => (None, None),
         };
         let key_of = |chat: &Entity<ChatView>| chat.read(cx).key.clone();
         let in_view = tiles.in_view().iter().filter_map(Tab::chat).map(key_of).collect();
@@ -1320,6 +1361,9 @@ impl Workspace {
         for room in self.rooms_of(id, cx) {
             room.update(cx, |room, cx| room.connected(gateway.clone(), session.clone(), cx));
         }
+        for terminal in self.terminals_of(id, cx) {
+            terminal.update(cx, |terminal, cx| terminal.connected(session.clone(), cx));
+        }
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
         self.inbox
             .update(cx, |inbox, cx| inbox.set_connection(id, Some((gateway.clone(), session.clone())), cx));
@@ -1651,5 +1695,26 @@ mod tests {
             assert_eq!(HashSet::from(keys).len(), keys.len());
             keys.iter().for_each(|key| _ = KeyBinding::new(key, Find, None));
         }
+    }
+
+    #[test]
+    fn a_terminal_leaves_the_app_a_way_out() {
+        for is_mac in [false, true] {
+            let (app, mut all) = (keys(is_mac), keys(is_mac).to_vec());
+            all.extend(terminal_keys(is_mac));
+            if !is_mac {
+                all.extend(WITH_SHIFT);
+            }
+            assert_eq!(HashSet::<&str>::from_iter(all.iter().copied()).len(), all.len());
+            // What the shell takes has another key, and nothing else is taken from the app.
+            assert!(
+                !KEYS_OF_A_SHELL
+                    .iter()
+                    .any(|key| terminal_keys(is_mac).contains(key) || WITH_SHIFT.contains(key))
+            );
+            let left = app.iter().filter(|key| !KEYS_OF_A_SHELL.contains(key)).count();
+            assert_eq!(left, if is_mac { 7 } else { 3 });
+        }
+        KEYS_OF_A_SHELL.iter().for_each(|key| _ = KeyBinding::new(key, NoAction, Some(terminal::CONTEXT)));
     }
 }

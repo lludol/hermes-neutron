@@ -209,6 +209,20 @@ pub fn what_ends(titles: &[SharedString]) -> String {
     format!("{who}{lost} {whose} on it. What isn't finished is lost.")
 }
 
+/// Says that programs in these terminals may end if the user does this now. The app can't know whether one still runs.
+pub fn what_shells_end(titles: &[SharedString], act: &str) -> String {
+    match &named(titles)[..] {
+        [name] => format!(
+            "A program may still run in {name}. If you {act} now, its shell ends, and what isn't finished is lost."
+        ),
+        names => format!(
+            "Programs may still run in these terminals:\n{}\n\nIf you {act} now, their shells end, and what isn't \
+             finished is lost.",
+            names.join("\n")
+        ),
+    }
+}
+
 /// Says that what the user dictated in these chats isn't written down yet, for a question.
 pub fn what_was_said(titles: &[SharedString]) -> String {
     match &named(titles)[..] {
@@ -277,6 +291,20 @@ mod tests {
                 "These chats aren't done, and have access to your computer:\n“Tidy up”\n“Tests”\n\nThis ends \
                 the access and everything that they run {end}"
             )
+        );
+    }
+
+    #[test]
+    fn says_which_shells_end() {
+        assert_eq!(
+            what_shells_end(&["Home: Terminal".into()], "close the app"),
+            "A program may still run in “Home: Terminal”. If you close the app now, its shell ends, and what isn't \
+             finished is lost."
+        );
+        let two = what_shells_end(&["Terminal".into(), "Terminal 2".into()], "close the app");
+        assert!(
+            two.contains("terminals:\n“Terminal”\n“Terminal 2”\n\nIf you close the app now, their"),
+            "{two}"
         );
     }
 

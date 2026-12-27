@@ -2,7 +2,7 @@
 //! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
 //! The same goes for a message that is still on its way to Hermes, for one that only the app has, since it couldn't be
 //! saved, for a question on the side without an answer, and for notes of a group that aren't saved. It also asks before
-//! results are deleted from the inbox.
+//! results are deleted from the inbox, and before a program in a terminal may end.
 
 use super::{Section, Workspace, rooms::draft_key};
 use crate::{
@@ -116,7 +116,8 @@ impl Workspace {
         let act = "close the app";
         let unsaved = disk.and_then(|disk| self.what_isnt_saved(disk, act, cx));
         let notes = self.what_notes_go(None, act, cx);
-        let lost = self.what_ends(|_| true, act, cx).into_iter().chain(unsaved).chain(notes);
+        let shells = self.what_shells_end(None, act, cx);
+        let lost = self.what_ends(|_| true, act, cx).into_iter().chain(unsaved).chain(notes).chain(shells);
         let lost = lost.collect::<Vec<_>>();
         if lost.is_empty() {
             return true;
@@ -281,7 +282,8 @@ impl Workspace {
         }
         let act = "remove the machine";
         let ends = self.what_ends(|key| key.machine == machine.id, act, cx);
-        for lost in ends.into_iter().chain(self.what_notes_go(Some(machine), act, cx)) {
+        let shells = self.what_shells_end(Some(&machine.id), act, cx);
+        for lost in ends.into_iter().chain(self.what_notes_go(Some(machine), act, cx)).chain(shells) {
             text += &format!("\n\n{lost}");
         }
         let (settings, id) = (self.settings.as_ref().map(|it| it.downgrade()), machine.id.clone());

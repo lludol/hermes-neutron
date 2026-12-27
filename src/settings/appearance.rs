@@ -4,7 +4,7 @@ use super::{Choices, card, choice, choices};
 use crate::{
     fonts::{self, Font, Kind},
     preferences::Preferences,
-    theme::{Mode, Palette, TEXT_SIZE, TEXT_SIZES, Theme, loader},
+    theme::{Mode, Palette, TEXT_SIZE, TEXT_SIZES, Theme, loader, terminal_font},
 };
 use gpui::{Context, Div, Entity, SharedString, Window, div, prelude::*, rems};
 use gpui_kit::component::{
@@ -16,10 +16,12 @@ use gpui_kit::component::{
 
 /// Letters that some fonts draw nearly the same.
 const CODE_SAMPLE: &str = "let total = 0O + 1lI; // => != {}";
+/// And such that are much seen in a terminal.
+const TERMINAL_SAMPLE: &str = "0O 1lI ~/ $ | └─";
 
 pub struct Appearance {
-    /// The lists of fonts for text and for code, once they are read.
-    fonts: Option<[Entity<Choices<Font>>; 2]>,
+    /// The lists of fonts for text, code and the terminal, once they are read.
+    fonts: Option<[Entity<Choices<Font>>; 3]>,
     size: Entity<Choices<TextSize>>,
     mode: Entity<Choices<Mode>>,
 }
@@ -75,13 +77,18 @@ impl Appearance {
                 let preferences = Preferences::of(cx);
                 // The one in use stays in its list, whatever it is.
                 let list = |kind, used: &Option<SharedString>| {
-                    all.iter().filter(|font| font.is(kind) || font.value() == used).cloned().collect()
+                    let fonts = all.iter().filter(|font| font.is(kind) || font.value() == used);
+                    fonts.cloned().collect::<Vec<_>>()
                 };
                 let (text, code) = (&preferences.main_font, &preferences.code_font);
                 let (sans, mono) = (list(Kind::Sans, text), list(Kind::Mono, code));
+                let terminal = &preferences.terminal_font;
+                let own =
+                    list(Kind::Mono, terminal).into_iter().map(|it| it.unnamed_as("Same as code")).collect();
                 let text = choices(sans, text, window, cx, |it, font| it.main_font = font);
                 let code = choices(mono, code, window, cx, |it, font| it.code_font = font);
-                this.fonts = Some([text, code]);
+                let terminal = choices(own, terminal, window, cx, |it, font| it.terminal_font = font);
+                this.fonts = Some([text, code, terminal]);
                 cx.notify();
             })
             .ok();
@@ -104,6 +111,7 @@ impl Render for Appearance {
         let size = Select::new(&self.size).small();
         let mode = Select::new(&self.mode).small();
         let sample = div().font_family(cx.theme().mono_font_family.clone()).child(CODE_SAMPLE);
+        let terminal_sample = div().font_family(terminal_font(cx)).child(TERMINAL_SAMPLE);
         let line = || div().border_b_1().border_color(theme.border);
         let card = card(theme).flex().flex_col().gap_3();
         card.child(choice("Colors", "Each has a light and a dark mode.", place().child(palettes(cx)), theme))
@@ -113,6 +121,8 @@ impl Render for Appearance {
             .child(choice("Font", "For everything but code.", list(0), theme))
             .child(line())
             .child(choice("Code font", sample, list(1), theme))
+            .child(line())
+            .child(choice("Terminal font", terminal_sample, list(2), theme))
             .child(line())
             .child(choice("Text size", "Everything else grows with it.", place().child(size), theme))
     }

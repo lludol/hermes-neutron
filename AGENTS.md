@@ -53,6 +53,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/commands.rs`, `src/chat/command.rs`, `src/transcript/prompted.rs`, `src/suggest.rs` | [commands.md](docs/agents/commands.md) | the list after `/`, what a command does, or how its output or its message looks |
 | `src/files.rs`, `src/files/`, `src/refs.rs`, `src/suggest.rs`, `src/attachment.rs`, `src/chat/files_at.rs`, `src/room/files.rs`, `src/settings/opened.rs` | [files.md](docs/agents/files.md) | files in messages, or what is opened, saved or deleted on this computer |
 | `src/voice.rs`, `src/voice/`, `src/chat/voice.rs`, `src/room/voice.rs` | [voice.md](docs/agents/voice.md) | the microphone, dictating, or reading an answer aloud |
+| `src/terminal.rs`, `src/terminal/`, `src/workspace/terminals.rs` | [terminal.md](docs/agents/terminal.md) | the terminal on the machine of Hermes, its keys, or which keys the app keeps |
 | `src/device.rs`, `src/screen.rs`, `src/shell.rs`, `src/chat/access.rs`, `src/workspace/closing.rs` | [computer.md](docs/agents/computer.md) | anything that Hermes can do on the user's computer |
 
 `src/chat.rs`, `src/workspace.rs` and `src/tiles.rs` belong to several parts, so go by what you change in them.
@@ -109,7 +110,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - A round dot (`status_dot`) is a status, and a square one (`profile_dot`) is a profile.
 - Only a tag is a badge, and a row has one at most. A profile is its name in its color, or a square dot where there is no space for the name. If there are several machines, their names are before it in `faint`. Each of the two has its own column.
 - `loader()` means that Hermes, its subagents or the app are working: 12 in a line, 16 in an empty area. A bell means that the user has to do something. Never show a loader while the app waits for the user.
-- `terminal_icon()` and “Running” mean that only commands still run in the background, and Hermes does nothing. Such a command can be a server that runs forever, so the sign never moves, and a dot for something new comes before it.
+- `terminal_icon()` and “Running” mean that only commands still run in the background, and Hermes does nothing. Such a command can be a server that runs forever, so the sign never moves, and a dot for something new comes before it. In `muted` and without that word, the icon is a terminal of the user.
 
 ### Buttons and questions
 
@@ -125,7 +126,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 
 ### Shortcuts
 
-- They are all in `workspace::bind_keys`. They work wherever the cursor is, but not behind a dialog.
+- They are all in `workspace::bind_keys`. They work wherever the cursor is, but not behind a dialog. A terminal takes some of them for its shell, and each of these that closes or opens something has a second key that works everywhere: `docs/agents/terminal.md`.
 - Up and Down in the message box are not among them. They bring back earlier messages only if the box is empty, or has one of them unchanged with the cursor at its end: `src/chat/recall.rs`. Only what the user typed, and Hermes took, goes into that history: never an answer, a secret or a text of the app. It stays in memory: `src/history.rs`.
 
 ## Files

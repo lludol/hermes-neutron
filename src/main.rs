@@ -51,6 +51,7 @@ mod steps;
 mod store;
 mod suggest;
 mod tags;
+mod terminal;
 mod theme;
 mod tiles;
 mod todo;
@@ -99,6 +100,7 @@ fn main() {
                 device::end_all();
                 files::end_all();
                 voice::end_all();
+                terminal::end_all();
                 files::Copies::of(cx).finish();
                 store::finish()
             })
