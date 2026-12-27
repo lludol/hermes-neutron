@@ -265,6 +265,33 @@ impl Workspace {
         });
     }
 
+    /// Saves a new address or login of a machine, if the user agrees to what that ends. Without anything to lose, it is
+    /// saved at once.
+    pub(super) fn ask_to_move(
+        &self,
+        machine: &Machine,
+        skip_check: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(settings) = &self.settings else { return };
+        let settings = settings.downgrade();
+        let save = move |cx: &mut App| {
+            settings.update(cx, |settings, cx| settings.save(skip_check, true, cx)).ok();
+        };
+        let chats = self.chats_with(|chat, _| chat.is_using_computer(), cx);
+        let chats = chats.filter(|chat| chat.key.machine == machine.id);
+        let titles = chats.map(|chat| chat.title().clone()).collect::<Vec<_>>();
+        let ends = (!titles.is_empty()).then(|| ask::what_ends(&titles));
+        let shells = self.what_shells_end(Some(&machine.id), "change the address or login", cx);
+        let lost = ends.into_iter().chain(shells).collect::<Vec<_>>();
+        if lost.is_empty() {
+            save(cx);
+        } else {
+            ask::confirm("Change machine?", lost.join("\n\n"), "Change", window, cx, save);
+        }
+    }
+
     /// Removes a machine from the app, if the user agrees.
     pub(super) fn remove_machine(&self, machine: &Machine, window: &mut Window, cx: &mut Context<Self>) {
         let mut text =

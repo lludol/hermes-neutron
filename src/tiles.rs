@@ -349,6 +349,13 @@ impl Tiles {
         }
     }
 
+    /// Puts the cursor into the shown tab, after the user left a page that was in its place.
+    pub fn focus_shown(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.layout.shown() {
+            tab.focus(window, cx);
+        }
+    }
+
     /// Shows the next tab, or the one before.
     pub fn go(&mut self, is_before: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tab) = self.layout.neighbor(is_before).cloned() {

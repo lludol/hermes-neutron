@@ -10,7 +10,7 @@ It is `/api/host-terminal` of Hermes: a real shell with all rights of the user t
 - Hermes and its agents can't open, read or write a terminal. The request `terminal.read` stays without an answer, and nothing of a terminal goes to a chat.
 - The machine and the profile are chosen before it opens, and the title says both: “Home: Terminal 2 (work)”. The machine is left out if there is only one, and the profile if it is the default one. What a program wants as a title is ignored.
 - For a sign-in, the terminal opens empty. The app types nothing, reads nothing of what a login prints, and has no field for a code. The user copies the command with its button and pastes it. The line above that terminal only repeats the notice, and goes with it.
-- A terminal gets the cursor only by something that the user does with tabs, and never because another tab goes by itself, such as one of a chat that was deleted: `may_focus` in `src/tiles.rs`. The user may be typing elsewhere, and the shell would run the rest with Enter.
+- A terminal gets the cursor only by something that the user does with tabs, or by leaving the settings or the usage with a click of their own (`leave_page` in `src/workspace/rail.rs`), and never because another tab goes by itself, such as one of a chat that was deleted: `may_focus` in `src/tiles.rs`. The user may be typing elsewhere, and the shell would run the rest with Enter.
 - A tab with a terminal is never saved: `save_chats` leaves it out, so earlier versions read the files with the arrangement as before.
 
 ## The connection
@@ -24,7 +24,7 @@ It is `/api/host-terminal` of Hermes: a real shell with all rights of the user t
 - `after` and `after_failure` decide what comes after each code: 4410 is the end of the shell, or one that Hermes doesn't have any more, by its reason. 4409 is a shell that is connected elsewhere, 4403 a refusal, 1013 a machine with 16 terminals. All else is a lost connection.
 - A size goes out as one message of its own, `ESC [ RESIZE : columns ; rows ]`, at most every 60 ms.
 - Closing the tab ends the shell with `action=close`, also if Hermes was still starting it. Closing the app does so for all of them, and waits 3 seconds at most: `end_all`. If that fails, Hermes ends them after 15 minutes.
-- If the login or the address of a machine changes, its shells end with the old login, without a question, and the tabs say so. If the machine is removed, the tabs go too.
+- If the login or the address of a machine changes, its shells end with the old login, and the tabs say so. The app asks before it saves that, if something may be lost: `ask_to_move` in `src/workspace/closing.rs`. If the machine is removed, the tabs go too.
 - `run` counts the shells of a tab. What an earlier one still has to say changes nothing in the tab: `Line::tell`. If it only got started now, it is ended.
 
 ## What comes from the machine
@@ -64,7 +64,7 @@ It is `/api/host-terminal` of Hermes: a real shell with all rights of the user t
 
 - The app asks before it closes a terminal only if the user typed something, and the shell doesn't show that it waits for a command. It shows that by turning on bracketed paste, which `bash` 5.1, `zsh` and `fish` do at their prompt and turn off for each command.
 - An older shell never says it, so the app asks there each time. The other way round, it can't see jobs in the background, or a program that uses bracketed paste itself without the whole screen, such as some consoles. Asking each time would be worse, since nobody reads such a question any more.
-- When the app is closed, or a machine is removed, this is a part of the one question that there is: `what_shells_end`.
+- When the app is closed, a machine is removed, or its address or login changes, this is a part of the one question that there is: `what_shells_end`.
 
 ## Staying fast
 
