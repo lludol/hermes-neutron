@@ -12,6 +12,7 @@ use super::{
     ChatEvent, ChatKey, ChatView,
     cards::card_button,
     guard::LOOK,
+    reply,
     resend::{Bytes, Resend, Resends, SETTLED, Stage, Waiting},
     rewrite::{Editing, Target},
     with_references,
@@ -21,6 +22,7 @@ use crate::{
     gateway::{Gateway, Refusal},
     history::History,
     ids::{AdmissionId, SubmissionId},
+    quote::Quote,
     refs::{self, Kept},
     theme::{Theme, pencil_icon},
     transcript::{Fate, Queued},
@@ -183,6 +185,15 @@ fn is_changed(before: &str, words: &str, kept: &[Kept]) -> bool {
     files != kept || text.trim() != words.trim()
 }
 
+/// What Hermes gets of what a waiting message answers. Without the field, it keeps what it has. So that is also right for
+/// a message whose quote nobody knows here, since the queue of Hermes doesn't tell it.
+fn quote_change(before: &Option<Quote>, has_dropped: bool, now: &Option<Quote>) -> Option<Value> {
+    match now {
+        Some(now) => Some(now.wire()),
+        None => (before.is_some() || has_dropped).then_some(Value::Null),
+    }
+}
+
 /// Asks for a change, with the ids that it always had. It is on the disk before.
 async fn ask(
     gateway: &Arc<Gateway>,
@@ -206,7 +217,7 @@ async fn ask(
         let why = "It can't be saved on this computer.".to_owned();
         return (if was_asked { Outcome::Unsure(why) } else { Outcome::Refused(why) }, was_asked);
     }
-    let outcome = Outcome::of(gateway.call("prompt.replace_queued", message).await, was_asked);
+    let outcome = Outcome::of(reply::submit(gateway, "prompt.replace_queued", message).await, was_asked);
     if matches!(outcome, Outcome::Taken(_)) {
         cx.update(|cx| History::add(gateway, (chat.machine.clone(), chat.profile.clone()), &typed, cx));
     }
@@ -277,36 +288,45 @@ impl ChatView {
     fn edit_queued(&mut self, id: &AdmissionId, window: &mut Window, cx: &mut Context<Self>) {
         // Another one may have come behind it since the button was drawn.
         let message = self.transcript.last().filter(|it| it.id.as_ref() == Some(id));
-        let Some(before) = message.filter(|it| it.can_replace).map(|it| it.raw.clone()) else { return };
+        let Some(message) = message.filter(|it| it.can_replace) else { return };
+        let (before, quote) = (message.raw.clone(), self.transcript.quote_of(&message.submission).cloned());
         let (kept, words) = refs::split_kept(&before);
         self.queue_error = None;
-        self.edit_waiting(id.clone(), before, (kept, words), window, cx);
+        let of =
+            Target::Waiting { id: id.clone(), before, quote: quote.clone(), has_dropped: false, over: None };
+        self.edit_waiting(of, (kept, words, quote), window, cx);
         cx.notify();
     }
 
     fn edit_waiting(
         &mut self,
-        id: AdmissionId,
-        before: String,
-        (kept, words): (Vec<Kept>, String),
+        of: Target,
+        (kept, words, quote): (Vec<Kept>, String, Option<Quote>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.transcript.start_edit(&id);
-        self.start_editing(Target::Waiting { id, before, over: None }, kept, words, window, cx);
+        if let Target::Waiting { id, .. } = &of {
+            self.transcript.start_edit(id);
+        }
+        self.start_editing(of, kept, words, quote, window, cx);
     }
 
     /// Puts a change back into the message box that wasn't saved, such as one of before a start.
     pub(super) fn resume_edit(
         &mut self,
         id: &AdmissionId,
-        parts: (Vec<Kept>, String),
+        (kept, words): (Vec<Kept>, String),
+        copy: &Resend,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let message = self.transcript.queued.iter().find(|it| it.id.as_ref() == Some(id));
         let before = message.map(|it| it.raw.clone()).unwrap_or_default();
-        self.edit_waiting(id.clone(), before, parts, window, cx);
+        let quote = message.and_then(|it| self.transcript.quote_of(&it.submission)).cloned();
+        let has_dropped = copy.message.get("reply_to").is_some_and(Value::is_null);
+        let now = copy.quote();
+        let of = Target::Waiting { id: id.clone(), before, quote, has_dropped, over: None };
+        self.edit_waiting(of, (kept, words, now), window, cx);
     }
 
     /// Remembers since when the message doesn't wait any more, for the button that comes then.
@@ -370,18 +390,25 @@ impl ChatView {
 
     /// Puts the changed message in the place of the one that waits.
     pub(super) fn save_queued(&mut self, words: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Editing { of: Target::Waiting { id: old, before, .. }, .. }) = &self.editing else { return };
+        let Some(Editing { of: Target::Waiting { id: old, before, quote, has_dropped, .. }, .. }) =
+            &self.editing
+        else {
+            return;
+        };
         if !self.can_save_queued() || words.is_empty() && self.kept.is_empty() {
             return;
         }
-        if !is_changed(before, &words, &self.kept) {
+        let is_same_quote = self.quote == *quote && !has_dropped;
+        if is_same_quote && !is_changed(before, &words, &self.kept) {
             return self.cancel_edit(window, cx);
         }
         let Some(gateway) = self.gateway.clone() else { return };
         let (old, chat) = (old.clone(), self.key.clone());
         let name = (chat.clone(), self.title.clone());
-        let copy = Resend::of_change(name, old.clone(), self.params(json!({})), &words, &self.kept);
+        let params = self.change_params(quote, *has_dropped, &self.quote);
+        let copy = Resend::of_change(name, old.clone(), params, &words, &self.kept);
         let id = copy.id();
+        self.transcript.set_quote(&id, self.quote.clone());
         self.transcript.start_replacing(&old, &id, copy.shown());
         self.is_preparing = true;
         self.queue_error = None;
@@ -400,6 +427,14 @@ impl ChatView {
         self.redraw(cx);
     }
 
+    fn change_params(&self, before: &Option<Quote>, has_dropped: bool, now: &Option<Quote>) -> Value {
+        let mut params = self.params(json!({}));
+        if let Some(change) = quote_change(before, has_dropped, now) {
+            params["reply_to"] = change;
+        }
+        params
+    }
+
     /// Shows what became of the change. Returns whether its words are still in the message box.
     fn saved(
         &mut self,
@@ -416,6 +451,9 @@ impl ChatView {
         self.show_outcome(id, outcome, cx);
         if let Outcome::Refused(why) = outcome {
             self.queue_error = Some(format!("Can't change the message. It waits as it was. {why}").into());
+            if self.gateway.as_ref().is_some_and(|it| !it.has_replies()) {
+                self.quote = None;
+            }
         }
         let has_words = matches!(outcome, Outcome::Over | Outcome::Refused(_));
         if !has_words {
@@ -449,14 +487,16 @@ impl ChatView {
         if !is_meant || !self.is_ready() || words.is_empty() && self.kept.is_empty() {
             return;
         }
-        let kept = std::mem::take(&mut self.kept);
+        let (kept, quote) = (std::mem::take(&mut self.kept), self.quote.take());
         self.close_edit(window, cx);
         self.transcript.end_edit();
         cx.emit(ChatEvent::Sent);
         // The draft isn't a part of this.
-        let draft = (std::mem::take(&mut self.attachments), std::mem::replace(&mut self.kept, kept));
+        let files = (std::mem::take(&mut self.attachments), std::mem::replace(&mut self.kept, kept));
+        let draft = std::mem::replace(&mut self.quote, quote);
         self.send(words, window, cx);
-        (self.attachments, self.kept) = draft;
+        (self.attachments, self.kept) = files;
+        self.quote = draft;
     }
 
     /// Finds out what became of a change that the app has a copy of, from the snapshot of the chat.
@@ -485,6 +525,7 @@ impl ChatView {
         let (Some(copy), Some(gateway)) = (copy, self.gateway.clone()) else { return };
         let Some(old) = copy.replaces() else { return };
         let (chat, id) = (self.key.clone(), copy.id());
+        self.transcript.set_quote(&id, copy.quote());
         self.transcript.start_replacing(old, &id, copy.shown());
         self.looking = None;
         let subscription = self.subscription.clone();
@@ -534,15 +575,24 @@ impl ChatView {
     /// Puts a change that wasn't saved on the disk, since the message box goes away.
     pub(super) fn keep_edit(&self, cx: &mut App) {
         let (Some(id), None) = (self.edited_queued(), Resends::of(&self.key, cx)) else { return };
-        let box_has = || (self.composer.read(cx).value().to_string(), self.kept.clone());
-        let (words, kept) = self.answer_box.put_aside_words().unwrap_or_else(box_has);
+        let box_has = || (self.composer.read(cx).value().to_string(), self.kept.clone(), self.quote.clone());
+        let (words, kept, now) = self.answer_box.put_aside_words().unwrap_or_else(box_has);
         let editing = self.editing.as_ref().or_else(|| self.answer_box.put_aside_edit());
-        let Some(Target::Waiting { before, .. }) = editing.map(|it| &it.of) else { return };
-        if words.trim().is_empty() || !is_changed(before, &words, &kept) {
+        let Some(Target::Waiting { before, quote, has_dropped, .. }) = editing.map(|it| &it.of) else {
+            return;
+        };
+        let is_same = now == *quote && !has_dropped && !is_changed(before, &words, &kept);
+        if words.trim().is_empty() || is_same {
             return;
         }
         let name = (self.key.clone(), self.title.clone());
-        let copy = Resend::of_change(name, id.to_owned(), self.params(json!({})), &words, &kept);
+        let copy = Resend::of_change(
+            name,
+            id.to_owned(),
+            self.change_params(quote, *has_dropped, &now),
+            &words,
+            &kept,
+        );
         drop(Resends::start(copy, Bytes::new(), cx));
     }
 
@@ -591,6 +641,19 @@ mod tests {
     /// The app ends, and starts again.
     fn restarted(copy: &Resend) -> Resend {
         serde_json::from_str(&serde_json::to_string(copy).unwrap()).unwrap()
+    }
+
+    /// Hermes keeps what it has if the field isn't there, and forgets it with `null`.
+    #[test]
+    fn says_only_what_is_known_of_the_quote() {
+        let quote = json!({"author": "user", "excerpt": "One", "message_id": "m", "row_id": 1});
+        let some = Quote::parse(&quote);
+        assert_eq!(quote_change(&some, false, &some), Some(quote.clone()));
+        assert_eq!(quote_change(&None, false, &some), Some(quote));
+        assert_eq!(quote_change(&some, false, &None), Some(Value::Null));
+        // It was taken away before the app ended.
+        assert_eq!(quote_change(&None, true, &None), Some(Value::Null));
+        assert_eq!(quote_change(&None, false, &None), None);
     }
 
     #[test]

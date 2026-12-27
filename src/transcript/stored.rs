@@ -1,10 +1,11 @@
 //! Turns the stored rows of a chat into its entries, and finds out what they say about a turn that failed.
 
-use super::{Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, string};
+use super::{Entry, Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, string};
 use crate::{
     failure::{Failure, Turn},
     ids::SubmissionId,
     joined::{self, Part},
+    quote::Quote,
     refs,
 };
 use serde_json::{Value, json};
@@ -42,8 +43,8 @@ impl Transcript {
                 self.push_result(result);
             }
             reader.place = self.entries.len();
-            for item in reader.read(row) {
-                self.push(item);
+            for entry in self.entries_of(row, &mut reader) {
+                self.entries.push(entry);
             }
             let submission = string(&row["display_metadata"], "submission_id");
             let is_start = string(row, "role") == "user" && string(row, "display_kind") != "steer";
@@ -94,11 +95,20 @@ impl Transcript {
         }
     }
 
+    fn entries_of(&mut self, row: &Value, reader: &mut Reader) -> Vec<Entry> {
+        let mut quote = quote(row);
+        let mut entry = |item| {
+            let is_question = matches!(item, Item::User(_) | Item::Said(_));
+            let quote = quote.take_if(|_| is_question);
+            Entry { row: row["row_id"].as_i64(), quote, ..self.entry(item) }
+        };
+        reader.read(row).into_iter().map(&mut entry).collect()
+    }
+
     /// Adds older rows at the start, and returns the number of new entries.
     pub fn prepend(&mut self, rows: &[Value]) -> usize {
         let mut reader = Reader::default();
-        let older: Vec<_> =
-            rows.iter().flat_map(|row| reader.read(row)).map(|item| self.entry(item)).collect();
+        let older: Vec<_> = rows.iter().flat_map(|row| self.entries_of(row, &mut reader)).collect();
         let count = older.len();
         self.entries.splice(0..0, older);
         for index in [self.segment.as_mut().and_then(|it| it.entry.as_mut()), self.thinking.as_mut()]
@@ -109,6 +119,11 @@ impl Transcript {
         }
         count
     }
+}
+
+/// What the message in this row answers, if the user replied to one message.
+pub fn quote(row: &Value) -> Option<Quote> {
+    Quote::parse(&row["display_metadata"]["reply_to"])
 }
 
 /// The time of the last message of the user among stored rows.
@@ -459,6 +474,30 @@ mod tests {
         assert_eq!(brief(agents), "News from 3 subagents");
         assert_eq!(brief("[Something new]"), "[Something new]");
         assert_eq!(brief("The background process (exit code 1)"), "The background process (exit code 1)");
+    }
+
+    #[test]
+    fn rows_have_what_they_answer() {
+        let quote = json!({"author": "user", "excerpt": "One", "message_id": "m", "row_id": 1});
+        let row = |id: i64, role: &str, meta: Value| json!({"row_id": id, "role": role, "text": "Words", "display_metadata": meta});
+        let rows = [
+            row(1, "user", Value::Null),
+            row(2, "assistant", json!({"reply_to": quote})),
+            row(3, "user", json!({"reply_to": quote})),
+            row(4, "user", json!({"reply_to": {"author": "user", "excerpt": "One"}})),
+        ];
+        let known = |chat: &Transcript| {
+            chat.entries().iter().map(|it| (it.row, it.quote.is_some())).collect::<Vec<_>>()
+        };
+        let all = [(Some(1), false), (Some(2), false), (Some(3), true), (Some(4), false)];
+        let mut chat = Transcript::default();
+        chat.replace(&rows);
+        assert_eq!(known(&chat), all);
+        // The older part is read later.
+        let mut chat = Transcript::default();
+        chat.replace(&rows[3..]);
+        chat.prepend(&rows[..3]);
+        assert_eq!(known(&chat), all);
     }
 
     #[test]

@@ -261,7 +261,7 @@ impl RoomView {
                     let from = div().max_w_full().truncate().pb_1().text_xs().child(from);
                     div().flex().justify_end().text_color(theme.muted).child(from)
                 });
-                div().children(from).child(user_message(files, text, None, theme)).into_any_element()
+                div().children(from).child(user_message(files, None, text, None, theme)).into_any_element()
             }
             Kind::Member(message) => self.message(key, is_first, &message, theme, cx),
             Kind::Notice(text) => {

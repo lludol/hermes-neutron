@@ -5,6 +5,7 @@ use super::{
     ChatView,
     cards::{rows_height, rows_width, scrolling_rows},
     guard::{Look, guard},
+    reply::quote_line,
 };
 use crate::{
     gateway::Refusal,
@@ -330,11 +331,14 @@ impl ChatView {
             }));
         let cancel = guard(div().child(cancel), cancel_look);
         let text = div()
-            .flex_1()
             .min_w_0()
             .text_color(theme.text)
             .when(!is_open, |text| text.line_clamp(lines).text_ellipsis())
             .child(SharedString::from(text));
+        // The queue of Hermes doesn't say it for the messages of other apps.
+        let quote = self.transcript.quote_of(&message.submission);
+        let quote = quote.map(|it| quote_line(SharedString::from(format!("quote-{submission}")), it, theme));
+        let text = div().flex_1().min_w_0().flex().flex_col().children(quote).child(text);
         let icon = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
         let sign = is_long.then(|| Icon::new(icon).xsmall().mt(rems(0.3125)));
         let edit = edit.map(IntoElement::into_any_element);

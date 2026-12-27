@@ -7,6 +7,7 @@ use super::{ChatView, guard::LOOK, rewrite::Editing};
 use crate::{
     attachment::Attachment,
     ids::RequestId,
+    quote::Quote,
     refs::Kept,
     theme::{Theme, title_tooltip},
     transcript::Prompt,
@@ -58,11 +59,13 @@ pub struct Unsent {
     pub answers: String,
     /// The files that go with the text.
     pub attachments: Vec<Attachment>,
+    /// The message that it answers.
+    pub quote: Option<Quote>,
 }
 
 impl Unsent {
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty()
+        self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty() && self.quote.is_none()
     }
 }
 
@@ -82,6 +85,7 @@ struct Draft {
     text: String,
     attachments: Vec<Attachment>,
     kept: Vec<Kept>,
+    quote: Option<Quote>,
     editing: Option<Editing>,
 }
 
@@ -119,10 +123,10 @@ impl AnswerBox {
         self.draft.as_ref()?.editing.as_ref()
     }
 
-    /// Its words and files.
-    pub fn put_aside_words(&self) -> Option<(String, Vec<Kept>)> {
+    /// Its words and files, and what it answers.
+    pub fn put_aside_words(&self) -> Option<(String, Vec<Kept>, Option<Quote>)> {
         let draft = self.draft.as_ref().filter(|it| it.editing.is_some())?;
-        Some((draft.text.clone(), draft.kept.clone()))
+        Some((draft.text.clone(), draft.kept.clone(), draft.quote.clone()))
     }
 
     /// What was typed for a question before is back in the box.
@@ -214,7 +218,8 @@ impl ChatView {
 
     /// Nothing is in the box, or on its way there.
     fn is_box_empty(&self, cx: &gpui::App) -> bool {
-        let has_draft = self.has_files() || self.attaching > 0 || self.editing.is_some();
+        let has_draft =
+            self.has_files() || self.attaching > 0 || self.editing.is_some() || self.quote.is_some();
         !has_draft && !self.is_preparing && self.composer.read(cx).value().is_empty()
     }
 
@@ -261,6 +266,7 @@ impl ChatView {
             text: self.composer.read(cx).value().to_string(),
             attachments: std::mem::take(&mut self.attachments),
             kept: std::mem::take(&mut self.kept),
+            quote: self.quote.take(),
             editing: self.editing.take(),
         });
         self.answer_box.question = asked;
@@ -294,6 +300,7 @@ impl ChatView {
         }
         self.attachments.splice(0..0, draft.attachments);
         self.kept.splice(0..0, draft.kept);
+        self.quote = self.quote.take().or(draft.quote);
         self.editing = draft.editing;
         let text = if typed.trim().is_empty() { draft.text } else { joined(&draft.text, &typed) };
         self.write(text, window, cx);
@@ -320,18 +327,20 @@ impl ChatView {
 
     /// Takes a message back that wasn't sent, if the box is for an answer or for a change of a waiting message now. It
     /// comes after that.
-    pub(super) fn put_aside(&mut self, text: &str, kept: &[Kept]) -> bool {
+    pub(super) fn put_aside(&mut self, text: &str, kept: &[Kept], quote: &Option<Quote>) -> bool {
         let put_aside = self.answer_box.draft.as_mut().and_then(|it| it.editing.as_mut());
         let mut editing = self.editing.as_mut().or(put_aside);
         if let Some(editing) = editing.take_if(|it| it.waiting().is_some()) {
             editing.draft = joined(text, &editing.draft).into();
             editing.kept.splice(0..0, kept.iter().cloned());
+            editing.quote = editing.quote.take().or(quote.clone());
             return true;
         }
         if self.answer_box.is_open() {
             let draft = self.answer_box.draft.get_or_insert_default();
             draft.text = joined(text, &draft.text);
             draft.kept.splice(0..0, kept.iter().cloned());
+            draft.quote = draft.quote.take().or(quote.clone());
         }
         self.answer_box.is_open()
     }
@@ -348,13 +357,14 @@ impl ChatView {
         if let Some(words) = sent.or(answers.returned.take().map(|(_, words)| words)) {
             answers.keep(&words);
         }
-        let Draft { text, editing, attachments, .. } = answers.draft.unwrap_or_default();
-        let (before, mut files) = editing.map_or((text.into(), attachments), Editing::into_draft);
-        let typed = (typed, std::mem::take(&mut self.attachments));
-        let (now, others) = self.editing.take().map_or(typed, Editing::into_draft);
+        let Draft { text, editing, attachments, quote, .. } = answers.draft.unwrap_or_default();
+        let put_aside = (text.into(), attachments, quote);
+        let (before, mut files, first) = editing.map_or(put_aside, Editing::into_draft);
+        let typed = (typed, std::mem::take(&mut self.attachments), self.quote.take());
+        let (now, others, quote) = self.editing.take().map_or(typed, Editing::into_draft);
         files.extend(others);
         let text = if before.is_empty() { now } else { joined(&before, &now).into() };
-        Unsent { text, answers: answers.kept, attachments: files }
+        Unsent { text, answers: answers.kept, attachments: files, quote: quote.or(first) }
     }
 
     /// Whether the user wrote or added something here that Hermes doesn't have for sure.
@@ -371,6 +381,7 @@ impl ChatView {
         self.set_draft(unsent.text, window, cx);
         self.answer_box.kept = unsent.answers;
         self.attachments = unsent.attachments;
+        self.quote = unsent.quote;
     }
 
     /// The answers that Hermes may have. They go into the box only by a click, so that Enter alone sends none twice.

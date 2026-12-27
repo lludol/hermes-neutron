@@ -27,6 +27,7 @@ mod page;
 mod picture;
 mod preferences;
 mod projects;
+mod quote;
 #[cfg(test)]
 mod random;
 mod refs;

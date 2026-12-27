@@ -1,6 +1,6 @@
 # Messages, the queue and the to-do list
 
-Read this before you change what the chat shows for a message or a notice, the queue, or the to-do list.
+Read this before you change what the chat shows for a message or a notice, the queue, a reply to one message, or the to-do list.
 
 ## Messages and the queue
 
@@ -11,6 +11,14 @@ Read this before you change what the chat shows for a message or a notice, the q
 - A message of the queue that was pushed stays there until the turn reads it, since Hermes gives it back if the turn ends before that. Hermes doesn't say when it reads it. So `take_due` in `src/transcript/queue.rs` takes the first words after the tools for it, and what Hermes says of the queue decides. One that names files can't be pushed, since Hermes would get only their names.
 - Only the top message of the queue has the arrow that pushes it, so that none is read before an earlier one: the first that wasn't pushed yet (`Transcript::top`). Only the last one has the pencil, since a changed message goes to the end (`Transcript::last`), and one that is still on its way to Hermes counts as behind. If that one can't be pushed or changed, the button is disabled and its tooltip says why, by the rules of `queued_controls` in Hermes. The next message can come under the pointer, so the arrow and each button that cancels one have the `guard` of the cards, with a look for each message, and take no second click of a double click. A change that was begun stays open if others come behind its message, also after a start, and the pencil stays there.
 - A message of the queue that the user changes is cancelled by Hermes, and a new one comes at the end of the queue. The queue, the end of the old one, the start of the new one and the answer can come in any order, and `src/transcript/edited.rs` shows exactly one of the two. What the user wrote is in the message box or in the copy of `src/chat/resend.rs`, which is on the disk before Hermes is asked. If it isn't sure what became of it, the app asks again with the same ids: `src/chat/waiting.rs`. Until Hermes says that it doesn't have the new one, or its queue and the rows of the chat show it, that can't be dismissed, however long it takes, since Enter would send the words once more. If the old one has started, Enter does nothing, and only “Send as new” sends the text.
+
+## A reply to one message
+
+- What a message answers (`reply_to`) is a `Quote` of `src/quote.rs`, and goes wherever the words go: the draft, the queue, a change, Edit, Retry, and the copy on the disk. Only the user takes it away, or a Hermes that doesn't know it.
+- A Hermes that doesn't know `reply_to` refuses the whole message: `src/chat/reply.rs`. The words come back, nothing is sent again without a click, and “Reply” is gone for as long as this connection lasts.
+- The queue of Hermes doesn't tell what a message answers. If the app doesn't know it, a change leaves the field out, and Hermes keeps what it has. Only what the user took away is sent as `null`: `quote_change` in `src/chat/waiting.rs`.
+- A click on what a message answers goes there only if that message is loaded and it is surely the right one, by its row, or by its words if only one message has them. Otherwise the line takes no click.
+- Escape ends the change of a message first, and only then takes away what the next one answers. It never touches the words.
 
 ## The to-do list
 

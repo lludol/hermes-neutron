@@ -13,7 +13,8 @@ use crate::{
     transcript::{Item, Tool, ToolState},
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, rems,
+    AnyElement, Context, Div, Entity, FontWeight, Hsla, Rems, SharedString, Stateful, Window, div,
+    prelude::*, rems,
 };
 use gpui_kit::{
     base::{TextView, TextViewState},
@@ -33,6 +34,9 @@ const FORMATTED_ABOVE: usize = 30;
 
 /// How much text of the newest replies is formatted before a chat is drawn. It fills a tall window.
 const FORMATTED_FIRST: usize = 12_000;
+
+/// The space at both sides of the messages, `px_5`.
+const ROW_SPACE: Rems = rems(1.25);
 
 /// How long a chat waits for that at most.
 const MAX_FORMATTING: Duration = Duration::from_millis(200);
@@ -190,7 +194,11 @@ impl ChatView {
                         None => text,
                     }
                 });
-                user_message(files, text, self.rewrite_buttons(index, cx), theme).into_any_element()
+                let quote = self.quoted_line(index, theme, cx).map(IntoElement::into_any_element);
+                let reply = self.reply_button(index, cx).filter(|_| text.is_some());
+                let buttons = self.rewrite_buttons(index, cx).into_iter().flatten();
+                let buttons = div().flex().flex_none().children(buttons).children(reply);
+                user_message(files, quote, text, Some(buttons), theme).into_any_element()
             }
             Item::Assistant(text) => {
                 let is_open = self.open_reply == Some(key);
@@ -223,7 +231,8 @@ impl ChatView {
                         .child(block)
                         .into_any_element()
                 };
-                LazyColumn::new(reply.heights.clone(), block).into_any_element()
+                let reply = LazyColumn::new(reply.heights.clone(), block).into_any_element();
+                self.with_reply_button(index, reply, cx)
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, cx),
             Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
@@ -257,7 +266,28 @@ impl ChatView {
             .when(!is_line_here && is_after_line, |it| it.pt_3())
             .when(is_line_here && self.expanded.contains(&key), |it| it.pb_2())
             .children(older)
-            .child(content)
+            .map(|it| match self.is_marked(key) {
+                // Around the text, so that nothing moves.
+                true => {
+                    let mark = div().absolute().inset(rems(-0.5)).rounded_md().bg(theme.hit());
+                    it.child(div().relative().child(mark).child(content))
+                }
+                false => it.child(content),
+            })
+            .into_any_element()
+    }
+
+    /// A reply with its button in the space at its left, at its end, where it covers nothing and moves nothing.
+    fn with_reply_button(&self, index: usize, reply: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let Some(button) = self.reply_button(index, cx) else { return reply };
+        let button = div().absolute().left_0().bottom_0().invisible().child(button);
+        div()
+            .relative()
+            .group("reply")
+            .ml(-ROW_SPACE)
+            .pl(ROW_SPACE)
+            .child(reply)
+            .child(button.group_hover("reply", |style| style.visible()))
             .into_any_element()
     }
 
