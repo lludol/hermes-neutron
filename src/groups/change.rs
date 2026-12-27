@@ -102,6 +102,13 @@ impl Changes {
         self.going.get(room).map(|(change, _)| *change)
     }
 
+    /// Nobody waits any more for new notes that are on their way.
+    pub fn stop_notes(&mut self, room: &RoomId) {
+        if self.now(room) == Some(Change::Notes) {
+            self.going.remove(room);
+        }
+    }
+
     /// A row stays where it is until its change is over.
     pub fn hold(&self, rooms: &mut [Room]) {
         for room in rooms {
@@ -275,6 +282,7 @@ fn what_is_lost(
     places: &[SharedString],
     status: Option<Status>,
     message: Option<bool>,
+    has_said: bool,
 ) -> String {
     let places = if places.is_empty() { String::new() } else { format!(" on {}", words::names(places)) };
     let mut text = format!(
@@ -297,7 +305,8 @@ fn what_is_lost(
         true => "Your unsent message is lost too.",
         false => "Your message that may not have arrived is lost too.",
     });
-    for more in work.into_iter().chain(message) {
+    let said = has_said.then_some("What you said in it isn't written down yet, and is lost too.");
+    for more in work.into_iter().chain(message).chain(said) {
         text += &format!("\n\n{more}");
     }
     text
@@ -348,7 +357,13 @@ pub fn add_group_menu(
     });
     let menu = menu.item(rename).when(has_agents, |menu| menu.item(agents));
     let menu = notes::add_item(menu, groups, room, problem.is_some(), cx);
-    let menu = menu.item(item("Delete…", ask_to_delete).danger());
+    let menu = menu.item(
+        item("Delete…", |groups, room, _, cx| {
+            // What the user said in it is only known where the tabs are.
+            groups.update(cx, |_, cx| cx.emit(GroupsEvent::Delete(room.clone())));
+        })
+        .danger(),
+    );
     match problem {
         Some(problem) => menu.separator().label(problem),
         None => menu,
@@ -372,7 +387,14 @@ fn ask_for_name(
     });
 }
 
-fn ask_to_delete(groups: &Entity<Groups>, room: &RoomRef, window: &mut Window, cx: &mut App) {
+/// `has_said` is whether the user said something there that isn't written down yet.
+pub fn ask_to_delete(
+    groups: &Entity<Groups>,
+    room: &RoomRef,
+    has_said: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let this = groups.read(cx);
     let Ok(home) = this.home_of(&room.room.id) else { return };
     let message = this.outbox.get(&room.room.id).filter(|it| !matches!(it.stage, Stage::Arrived(_)));
@@ -382,7 +404,7 @@ fn ask_to_delete(groups: &Entity<Groups>, room: &RoomRef, window: &mut Window, c
     let has_machines = this.sidebar.read(cx).has_machines();
     let places = if has_machines { this.places(&home) } else { Vec::new() };
     let status = this.statuses.get(&room.room.id).copied();
-    let mut text = what_is_lost(&home.room.name, &places, status, message);
+    let mut text = what_is_lost(&home.room.name, &places, status, message, has_said);
     if this.has_unsaved_notes(&room.room.id, cx) {
         text += "\n\nWhat you changed in its purpose and notes isn't saved, and is lost too.";
     }
@@ -456,6 +478,10 @@ impl Groups {
         let known = machine.and_then(|it| it.rooms.iter().find(|room| room.key.id == key.id));
         let is_behind = shown.zip(known).is_some_and(|(shown, known)| has_newer_agents(known, shown));
         self.changes.blocker(&key.id).or(is_behind.then_some(CHANGING))
+    }
+
+    pub fn is_deleting(&self, room: &RoomId) -> bool {
+        self.changes.now(room) == Some(Change::Delete)
     }
 
     /// The other machines with agents of a room.
@@ -984,21 +1010,23 @@ mod tests {
 
     #[test]
     fn says_what_is_lost() {
-        let text = what_is_lost("Trip", &["Home".into(), "Server".into()], Some(Status::Idle), None);
+        let text = what_is_lost("Trip", &["Home".into(), "Server".into()], Some(Status::Idle), None, false);
         assert_eq!(
             text,
             "This deletes “Trip” and its whole history for you and its agents on Home and Server. Files and notes \
              that the agents made elsewhere stay. This can't be undone."
         );
-        let text = what_is_lost("Trip", &[], Some(Status::Working), Some(false));
+        let text = what_is_lost("Trip", &[], Some(Status::Working), Some(false), false);
         assert!(text.contains("you and its agents. ") && text.contains("Its agents are still working."));
         assert!(text.ends_with("Your message that may not have arrived is lost too."));
-        let text = what_is_lost("Trip", &[], Some(Status::Waiting), None);
+        let text = what_is_lost("Trip", &[], Some(Status::Waiting), None, false);
         assert!(text.contains("Its agents are waiting or paused.") && !text.contains("working"));
-        let text = what_is_lost("Trip", &[], None, Some(true));
+        let text = what_is_lost("Trip", &[], None, Some(true), false);
         assert!(
             text.contains("If its agents are working") && text.ends_with("Your unsent message is lost too.")
         );
+        let text = what_is_lost("Trip", &[], Some(Status::Idle), None, true);
+        assert!(text.ends_with("What you said in it isn't written down yet, and is lost too."));
     }
 
     #[test]

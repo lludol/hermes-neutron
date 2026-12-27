@@ -7,7 +7,7 @@
 //! What the user typed stays here until it is saved or discarded, also if the dialog is closed.
 
 use super::{
-    Groups,
+    Groups, Machine,
     change::{Change, Failure, Notice, event_at, failure, has_method, why},
     rooms::{RoomKey, RoomRef},
     setup::Calls,
@@ -211,9 +211,45 @@ fn open(groups: &Entity<Groups>, room: &RoomRef, window: &mut Window, cx: &mut A
     });
 }
 
+/// Whether a room goes with this machine: no other one is `leading` to it. If none is, it is the one where the room was.
+fn is_last<'a>(
+    machine: &SharedString,
+    was_at: &SharedString,
+    leading: impl Iterator<Item = &'a SharedString>,
+) -> bool {
+    let mut leading = leading.peekable();
+    if leading.peek().is_none() { was_at == machine } else { leading.all(|it| it == machine) }
+}
+
 impl Groups {
     pub(super) fn has_unsaved_notes(&self, room: &RoomId, cx: &App) -> bool {
         self.notes.get(room).is_some_and(|notes| notes.read(cx).is_unsaved(cx))
+    }
+
+    /// The groups whose purpose or notes end with the app as the user wrote them, or with this machine.
+    pub fn notes_only_here(&self, machine: Option<&SharedString>, cx: &App) -> Vec<SharedString> {
+        let notes = self.notes.values().map(|notes| notes.read(cx)).filter(|notes| notes.is_only_here(cx));
+        let goes = |room: &RoomRef| machine.is_none_or(|machine| self.goes_with(&room.room, machine));
+        let mut titles =
+            notes.filter(|it| goes(&it.room)).map(|it| self.title_of(&it.room)).collect::<Vec<_>>();
+        titles.sort();
+        titles
+    }
+
+    /// Whether nobody can get to a room without this machine.
+    fn goes_with(&self, room: &RoomKey, machine: &SharedString) -> bool {
+        let leads = |it: &&Machine| it.rooms.iter().any(|it| it.key.id == room.id);
+        is_last(machine, &room.machine, self.machines.iter().filter(leads).map(|it| &it.id))
+    }
+
+    /// The user agreed that these go with the machine.
+    pub(super) fn drop_notes(&mut self, machine: &SharedString, cx: &App) {
+        let rooms = self.notes.values().map(|notes| notes.read(cx).room.room.clone());
+        for room in rooms.filter(|room| self.goes_with(room, machine)).collect::<Vec<_>>() {
+            self.notes.remove(&room.id);
+            // What is being saved ends with them.
+            self.changes.stop_notes(&room.id);
+        }
     }
 }
 
@@ -228,6 +264,13 @@ struct Theirs {
     texts: Texts,
     /// The words of the user took its place already.
     is_replaced: bool,
+}
+
+/// Whether Hermes doesn't have what is in the fields.
+fn differs(base: Option<&Texts>, theirs: Option<&Theirs>, mine: &Texts) -> bool {
+    // What they wrote is there now, unless the words of the user have replaced it.
+    let theirs = theirs.filter(|theirs| !theirs.is_replaced).map(|theirs| &theirs.texts);
+    theirs.or(base).is_some_and(|now| now != mine)
 }
 
 /// The content of the dialog.
@@ -283,6 +326,11 @@ impl Notes {
     /// Whether there are words here that Hermes doesn't have.
     fn is_unsaved(&self, cx: &App) -> bool {
         self.theirs.is_some() || self.base.as_ref().is_some_and(|base| *base != self.mine(cx))
+    }
+
+    /// Whether what the user wrote is nowhere else, also while it is being saved.
+    fn is_only_here(&self, cx: &App) -> bool {
+        differs(self.base.as_ref(), self.theirs.as_ref(), &self.mine(cx))
     }
 
     fn is_doing(&self, work: Work) -> bool {
@@ -728,6 +776,29 @@ mod tests {
         assert!(matches!(result, Err(Failure::Refused(_))) && sent.is_none() && fake.now() == base);
         assert!(Texts::parse(&json!({"routing": "auto"})).is_none(), "they aren't empty, but missing");
         assert!(has_notes(&json!({"methods": ["groups.context"]})) && !has_notes(&json!({"methods": []})));
+    }
+
+    #[test]
+    fn only_words_that_hermes_lacks_are_lost() {
+        let (base, mine, other) = (texts("Trip", "Old"), texts("Trip", "Mine"), texts("Trip", "Theirs"));
+        assert!(!differs(None, None, &texts("", "")), "nothing was read yet");
+        assert!(!differs(Some(&base), None, &base) && differs(Some(&base), None, &mine));
+        assert!(!differs(Some(&base), None, &texts(" Trip", "Old\n")), "Hermes keeps it like this");
+        let theirs = |is_replaced| Theirs { texts: other.clone(), is_replaced };
+        assert!(differs(Some(&base), Some(&theirs(false)), &mine));
+        assert!(!differs(Some(&base), Some(&theirs(false)), &other), "the user wrote the same since");
+        // The words of the user are saved, and only theirs were replaced.
+        assert!(!differs(Some(&mine), Some(&theirs(true)), &mine));
+        assert!(differs(Some(&mine), Some(&theirs(true)), &base));
+    }
+
+    #[test]
+    fn notes_go_only_with_the_last_machine_of_a_group() {
+        let [home, server, other] = ["home", "server", "other"].map(SharedString::from);
+        assert!(is_last(&home, &home, [&home].into_iter()));
+        assert!(!is_last(&home, &home, [&home, &server].into_iter()), "the other one leads to it too");
+        assert!(!is_last(&other, &home, [&home].into_iter()));
+        assert!(is_last(&home, &home, [].into_iter()) && !is_last(&other, &home, [].into_iter()));
     }
 
     #[test]

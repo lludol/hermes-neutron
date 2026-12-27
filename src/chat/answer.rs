@@ -3,14 +3,7 @@
 //! answer. In the same way, an answer that comes too late never goes out as a message without a word about it. One
 //! that Hermes may have already stays out of the box, so that it isn't sent twice.
 
-use super::{
-    ChatView,
-    dictate::{Meant, Said},
-    follow::Correction,
-    guard::LOOK,
-    rewrite::Editing,
-    side,
-};
+use super::{ChatView, follow::Correction, guard::LOOK, rewrite::Editing, side};
 use crate::{
     attachment::Attachment,
     goal::Kind,
@@ -19,6 +12,7 @@ use crate::{
     refs::Kept,
     theme::{Theme, title_tooltip},
     transcript::Prompt,
+    voice::{Dictates, Meant, dictate::Said},
 };
 use gpui::{Context, Div, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{
@@ -169,7 +163,8 @@ fn place(meant: &Meant, current: &Meant, asked: Option<&RequestId>) -> Place {
     }
 }
 
-fn joined(first: &str, second: &str) -> String {
+/// Two texts of the user as one, with an empty line between them.
+pub fn joined(first: &str, second: &str) -> String {
     [first.trim(), second.trim()].into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
@@ -409,7 +404,7 @@ impl ChatView {
     }
 
     /// What the text in the box is for now.
-    pub(super) fn box_is_for(&self) -> Meant {
+    pub(super) fn composer_is_for(&self) -> Meant {
         match &self.answer_box.question {
             Some(question) => Meant::Answer(question.clone()),
             None => self.editing.as_ref().map(Editing::meant).unwrap_or_default(),
@@ -420,7 +415,7 @@ impl ChatView {
     /// were said for, and never go out as a message without a word about it. If not, this keeps them.
     pub(super) fn takes_dictated(&mut self, meant: &Meant, words: &str) -> bool {
         let asked = self.question().map(|prompt| &prompt.id);
-        let current = self.box_is_for();
+        let current = self.composer_is_for();
         match place(meant, &current, asked) {
             Place::Box => return true,
             Place::Late => {

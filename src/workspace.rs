@@ -43,6 +43,7 @@ use crate::{
     tiles::{Tab, TabRef, Tiles, TilesEvent},
     transcript::{Event, REQUEST},
     usage::Usage,
+    voice::Dictates,
     work::{self, Counts, Overviews},
 };
 use anyhow::Result;
@@ -370,9 +371,12 @@ impl Workspace {
             (Shortcut::AskAside, Some(Tab::Chat(chat))) => {
                 chat.update(cx, |chat, cx| chat.toggle_side(window, cx));
             }
-            // The microphone is only for a chat that the user sees, so this comes after it was covered.
+            // The microphone is only for a tab that the user sees, so this comes after it was covered.
             (Shortcut::Dictate, Some(Tab::Chat(chat))) => {
                 chat.update(cx, |chat, cx| chat.dictate_by_key(window, cx));
+            }
+            (Shortcut::Dictate, Some(Tab::Room(room))) => {
+                room.update(cx, |room, cx| room.dictate_by_key(window, cx));
             }
             (Shortcut::CloseTab, Some(tab)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.close(&tab, window, cx));
@@ -381,7 +385,8 @@ impl Workspace {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
             (Shortcut::Find, Some(Tab::Routine(_)))
-            | (Shortcut::AskAside | Shortcut::Dictate, Some(Tab::Room(_) | Tab::Routine(_)))
+            | (Shortcut::AskAside, Some(Tab::Room(_) | Tab::Routine(_)))
+            | (Shortcut::Dictate, Some(Tab::Routine(_)))
             | (_, None) => {}
         }
     }
@@ -1075,6 +1080,7 @@ impl Workspace {
         let kept = self.kept.remove(index);
         let connection = self.host(&chat.key.machine).and_then(|host| host.connection.clone());
         kept.update(cx, |kept, cx| {
+            kept.reopen(cx);
             kept.set_title(chat.title.clone(), cx);
             // Most kept chats don't come back on their own after a lost connection.
             if let Some((gateway, session)) = connection.filter(|_| !kept.is_connected()) {
@@ -1312,7 +1318,7 @@ impl Workspace {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
         for room in self.rooms_of(id, cx) {
-            room.update(cx, |room, cx| room.connected(gateway.clone(), cx));
+            room.update(cx, |room, cx| room.connected(gateway.clone(), session.clone(), cx));
         }
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
         self.inbox

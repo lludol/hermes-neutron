@@ -12,6 +12,7 @@ use crate::{
         title_tooltip,
     },
     transcript::{Item, Tool, ToolState},
+    voice::ReadsAloud,
 };
 use gpui::{
     AnyElement, Context, Div, ElementId, Entity, FontWeight, Hsla, Rems, SharedString, Stateful, Window, div,

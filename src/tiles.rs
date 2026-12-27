@@ -13,6 +13,7 @@ use crate::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
         profile_hue, routines_icon, terminal_icon, title_tooltip, voice_icon,
     },
+    voice::{Dictates, ReadsAloud},
 };
 use gpui::{
     Along, Anchor, AnyElement, App, Axis, Context, CursorStyle, Div, DragMoveEvent, Empty, Entity, EntityId,
@@ -647,8 +648,11 @@ impl Tiles {
             }
             Status::Idle => profile_dot(color).into_any_element(),
         };
-        let is_listening = tab.chat().is_some_and(|chat| chat.read(cx).is_listening());
-        let is_speaking = tab.chat().is_some_and(|chat| chat.read(cx).is_reading_aloud());
+        let (is_listening, is_speaking) = match tab {
+            Tab::Chat(chat) => (chat.read(cx).is_listening(), chat.read(cx).is_reading_aloud()),
+            Tab::Room(room) => (room.read(cx).is_listening(), room.read(cx).is_reading_aloud()),
+            Tab::Routine(_) => (false, false),
+        };
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet.
         let menu = tab_menu(tab, &self.sidebar, true).filter(|_| !tab.key(cx).2.is_empty());

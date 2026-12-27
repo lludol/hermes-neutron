@@ -11,6 +11,7 @@ pub mod outbox;
 mod send;
 mod state;
 mod view;
+mod voice;
 
 use self::{
     files::RoomFiles,
@@ -21,6 +22,7 @@ use self::{
 };
 use crate::{
     ago::now,
+    api::Session,
     attachment::Attachment,
     chat::{Reply, Status, Unsent},
     find::{Finder, Searched},
@@ -34,6 +36,7 @@ use crate::{
     preferences::Preferences,
     refs::{self, Part},
     theme::Theme,
+    voice::{ReadsAloud, Speech, Voice},
 };
 use anyhow::{Error, Result, bail};
 use futures::{FutureExt, select_biased};
@@ -83,6 +86,8 @@ pub struct RoomView {
     title: SharedString,
     groups: Entity<Groups>,
     gateway: Option<Arc<Gateway>>,
+    /// The login at the same machine.
+    session: Option<Session>,
     /// Why there is no connection.
     problem: Option<SharedString>,
     /// Who takes part, once that is known.
@@ -124,6 +129,8 @@ pub struct RoomView {
     seating: HashMap<MemberId, Option<SharedString>>,
     ticking: Option<Task<()>>,
     finder: Option<Finder>,
+    /// What the user dictates, and what is read aloud.
+    speech: Speech,
 }
 
 impl EventEmitter<RoomEvent> for RoomView {}
@@ -180,6 +187,7 @@ impl RoomView {
         })
         .detach();
         cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
+        cx.observe_global::<Voice>(|this, cx| this.follow_offer(cx)).detach();
         cx.subscribe(&groups, |this, _, event, cx| {
             if matches!(event, GroupsEvent::Changed(room) if *room == this.key.id) {
                 this.ask.try_send(()).ok();
@@ -198,6 +206,7 @@ impl RoomView {
             title,
             groups,
             gateway: None,
+            session: None,
             problem: None,
             room: None,
             former: Vec::new(),
@@ -227,6 +236,7 @@ impl RoomView {
             seating: HashMap::new(),
             ticking: None,
             finder: None,
+            speech: Speech::default(),
         }
     }
 
@@ -274,14 +284,22 @@ impl RoomView {
         self.composer.update(cx, |composer, cx| composer.focus(window, cx));
     }
 
-    /// Text that wasn't sent, for when the room is closed.
-    pub fn draft(&self, cx: &gpui::App) -> Unsent {
-        let text = self.composer.read(cx).value();
-        Unsent { text, attachments: self.attachments.clone(), ..Default::default() }
+    /// Ends the microphone and the voice, and returns what wasn't sent, for when the room is closed.
+    pub fn leave(&mut self, cx: &mut Context<Self>) -> Unsent {
+        self.stop_reading(cx);
+        let (said, text) = self.take_words(cx);
+        Unsent {
+            title: self.title.clone(),
+            text,
+            attachments: self.attachments.clone(),
+            said,
+            ..Default::default()
+        }
     }
 
     pub fn set_draft(&mut self, draft: Unsent, window: &mut Window, cx: &mut Context<Self>) {
         self.attachments = draft.attachments;
+        self.speech.dictation.put_back(draft.said);
         self.composer.update(cx, |composer, cx| composer.set_value(draft.text, window, cx));
     }
 
@@ -312,15 +330,17 @@ impl RoomView {
         cx.notify();
     }
 
-    pub fn connected(&mut self, gateway: Arc<Gateway>, cx: &mut Context<Self>) {
+    pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
         self.problem = None;
         self.files.update(cx, |files, _| files.set_gateway(Some(gateway.clone())));
         self.gateway = Some(gateway);
+        self.session = Some(session);
+        self.ask_offer(cx);
         self.open(cx);
     }
 
     pub fn disconnected(&mut self, problem: Option<SharedString>, cx: &mut Context<Self>) {
-        self.gateway = None;
+        (self.gateway, self.session) = (None, None);
         self.problem = problem;
         self.is_read = false;
         // Why there is no connection matters more now.
@@ -425,6 +445,10 @@ impl RoomView {
             self.room = Some(room);
         }
         if let Some(after) = read.start {
+            if self.log.epoch != self.state.epoch {
+                // The button that stops it would be below another answer.
+                self.stop_reading(cx);
+            }
             self.log.start(self.state.epoch, after);
             // The numbers can mean other events now.
             self.replies.clear();

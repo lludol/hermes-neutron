@@ -1,13 +1,11 @@
 //! The open chat: its messages, what Hermes does now, its questions, and the composer.
 
 mod access;
-mod aloud;
 mod answer;
 mod background;
 pub mod cards;
 mod command;
 mod context;
-mod dictate;
 mod entry;
 mod files_at;
 mod find;
@@ -34,13 +32,14 @@ mod side;
 mod sign_in;
 mod space;
 mod todo;
+mod voice;
 mod waiting;
 
 use crate::{
     ago::now,
     api::Session,
     attachment::{self, Attachment, Read, from_paths, readable_size},
-    device,
+    commands, device,
     files::Files,
     find::{Finder, Searched},
     gateway::{Gateway, Subscription},
@@ -58,12 +57,12 @@ use crate::{
     store,
     theme::{Theme, icon_slot, loader, message_box, paperclip_icon, stop_icon},
     transcript::{Change, Event, Item, Phase, Transcript},
-    voice::Voice,
+    voice::{Dictates, ReadsAloud, Speech, Voice},
     work,
 };
 pub use access::{MOVED, is_hidden, visible};
 use answer::AnswerBox;
-pub use answer::Unsent;
+pub use answer::{Unsent, joined};
 use anyhow::Result;
 use background::Background;
 use cards::{card_area, card_id, least_height, scroll_box};
@@ -330,7 +329,7 @@ pub struct ChatView {
     /// What Hermes goes on with by itself.
     goals: goal::Goals,
     /// What the user dictates, and what is read aloud.
-    speech: aloud::Speech,
+    speech: Speech,
     /// How high its parts were, which decides how high they can get.
     sizes: space::Drawn,
     /// How many lines the message box has at most now.
@@ -517,7 +516,7 @@ impl ChatView {
             saves: saved::Saves::default(),
             side: side::Side::default(),
             goals: goal::Goals::default(),
-            speech: aloud::Speech::default(),
+            speech: Speech::default(),
             sizes: space::Drawn::default(),
             rows: space::MOST_ROWS,
         }
@@ -687,6 +686,12 @@ impl ChatView {
         self.end_access(device::NOT_OPEN, cx);
         self.stop_listening("Stopped with its tab", cx);
         self.stop_reading(cx);
+        self.files.update(cx, |files, _| files.set_closed(true));
+    }
+
+    /// The closed chat gets a tab again.
+    pub fn reopen(&mut self, cx: &mut Context<Self>) {
+        self.files.update(cx, |files, _| files.set_closed(false));
     }
 
     /// Stops the chat's events, and returns the text that wasn't sent.
@@ -905,6 +910,12 @@ impl ChatView {
         self.commands.close();
         if self.is_changing_queued() {
             return self.save_queued(text, window, cx);
+        }
+        if question.is_none()
+            && self.is_changing_last()
+            && let Some(why) = commands::why_no_message(&text)
+        {
+            return self.note(&text, why, cx);
         }
         let is_message = question.is_none() && self.editing.is_none();
         let command = match is_message.then(|| self.take_command(&text, window, cx)) {

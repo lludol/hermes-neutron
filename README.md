@@ -23,7 +23,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud. Answer questions and permissions. Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID | |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits | |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read | |
-| **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see | Voice |
+| **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud | |
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) | |
 | **Your computer** | Commands and the screen, only after you allow it | |
 | **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
@@ -31,18 +31,13 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 ## Roadmap
 
-What comes next, more or less in this order. The names of the API are from Hermes 1.1.0, and from 1.1.1 where it says so.
+Everything that was planned works. What is left waits for something else, or is left out on purpose. The names of the API are from Hermes 1.1.0, and from 1.1.1 where it says so.
 
 <details>
-<summary>All planned features</summary>
-
-#### 1. Voice in groups
-
-- Dictate a message, and have an answer read aloud, as in a chat.
+<summary>What is left</summary>
 
 #### Later
 
-- Sign in to Nous and OpenAI Codex within the app, with a device code (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`). Hermes doesn't let other apps do that for Anthropic.
 - Delete the copies in `vendor/` when a release of GPUI uses the first Wayland seat ([zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205)) and doesn't read all fonts at the start ([zed-industries/gpui#92](https://github.com/zed-industries/gpui/issues/92)), see [`vendor/README.md`](vendor/README.md).
 - When GPUI doesn't need `zbus` 5 any more, or that has a fix for [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724), delete the exception for it in `deny.toml`.
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
@@ -59,6 +54,7 @@ Decided against:
 - Branching a chat, and undoing changes of files (`session.branch`, `rollback.*`).
 - Cleaning up empty and old chats at once (`/api/sessions/empty`, `/api/sessions/prune`): Hermes deletes old ones by itself, if you turn that on there (`sessions.auto_prune`, `retention_days`).
 - Stopping and going on with a message in one step (`session.redirect`): stopping already begins the message that waits, and keeps its files.
+- Signing in to Nous and OpenAI Codex within the app (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`): not needed for now, and Hermes doesn't let other apps do it for Anthropic.
 
 Whole areas that the app doesn't have, compared by the names in the API only:
 

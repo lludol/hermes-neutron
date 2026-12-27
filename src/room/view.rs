@@ -23,9 +23,10 @@ use crate::{
         Theme, icon_slot, loader, mention_icon, message_box, paperclip_icon, selectable, stop_icon,
         title_tooltip,
     },
+    voice::{Dictates, ReadsAloud},
 };
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, HighlightStyle, SharedString,
+    AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, HighlightStyle, Rems, SharedString,
     StyleRefinement, WeakEntity, Window, combine_highlights, div, img, prelude::*, rems,
 };
 use gpui_kit::component::{
@@ -52,6 +53,9 @@ impl Render for Messages {
     }
 }
 
+/// How large the picture of an agent is.
+const PICTURE: Rems = rems(1.5);
+
 /// The picture of an agent: its letters on its color.
 fn avatar(member: Option<&Member>, theme: Theme) -> Div {
     let color = member.map_or(theme.muted, |member| theme.tag(member.hue));
@@ -61,7 +65,7 @@ fn avatar(member: Option<&Member>, theme: Theme) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .size(rems(1.5))
+        .size(PICTURE)
         .rounded_md()
         .bg(color.opacity(0.15))
         .text_xs()
@@ -217,7 +221,7 @@ impl RoomView {
         let member = self.author(&message.member);
         let picture = match is_first {
             true => avatar(member, theme),
-            false => div().flex_none().w(rems(1.5)),
+            false => div().flex_none().w(PICTURE),
         };
         let has_text = !message.text.trim().is_empty();
         let content = div()
@@ -241,6 +245,8 @@ impl RoomView {
             return div().into_any_element();
         };
         let is_question = matches!(kind, Kind::User { .. });
+        let is_answer = matches!(&kind, Kind::Member(message) if !message.text.trim().is_empty());
+        let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
         let content = match kind {
             Kind::User { text, files, from } => {
                 let is_sent = key != super::log::PENDING;
@@ -291,11 +297,14 @@ impl RoomView {
             failure(format!("The older messages are missing. {error}").into(), retry, theme).mb_3()
         });
         column()
-            .pb_3()
+            .group("answer")
+            .when(aloud.is_none(), |it| it.pb_3())
             // Each question starts a new part of the talk, and so does each agent, but less so.
             .when(is_question, |it| it.pt_3())
             .children(older)
             .child(content)
+            // Below the text, which starts after the picture.
+            .children(aloud.map(|aloud| aloud.ml(PICTURE).pl_2()))
             .into_any_element()
     }
 
@@ -576,6 +585,7 @@ impl RoomView {
             .border_color(theme.border)
             .bg(theme.panel);
         self.with_picker(composer, theme, cx)
+            .children(self.voice_lines(theme, cx))
             .children(self.attachments(theme, cx))
             .child(text)
             .child(self.toolbar(theme, cx))
@@ -587,6 +597,7 @@ impl RoomView {
         let is_busy = matches!(self.status(), Status::Working | Status::Waiting);
         // What the user wrote can still be sent while the agents work.
         let can_stop = is_empty && is_busy;
+        let missing = self.speech.dictation.blocks_sending(false);
         let takes_files = self.takes_files();
         let attach = Button::new("attach").ghost().small().icon(paperclip_icon());
         let attach = attach
@@ -614,6 +625,7 @@ impl RoomView {
             .child(attach)
             .child(self.mention_button(cx))
             .child(div().flex_1().min_w_0().flex().px_1().children(audience))
+            .children(self.dictate_button(theme, cx))
             .child(match can_stop {
                 true => Button::new("stop")
                     .primary()
@@ -626,8 +638,8 @@ impl RoomView {
                     .primary()
                     .small()
                     .icon(IconName::ArrowUp)
-                    .tooltip("Send (Enter)")
-                    .disabled(is_empty || !self.is_ready(cx))
+                    .tooltip(missing.unwrap_or("Send (Enter)"))
+                    .disabled(is_empty || missing.is_some() || !self.is_ready(cx))
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
             })
     }
@@ -653,6 +665,7 @@ impl RoomView {
 impl Render for RoomView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
+        self.insert_dictated(window, cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
         let error = self.error.clone();
         let body = match &error {
@@ -681,7 +694,8 @@ impl Render for RoomView {
         let cannot_run = (self.is_live() && self.state.status.is_none()).then(|| cannot_run.into());
         let driver_error = self.state.error.as_ref().filter(|_| self.is_live());
         let driver_error = driver_error.map(|it| format!("Hermes couldn't start the agents: {it}").into());
-        let problems = [cannot_run, driver_error, self.act_error.clone()].into_iter().flatten();
+        let speech = [self.speech.dictation.error.clone(), self.speech.error.clone()];
+        let problems = [cannot_run, driver_error, self.act_error.clone()].into_iter().chain(speech).flatten();
         let problems =
             problems.map(|it: SharedString| div().px_2().text_xs().text_color(theme.error).child(it));
         let activity = self.activity(theme, cx);
@@ -689,7 +703,12 @@ impl Render for RoomView {
         let takes_files = self.takes_files();
         let failure = failure.map(IntoElement::into_any_element);
         let cards = [failure, self.question(theme, window, cx), self.uncertain(theme, window, cx)];
-        let cards = card_area(cards.into_iter().flatten().collect(), None, window, cx);
+        // What is below the cards gives way with them, so that a line about the voice never pushes the box out.
+        let missing = self.missing(theme, cx).into_iter().map(IntoElement::into_any_element);
+        let below =
+            [activity, self.paused(theme, cx)].into_iter().flatten().map(IntoElement::into_any_element);
+        let cards = cards.into_iter().flatten().chain(missing).chain(below).collect();
+        let cards = card_area(cards, None, window, cx);
         div()
             .size_full()
             .flex()
@@ -721,9 +740,6 @@ impl Render for RoomView {
                             .flex_col()
                             .gap_2()
                             .children(cards)
-                            .children(self.missing(theme, cx))
-                            .children(activity)
-                            .children(self.paused(theme, cx))
                             .children(problems)
                             .child(self.composer(theme, cx)),
                     )

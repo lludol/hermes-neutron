@@ -19,6 +19,7 @@ use super::{
 };
 use crate::{
     ago::now,
+    commands,
     gateway::{Gateway, Refusal},
     history::History,
     ids::{AdmissionId, SubmissionId},
@@ -402,6 +403,9 @@ impl ChatView {
         if is_same_quote && !is_changed(before, &words, &self.kept) {
             return self.cancel_edit(window, cx);
         }
+        if let Some(why) = commands::why_no_message(&words) {
+            return self.note(&words, why, cx);
+        }
         let Some(gateway) = self.gateway.clone() else { return };
         let (old, chat) = (old.clone(), self.key.clone());
         let name = (chat.clone(), self.title.clone());
@@ -486,6 +490,9 @@ impl ChatView {
         let is_meant = since.is_some_and(|since| since.elapsed() >= LOOK) && !self.can_save_queued();
         if !is_meant || !self.is_ready() || words.is_empty() && self.kept.is_empty() {
             return;
+        }
+        if let Some(why) = commands::why_no_message(&words) {
+            return self.note(&words, why, cx);
         }
         let (kept, quote) = (std::mem::take(&mut self.kept), self.quote.take());
         self.close_edit(window, cx);

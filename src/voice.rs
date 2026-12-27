@@ -1,8 +1,11 @@
 //! Speech: what the user dictates, and answers that are read aloud. Hermes turns the one into the other, with the
 //! service that is set there for the profile. This computer only records and plays.
 //!
-//! There is one microphone and one voice in the whole app.
+//! There is one microphone and one voice in the whole app. A chat and a group have both in the same way: what they do
+//! differently is in `Speaks`, and all else in `dictate` and `aloud`.
 
+mod aloud;
+pub mod dictate;
 pub mod play;
 mod program;
 pub mod record;
@@ -11,12 +14,13 @@ pub mod words;
 use crate::{
     api::{Request, Session, escape},
     aside::About,
-    chat::ChatView,
     config,
     ids::ProfileId,
     routines::calls::{Answer, send},
 };
-use gpui::{App, BorrowAppContext, Global, SharedString, WeakEntity};
+pub use aloud::{ReadsAloud, Speech};
+pub use dictate::{Dictates, Meant, insert};
+use gpui::{App, BorrowAppContext, Context, EntityId, Global, SharedString, Window};
 pub use program::end_all;
 use serde_json::{Value, json};
 use std::{
@@ -38,7 +42,7 @@ const TOO_OLD: &str = "This Hermes can't do that.";
 const ODD: &str = "Hermes gave an answer that this app doesn't understand.";
 
 /// A machine and a profile of it.
-type Key = (SharedString, ProfileId);
+pub type Key = (SharedString, ProfileId);
 
 /// Who turns speech into text, or text into speech.
 #[derive(Clone, Debug, PartialEq)]
@@ -69,12 +73,68 @@ struct Known {
 #[derive(Default)]
 pub struct Voice {
     known: HashMap<Key, Known>,
-    /// The chats that have the microphone and the voice, or had them last.
-    listener: Option<WeakEntity<ChatView>>,
-    speaker: Option<WeakEntity<ChatView>>,
+    /// Who has the microphone and the voice, or had them last.
+    listener: Option<Holder>,
+    speaker: Option<Holder>,
 }
 
 impl Global for Voice {}
+
+/// A chat or a group that has the microphone or the voice.
+struct Holder {
+    id: EntityId,
+    /// Takes both away from it. What was said to it stays there.
+    quiet: Box<dyn Fn(&mut App)>,
+}
+
+impl Holder {
+    fn of<T: Speaks>(cx: &Context<T>) -> Self {
+        let this = cx.weak_entity();
+        let quiet = move |cx: &mut App| _ = this.update(cx, |this, cx| this.fall_silent(cx));
+        Self { id: cx.entity_id(), quiet: Box::new(quiet) }
+    }
+}
+
+/// A chat or a group that the user can speak to, and that can read an answer aloud.
+pub trait Speaks: Sized + 'static {
+    fn speech(&self) -> &Speech;
+    fn speech_mut(&mut self) -> &mut Speech;
+    /// The machine and the profile that write down and read aloud here.
+    fn voice_key(&self) -> Key;
+    /// The login at this machine while it is connected.
+    fn voice_session(&self) -> Option<&Session>;
+    /// The name of this machine, if “Hermes” alone could be another one.
+    fn voice_machine(&self, _: &App) -> Option<SharedString> {
+        None
+    }
+    /// Whether the microphone can go on.
+    fn can_listen(&self, _: &App) -> bool {
+        self.voice_session().is_some()
+    }
+    /// The text of the answer in this entry.
+    fn answer_in(&self, entry: u64) -> Option<&str>;
+    /// Whether this answer is still being written.
+    fn is_unfinished(&self, _: u64) -> bool {
+        false
+    }
+    /// What the text in the message box is for now.
+    fn box_is_for(&self) -> Meant {
+        Meant::Message
+    }
+    /// Whether the cursor is in the field for questions on the side.
+    fn is_typing_aside(&self, _: &Window, _: &App) -> bool {
+        false
+    }
+    /// Puts the cursor into the message box, or into the field for questions on the side.
+    fn focus_field(&mut self, is_aside: bool, window: &mut Window, cx: &mut Context<Self>);
+    /// Whether the field for these words can take them now.
+    fn has_place_for(&self, meant: &Meant) -> bool;
+    fn place_words(&mut self, meant: &Meant, words: &str, window: &mut Window, cx: &mut Context<Self>);
+    /// The buttons below the answers came or went, which take space.
+    fn answers_changed(&mut self, cx: &mut Context<Self>);
+    /// Somebody else has the microphone or the voice now, which the tab shows too.
+    fn voice_changed(&mut self, cx: &mut Context<Self>);
+}
 
 impl Voice {
     pub fn offer(key: &Key, cx: &App) -> Offer {
@@ -111,14 +171,14 @@ impl Voice {
         .detach();
     }
 
-    /// Gives the microphone to a chat, and returns the one that had it.
-    pub fn listen(chat: WeakEntity<ChatView>, cx: &mut App) -> Option<WeakEntity<ChatView>> {
-        cx.default_global::<Self>().listener.replace(chat)
+    /// Gives the microphone to somebody, and returns who had it.
+    fn listen(holder: Holder, cx: &mut App) -> Option<Holder> {
+        cx.default_global::<Self>().listener.replace(holder)
     }
 
-    /// Gives the voice to a chat, or to none, and returns the one that had it.
-    pub fn speak(chat: Option<WeakEntity<ChatView>>, cx: &mut App) -> Option<WeakEntity<ChatView>> {
-        std::mem::replace(&mut cx.default_global::<Self>().speaker, chat)
+    /// Gives the voice to somebody, or to nobody, and returns who had it.
+    fn speak(holder: Option<Holder>, cx: &mut App) -> Option<Holder> {
+        std::mem::replace(&mut cx.default_global::<Self>().speaker, holder)
     }
 }
 
@@ -142,38 +202,49 @@ impl Service {
         Self::Web(name.to_owned().into())
     }
 
-    /// Where the sound of the user goes, in a few words and in a sentence.
-    pub fn hears(&self) -> (SharedString, SharedString) {
-        match self {
+    /// Where the sound of the user goes, in a few words and in a sentence. They name the `machine`, if there is a name.
+    pub fn hears(&self, machine: Option<&SharedString>) -> (SharedString, SharedString) {
+        let hermes = machine.map_or("Hermes", |name| name);
+        let (short, whole) = match self {
             Self::Web(name) => (
-                format!("goes to {name}").into(),
-                format!("What you say goes over Hermes to {name}, which writes it down.").into(),
+                machine.map_or_else(|| format!("goes to {name}"), |it| format!("goes over {it} to {name}")),
+                format!("What you say goes over {hermes} to {name}, which writes it down."),
             ),
-            Self::Machine => (
-                "stays with Hermes".into(),
-                "What you say goes to the machine of Hermes, which writes it down itself.".into(),
-            ),
+            Self::Machine => {
+                let machine = machine.map_or("the machine of Hermes", |name| name);
+                let whole = format!("What you say goes to {machine}, which writes it down itself.");
+                (format!("stays with {hermes}"), whole)
+            }
             Self::Other => (
-                "goes to Hermes".into(),
-                "What you say goes to Hermes, which has it written down by the service that is set there."
-                    .into(),
+                format!("goes to {hermes}"),
+                format!(
+                    "What you say goes to {hermes}, which has it written down by the service that is set there."
+                ),
             ),
-        }
+        };
+        (short.into(), whole.into())
     }
 
     /// The same for a text that is read aloud.
-    pub fn reads(&self) -> (SharedString, SharedString) {
-        match self {
+    pub fn reads(&self, machine: Option<&SharedString>) -> (SharedString, SharedString) {
+        let hermes = machine.map_or("Hermes", |name| name);
+        let (short, whole) = match self {
             Self::Web(name) => (
-                format!("by {name}").into(),
-                format!("The text goes over Hermes to {name}, which makes the voice.").into(),
+                machine.map_or_else(|| format!("by {name}"), |it| format!("by {name} over {it}")),
+                format!("The text goes over {hermes} to {name}, which makes the voice."),
             ),
-            Self::Machine => ("by Hermes".into(), "The machine of Hermes makes the voice itself.".into()),
+            Self::Machine => {
+                let machine = machine.map_or("The machine of Hermes", |name| name);
+                (format!("by {hermes}"), format!("{machine} makes the voice itself."))
+            }
             Self::Other => (
-                "by Hermes".into(),
-                "The text goes from Hermes to the service that is set there, which makes the voice.".into(),
+                format!("by {hermes}"),
+                format!(
+                    "The text goes from {hermes} to the service that is set there, which makes the voice."
+                ),
             ),
-        }
+        };
+        (short.into(), whole.into())
     }
 }
 
@@ -347,6 +418,26 @@ mod tests {
         for reason in ["command/plugin provider", "voice.client_direct disabled", "resolution error"] {
             assert_eq!(hears(&relay(reason)), Said::Unclear, "{reason}");
         }
+    }
+
+    #[test]
+    fn a_group_says_which_machine_gets_it() {
+        let home = SharedString::from("Home");
+        let short = |service: Service, machine: Option<&SharedString>| {
+            [service.hears(machine).0, service.reads(machine).0].map(String::from)
+        };
+        assert_eq!(short(web("Groq"), None), ["goes to Groq", "by Groq"]);
+        assert_eq!(short(web("Groq"), Some(&home)), ["goes over Home to Groq", "by Groq over Home"]);
+        assert_eq!(short(Service::Machine, None), ["stays with Hermes", "by Hermes"]);
+        assert_eq!(short(Service::Other, Some(&home)), ["goes to Home", "by Home"]);
+        for service in [web("Groq"), Service::Machine, Service::Other] {
+            for (short, whole) in [service.hears(Some(&home)), service.reads(Some(&home))] {
+                assert!(short.contains("Home") && whole.contains("Home") && !whole.contains("Hermes"));
+            }
+        }
+        let itself = Service::Machine.hears(None).1;
+        assert_eq!(&*itself, "What you say goes to the machine of Hermes, which writes it down itself.");
+        assert_eq!(&*Service::Machine.reads(None).1, "The machine of Hermes makes the voice itself.");
     }
 
     #[test]

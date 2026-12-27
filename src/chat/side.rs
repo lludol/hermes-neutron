@@ -19,6 +19,7 @@ use crate::{
     side::{self, Question, Questions, Receipt, State},
     theme::{Theme, icon_slot, loader, message_box, selectable, side_icon},
     transcript::Event,
+    voice::Dictates,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, Focusable, Point, Rems, ScrollHandle, SharedString,

@@ -5,18 +5,19 @@ use crate::{
     chat::ChatKey,
     files::{self, Copies},
     groups::{
-        Groups, GroupsEvent,
+        Groups, GroupsEvent, ask_to_delete,
         rooms::{RoomKey, RoomRef},
     },
     ids::{ChatId, ProfileId},
     room::{RoomEvent, RoomView},
     tiles::Tab,
     transcript::Event,
+    voice::Dictates,
 };
-use gpui::{Context, Entity, SharedString, Window, prelude::*};
+use gpui::{App, Context, Entity, SharedString, Window, prelude::*};
 
 /// Names the draft of a group, however the group was found.
-fn draft_key(room: &RoomKey) -> ChatKey {
+pub(super) fn draft_key(room: &RoomKey) -> ChatKey {
     ChatKey {
         machine: SharedString::default(),
         profile: ProfileId::default(),
@@ -35,6 +36,10 @@ impl Workspace {
         match event {
             GroupsEvent::Open(room) => self.open_room(room, window, cx),
             GroupsEvent::Refresh => self.wake_all(),
+            GroupsEvent::Delete(room) => {
+                let has_said = self.has_said(&room.room, cx);
+                ask_to_delete(&self.groups, room, has_said, window, cx);
+            }
             // The room itself shows it.
             GroupsEvent::Sending(_) => {}
             // The room and the list show the rest.
@@ -51,6 +56,8 @@ impl Workspace {
     fn room_deleted(&mut self, key: &RoomKey, window: &mut Window, cx: &mut Context<Self>) {
         let open = self.tiles.read(cx).rooms().into_iter().find(|room| room.read(cx).key.id == key.id);
         if let Some(room) = open {
+            // The question said that this is lost.
+            room.update(cx, |room, cx| drop(room.leave(cx)));
             let tag = tag(room.read(cx).key.parts());
             if self.notified.remove(&tag) {
                 cx.dismiss_system_notification(&tag).detach();
@@ -129,7 +136,7 @@ impl Workspace {
         let connection = host.and_then(|host| host.connection.clone());
         let problem = host.and_then(|host| host.problem.clone());
         room.update(cx, |room, cx| match connection {
-            Some((gateway, _)) => room.connected(gateway, cx),
+            Some((gateway, session)) => room.connected(gateway, session, cx),
             None if host.is_none() => room.lose("Its machine isn't in this app any more.", cx),
             None => room.disconnected(problem, cx),
         });
@@ -137,10 +144,17 @@ impl Workspace {
 
     /// A message that is on its way goes on without the view.
     pub(super) fn leave_room(&mut self, room: &Entity<RoomView>, cx: &mut Context<Self>) {
-        let (key, draft) = (room.read(cx).key.clone(), room.read(cx).draft(cx));
+        let (key, draft) = room.update(cx, |room, cx| (room.key.clone(), room.leave(cx)));
         if !draft.is_empty() {
             self.drafts.insert(draft_key(&key), draft);
         }
+    }
+
+    /// Whether the user said something in a group that isn't written down yet, also if its tab is closed.
+    fn has_said(&self, room: &RoomKey, cx: &App) -> bool {
+        let open = self.tiles.read(cx).rooms().into_iter().find(|it| it.read(cx).key.id == room.id);
+        open.is_some_and(|room| room.read(cx).has_words())
+            || self.drafts.get(&draft_key(room)).is_some_and(|draft| draft.title_if_said().is_some())
     }
 
     pub(super) fn rooms_of(&self, machine: &SharedString, cx: &Context<Self>) -> Vec<Entity<RoomView>> {
