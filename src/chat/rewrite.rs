@@ -16,6 +16,7 @@ use crate::{
     ago::now,
     api::Session,
     attachment::Attachment,
+    commands,
     gateway::{Gateway, Refusal, is_refused},
     history::History,
     ids::{AdmissionId, ChatId, ProfileId, SubmissionId},
@@ -619,6 +620,10 @@ impl ChatView {
         let copy = Resends::of(&self.key, cx).filter(|it| it.is_whole && it.mark().is_some());
         let (Some(copy), Some(gateway)) = (copy.cloned(), self.gateway.clone()) else { return };
         let (chat, id) = (self.key.clone(), copy.id());
+        if let Some(why) = commands::why_no_message(&copy.parts().1) {
+            drop(Resends::change(&chat, &id, cx, |copy| copy.why = Some(why.into())));
+            return self.redraw(cx);
+        }
         drop(Resends::change(&chat, &id, cx, |copy| (copy.stage, copy.why) = (Stage::Going, None)));
         cx.emit(ChatEvent::Sent);
         self.show_sending(&id, copy.shown(), copy.quote(), cx);
@@ -782,6 +787,11 @@ async fn rewind(
             Ok(stored) => stored,
             Err(error) => return refused(error, ready),
         };
+        // Before Hermes forgets anything, since it would run this instead of keeping it.
+        let words = edited.as_ref().map_or(&stored.words, |it| &it.words);
+        if let Some(why) = commands::why_no_message(words) {
+            return refused(anyhow!(why), ready);
+        }
         let newest = transcript::last_row(&stored.rows);
         if last.replace(newest).is_some_and(|last| last != newest) {
             return refused(anyhow!("Something else was written in the chat meanwhile."), ready);

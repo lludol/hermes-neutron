@@ -215,7 +215,9 @@ impl RoomFiles {
 
     fn open(&mut self, file: &RoomFile, cx: &mut Context<Self>) {
         let wanted = file.clone();
-        open_copy(self.source(file), cx, move |this, cx| this.fetch(&wanted, Target::Program, cx));
+        // A group without a tab has no view.
+        let fetch = move |this: &mut Self, cx: &mut Context<Self>| this.fetch(&wanted, Target::Program, cx);
+        open_copy(self.source(file), |_| true, cx, fetch);
     }
 
     fn cancel(&mut self, id: &str, cx: &mut Context<Self>) {

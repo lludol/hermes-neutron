@@ -102,6 +102,13 @@ impl Changes {
         self.going.get(room).map(|(change, _)| *change)
     }
 
+    /// Nobody waits any more for new notes that are on their way.
+    pub fn stop_notes(&mut self, room: &RoomId) {
+        if self.now(room) == Some(Change::Notes) {
+            self.going.remove(room);
+        }
+    }
+
     /// A row stays where it is until its change is over.
     pub fn hold(&self, rooms: &mut [Room]) {
         for room in rooms {

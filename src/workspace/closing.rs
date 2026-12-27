@@ -1,7 +1,8 @@
 //! What the app asks before chats lose the access to the computer while they aren't done. To close the window,
 //! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
 //! The same goes for a message that is still on its way to Hermes, for one that only the app has, since it couldn't be
-//! saved, and for a question on the side without an answer. It also asks before results are deleted from the inbox.
+//! saved, for a question on the side without an answer, and for notes of a group that aren't saved. It also asks before
+//! results are deleted from the inbox.
 
 use super::{Section, Workspace};
 use crate::{
@@ -113,7 +114,9 @@ impl Workspace {
     fn ask_to_close(&mut self, disk: Option<&OnDisk>, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let act = "close the app";
         let unsaved = disk.and_then(|disk| self.what_isnt_saved(disk, act, cx));
-        let lost = self.what_ends(|_| true, act, cx).into_iter().chain(unsaved).collect::<Vec<_>>();
+        let notes = self.what_notes_go(None, act, cx);
+        let lost = self.what_ends(|_| true, act, cx).into_iter().chain(unsaved).chain(notes);
+        let lost = lost.collect::<Vec<_>>();
         if lost.is_empty() {
             return true;
         }
@@ -149,6 +152,12 @@ impl Workspace {
         let files = (!files.is_empty()).then(|| ask::what_files_go(&files, act));
         let lost = words.into_iter().chain(files).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))
+    }
+
+    /// Says which groups have a purpose or notes that only the app has, and that go with it or with this machine.
+    fn what_notes_go(&self, machine: Option<&Machine>, act: &str, cx: &App) -> Option<String> {
+        let titles = self.groups.read(cx).notes_only_here(machine.map(|it| &it.id), cx);
+        (!titles.is_empty()).then(|| ask::what_notes_go(&titles, act))
     }
 
     /// The chats that the app has in memory, of which this is true.
@@ -265,8 +274,10 @@ impl Workspace {
         if let Some(lost) = what_is_lost(copies.len(), are_sure, forms) {
             text += &format!("\n\n{lost}");
         }
-        if let Some(ends) = self.what_ends(|key| key.machine == machine.id, "remove the machine", cx) {
-            text += &format!("\n\n{ends}");
+        let act = "remove the machine";
+        let ends = self.what_ends(|key| key.machine == machine.id, act, cx);
+        for lost in ends.into_iter().chain(self.what_notes_go(Some(machine), act, cx)) {
+            text += &format!("\n\n{lost}");
         }
         let (settings, id) = (self.settings.as_ref().map(|it| it.downgrade()), machine.id.clone());
         ask::confirm("Remove machine?", text, "Remove", window, cx, move |cx| {

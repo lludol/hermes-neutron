@@ -1075,6 +1075,7 @@ impl Workspace {
         let kept = self.kept.remove(index);
         let connection = self.host(&chat.key.machine).and_then(|host| host.connection.clone());
         kept.update(cx, |kept, cx| {
+            kept.reopen(cx);
             kept.set_title(chat.title.clone(), cx);
             // Most kept chats don't come back on their own after a lost connection.
             if let Some((gateway, session)) = connection.filter(|_| !kept.is_connected()) {
