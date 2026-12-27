@@ -494,6 +494,20 @@ pub fn file_box(
     buttons: Div,
     theme: Theme,
 ) -> Stateful<Div> {
+    let icon = if is_image { image_icon() } else { Icon::new(IconName::File) };
+    named_box(id, icon, file_name(name), note, is_error, buttons, theme)
+}
+
+/// A thing that a chat names in a box of its own, such as a file or a routine, with what can be done with it.
+pub fn named_box(
+    id: SharedString,
+    icon: Icon,
+    name: impl Styled + IntoElement,
+    note: Option<(SharedString, Hsla)>,
+    is_error: bool,
+    buttons: Div,
+    theme: Theme,
+) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -519,13 +533,9 @@ pub fn file_box(
                 .min_w_0()
                 .items_center()
                 .gap_3()
-                .child(
-                    if is_image { image_icon() } else { Icon::new(IconName::File) }
-                        .small()
-                        .text_color(theme.muted),
-                )
-                .child(div().flex_1().min_w_0().child(file_name(name).line_height(rems(1.375))).children(
-                    note.map(|(note, color)| {
+                .child(icon.small().text_color(theme.muted))
+                .child(div().flex_1().min_w_0().child(name.line_height(rems(1.375))).children(note.map(
+                    |(note, color)| {
                         let line = div().text_xs().line_height(rems(1.125)).text_color(color);
                         // An error has to be read whole. Anything else must not take another line.
                         match is_error {
@@ -535,8 +545,8 @@ pub fn file_box(
                                 line.tooltip(title_tooltip(note)).into_any_element()
                             }
                         }
-                    }),
-                )),
+                    },
+                ))),
         )
         .child(buttons.ml_auto())
 }

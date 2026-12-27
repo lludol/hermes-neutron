@@ -1163,6 +1163,11 @@ impl Workspace {
                     let key = chat.read(cx).key.clone();
                     return this.sidebar.update(cx, |sidebar, cx| sidebar.opened(&key, cx));
                 }
+                ChatEvent::OpenRoutine(routine) => return this.open_routine(routine, window, cx),
+                ChatEvent::RoutinesChanged => {
+                    let machine = chat.read(cx).key.machine.clone();
+                    return this.routines.update(cx, |routines, cx| routines.routines_changed(&machine, cx));
+                }
                 // An open chat says it itself.
                 ChatEvent::NotSent if !this.reopen(chat, cx) => return,
                 ChatEvent::NotSent => "Your message may not have been sent.",

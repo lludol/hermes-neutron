@@ -20,6 +20,7 @@ pub mod resend;
 mod retry;
 mod rewrite;
 mod run;
+mod saved;
 mod schedule;
 mod send;
 mod sign_in;
@@ -41,6 +42,7 @@ use crate::{
     preferences::Preferences,
     projects::Home,
     refs::{self, Kept},
+    routines::RoutineRef,
     secret::Fields,
     sign_ins::SignIns,
     store,
@@ -151,6 +153,9 @@ pub enum ChatEvent {
     NotSent,
     /// The chat was read, or its access to this computer changed.
     Changed,
+    OpenRoutine(RoutineRef),
+    /// The user undid a routine here, which Hermes doesn't announce for each profile.
+    RoutinesChanged,
 }
 
 /// What the text of a message is if the user only adds images.
@@ -284,6 +289,8 @@ pub struct ChatView {
     plan: todo::Plan,
     /// How full its context is.
     context: context::State,
+    /// What is known of the routines that Hermes changed here.
+    saves: saved::Saves,
     /// How high its parts were, which decides how high they can get.
     sizes: space::Drawn,
     /// How many lines the message box has at most now.
@@ -453,6 +460,7 @@ impl ChatView {
             background: Background::default(),
             plan: todo::Plan::default(),
             context: context::State::default(),
+            saves: saved::Saves::default(),
             sizes: space::Drawn::default(),
             rows: space::MOST_ROWS,
         }
@@ -545,6 +553,7 @@ impl ChatView {
         self.session = Some(session.clone());
         self.files.update(cx, |files, cx| files.connected(session, cx));
         self.problem = None;
+        self.saves.reconnected();
         self.has_asked_names = false;
         self.load_history(cx);
         self.open(cx);
@@ -637,6 +646,7 @@ impl ChatView {
             self.early.extend(events.iter().filter(|event| !event.session_id.is_empty()).cloned());
             return;
         }
+        self.follow_routines(events, cx);
         let mut changes = Vec::new();
         let mut is_ours = false;
         let mut has_work_changed = false;
@@ -1201,6 +1211,7 @@ impl Render for ChatView {
         self.follow_queued_edit();
         self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
         self.follow_card(window, cx);
+        self.follow_saved(window, cx);
         self.find_fill(cx);
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);

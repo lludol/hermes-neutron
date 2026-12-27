@@ -4,12 +4,14 @@
 mod edited;
 mod prompt;
 mod queue;
+mod routine;
 mod stored;
 
 use crate::{
     ago::now,
     failure::{self, Failure, Turn},
     ids::{AdmissionId, ChatId, RequestId, SubmissionId},
+    routines::saved::Call,
 };
 use edited::Edited;
 pub use edited::Fate;
@@ -111,6 +113,8 @@ pub struct Tool {
     /// The arguments and the result.
     pub detail: String,
     pub state: ToolState,
+    /// What it did to a routine.
+    pub routine: Option<Box<Call>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1114,6 +1118,8 @@ impl Tool {
         if let Some(result) = result {
             detail.push_str(&format!("\n{result}"));
         }
+        let answer = [&value["result"], &value["content"]].into_iter().find(|it| !it.is_null());
+        let routine = Call::parse(string(value, "name"), &value["args"], answer.unwrap_or(&Value::Null));
         if detail.len() > MAX_DETAIL {
             detail.truncate(detail.floor_char_boundary(MAX_DETAIL));
             detail.push('…');
@@ -1124,6 +1130,7 @@ impl Tool {
             summary: one_line(string(value, "context")),
             detail: detail.trim().to_owned(),
             state,
+            routine: routine.filter(|_| state != ToolState::Running).map(Box::new),
         }
     }
 }
