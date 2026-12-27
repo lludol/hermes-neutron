@@ -74,6 +74,7 @@ use resend::Resends;
 use rewrite::Editing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use space::{BELOW, STATUS};
 use space::{Share, Wants};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},

@@ -33,10 +33,10 @@ const GAP: Rems = rems(0.5);
 const ACCESS: Rems = rems(1.75);
 
 /// The space below the message box, which is a part of `AROUND`.
-pub(super) const BELOW: Rems = rems(1.);
+pub const BELOW: Rems = rems(1.);
 
 /// The status line, which takes the place of that space, and needs more than it.
-pub(super) const STATUS: Rems = rems(2.125);
+pub const STATUS: Rems = rems(2.125);
 
 /// A line of the draft.
 const LINE: Rems = rems(1.25);

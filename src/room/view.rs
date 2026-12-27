@@ -10,7 +10,7 @@ use crate::{
     ago::now,
     attachment::{from_paths, readable_size},
     chat::{
-        ReplyPart, Status, UnsentCard, card,
+        BELOW, ReplyPart, STATUS, Status, UnsentCard, card,
         cards::{Asking, card_area, card_button, card_buttons, card_parts, card_title},
         chip, code, column, elapsed, failure, remove, reply_text, user_message, visible,
     },
@@ -699,19 +699,29 @@ impl Render for RoomView {
             .child(body)
             .child(
                 // The cards give way as in a chat, so that the message box stays in a low tile.
-                div().min_h_0().flex().flex_col().px_5().pb_4().pt_1().child(
-                    column()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .children(cards)
-                        .children(self.missing(theme, cx))
-                        .children(activity)
-                        .children(self.paused(theme, cx))
-                        .children(problems)
-                        .child(self.composer(theme, cx)),
-                ),
+                div()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .px_5()
+                    .pb(BELOW)
+                    .pt_1()
+                    .child(
+                        column()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .children(cards)
+                            .children(self.missing(theme, cx))
+                            .children(activity)
+                            .children(self.paused(theme, cx))
+                            .children(problems)
+                            .child(self.composer(theme, cx)),
+                    )
+                    // As much below the box as a chat has with its status line, so that both are at the same
+                    // height. In a low tile this goes first.
+                    .child(div().h(STATUS - BELOW).min_h_0().flex_shrink(1000.)),
             )
     }
 }
