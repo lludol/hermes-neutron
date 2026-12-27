@@ -76,6 +76,8 @@ enum Step {
 
 impl ChatView {
     pub fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // It searches the messages.
+        self.close_subagent(cx);
         if self.finder.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in this chat"));
             cx.subscribe_in(&input, window, |this, input, event, _, cx| match event {

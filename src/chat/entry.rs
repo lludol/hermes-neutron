@@ -13,7 +13,8 @@ use crate::{
     transcript::{Item, Tool, ToolState},
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, rems,
+    AnyElement, Context, Div, ElementId, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div,
+    prelude::*, rems,
 };
 use gpui_kit::{
     base::{TextView, TextViewState},
@@ -272,30 +273,8 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let is_open = self.expanded.contains(&key);
-        div()
-            .id(("fold", key))
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .text_xs()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.hover))
+        step_line(("fold", key), icon, name, summary, is_open, theme)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, key, cx)))
-            .child(icon_slot().child(icon))
-            .child(
-                div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name),
-            )
-            .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
-            .child(
-                beside_text().child(
-                    Icon::new(if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
-                        .xsmall()
-                        .text_color(theme.muted),
-                ),
-            )
     }
 
     fn thought(
@@ -352,6 +331,33 @@ impl ChatView {
             })
             .into_any_element()
     }
+}
+
+/// The line of a step, such as a tool or a thought. A click has to show more of it.
+pub(super) fn step_line(
+    id: impl Into<ElementId>,
+    icon: AnyElement,
+    name: SharedString,
+    summary: SharedString,
+    is_open: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    let chevron = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.hover))
+        .child(icon_slot().child(icon))
+        .child(div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name))
+        .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
+        .child(beside_text().child(Icon::new(chevron).xsmall().text_color(theme.muted)))
 }
 
 /// Draws a part of a reply.

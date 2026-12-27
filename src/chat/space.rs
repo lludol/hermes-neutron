@@ -38,6 +38,9 @@ pub const BELOW: Rems = rems(1.);
 /// The status line, which takes the place of that space, and needs more than it.
 pub const STATUS: Rems = rems(2.125);
 
+/// What is in the place of the messages needs this for its title.
+const TITLE: Rems = rems(4.);
+
 /// A line of the draft.
 const LINE: Rems = rems(1.25);
 
@@ -73,6 +76,8 @@ pub(super) struct Drawn {
     pub limits: Option<Pixels>,
     /// There is no space for the status line without making something else smaller.
     is_squeezed: bool,
+    /// The messages have so little space that nothing in their place can be read.
+    pub is_flat: bool,
 }
 
 /// What else the tile has now.
@@ -158,6 +163,7 @@ impl Drawn {
     fn follow_messages(&mut self, height: Pixels, has_line: bool, rem: Pixels) {
         let least = if has_line { Pixels::ZERO } else { status_needs(rem) };
         self.is_squeezed = height <= least + px(0.5);
+        self.is_flat = height < TITLE.to_pixels(rem);
     }
 
     /// Below this, the to-do list is cut off without a bar that says so. How high its items are is only known once they
@@ -349,6 +355,17 @@ mod tests {
             }
             assert_eq!(seen[1..], seen[..3], "{spare}");
         }
+    }
+
+    #[test]
+    fn a_subagent_is_shown_only_with_space_for_its_title() {
+        let is_flat = |messages: f32| {
+            let mut drawn = Drawn::default();
+            drawn.follow_messages(px(messages), false, REM);
+            drawn.is_flat
+        };
+        assert!(is_flat(0.) && is_flat(63.) && !is_flat(64.));
+        assert!(!Drawn::default().is_flat, "before it was drawn");
     }
 
     #[test]

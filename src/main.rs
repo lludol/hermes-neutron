@@ -42,6 +42,7 @@ mod shell;
 mod sidebar;
 mod sign_ins;
 mod snippet;
+mod steps;
 mod store;
 mod suggest;
 mod tags;
