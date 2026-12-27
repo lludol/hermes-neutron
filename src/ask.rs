@@ -4,9 +4,9 @@
 use gpui::{App, Entity, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{
     WindowExt,
-    button::ButtonVariant,
+    button::{Button, ButtonVariants},
     checkbox::Checkbox,
-    dialog::DialogId,
+    dialog::{Confirm, DialogFooter, DialogId},
     input::{Input, InputState},
 };
 use std::{cell::Cell, rc::Rc};
@@ -15,7 +15,8 @@ use std::{cell::Cell, rc::Rc};
 const MAX_NAMED: usize = 5;
 const MAX_TITLE: usize = 60;
 
-/// Asks in a dialog, and calls `act` if the user agrees. Enter and Escape cancel.
+/// Asks in a dialog, and calls `act` if the user presses the button that agrees. “Cancel” has the focus at
+/// first, Escape cancels too, and Enter only presses the button that has the focus.
 pub fn confirm(
     title: impl Into<SharedString>,
     text: impl Into<SharedString>,
@@ -27,7 +28,8 @@ pub fn confirm(
     confirm_with(title, text, None, agree, window, cx, move |_, cx| act(cx));
 }
 
-/// The same with something `more` that the user can tick, and that isn't meant without that.
+/// The same with something `more` that the user can tick, and that isn't meant without that. The box has the
+/// focus at first.
 pub fn confirm_with(
     title: impl Into<SharedString>,
     text: impl Into<SharedString>,
@@ -38,7 +40,7 @@ pub fn confirm_with(
     act: impl Fn(bool, &mut App) + Clone + 'static,
 ) {
     let (title, text) = (title.into(), text.into());
-    let is_ticked = Rc::new(Cell::new(false));
+    let (is_ticked, is_agreed) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
     window.open_alert_dialog(cx, move |dialog, _, _| {
         let (act, ticked) = (act.clone(), is_ticked.clone());
         let more = more.clone().map(|more| {
@@ -50,18 +52,27 @@ pub fn confirm_with(
             });
             div().pt_3().child(checkbox)
         });
+        let cancel = Button::new("cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx));
+        let (clicked, was_clicked) = (is_agreed.clone(), is_agreed.clone());
+        let agree = Button::new("ok").label(agree).danger().on_click(move |_, window, cx| {
+            clicked.set(true);
+            window.dispatch_action(Box::new(Confirm { secondary: false }), cx);
+        });
         dialog
-            .confirm()
             .centered()
             .p_6()
             .title(div().text_xl().child(title.clone()))
             .description(text.clone())
             .children(more)
-            .ok_text(agree)
-            .ok_variant(ButtonVariant::Danger)
+            .footer(DialogFooter::new().child(cancel).child(agree))
+            // GPUI Kit also calls this for an Enter that no button took, such as after a click at the top of the window
+            // took the focus from “Cancel”. Only the button itself agrees.
             .on_ok(move |_, _, cx| {
-                act(ticked.get(), cx);
-                true
+                let is_agreed = was_clicked.take();
+                if is_agreed {
+                    act(ticked.get(), cx);
+                }
+                is_agreed
             })
     });
 }

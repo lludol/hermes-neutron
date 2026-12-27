@@ -118,7 +118,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - Buttons are `small`, and `xsmall` in a line of `text_xs`. A button that has only an icon has a tooltip.
 - A button with a menu has what the menu is for in its id, never only its place. GPUI Kit keeps an open menu by the id, and it would stay for another chat or project.
 - To refuse or cancel never stands between two ways to agree.
-- What can't be undone asks first, with `ask::confirm`. For a name, there is `ask::name`. What only explains something, with its own buttons, is opened with `ask::show`. What can be undone happens at once, without a question and without a message.
+- What can't be undone asks first, with `ask::confirm`. Only its own button agrees: GPUI Kit calls `on_ok` for any Enter that no button took. For a name, there is `ask::name`. What only explains something, with its own buttons, is opened with `ask::show`. What can be undone happens at once, without a question and without a message.
 - A question can have one more thing to tick (`ask::confirm_with`), if without it less is lost. It is never ticked at first.
 - What takes long shows how far it is, says how long it still takes only if that is known, and can be cancelled. Below half a second, only a loader shows. Nothing is left of what was cancelled. All files that the user opens or saves go through `Copies`, or `save_new` if they aren't from Hermes.
 - Errors say what didn't work and what to do, next to where it happened. What the user wrote is never lost.
