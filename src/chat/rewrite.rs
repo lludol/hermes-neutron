@@ -656,6 +656,13 @@ impl ChatView {
         Some(card.draw(theme, window, cx))
     }
 
+    /// Whether the last message goes out as the user changed it, and neither the disk nor Hermes has that yet.
+    pub fn is_sending_edit(&self, cx: &gpui::App) -> bool {
+        let is_edited = matches!(&self.editing, Some(Editing { of: Target::Last { .. }, .. }));
+        let is_copied = Resends::of(&self.key, cx).is_some_and(|it| it.stage == Stage::Going);
+        self.is_preparing && is_edited && !is_copied
+    }
+
     fn start_rewriting(&mut self, cx: &mut Context<Self>) {
         self.is_preparing = true;
         self.rewrite_error = None;

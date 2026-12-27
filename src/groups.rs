@@ -604,6 +604,23 @@ impl Groups {
         self.outbox.get(&room.key.id).is_some_and(Message::is_undecided)
     }
 
+    /// Tries once more to save the messages, if there are any that Hermes may not have.
+    pub fn save_again(&mut self) -> Option<Saving> {
+        (!self.outbox.saved().is_empty()).then(|| self.save_unfinished())
+    }
+
+    /// The groups whose messages end with the app if the disk has only this, and those where only their files do.
+    pub fn only_here(&self, disk: &Unfinished) -> [Vec<SharedString>; 2] {
+        let (words, files) = self.outbox.only_here(&disk.unsent);
+        [words, files].map(|messages| {
+            let title = |room: &RoomRef| self.title_of(room);
+            let titles = messages.iter().map(|it| it.unsent.room.as_ref().map_or("A group".into(), title));
+            let mut titles = titles.collect::<Vec<_>>();
+            titles.sort();
+            titles
+        })
+    }
+
     fn save_unfinished(&mut self) -> Saving {
         self.unfinished.unsent = self.outbox.saved();
         store::save_unfinished_groups(store::groups_file(), self.unfinished.clone()).boxed_local()

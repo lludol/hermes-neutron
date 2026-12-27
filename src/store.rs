@@ -22,7 +22,7 @@ use std::{
     env, fs,
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::{LazyLock, OnceLock, mpsc},
+    sync::{LazyLock, Mutex, OnceLock, PoisonError, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -144,6 +144,12 @@ pub fn groups_file() -> Option<PathBuf> {
     state_file("groups.json")
 }
 
+/// What the disk has of it now, as far as this version can read it.
+pub fn groups_on_disk() -> impl Future<Output = groups::Unfinished> {
+    let reading = in_order(|| fs::read(groups_file()?).ok());
+    async { reading.await.ok().flatten().map(|text| groups::Unfinished::read(&text).0).unwrap_or_default() }
+}
+
 /// What this version can't read of it is kept in a file of its own.
 fn read_groups(file: &Path) -> groups::Unfinished {
     let Some(text) = read_or_move(file) else { return Default::default() };
@@ -200,11 +206,8 @@ pub fn resends() -> Vec<Resend> {
 /// Those that this version can't read are kept in a file of their own, with their pictures.
 fn read_resends(file: &Path) -> Vec<Resend> {
     let Ok(text) = fs::read(file) else { return Vec::new() };
-    let all = serde_json::from_slice::<Vec<serde_json::Value>>(&text).ok();
-    let count = all.as_ref().map(Vec::len);
-    let known =
-        all.into_iter().flatten().filter_map(|it| serde_json::from_value(it).ok()).collect::<Vec<_>>();
-    if count != Some(known.len()) {
+    let (known, is_whole) = known_resends(&text);
+    if !is_whole {
         // Without a copy of them, they stay where they are until something else is saved.
         if put_aside(file, &text) {
             write(file, &known).ok();
@@ -213,11 +216,46 @@ fn read_resends(file: &Path) -> Vec<Resend> {
     known
 }
 
+/// Those that this version can read, and whether that is all.
+fn known_resends(text: &[u8]) -> (Vec<Resend>, bool) {
+    let all = serde_json::from_slice::<Vec<Value>>(text).ok();
+    let count = all.as_ref().map(Vec::len);
+    let known = all.into_iter().flatten().filter_map(|it| serde_json::from_value(it).ok());
+    let known = known.collect::<Vec<_>>();
+    let is_whole = count == Some(known.len());
+    (known, is_whole)
+}
+
+/// The messages that the disk has now, without those that have files only in memory.
+pub fn resends_on_disk() -> impl Future<Output = Vec<Resend>> {
+    let reading = in_order(|| {
+        let unwritten = UNWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        Some(whole_resends(&fs::read(state_file("resends.json")?).ok()?, &unwritten))
+    });
+    async { reading.await.ok().flatten().unwrap_or_default() }
+}
+
+fn whole_resends(text: &[u8], unwritten: &Bytes) -> Vec<Resend> {
+    let mut known = known_resends(text).0;
+    known.retain(|it| !it.files.iter().any(|it| unwritten.iter().any(|(name, _)| *name == it.file)));
+    known
+}
+
+/// New files that couldn't be written yet. They go with the next save, since nothing else has them.
+static UNWRITTEN: Mutex<Bytes> = Mutex::new(Vec::new());
+
 /// Saves them with new files, and removes the files that none of them has any more.
 pub fn save_resends(resends: Vec<Resend>, new: Bytes) -> impl Future<Output = Result<()>> + use<> {
     let saving = in_order(move || {
+        let mut files = UNWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        files.extend(new);
+        files.retain(|(name, _)| resends.iter().flat_map(|it| &it.files).any(|it| it.file == *name));
         let file = state_file("resends.json").context("There is no home folder.")?;
-        write_resends(&file, &resends_folder()?, &resends, new)
+        let result = write_resends(&file, &resends_folder()?, &resends, &files);
+        if result.is_ok() {
+            files.clear();
+        }
+        result
     });
     async {
         saving.await.context("Can't save the message.")?.context("Can't save the message on this computer")
@@ -225,7 +263,13 @@ pub fn save_resends(resends: Vec<Resend>, new: Bytes) -> impl Future<Output = Re
 }
 
 pub fn resend_file(name: String) -> impl Future<Output = Result<Vec<u8>>> + use<> {
-    let reading = in_order(move || Ok(fs::read(resends_folder()?.join(name))?));
+    let reading = in_order(move || {
+        let unwritten = UNWRITTEN.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, bytes)) = unwritten.iter().find(|it| it.0 == name) {
+            return Ok(bytes.to_vec());
+        }
+        Ok(fs::read(resends_folder()?.join(name))?)
+    });
     async { reading.await? }
 }
 
@@ -233,12 +277,12 @@ fn resends_folder() -> Result<PathBuf> {
     state_file("resends").context("There is no home folder.")
 }
 
-fn write_resends(file: &Path, folder: &Path, resends: &[Resend], new: Bytes) -> Result<()> {
+fn write_resends(file: &Path, folder: &Path, resends: &[Resend], new: &Bytes) -> Result<()> {
     if !new.is_empty() {
         create_private_folder(folder)?;
     }
     for (name, bytes) in new {
-        write_bytes(&folder.join(name), &bytes)?;
+        write_bytes(&folder.join(name), bytes)?;
     }
     write(file, &resends)?;
     let needed = resends.iter().flat_map(|it| &it.files).map(|it| it.file.as_str()).collect::<Vec<_>>();
@@ -417,6 +461,11 @@ fn keep<T: Serialize>(
     async { saving.await.unwrap_or_else(|_| Err("the app is closing".into())) }
 }
 
+/// The same about the messages of `save_resends`.
+pub fn why_resends_unsaved(error: &Error) -> String {
+    state_file("resends.json").map_or("there is no home folder".into(), |file| why_unsaved(&file, error))
+}
+
 fn why_unsaved(file: &Path, error: &Error) -> String {
     let folder = file.parent().unwrap_or(file).display();
     match error.downcast_ref::<io::Error>().map(io::Error::kind) {
@@ -507,7 +556,7 @@ mod tests {
         let read = read_resends(&file);
         assert_eq!(read.iter().map(|it| it.row).collect::<Vec<_>>(), [4]);
         // The next one that is saved takes neither the other words away nor its picture.
-        write_resends(&file, &pictures, &read, Vec::new()).unwrap();
+        write_resends(&file, &pictures, &read, &Vec::new()).unwrap();
         let is_there = |name: &str| pictures.join(name).exists();
         assert!(is_there("good") && is_there("other") && !is_there("old"));
         let aside = || fs::read_to_string(folder.join("resends-unread.json")).unwrap_or_default();
@@ -562,13 +611,17 @@ mod tests {
             "files": [{"name": "a.png", "file": "a"}], "is_whole": true, "is_edited": false, "sent_at": null,
         }))
         .unwrap();
-        write_resends(&file, &pictures, std::slice::from_ref(&resend), vec![("a".into(), vec![1].into())])
+        write_resends(&file, &pictures, std::slice::from_ref(&resend), &vec![("a".into(), vec![1].into())])
             .unwrap();
-        write_resends(&file, &pictures, std::slice::from_ref(&resend), Vec::new()).unwrap();
-        assert_eq!(read::<Vec<Resend>>(&file).unwrap(), Some(vec![resend]));
+        write_resends(&file, &pictures, std::slice::from_ref(&resend), &Vec::new()).unwrap();
+        assert_eq!(read::<Vec<Resend>>(&file).unwrap(), Some(vec![resend.clone()]));
+        let whole =
+            |name: &str| whole_resends(&fs::read(&file).unwrap(), &vec![(name.into(), vec![1].into())]);
+        assert_eq!(whole("b"), [resend]);
+        assert!(whole("a").is_empty(), "its picture would be lost");
         let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!((mode(&pictures), mode(&pictures.join("a")), mode(&file)), (0o700, 0o600, 0o600));
-        write_resends(&file, &pictures, &[], Vec::new()).unwrap();
+        write_resends(&file, &pictures, &[], &Vec::new()).unwrap();
         assert_eq!(fs::read_dir(&pictures).unwrap().count(), 0);
         fs::remove_dir_all(folder).unwrap();
     }

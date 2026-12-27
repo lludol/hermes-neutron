@@ -533,17 +533,27 @@ impl ChatView {
 
     /// Puts a change that wasn't saved on the disk, since the message box goes away.
     pub(super) fn keep_edit(&self, cx: &mut App) {
-        let (Some(id), None) = (self.edited_queued(), Resends::of(&self.key, cx)) else { return };
+        if let Some(copy) = self.begun_edit(cx) {
+            drop(Resends::start(copy, Bytes::new(), cx));
+        }
+    }
+
+    pub fn has_begun_edit(&self, cx: &App) -> bool {
+        self.begun_edit(cx).is_some()
+    }
+
+    /// A change that only the message box has.
+    fn begun_edit(&self, cx: &App) -> Option<Resend> {
+        let id = self.edited_queued().filter(|_| Resends::of(&self.key, cx).is_none())?;
         let box_has = || (self.composer.read(cx).value().to_string(), self.kept.clone());
         let (words, kept) = self.answer_box.put_aside_words().unwrap_or_else(box_has);
         let editing = self.editing.as_ref().or_else(|| self.answer_box.put_aside_edit());
-        let Some(Target::Waiting { before, .. }) = editing.map(|it| &it.of) else { return };
+        let Some(Target::Waiting { before, .. }) = editing.map(|it| &it.of) else { return None };
         if words.trim().is_empty() || !is_changed(before, &words, &kept) {
-            return;
+            return None;
         }
         let name = (self.key.clone(), self.title.clone());
-        let copy = Resend::of_change(name, id.to_owned(), self.params(json!({})), &words, &kept);
-        drop(Resends::start(copy, Bytes::new(), cx));
+        Some(Resend::of_change(name, id.to_owned(), self.params(json!({})), &words, &kept))
     }
 
     /// What the card says about a change that may not have arrived, or didn't, and its button for that.

@@ -114,6 +114,34 @@ pub fn what_may_not_arrive(titles: &[SharedString], act: &str) -> String {
     )
 }
 
+/// Says that messages of these chats and groups are lost if the user does this now, since they can't be saved. `why` goes
+/// on with the sentence.
+pub fn what_isnt_saved(titles: &[SharedString], why: &str, act: &str) -> String {
+    match &named(titles)[..] {
+        [name] => format!(
+            "Your message in {name} can't be saved on this computer: {why}. If you {act} now, it is lost."
+        ),
+        names => format!(
+            "Your messages in these chats can't be saved on this computer:\n{}\n\nWhy: {why}. If you {act} now, they are lost.",
+            names.join("\n")
+        ),
+    }
+}
+
+/// The same for the files of messages to these groups that weren't sent. Their words are saved.
+pub fn what_files_go(titles: &[SharedString], act: &str) -> String {
+    let again = format!("If you {act} now, you have to add them again.");
+    match &named(titles)[..] {
+        [name] => format!("Your message in {name} isn't sent yet, and its files aren't saved. {again}"),
+        names => {
+            let names = names.join("\n");
+            format!(
+                "Your messages in these groups aren't sent yet, and their files aren't saved:\n{names}\n\n{again}"
+            )
+        }
+    }
+}
+
 /// Says what is lost if these chats lose the access to the computer now, for a question.
 pub fn what_ends(titles: &[SharedString]) -> String {
     let names = named(titles);
@@ -197,6 +225,25 @@ mod tests {
             what_may_not_arrive(&["Roof".into(), "Trip".into()], "close the app"),
             "Your messages in these chats are still on their way to Hermes:\n“Roof”\n“Trip”\n\nIf you close the \
              app now, they may not arrive, and what you wrote is lost."
+        );
+    }
+
+    #[test]
+    fn says_what_is_only_in_the_app() {
+        assert_eq!(
+            what_isnt_saved(&["Garden".into()], "the disk is full", "close the app"),
+            "Your message in “Garden” can't be saved on this computer: the disk is full. If you close the app now, \
+             it is lost."
+        );
+        assert_eq!(
+            what_isnt_saved(&["Garden".into(), "Trip".into()], "the disk is full", "close the app"),
+            "Your messages in these chats can't be saved on this computer:\n“Garden”\n“Trip”\n\nWhy: the disk is full. \
+             If you close the app now, they are lost."
+        );
+        assert_eq!(
+            what_files_go(&["Garden".into()], "close the app"),
+            "Your message in “Garden” isn't sent yet, and its files aren't saved. If you close the app now, you \
+             have to add them again."
         );
     }
 

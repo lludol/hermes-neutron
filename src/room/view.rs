@@ -405,7 +405,7 @@ impl RoomView {
             .on_click(cx.listener(|this, _, window, cx| this.give_up(window, cx)));
         let buttons = copy.into_iter().chain(again).chain([dismiss]).collect();
         let id = SharedString::from(format!("unsent-{}", message.unsent.event));
-        let card = UnsentCard { id, title, why, about, files: String::new(), text, buttons };
+        let card = UnsentCard { id, title, why, about, files: message.file_names(), text, buttons };
         Some(card.draw(theme, window, cx))
     }
 
