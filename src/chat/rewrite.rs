@@ -6,6 +6,7 @@ use super::{
     cards::card_button,
     model::mutate,
     read::{newest_page, read_page},
+    reply,
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
     send::Source,
     with_references,
@@ -17,6 +18,7 @@ use crate::{
     gateway::{Gateway, Refusal},
     history::History,
     ids::{AdmissionId, ChatId, ProfileId, SubmissionId},
+    quote::Quote,
     refs::{self, Kept},
     store,
     theme::{Theme, pencil_icon, retry_icon},
@@ -47,6 +49,7 @@ pub(super) struct Editing {
     pub draft: SharedString,
     pub attachments: Vec<Attachment>,
     pub kept: Vec<Kept>,
+    pub quote: Option<Quote>,
 }
 
 /// Which message that is.
@@ -63,14 +66,18 @@ pub(super) enum Target {
         id: AdmissionId,
         /// Its text, as Hermes has it.
         before: String,
+        /// What it answers, if this app knows that.
+        quote: Option<Quote>,
+        /// The user has taken away what it answers, whatever that is.
+        has_dropped: bool,
         /// Since when it doesn't wait any more.
         over: Option<Instant>,
     },
 }
 
 impl Editing {
-    pub(super) fn into_draft(self) -> (SharedString, Vec<Attachment>) {
-        (self.draft, self.attachments)
+    pub(super) fn into_draft(self) -> (SharedString, Vec<Attachment>, Option<Quote>) {
+        (self.draft, self.attachments, self.quote)
     }
 
     /// The message of the queue that it is for.
@@ -89,11 +96,14 @@ impl Editing {
     }
 }
 
-/// What the user made of the message.
+/// What the user made of the message, or what it was.
+#[derive(Clone)]
 struct Edited {
     words: String,
+    /// The files that Hermes has, and those that are new.
     kept: Vec<Kept>,
     attachments: Vec<Attachment>,
+    quote: Option<Quote>,
 }
 
 /// The last message of the user, as Hermes has it.
@@ -101,6 +111,8 @@ struct Stored {
     row: i64,
     files: Vec<Kept>,
     words: String,
+    /// What it answers.
+    quote: Option<Quote>,
     /// The message and all that came after it.
     rows: Vec<Value>,
 }
@@ -166,7 +178,7 @@ impl ChatView {
     }
 
     /// The buttons next to the last message, which show up when the pointer is there.
-    pub(super) fn rewrite_buttons(&self, index: usize, cx: &mut Context<Self>) -> Option<Div> {
+    pub(super) fn rewrite_buttons(&self, index: usize, cx: &mut Context<Self>) -> Option<[Button; 2]> {
         if self.transcript.last_question().is_none_or(|(last, _)| last != index) || !self.can_rewrite(cx) {
             return None;
         }
@@ -178,8 +190,12 @@ impl ChatView {
                 this.replace_last(expected, None, window, cx);
             }
         }));
-        let buttons = [edit, retry].map(|button| button.ghost().xsmall());
-        Some(div().flex().flex_none().children(buttons))
+        Some([edit, retry].map(|button| button.ghost().xsmall()))
+    }
+
+    /// Whether the message box is for a change of the last message.
+    pub(super) fn is_changing_last(&self) -> bool {
+        self.editing.as_ref().is_some_and(|it| it.row().is_some())
     }
 
     /// The line above the composer that says what the text there is for.
@@ -212,7 +228,7 @@ impl ChatView {
                     Ok(stored) => {
                         let last = transcript::last_row(&stored.rows);
                         let of = Target::Last { row: stored.row, last };
-                        this.start_editing(of, stored.files, stored.words, window, cx);
+                        this.start_editing(of, stored.files, stored.words, stored.quote, window, cx);
                     }
                     Err(error) => this.rewrite_error = Some(reason(&error).into()),
                 }
@@ -228,6 +244,7 @@ impl ChatView {
         of: Target,
         files: Vec<Kept>,
         words: String,
+        quote: Option<Quote>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -236,7 +253,8 @@ impl ChatView {
         let draft = self.composer.read(cx).value();
         let attachments = std::mem::take(&mut self.attachments);
         let kept = std::mem::replace(&mut self.kept, files);
-        self.editing = Some(Editing { of, draft, attachments, kept });
+        let quote = std::mem::replace(&mut self.quote, quote);
+        self.editing = Some(Editing { of, draft, attachments, kept, quote });
         self.set_draft(words.into(), window, cx);
         self.focus(window, cx);
         window.dispatch_action(Box::new(MoveToEnd), cx);
@@ -259,8 +277,8 @@ impl ChatView {
 
     /// Puts what was in the composer before in the place of the edit.
     pub(super) fn close_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Editing { draft, attachments, kept, .. }) = self.editing.take() else { return };
-        (self.attachments, self.kept) = (attachments, kept);
+        let Some(Editing { draft, attachments, kept, quote, .. }) = self.editing.take() else { return };
+        (self.attachments, self.kept, self.quote) = (attachments, kept, quote);
         self.attach_error = None;
         self.answer_box.edit_ended();
         self.set_draft(draft, window, cx);
@@ -269,7 +287,9 @@ impl ChatView {
     /// Sends the changed message instead of the old one.
     pub(super) fn finish_edit(&mut self, words: String, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(Editing { of: Target::Last { row, last }, .. }) = self.editing {
-            let edited = Edited { words, kept: self.kept.clone(), attachments: self.attachments.clone() };
+            let (kept, attachments, quote) =
+                (self.kept.clone(), self.attachments.clone(), self.quote.clone());
+            let edited = Edited { words, kept, attachments, quote };
             self.replace_last(Expected::Row { row, last }, Some(edited), window, cx);
         }
     }
@@ -291,8 +311,9 @@ impl ChatView {
         cx.emit(ChatEvent::Sent);
         // What the user was writing isn't a part of this.
         let (attachments, kept) = (std::mem::take(&mut self.attachments), std::mem::take(&mut self.kept));
+        let quote = self.quote.take();
         self.send_message("Continue".into(), Source::App, window, cx);
-        (self.attachments, self.kept) = (attachments, kept);
+        (self.attachments, self.kept, self.quote) = (attachments, kept, quote);
     }
 
     /// Makes Hermes forget the last message, and then sends what the user made of it, or the same again.
@@ -358,14 +379,14 @@ impl ChatView {
                 }
             };
             let Ready { copy, attachments, shown } = *ready;
-            let id = copy.id();
+            let (id, quote) = (copy.id(), copy.quote());
             this.update_in(cx, |this, window, cx| {
                 this.is_preparing = false;
                 // If the chat was left, the next rows show the message.
                 if !is_left {
                     this.transcript.rewind();
                     this.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
-                    this.show_sending(&id, shown, cx);
+                    this.show_sending(&id, shown, quote, cx);
                 }
                 this.close_edit(window, cx);
                 this.redraw(cx);
@@ -379,7 +400,14 @@ impl ChatView {
     }
 
     /// Shows a message that goes out as the last one of the chat.
-    fn show_sending(&mut self, id: &SubmissionId, shown: String, cx: &mut Context<Self>) {
+    fn show_sending(
+        &mut self,
+        id: &SubmissionId,
+        shown: String,
+        quote: Option<Quote>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript.set_quote(id, quote);
         self.transcript.send(id, shown, now());
         self.shown = None;
         let count = self.transcript.entries().len();
@@ -520,10 +548,10 @@ impl ChatView {
             let is_gone = |it: &mut Editing| {
                 it.row() == Some(copy.row) && matches!(copy.stage, Stage::Missing { .. } | Stage::Gone)
             };
-            let Some(Editing { draft, attachments, kept, .. }) = self.editing.take_if(is_gone) else {
+            let Some(Editing { draft, attachments, kept, quote, .. }) = self.editing.take_if(is_gone) else {
                 return;
             };
-            (self.attachments, self.kept) = (attachments, kept);
+            (self.attachments, self.kept, self.quote) = (attachments, kept, quote);
             let text = self.composer.read(cx).value();
             let new = if text.trim() == words { String::new() } else { text.to_string() };
             let both = [new, draft.to_string()].join("\n\n");
@@ -553,15 +581,16 @@ impl ChatView {
                 if copy.stage == Stage::Old
                     && let Some(id) = copy.replaces()
                 {
-                    this.resume_edit(id, (kept, words), window, cx);
+                    this.resume_edit(id, (kept, words), &copy, window, cx);
                     this.queue_error =
                         copy.why.clone().map(|why| format!("The change isn't saved. {why}").into());
                 } else if copy.stage == Stage::Old {
-                    this.start_editing(Target::Last { row: copy.row, last: None }, kept, words, window, cx);
+                    let of = Target::Last { row: copy.row, last: None };
+                    this.start_editing(of, kept, words, copy.quote(), window, cx);
                     this.attachments = files;
                 } else {
                     this.draft_files().splice(0..0, files);
-                    this.give_back(words, kept, window, cx);
+                    this.give_back(words, kept, copy.quote(), window, cx);
                 }
                 this.attach_error = problem.map(Into::into);
                 // As long as Hermes can still forget the old message, the copy stays too.
@@ -583,7 +612,7 @@ impl ChatView {
         let (chat, id) = (self.key.clone(), copy.id());
         drop(Resends::change(&chat, &id, cx, |copy| (copy.stage, copy.why) = (Stage::Going, None)));
         cx.emit(ChatEvent::Sent);
-        self.show_sending(&id, copy.shown(), cx);
+        self.show_sending(&id, copy.shown(), copy.quote(), cx);
         let subscription = self.subscription.clone();
         cx.spawn(async move |this, cx| {
             let result = deliver(&gateway, &chat, &id, cx).await;
@@ -692,7 +721,8 @@ async fn read_stored(gateway: &Gateway, params: Value, expected: &Expected) -> R
         bail!("Hermes got it together with other news, which would be lost.");
     }
     let (files, words) = refs::split_kept(&text);
-    let stored = Stored { row, files, words, rows: rows.split_off(start) };
+    let quote = rows.get(start).and_then(transcript::quote);
+    let stored = Stored { row, files, words, quote, rows: rows.split_off(start) };
     if !expected.fits(&stored) {
         bail!("Something else was written in the chat meanwhile.");
     }
@@ -731,12 +761,8 @@ async fn rewind(
             );
         };
         let draft = |stored: Option<&Stored>| {
-            let words =
-                |edited: &Edited| (edited.words.clone(), edited.kept.clone(), edited.attachments.clone());
-            let parts = edited.as_ref().map(words);
             let row = stored.map(|it| it.row).or(expected.row())?;
-            let parts =
-                parts.or_else(|| stored.map(|it| (it.words.clone(), it.files.clone(), Vec::new())))?;
+            let parts = edited.clone().or_else(|| stored.map(Stored::as_it_was))?;
             Some(Ready::new((chat.clone(), title.clone()), row, is_edited, &params, parts))
         };
         let refused = |error, ready: Option<Ready>| {
@@ -812,7 +838,7 @@ async fn deliver(
         })
     });
     let result = match saving.await {
-        Ok(()) => gateway.call("prompt.submit", message).await,
+        Ok(()) => reply::submit(gateway, "prompt.submit", message).await,
         // After a start, the app wouldn't know that it went out.
         Err(error) => Err(error.context(Refusal {
             code: 0,
@@ -833,6 +859,10 @@ async fn deliver(
                 copy.sent_at = None;
             }
             copy.why = Some(copy.why_refused(error).into());
+            if !gateway.has_replies() {
+                // Without it, the next try works.
+                copy.drop_quote();
+            }
             copy.stage = Stage::Unclear;
         })),
     });
@@ -848,19 +878,28 @@ impl Expected {
     }
 }
 
+impl Stored {
+    fn as_it_was(&self) -> Edited {
+        let (words, kept) = (self.words.clone(), self.files.clone());
+        Edited { words, kept, attachments: Vec::new(), quote: self.quote.clone() }
+    }
+}
+
 impl Ready {
-    /// `parts` are the words, the files that Hermes has and those that are new.
     fn new(
         (chat, title): (ChatKey, SharedString),
         row: i64,
         is_edited: bool,
         params: &Value,
-        (words, kept, attachments): (String, Vec<Kept>, Vec<Attachment>),
+        Edited { words, kept, attachments, quote }: Edited,
     ) -> Self {
         let references = kept.iter().map(Kept::shown).collect::<Vec<_>>();
         let mut message = params.clone();
         message["submission_id"] = uuid::Uuid::new_v4().to_string().into();
         message["text"] = with_references(&references, &words).into();
+        if let Some(quote) = quote {
+            message["reply_to"] = quote.wire();
+        }
         let mut ready = Self {
             copy: Resend {
                 chat,
@@ -979,7 +1018,7 @@ mod tests {
     fn stored(row: i64, words: &str, more: &[Value]) -> Stored {
         let mut rows = vec![json!({"role": "user", "row_id": row, "text": words})];
         rows.extend_from_slice(more);
-        Stored { row, files: Vec::new(), words: words.into(), rows }
+        Stored { row, files: Vec::new(), words: words.into(), quote: None, rows }
     }
 
     #[test]
@@ -1018,8 +1057,15 @@ mod tests {
         ];
         let file = Attachment::new("c.txt".into(), b"hi".to_vec(), None).unwrap();
         let params = json!({"session_id": "c", "profile": "p"});
-        let ready =
-            Ready::new((chat, "Roof".into()), 4, true, &params, ("Read it".into(), kept.clone(), vec![file]));
+        let quote = Quote::parse(&json!({"author": "assistant", "excerpt": "Here", "row_id": 2}));
+        let edited = Edited {
+            words: "Read it".into(),
+            kept: kept.clone(),
+            attachments: vec![file],
+            quote: quote.clone(),
+        };
+        let ready = Ready::new((chat, "Roof".into()), 4, true, &params, edited);
+        assert!(quote.is_some() && ready.copy.quote() == quote);
         assert_eq!(ready.copy.parts(), (kept, "Read it".into()));
         assert!(!ready.copy.id().is_empty() && !ready.copy.is_whole);
         let bytes = ready.bytes();

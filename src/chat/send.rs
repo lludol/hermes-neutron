@@ -3,7 +3,7 @@
 use super::{
     ChatEvent, ChatView, Returned, Upload,
     command::{NotStarted, message_of},
-    run, with_references,
+    reply, run, with_references,
 };
 use crate::{
     ago::now,
@@ -12,6 +12,7 @@ use crate::{
     history::History,
     ids::{AdmissionId, ChatId, SubmissionId},
     projects::Home,
+    quote::Quote,
     refs::Kept,
 };
 use anyhow::{Result, bail};
@@ -58,11 +59,15 @@ impl ChatView {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
         let attachments = std::mem::take(&mut self.attachments);
         let kept = std::mem::take(&mut self.kept);
+        let quote = self.quote.take();
         self.attach_error = None;
         self.rewrite_error = None;
         self.queue_error = None;
         let submission = SubmissionId::new(uuid::Uuid::new_v4().to_string());
         let mut params = self.params(json!({"submission_id": submission}));
+        if let Some(quote) = &quote {
+            params["reply_to"] = quote.wire();
+        }
         let creation = self.key.is_new().then(|| {
             let mut creation =
                 json!({"request_id": self.creation, "source": "gui", "profile": self.key.profile});
@@ -81,6 +86,7 @@ impl ChatView {
         let references = kept.iter().map(Kept::shown).chain(attachments.iter().map(Attachment::reference));
         let references = references.collect::<Vec<_>>();
         let shown = with_references(&references, &text);
+        self.transcript.set_quote(&submission, quote.clone());
         let changes = match is_command {
             true => self.transcript.send_command(&submission, shown, now()),
             false => self.transcript.send(&submission, shown, now()),
@@ -110,7 +116,7 @@ impl ChatView {
                     params["text"] = made.into();
                     remark = note;
                 }
-                let result = gateway.call("prompt.submit", params).await;
+                let result = reply::submit(&gateway, "prompt.submit", params).await;
                 drop((unseen, subscription));
                 result
             };
@@ -134,20 +140,24 @@ impl ChatView {
                     Err(error) if error.is::<NotStarted>() => {
                         format!("{} didn't start. {error}", name(&text))
                     }
+                    Err(error) if reply::is_refused(&error) => format!("Your message wasn't sent. {error}"),
                     Err(error) => format!("Your message may not have been sent. {error}"),
                 };
                 let changes = this.transcript.send_failed(&submission, error);
                 this.changed(changes, cx);
                 let files = attachments.iter().map(|it| it.key.clone()).collect();
+                // Without it, the next try works.
+                let quote = quote.filter(|_| gateway.has_replies());
                 this.returned = Some(Returned {
                     submission,
                     text: text.clone(),
                     files,
                     kept: kept.clone(),
+                    quote: quote.clone(),
                     is_stored: false,
                 });
                 this.draft_files().splice(0..0, attachments);
-                this.give_back(text, kept, window, cx);
+                this.give_back(text, kept, quote, window, cx);
                 cx.emit(ChatEvent::NotSent);
             })
             .ok();
@@ -160,12 +170,15 @@ impl ChatView {
         &mut self,
         text: String,
         kept: Vec<Kept>,
+        quote: Option<Quote>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.put_aside(&text, &kept) {
+        if self.put_aside(&text, &kept, &quote) {
             return;
         }
+        // The user may have chosen another message meanwhile.
+        self.quote = self.quote.take().or(quote);
         self.kept.splice(0..0, kept);
         self.composer.update(cx, |composer, cx| {
             // The user may have written more meanwhile.
@@ -181,9 +194,10 @@ impl ChatView {
         let is_in_box = !self.answer_box.is_open() && self.editing.is_none();
         let has_arrived = |it: &mut Returned| it.is_stored || self.transcript.has(&it.submission);
         let Some(returned) = self.returned.take_if(|it| is_in_box && has_arrived(it)) else { return };
-        if returned.is_same(&self.composer.read(cx).value(), &self.attachments, &self.kept) {
+        if returned.is_same(&self.composer.read(cx).value(), &self.attachments, &self.kept, &self.quote) {
             self.attachments.clear();
             self.kept.clear();
+            self.quote = None;
             self.composer.update(cx, |composer, cx| composer.set_value("", window, cx));
         }
     }

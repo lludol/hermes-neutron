@@ -12,6 +12,7 @@ use crate::{
     ago::now,
     failure::{self, Failure, Turn},
     ids::{AdmissionId, ChatId, RequestId, SubmissionId},
+    quote::Quote,
     routines::saved::Call,
 };
 use edited::Edited;
@@ -20,9 +21,9 @@ pub use prompt::{Prompt, PromptKind, Secret};
 use queue::is_pushed;
 pub use queue::{Lost, Queued};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 pub use stored::{
-    has_news, has_only_failed, is_submission, last_question, last_row, last_user_message, questions,
+    has_news, has_only_failed, is_submission, last_question, last_row, last_user_message, questions, quote,
 };
 use stored::{live_message, notice, said, with_files};
 
@@ -130,6 +131,10 @@ pub struct Entry {
     /// Names the entry for as long as it is shown, since its index can change.
     pub key: u64,
     pub item: Item,
+    /// Hermes' number for the stored row that it is from, once that is known.
+    pub row: Option<i64>,
+    /// What it answers, if the user replied to one message.
+    pub quote: Option<Quote>,
 }
 
 /// A message that the running turn has read. Hermes lists it until the turn ends, and only then says whether that is
@@ -239,6 +244,8 @@ pub struct Transcript {
     thinking: Option<usize>,
     status: Option<Note>,
     results: Vec<BackgroundResult>,
+    /// What the messages answer that this app has sent, since the queue of Hermes doesn't say it.
+    quotes: HashMap<SubmissionId, Quote>,
 }
 
 /// What a task in the background had to say, which was started with `/bg` in another app, what became of new
@@ -430,6 +437,26 @@ impl Transcript {
         }
     }
 
+    /// Remembers what a message answers that is about to go out.
+    pub fn set_quote(&mut self, submission: &SubmissionId, quote: Option<Quote>) {
+        match quote {
+            Some(quote) => _ = self.quotes.insert(submission.clone(), quote),
+            None => _ = self.quotes.remove(submission),
+        }
+    }
+
+    /// What a message of the queue answers, if this app has sent it.
+    pub fn quote_of(&self, submission: &SubmissionId) -> Option<&Quote> {
+        self.quotes.get(submission)
+    }
+
+    /// The entry that is the newest one is this message.
+    fn quote_newest(&mut self, submission: &SubmissionId) {
+        let quote = self.quotes.get(submission).cloned();
+        let newest = self.entries.iter_mut().rev().find(|entry| entry.key == self.next_key);
+        newest.into_iter().for_each(|entry| entry.quote = quote.clone());
+    }
+
     /// Shows a message that the user sends. It waits if a turn is running or lost, or others wait already.
     pub fn send(&mut self, submission: &SubmissionId, text: String, now: f64) -> Vec<Change> {
         self.send_message(Queued::new(submission, text), now)
@@ -448,6 +475,7 @@ impl Transcript {
         self.phase = Phase::Sending;
         self.started_at = Some(now);
         let change = self.push(message.item.clone());
+        self.quote_newest(&message.submission);
         self.sending = Some((message, self.next_key));
         vec![change]
     }
@@ -889,6 +917,12 @@ impl Transcript {
         self.is_question = !is_there && queued.as_ref().is_some_and(|it| matches!(it.item, Item::User(_)));
         // Without its name, it could be one that this app has just sent.
         let is_foreign = submission.is_some() || self.queued.iter().all(|it| it.id.is_some());
+        // The queue doesn't say what a message of another app answers, and here only its rows do.
+        let own = queued.as_ref().map(|it| it.submission.clone());
+        let is_quoted = queued.as_ref().is_some_and(Queued::may_have_quote);
+        let is_late = payload["user_prompt_deferred"] == true;
+        let is_known = own.as_ref().is_none_or(|it| self.quotes.contains_key(it));
+        self.is_stale |= !is_known && (is_quoted || is_late);
         let items = match queued {
             _ if is_there => {
                 self.is_stale = true;
@@ -916,6 +950,12 @@ impl Transcript {
         };
         let is_shown = is_there || !items.is_empty();
         changes.extend(items.into_iter().map(|item| self.push(item)).collect::<Vec<_>>());
+        if !is_there
+            && is_shown
+            && let Some(own) = &own
+        {
+            self.quote_newest(own);
+        }
         let last = self.entries.last().map(|entry| entry.key);
         if !is_there && is_shown {
             self.asked = submission.cloned().zip(last);
@@ -992,6 +1032,7 @@ impl Transcript {
         if status != "error" && !payload["response_previewed"].as_bool().unwrap_or(false) {
             changes = self.settle_reply(Default::default(), &text);
         }
+        self.name_rows(&payload["persisted_turn"]);
         let interrupted = status == "interrupted";
         let failure = (status == "error").then(|| {
             let text = if text.trim().is_empty() { "The turn failed.".into() } else { text };
@@ -1007,6 +1048,20 @@ impl Transcript {
             changes.push(self.push(notice(warning)));
         }
         changes
+    }
+
+    /// Hermes says in which rows it stored the message and its answer, so that a reply to them finds them again.
+    fn name_rows(&mut self, stored: &Value) {
+        let question = self.begun.as_ref().filter(|it| it.is_shown).and_then(|it| it.last);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| Some(entry.key) == question) {
+            entry.row = stored["user_row_id"].as_i64().or(entry.row);
+        }
+        let place = self.reply_place();
+        let is_reply = |entry: &Entry| matches!(entry.item, Item::Assistant(_)) && !self.is_result(entry);
+        let reply = self.entries.iter().rposition(is_reply).filter(|index| *index >= place);
+        if let (Some(index), Some(row)) = (reply, stored["final_assistant_row_id"].as_i64()) {
+            self.entries[index].row = Some(row);
+        }
     }
 
     /// Why the current turn failed, from the event that ends it.
@@ -1128,7 +1183,7 @@ impl Transcript {
 
     fn entry(&mut self, item: Item) -> Entry {
         self.next_key += 1;
-        Entry { key: self.next_key, item }
+        Entry { key: self.next_key, item, row: None, quote: None }
     }
 }
 

@@ -96,16 +96,19 @@ pub fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpu
 
 pub fn user_message(
     files: Vec<AnyElement>,
+    quote: Option<AnyElement>,
     text: Option<SelectableText>,
     buttons: Option<Div>,
     theme: Theme,
 ) -> impl IntoElement {
-    let bubble = text
-        .map(|text| div().min_w_0().max_w(rems(45.)).px_3().py_2().rounded_md().bg(theme.raised).child(text));
+    let bubble = (quote.is_some() || text.is_some()).then(|| {
+        let bubble = div().min_w_0().max_w(rems(45.)).px_3().py_2().rounded_md().bg(theme.raised);
+        bubble.flex().flex_col().gap_1().children(quote).children(text)
+    });
     let buttons = buttons.map(|it| it.invisible().group_hover("question", |style| style.visible()));
     // The buttons have their place even if they aren't there, or the text would move when they come. A row
     // of its own keeps the text from being cut off in a narrow tile.
-    let place = div().flex_1().min_w(rems(3.5)).flex().justify_end().items_center().pr_1().children(buttons);
+    let place = div().flex_1().min_w(rems(4.)).flex().justify_end().items_center().pr_1().children(buttons);
     let bubble = bubble.map(|bubble| div().group("question").flex().w_full().child(place).child(bubble));
     div().flex().flex_col().items_end().gap_2().children(files).children(bubble)
 }

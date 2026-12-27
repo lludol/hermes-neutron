@@ -107,6 +107,11 @@ pub fn terminal_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/terminal.svg"))
 }
 
+/// Answers one message.
+pub fn reply_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/reply.svg"))
+}
+
 /// Hands a message that waits to the work that goes on.
 pub fn push_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/corner-down-right.svg"))

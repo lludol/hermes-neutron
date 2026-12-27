@@ -443,7 +443,7 @@ impl ChatView {
             Ok(Answer::Message { .. }) => {
                 self.back_in_box(run, format!("{} didn't start.", run.text), window, cx);
             }
-            Ok(Answer::Draft(text)) => self.give_back(text, Vec::new(), window, cx),
+            Ok(Answer::Draft(text)) => self.give_back(text, Vec::new(), None, window, cx),
             Err(why) => self.back_in_box(run, why, window, cx),
         }
     }
@@ -451,7 +451,7 @@ impl ChatView {
     /// The text of a command that didn't run, or may have, is back in the box. If the user has written something there
     /// meanwhile, it comes after that, so that the command doesn't take those words for its own.
     fn back_in_box(&mut self, run: &Run, why: String, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.put_aside(&run.text, &[]) {
+        if !self.put_aside(&run.text, &[], &None) {
             self.composer.update(cx, |composer, cx| {
                 let both = [composer.value().trim_end(), &run.text].join("\n\n").trim_start().to_owned();
                 let end = both.len();

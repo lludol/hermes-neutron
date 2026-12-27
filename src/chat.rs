@@ -17,6 +17,7 @@ mod prompt;
 mod queue;
 mod read;
 mod recall;
+mod reply;
 pub mod resend;
 mod retry;
 mod rewrite;
@@ -43,6 +44,7 @@ use crate::{
     models::{Catalog, ModelPicker, Selection},
     preferences::Preferences,
     projects::Home,
+    quote::Quote,
     refs::{self, Kept},
     routines::RoutineRef,
     secret::Fields,
@@ -218,6 +220,10 @@ pub struct ChatView {
     attach_error: Option<SharedString>,
     /// Files of an earlier message that go with the next one too. Hermes has them.
     kept: Vec<Kept>,
+    /// The message that the next one answers.
+    quote: Option<Quote>,
+    /// The one that the user went to from its answer.
+    marked: reply::Marked,
     editing: Option<Editing>,
     finder: Option<Finder>,
     /// What it may do on this computer, if the user lets it use that.
@@ -321,13 +327,15 @@ struct Returned {
     /// The keys of its files.
     files: Vec<String>,
     kept: Vec<Kept>,
+    quote: Option<Quote>,
     /// Hermes has it among its rows.
     is_stored: bool,
 }
 
 impl Returned {
-    fn is_same(&self, text: &str, files: &[Attachment], kept: &[Kept]) -> bool {
-        *text == self.text && self.kept == kept && files.iter().map(|it| &it.key).eq(&self.files)
+    fn is_same(&self, text: &str, files: &[Attachment], kept: &[Kept], quote: &Option<Quote>) -> bool {
+        let is_same = *text == self.text && self.kept == kept && self.quote == *quote;
+        is_same && files.iter().map(|it| &it.key).eq(&self.files)
     }
 }
 
@@ -431,6 +439,8 @@ impl ChatView {
             attaching: 0,
             attach_error: None,
             kept: Vec::new(),
+            quote: None,
+            marked: None,
             editing: None,
             finder: None,
             access: None,
@@ -1074,6 +1084,7 @@ impl ChatView {
             self.kept_line(theme, cx),
             self.answer_line(theme),
             self.editing_line(theme, cx),
+            self.reply_line(theme, cx),
             self.attachments(share.files, theme, window, cx),
         ];
         parts.iter().any(Option::is_some).then(|| {
@@ -1116,7 +1127,7 @@ impl ChatView {
         // The list comes first, so that Escape closes only it.
         let composer = self
             .with_lists(composer, theme, window, cx)
-            .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| this.step_back(window, cx)))
             .children(self.access_line(theme, cx))
             .children(extras);
         let send = self.send_button(cx);
@@ -1481,7 +1492,7 @@ fn edits(changes: Vec<Change>) -> (Vec<Edit>, BTreeSet<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Attachment, Change, Edit, Returned, edits};
+    use super::{Attachment, Change, Edit, Quote, Returned, edits};
     use crate::transcript::{Event, Transcript};
     use serde_json::json;
 
@@ -1546,11 +1557,20 @@ mod tests {
         let file = |name: &str| Attachment::new(name.into(), b"a".to_vec(), None).unwrap();
         let (one, two) = (file("a.txt"), file("a.txt"));
         let (files, text) = (vec![one.key.clone()], "Hi".to_owned());
-        let returned = Returned { submission: "s".into(), text, files, kept: Vec::new(), is_stored: true };
-        assert!(returned.is_same("Hi", std::slice::from_ref(&one), &[]));
-        assert!(!returned.is_same("Hi you", std::slice::from_ref(&one), &[]));
+        let quote = Quote::parse(&json!({"author": "user", "excerpt": "Hi", "row_id": 4}));
+        let returned = Returned {
+            submission: "s".into(),
+            text,
+            files,
+            kept: Vec::new(),
+            quote: quote.clone(),
+            is_stored: true,
+        };
+        assert!(returned.is_same("Hi", std::slice::from_ref(&one), &[], &quote));
+        assert!(!returned.is_same("Hi you", std::slice::from_ref(&one), &[], &quote));
+        assert!(!returned.is_same("Hi", std::slice::from_ref(&one), &[], &None), "it answers nothing now");
         for files in [vec![], vec![two.clone()], vec![one, two]] {
-            assert!(!returned.is_same("Hi", &files, &[]));
+            assert!(!returned.is_same("Hi", &files, &[], &quote));
         }
     }
 }

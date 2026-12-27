@@ -98,6 +98,11 @@ impl Queued {
         }
     }
 
+    /// Whether it can be a reply to one message. Hermes only says that by what it lets nobody do with it.
+    pub(super) fn may_have_quote(&self) -> bool {
+        self.is_listed && self.has_controls && self.can_replace && !self.can_push
+    }
+
     /// Why it can't be pushed. The reasons are those of `queued_controls` in `gateway/session_queued_controls.py` of
     /// Hermes, and the first one is of this app.
     pub fn why_not_pushed(&self) -> Option<&'static str> {
@@ -169,6 +174,7 @@ impl Transcript {
                 // Its turn has started already, and nobody could tell that it was this one's.
                 self.is_stale = true;
                 let change = self.insert(self.reply_place(), queued.item);
+                self.quote_newest(submission);
                 if let Some(begun) = &mut self.begun {
                     (begun.last, begun.is_shown) = (Some(self.next_key), true);
                 }
@@ -423,6 +429,7 @@ fn has_files(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quote::Quote;
     use crate::transcript::tests::{
         assistant, delta, event, follow, info, items, queue, running, sending, starts, stops_at_limit,
         turn_ends, waiting, working,
@@ -444,6 +451,61 @@ mod tests {
         // Nobody here sent this one.
         chat.apply(&event("message.start", json!({})));
         assert!(chat.is_stale);
+    }
+
+    fn quote_of_row(row: i64) -> Quote {
+        let quote = json!({"author": "assistant", "excerpt": "Hello.", "message_id": "m", "row_id": row});
+        Quote::parse(&quote).unwrap()
+    }
+
+    fn quotes(chat: &Transcript) -> Vec<Option<Quote>> {
+        chat.entries().iter().map(|entry| entry.quote.clone()).collect()
+    }
+
+    /// A quote stays with its message, whether that is sent at once, waits here or waits in the queue of Hermes.
+    #[test]
+    fn a_message_keeps_what_it_answers() {
+        let (one, two) = (quote_of_row(1), quote_of_row(2));
+        let mut chat = Transcript::default();
+        chat.set_quote(&"one".into(), Some(one.clone()));
+        chat.send(&"one".into(), "one".into(), 1.);
+        assert_eq!(quotes(&chat), [Some(one.clone())]);
+        chat.apply(&event(
+            "message.start",
+            json!({"user_submission_id": "one", "user_prompt_deferred": true}),
+        ));
+        chat.set_quote(&"two".into(), Some(two.clone()));
+        chat.send(&"two".into(), "two".into(), 2.);
+        let mut row = waiting("two", "queued");
+        row["controls"] = json!(["replace"]);
+        chat.apply(&event("session.info", json!({"running": true, "pending": [row]})));
+        assert_eq!(chat.quote_of(&"two".into()), Some(&two));
+        let stored = json!({"user_row_id": 5, "final_assistant_row_id": 6});
+        let end = json!({"text": "1", "status": "complete", "persisted_turn": stored});
+        chat.apply(&event("message.complete", end));
+        // The rows of the turn are known without reading the chat again.
+        assert_eq!(chat.entries().iter().map(|it| it.row).collect::<Vec<_>>(), [Some(5), Some(6)]);
+        let start = json!({"user_submission_id": "two", "user_prompt_deferred": true});
+        chat.apply(&Event { message: Some("id-two".into()), ..event("message.start", start) });
+        assert_eq!(quotes(&chat), [Some(one), None, Some(two)]);
+        assert!(!chat.is_stale);
+        // It was taken away.
+        chat.set_quote(&"two".into(), None);
+        assert_eq!(chat.quote_of(&"two".into()), None);
+    }
+
+    /// The queue doesn't tell what a message of another app answers. So the rows have to be read.
+    #[test]
+    fn asks_for_the_quote_of_another_app() {
+        for (controls, is_quoted) in [(json!(["replace"]), true), (json!(["steer", "replace"]), false)] {
+            let mut chat = Transcript::default();
+            let mut row = waiting("other", "queued");
+            row["controls"] = controls;
+            chat.apply(&event("session.info", json!({"running": true, "pending": [row]})));
+            let start = event("message.start", json!({}));
+            chat.apply(&Event { message: Some("id-other".into()), ..start });
+            assert_eq!(chat.is_stale, is_quoted);
+        }
     }
 
     #[test]
