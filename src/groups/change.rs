@@ -1,4 +1,5 @@
-//! Renames and deletes a group. Its row in the list, its tab and the button beside the tabs have the same menu.
+//! Renames and deletes a group, and holds its row while it changes. Its row in the list, its tab and the button
+//! beside the tabs have the same menu.
 //!
 //! Only the machine that has the group can do that. It takes a new name only once for each id, so that a lost
 //! answer can be asked for again. To delete a group, it stops the agents, and takes the grants back at the machines
@@ -11,6 +12,7 @@ use crate::{
     gateway::{Gateway, Refusal},
     groups::{
         agents::shorten,
+        notes,
         rooms::{Room, RoomKey, RoomRef},
         setup::Calls,
     },
@@ -47,16 +49,19 @@ const PAUSE: Duration = Duration::from_secs(2);
 const MAX_RENAMED: usize = 100;
 
 #[derive(Clone, Copy, PartialEq)]
-enum Change {
+pub(super) enum Change {
     Rename,
+    Notes,
     Delete,
 }
 
 /// What didn't work.
-enum Notice {
-    NotDeleted(SharedString),
+pub(super) enum Notice {
+    Deletion(SharedString),
+    /// The purpose or the notes.
+    Notes(SharedString),
     /// With the name that the user wanted.
-    NotRenamed(RoomRef, SharedString, SharedString),
+    Rename(RoomRef, SharedString, SharedString),
 }
 
 #[derive(Default)]
@@ -71,6 +76,11 @@ pub(super) struct Changes {
 impl Changes {
     pub fn is_going(&self, room: &RoomId) -> bool {
         self.going.contains_key(room)
+    }
+
+    /// What Hermes does with a room now.
+    pub fn now(&self, room: &RoomId) -> Option<Change> {
+        self.going.get(room).map(|(change, _)| *change)
     }
 
     /// A row stays where it is until its change is over.
@@ -89,7 +99,7 @@ impl Changes {
 
 /// Why nothing changed, or nobody knows it.
 #[derive(Debug)]
-enum Failure {
+pub(super) enum Failure {
     Refused(Error),
     /// Hermes may have done it.
     Unclear,
@@ -116,18 +126,21 @@ fn standing(is_connected: bool, can_change: bool, installation: &str, authority:
     }
 }
 
-/// Whether Hermes can do both, from the answer of `groups.capabilities`.
+/// Whether Hermes has a method, from the answer of `groups.capabilities`.
+pub(super) fn has_method(capabilities: &Value, name: &str) -> bool {
+    capabilities["methods"].as_array().is_some_and(|all| all.iter().any(|it| it == name))
+}
+
+/// Whether Hermes can rename and delete groups.
 pub(super) fn can_change(capabilities: &Value) -> bool {
-    let has =
-        |name: &str| capabilities["methods"].as_array().is_some_and(|all| all.iter().any(|it| it == name));
-    has("groups.rename") && has("groups.disband")
+    has_method(capabilities, "groups.rename") && has_method(capabilities, "groups.disband")
 }
 
 /// The machine that has a room.
-struct Home {
-    name: SharedString,
-    gateway: Arc<Gateway>,
-    room: Room,
+pub(super) struct Home {
+    pub name: SharedString,
+    pub gateway: Arc<Gateway>,
+    pub room: Room,
 }
 
 /// The short name of a refusal. Some have a sentence as their message.
@@ -135,7 +148,7 @@ fn code(refusal: &Refusal) -> &str {
     refusal.data["reason"].as_str().unwrap_or(&refusal.message)
 }
 
-fn failure(error: Error) -> Failure {
+pub(super) fn failure(error: Error) -> Failure {
     match error.downcast_ref::<Refusal>() {
         Some(refusal) if refusal.is_sure() && code(refusal) != "storage_unavailable" => {
             Failure::Refused(error)
@@ -201,7 +214,7 @@ async fn is_there<C: Calls>(gateway: &C, room: &RoomKey) -> Option<bool> {
 }
 
 /// Why Hermes refuses a change. `guests` are the other machines with agents of the group.
-fn why(error: &Error, home: &str, guests: &str) -> String {
+pub(super) fn why(error: &Error, home: &str, guests: &str) -> String {
     let Some(refusal) = error.downcast_ref::<Refusal>() else { return reason(error) };
     match code(refusal) {
         "peer_unreachable" => format!(
@@ -304,7 +317,9 @@ pub fn add_group_menu(
         let old = groups.read(cx).title_of(room);
         ask_for_name(groups.clone(), room.clone(), old, window, cx);
     });
-    let menu = menu.item(rename).item(item("Delete…", ask_to_delete).danger());
+    let menu = menu.item(rename);
+    let menu = notes::add_item(menu, groups, room, problem.is_some(), cx);
+    let menu = menu.item(item("Delete…", ask_to_delete).danger());
     match problem {
         Some(problem) => menu.separator().label(problem),
         None => menu,
@@ -338,7 +353,10 @@ fn ask_to_delete(groups: &Entity<Groups>, room: &RoomRef, window: &mut Window, c
     let has_machines = this.sidebar.read(cx).has_machines();
     let places = if has_machines { this.places(&home) } else { Vec::new() };
     let status = this.statuses.get(&room.room.id).copied();
-    let text = what_is_lost(&home.room.name, &places, status, message);
+    let mut text = what_is_lost(&home.room.name, &places, status, message);
+    if this.has_unsaved_notes(&room.room.id, cx) {
+        text += "\n\nWhat you changed in its purpose and notes isn't saved, and is lost too.";
+    }
     let (groups, room) = (groups.clone(), room.clone());
     ask::confirm("Delete group?", text, "Delete", window, cx, move |cx| {
         groups.update(cx, |this, cx| this.delete(&room, agreed.clone(), cx));
@@ -368,7 +386,7 @@ async fn connection(
 
 impl Groups {
     /// The machine that can change a room, or why none can.
-    fn home_of(&self, id: &RoomId) -> Result<Home, String> {
+    pub(super) fn home_of(&self, id: &RoomId) -> Result<Home, String> {
         let find = |machine: &Machine| machine.rooms.iter().find(|room| room.key.id == *id).cloned();
         let machines = self.machines.iter().filter_map(|machine| Some((machine, find(machine)?)));
         let standing = |(machine, room): &(&Machine, Room)| {
@@ -391,13 +409,13 @@ impl Groups {
         }
     }
 
-    fn title_of(&self, room: &RoomRef) -> SharedString {
+    pub(super) fn title_of(&self, room: &RoomRef) -> SharedString {
         let known = self.rows.iter().find(|it| it.key.id == room.room.id);
         known.map_or(room.title.clone(), |known| known.name.clone())
     }
 
     /// The time in the row of a room.
-    fn shown_at(&self, room: &RoomId) -> Option<f64> {
+    pub(super) fn shown_at(&self, room: &RoomId) -> Option<f64> {
         self.rows.iter().find(|it| it.key.id == *room).map(|it| it.updated_at)
     }
 
@@ -406,7 +424,7 @@ impl Groups {
     }
 
     /// The other machines with agents of a room.
-    fn guests(&self, room: &Room) -> Vec<SharedString> {
+    pub(super) fn guests(&self, room: &Room) -> Vec<SharedString> {
         let mut names: Vec<SharedString> = Vec::new();
         for peer in room.members.iter().filter_map(|member| member.peer.as_ref()) {
             let name = self.name_of_installation(&peer.installation).unwrap_or("another machine".into());
@@ -430,7 +448,7 @@ impl Groups {
     }
 
     /// Starts a change, if there is none for the room.
-    fn begin(&mut self, room: &RoomId, change: Change, cx: &mut Context<Self>) -> bool {
+    pub(super) fn begin(&mut self, room: &RoomId, change: Change, cx: &mut Context<Self>) -> bool {
         self.changes.notice = None;
         if self.changes.is_going(room) {
             return false;
@@ -441,7 +459,7 @@ impl Groups {
     }
 
     /// Ends a change. What Hermes has now is asked for again.
-    fn end(&mut self, room: &RoomKey, notice: Option<Notice>, cx: &mut Context<Self>) {
+    pub(super) fn end(&mut self, room: &RoomKey, notice: Option<Notice>, cx: &mut Context<Self>) {
         self.changes.going.remove(&room.id);
         self.arrange(cx);
         if notice.is_some() {
@@ -458,7 +476,7 @@ impl Groups {
         // The group may have got another name meanwhile, so it is asked for when the notice is made.
         let refused = move |this: &Self, why: String| {
             let text = not_renamed(&this.title_of(&at), &wanted, &why);
-            Notice::NotRenamed(at.clone(), wanted.clone(), text.into())
+            Notice::Rename(at.clone(), wanted.clone(), text.into())
         };
         let home = match self.home_of(&room.room.id) {
             Ok(home) => home,
@@ -507,11 +525,7 @@ impl Groups {
     /// Hermes has the new name. `before` is the last event that the room had, and when that was.
     fn renamed(&mut self, key: &RoomKey, before: (u64, f64), answer: &Value) {
         let Some(room) = Room::parse(&key.machine, &key.profile, &answer["room"]) else { return };
-        if let Some(at) = renamed_at(before.0, answer) {
-            self.unfinished.renamed.insert(key.id.clone(), (at, before.1));
-            forget_first(&mut self.unfinished.renamed);
-            drop(self.save_unfinished());
-        }
+        self.not_news(&key.id, before, &answer["room"]["event"]);
         if let Some(machine) = self.machine(&key.machine)
             && let Some(old) = machine.rooms.iter_mut().find(|old| old.key.id == key.id)
         {
@@ -519,10 +533,19 @@ impl Groups {
         }
     }
 
+    /// What this user changed at a room isn't news. `before` is as for `renamed`.
+    pub(super) fn not_news(&mut self, room: &RoomId, before: (u64, f64), event: &Value) {
+        if let Some(at) = changed_at(before.0, event) {
+            self.unfinished.renamed.insert(room.clone(), (at, before.1));
+            forget_first(&mut self.unfinished.renamed);
+            drop(self.save_unfinished());
+        }
+    }
+
     /// `agreed` is the message that the user knows to be lost with the group.
     fn delete(&mut self, room: &RoomRef, agreed: Option<EventId>, cx: &mut Context<Self>) {
         let title = self.title_of(room);
-        let kept = move |why: String| Notice::NotDeleted(format!("Couldn't delete “{title}”. {why}").into());
+        let kept = move |why: String| Notice::Deletion(format!("Couldn't delete “{title}”. {why}").into());
         let home = match self.home_of(&room.room.id) {
             Ok(home) => home,
             Err(problem) => {
@@ -544,7 +567,7 @@ impl Groups {
             if matches!(result, Err(Failure::Unclear)) {
                 let text = delete_unclear(&name, &title);
                 let say = |this: &mut Self, cx: &mut Context<Self>| {
-                    this.changes.notice = Some(Notice::NotDeleted(text.into()));
+                    this.changes.notice = Some(Notice::Deletion(text.into()));
                     this.tell(&key.id, cx);
                 };
                 this.update(cx, say).ok();
@@ -561,7 +584,7 @@ impl Groups {
                 let notice = match result {
                     Ok(()) => return this.forget(&room, agreed, cx),
                     Err(Failure::Refused(error)) => Some(kept(why(&error, &name, &guests))),
-                    Err(Failure::Kept) => Some(Notice::NotDeleted(still_there(&title).into())),
+                    Err(Failure::Kept) => Some(Notice::Deletion(still_there(&title).into())),
                     // What was said about it still holds.
                     Err(Failure::Unclear) => None,
                 };
@@ -579,6 +602,7 @@ impl Groups {
         self.changes.notice = None;
         self.changes.deleted.insert(id.clone());
         self.changes.going.remove(id);
+        self.notes.remove(id);
         if agreed.is_some() && self.outbox.get(id).map(|it| &it.unsent.event) == agreed.as_ref() {
             self.change_outbox(id, |outbox| outbox.take(id), cx);
         }
@@ -609,8 +633,8 @@ impl Groups {
             }))
         };
         let (text, buttons) = match self.changes.notice.as_ref()? {
-            Notice::NotDeleted(text) => (text.clone(), vec![close("OK")]),
-            Notice::NotRenamed(room, name, text) => {
+            Notice::Deletion(text) | Notice::Notes(text) => (text.clone(), vec![close("OK")]),
+            Notice::Rename(room, name, text) => {
                 let (room, name) = (room.clone(), name.clone());
                 let again = button("rename-again", "Change the name");
                 let again = again.on_click(cx.listener(move |_, _, window, cx| {
@@ -623,9 +647,8 @@ impl Groups {
     }
 }
 
-/// When a room got its name, if nothing else happened since its `latest` event that is known here.
-fn renamed_at(latest: u64, answer: &Value) -> Option<f64> {
-    let event = &answer["room"]["event"];
+/// When the user changed a room with this event, if nothing else happened since the `latest` one that is known here.
+fn changed_at(latest: u64, event: &Value) -> Option<f64> {
     event["created_at"].as_f64().filter(|_| event["seq"].as_u64() == Some(latest + 1))
 }
 
@@ -639,7 +662,8 @@ fn forget_first(renamed: &mut BTreeMap<RoomId, (f64, f64)>) {
     }
 }
 
-/// A new name changes the time of a room, but it isn't news. So the room keeps its place, and gets no dot.
+/// A new name or new notes change the time of a room, but they aren't news. So the room keeps its place, and gets no
+/// dot.
 pub(super) fn keep_places(rooms: &mut [Room], renamed: &BTreeMap<RoomId, (f64, f64)>) {
     for room in rooms.iter_mut() {
         // A file can change the last digit.
@@ -774,9 +798,9 @@ mod tests {
 
     #[test]
     fn a_new_name_is_not_news() {
-        let answer = |seq| json!({"room": {"room_id": "a", "event": {"seq": seq, "created_at": 50.}}});
-        assert_eq!(renamed_at(7, &answer(8)), Some(50.));
-        assert_eq!(renamed_at(7, &answer(9)), None, "somebody wrote before it");
+        let event = |seq| json!({"seq": seq, "created_at": 50.});
+        assert_eq!(changed_at(7, &event(8)), Some(50.));
+        assert_eq!(changed_at(7, &event(9)), None, "somebody wrote before it");
         let room = |id: &str, updated_at| {
             let mut room = rooms::tests::room();
             (room.key.id, room.updated_at) = (id.into(), updated_at);

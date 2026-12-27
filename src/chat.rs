@@ -33,6 +33,7 @@ use crate::{
     attachment::{self, Attachment, Read, from_paths, readable_size},
     device,
     files::Files,
+    find::{Finder, Searched},
     gateway::{Gateway, Subscription},
     history::History,
     ids::{AdmissionId, ChatId, ProfileId, RequestId, SubmissionId},
@@ -56,7 +57,6 @@ use background::Background;
 use cards::{card_area, card_id, least_height, scroll_box};
 use entry::Question;
 pub use entry::{Reply, ReplyPart, reply_text};
-use find::Finder;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths, Pixels, Rems, SharedString,
     StyleRefinement, Task, WeakEntity, Window, div, img, prelude::*, px, rems,

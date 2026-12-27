@@ -3,6 +3,7 @@
 pub mod agents;
 mod change;
 mod new;
+mod notes;
 pub mod rooms;
 pub mod setup;
 
@@ -11,6 +12,7 @@ pub use change::add_group_menu;
 use self::{
     change::Changes,
     new::{NewGroup, NewGroupEvent},
+    notes::Notes,
     rooms::{Room, RoomKey, RoomRef},
     setup::{Calls, Failure, Guest, Machines, Place, Plan, Unsaved},
 };
@@ -151,6 +153,8 @@ struct Machine {
     has_groups: Option<bool>,
     /// Whether it can rename and delete them.
     can_change: bool,
+    /// Whether its groups have a purpose and notes.
+    has_notes: bool,
     installation: String,
     rooms: Vec<Room>,
     /// Why the last question failed. The rooms are older then.
@@ -201,6 +205,8 @@ pub struct Groups {
     active: HashSet<RoomId>,
     selected: Option<RoomKey>,
     changes: Changes,
+    /// The purposes and notes that the user changes, or didn't save yet.
+    notes: HashMap<RoomId, Entity<Notes>>,
     /// The room whose menu was opened last. Its tooltip would cover the menu.
     menu: Option<RoomId>,
     /// What didn't work, which is said below the list.
@@ -237,6 +243,7 @@ impl Groups {
             active: HashSet::new(),
             selected: None,
             changes: Changes::default(),
+            notes: HashMap::new(),
             menu: None,
             notice: None,
             new: None,
@@ -282,6 +289,7 @@ impl Groups {
                 shown: Vec::new(),
                 has_groups: None,
                 can_change: false,
+                has_notes: false,
                 installation: String::new(),
                 rooms: Vec::new(),
                 error: None,
@@ -1124,6 +1132,7 @@ async fn follow(
                             let installation = capabilities["authority_gateway_id"].as_str();
                             machine.installation = installation.unwrap_or_default().to_owned();
                             machine.can_change = change::can_change(&capabilities);
+                            machine.has_notes = notes::has_notes(&capabilities);
                             // The page is there while the groups are still being read.
                             machine.has_groups.get_or_insert(true);
                             this.clean_up(&id, cx);

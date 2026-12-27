@@ -2,6 +2,7 @@
 
 use super::{ChatView, card, code, column, user_message};
 use crate::{
+    find::Searched,
     highlight::{self, Colors},
     lazy::{Heights, LazyColumn},
     preferences::Preferences,
@@ -182,7 +183,7 @@ impl ChatView {
                     let paths = paths.iter().enumerate();
                     paths.map(|(index, path)| files.element((key, index), path, false, theme, cx)).collect()
                 });
-                let marks = self.marks(key, theme);
+                let marks = self.hits_in(key, theme);
                 let text = (!text.is_empty()).then(|| {
                     let text = selectable(("message", key), text).highlights(marks.all);
                     match marks.revealed {
