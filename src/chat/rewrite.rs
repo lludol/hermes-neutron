@@ -16,7 +16,7 @@ use crate::{
     ago::now,
     api::Session,
     attachment::Attachment,
-    gateway::{Gateway, Refusal},
+    gateway::{Gateway, Refusal, is_refused},
     history::History,
     ids::{AdmissionId, ChatId, ProfileId, SubmissionId},
     quote::Quote,
@@ -1004,10 +1004,6 @@ impl Resend {
             _ => reason(error),
         }
     }
-}
-
-fn is_refused(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<Refusal>().is_some_and(Refusal::is_sure)
 }
 
 fn reason(error: &anyhow::Error) -> String {

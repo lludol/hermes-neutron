@@ -1,13 +1,10 @@
 //! The form that starts a goal or a loop. Each turn costs money, and Hermes goes on without asking. So nothing starts
 //! without a click here, and never without a limit.
 
-use super::{
-    ChatEvent, ChatView, Loading, Phase,
-    goal::{is_refused, read_owns},
-};
+use super::{ChatEvent, ChatView, Loading, Phase, goal::read_owns};
 use crate::{
     ask,
-    gateway::Gateway,
+    gateway::{Gateway, is_refused},
     goal::{DAY, Kind, Owns, Start, span},
     theme::{Theme, beside_text, loader},
 };

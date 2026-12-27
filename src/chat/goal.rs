@@ -10,7 +10,7 @@ use super::{
     guard::{Look, guard},
 };
 use crate::{
-    gateway::{self, Gateway, Refusal},
+    gateway::{self, Gateway, Refusal, is_refused},
     goal::{Act, Kind, Own, Owns, State, Why},
     ids::SubmissionId,
     theme::{Theme, icon_slot, repeat_icon, target_icon, title_tooltip},
@@ -85,11 +85,6 @@ impl Goals {
 /// Asks what Hermes has for a chat.
 pub(super) async fn read_owns(gateway: &Gateway, params: Value) -> Result<Option<Owns>> {
     Ok(Owns::parse(&gateway.call("session.control.read", params).await?))
-}
-
-/// Whether Hermes surely did nothing.
-pub(super) fn is_refused(error: &anyhow::Error) -> bool {
-    error.downcast_ref::<Refusal>().is_some_and(Refusal::is_sure)
 }
 
 impl ChatView {

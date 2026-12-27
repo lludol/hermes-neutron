@@ -251,6 +251,11 @@ pub fn is_unknown(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refusal>().is_some_and(Refusal::is_unknown_method)
 }
 
+/// Whether Hermes surely did nothing.
+pub fn is_refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some_and(Refusal::is_sure)
+}
+
 fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<Event>) {
     if frame["method"] == "event" {
         events.try_send(Event::parse(&frame["params"])).ok();

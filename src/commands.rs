@@ -1,6 +1,7 @@
 //! What a text that begins with a `/` means: a command that the app or Hermes runs, the call of a skill, a mistake, or
 //! only a message. The names are those that Hermes has for a chat, and the rules are in `docs/agents/commands.md`.
 
+use crate::transcript::one_line;
 use serde_json::Value;
 use std::{collections::HashMap, ops::Range};
 
@@ -217,10 +218,6 @@ fn key(name: &str) -> String {
 /// Whether the app can do it before Hermes has the chat.
 fn works_in_new(own: Own) -> bool {
     matches!(own, Own::NewChat | Own::Model | Own::Usage)
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 impl Catalog {
