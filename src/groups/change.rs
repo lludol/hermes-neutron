@@ -391,7 +391,7 @@ impl Groups {
         }
     }
 
-    fn title_of(&self, room: &RoomRef) -> SharedString {
+    pub(super) fn title_of(&self, room: &RoomRef) -> SharedString {
         let known = self.rows.iter().find(|it| it.key.id == room.room.id);
         known.map_or(room.title.clone(), |known| known.name.clone())
     }

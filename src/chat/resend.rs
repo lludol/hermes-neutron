@@ -220,6 +220,18 @@ impl Resends {
         &cx.global::<Self>().0
     }
 
+    /// Tries once more to save them.
+    pub fn save_again(cx: &App) -> Saving {
+        Box::pin(store::save_resends(Self::all(cx).to_vec(), Bytes::new()))
+    }
+
+    /// The copies that end with the app if the disk has only these.
+    pub fn only_here<'a>(disk: &[Resend], cx: &'a App) -> impl Iterator<Item = &'a Resend> {
+        Self::all(cx)
+            .iter()
+            .filter(|it| !disk.iter().any(|saved| saved.chat == it.chat && saved.id() == it.id()))
+    }
+
     /// Takes a new copy instead of the one that the chat has. Nothing may be forgotten before it is saved.
     pub fn start(new: Resend, files: Bytes, cx: &mut App) -> impl Future<Output = Result<()>> + use<> {
         let all = &mut cx.global_mut::<Self>().0;
