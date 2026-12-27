@@ -30,20 +30,29 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 ## Roadmap
 
-What comes next, more or less in this order. The names of the API are from Hermes 1.1.0.
+What comes next, more or less in this order. The names of the API are from Hermes 1.1.0, and from 1.1.1 where it says so.
 
 <details>
 <summary>All planned features</summary>
 
-#### 1. Stop and go on with a message
+#### 1. A quick question on the side
 
-A message sent while Hermes works waits until the turn is over, or until you push it into the running turn, which you can do with the first one that waits.
+- Ask something about the chat while Hermes works, without disturbing it (`prompt.btw`, event `btw.complete`). Checked in Hermes 1.1.1:
+  - It knows the conversation, but can't use tools. It takes files (`attachments`), which older versions refuse.
+  - It uses the plan, so it is only sent by a click or a key.
+  - Neither the question nor the answer is stored in the chat. Say so, and make the answer easy to copy.
 
-- See what `session.redirect` does differently (stop and go on with the message), and offer it only if it helps.
+#### 2. Ask before a group message is lost
 
-#### 2. More for sending messages
+- If a group message still can't be saved when the app closes, it is lost. Ask before closing, as while a message is being sent.
 
-Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app for the small things that the API doesn't show, such as shortcuts.
+#### 3. Groups: change members
+
+- Today this works only in the official app (`groups.members.update`).
+
+#### 4. More for sending messages
+
+For each, look at the official desktop app for the small things that the API doesn't show, such as shortcuts.
 
 - Commands: typing `/` suggests them (`commands.catalog`, `complete.slash`). Not now, but this is decided:
   - It is the same list as for `@`, with the commands first and then the skills. The Enter that chooses only writes the command, and a second one runs it.
@@ -51,20 +60,14 @@ Chosen from the API of Hermes 1.1.0. For each, look at the official desktop app 
   - A skill starts a turn, and the chat shows its short text (`display`), not what it expands to.
   - Commands that change the machine, such as an update or a restart, and those for a terminal or a messenger are left out.
   - A text that only begins with `/`, such as a path, is still a normal message.
-- The next message, suggested in gray in the empty box, never sent by itself (event `prompt.suggestion`).
-- A quick question on the side, without disturbing the running work (`prompt.btw`, event `btw.complete`).
-- A task in the background, with its answer in the chat (`prompt.background`). The app shows `background.complete` already.
 - Reply to one message (`reply_to` of `prompt.submit`). First find out what Hermes does with it.
+- See what `session.redirect` (stop and go on with the message) does differently from pushing a message into the running turn, and offer it only if it helps.
 
-#### 3. Groups: change members
-
-- Today this works only in the official app.
-
-#### 4. Undo for a routine
+#### 5. Undo for a routine
 
 - Hermes 1.1.0 saves a routine that was clearly asked for without a question. Show that in the chat, with an Undo.
 
-#### 5. What is missing in the pages we have
+#### 6. What is missing in the pages we have
 
 Found by comparing the API of Hermes 1.1.0 with the app, by name only. Check first whether a part is there already.
 
@@ -87,11 +90,37 @@ Groups:
 
 #### Later
 
-- If a group message still can't be saved when the app closes, it is lost. Ask before closing, as while a message is being sent.
 - Sign in to Nous and OpenAI Codex within the app, with a device code (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`). Hermes doesn't let other apps do that for Anthropic.
 - Delete the copies in `vendor/` when a release of GPUI uses the first Wayland seat ([zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205)) and doesn't read all fonts at the start ([zed-industries/gpui#92](https://github.com/zed-industries/gpui/issues/92)), see [`vendor/README.md`](vendor/README.md).
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
 - After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
+
+#### Not planned
+
+Left out on purpose for now, as of Hermes 1.1.1, so that nobody has to look again. The app stays small without them, and the official app or Hermes itself can do them.
+
+Decided against:
+
+- A task in the background (`prompt.background`): the API has no way to stop one, and it seems that nobody is asked when it needs a permission. A new chat does the same and has both. The app still shows the result of one that was started elsewhere.
+- The next message, suggested in the empty box (event `prompt.suggestion`): Hermes makes one more request to the model after most replies for it.
+- Branching a chat, and undoing changes of files (`session.branch`, `rollback.*`).
+
+Whole areas that the app doesn't have, compared by the names in the API only:
+
+| Area | In the API |
+|---|---|
+| Skills and tools | `skills.*`, `tools.*`, `toolsets.list` |
+| Plugins | `plugins.*` |
+| Connected apps and MCP servers | `connectors.*`, `mcp.*` |
+| API keys and saved passwords | `model.save_key`, `vault.*` (the app only answers when Hermes asks for one) |
+| Making and changing profiles | `profiles.*` |
+| Memory, and what Hermes learned | `learning.*` |
+| Messengers and webhooks | event `platforms.changed`, and pages of the official app |
+| Browser preview | `preview.*`, `browser.manage` |
+| Terminal | `terminal.*`, `shell.exec` |
+| Changing projects | `projects.*` (the app only shows them) |
+| Billing of Nous | `billing.*`, `subscription.*` |
+| Pets, themes of Hermes, onboarding | `pet.*`, `theme.*`, `onboarding.*` |
 
 </details>
 
