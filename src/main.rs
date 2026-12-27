@@ -12,6 +12,7 @@ mod failure;
 mod files;
 mod fonts;
 mod gateway;
+mod goal;
 mod groups;
 mod highlight;
 mod history;

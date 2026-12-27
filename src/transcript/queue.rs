@@ -7,6 +7,7 @@ use super::{
     string,
 };
 use crate::{
+    goal,
     ids::{AdmissionId, SubmissionId},
     refs,
 };
@@ -310,6 +311,9 @@ impl Transcript {
         let rows = &*self.without_replaced(rows);
         self.has_queue = true;
         self.follow_edited(rows);
+        let mut started = rows.iter().filter(|row| string(row, "status") == "started" && !is_pushed(row));
+        let is_run = |row: &Value| goal::is_run(string(row, "input_id"));
+        self.is_run = started.next().is_some_and(is_run) && started.all(is_run);
         self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
         let before = self.lost.take();
         self.lost = rows.iter().find(|row| string(row, "status") == "unknown").map(Lost::parse);

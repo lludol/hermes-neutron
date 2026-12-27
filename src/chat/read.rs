@@ -142,6 +142,7 @@ impl ChatView {
             self.follow_work(event, cx);
         }
         self.read_work(cx);
+        self.read_goals(cx);
         self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), last_seq));
         for event in std::mem::take(&mut self.early) {
             if event.session_id == self.session_id && (event.seq > last_seq || event.is_uncounted()) {
@@ -151,6 +152,7 @@ impl ChatView {
                 self.transcript.apply(&event);
                 self.model.follow(&event);
                 self.follow_context(&event);
+                self.follow_goals(&event, cx);
             }
         }
         self.end_todos();

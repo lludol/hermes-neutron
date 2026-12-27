@@ -116,6 +116,16 @@ pub fn todo_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/list-todo.svg"))
 }
 
+/// For a goal that Hermes works on by itself.
+pub fn target_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/target.svg"))
+}
+
+/// For what Hermes does again and again.
+pub fn repeat_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/repeat.svg"))
+}
+
 /// Something that nobody has begun.
 pub fn circle_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/circle.svg"))

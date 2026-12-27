@@ -72,8 +72,10 @@ impl Workspace {
             Some(titles.collect::<Vec<_>>()).filter(|titles| !titles.is_empty())
         };
         let ends = titles(ChatView::is_using_computer).map(|titles| ask::what_ends(&titles));
-        let sends = titles(ChatView::is_sending).map(|titles| ask::what_may_not_arrive(&titles, act));
-        let lost = ends.into_iter().chain(sends).collect::<Vec<_>>();
+        let sends = titles(|chat| chat.is_sending() && !chat.is_starting_goal());
+        let sends = sends.map(|titles| ask::what_may_not_arrive(&titles, act));
+        let starts = titles(ChatView::is_starting_goal).map(|titles| ask::what_may_start(&titles, act));
+        let lost = ends.into_iter().chain(sends).chain(starts).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))
     }
 
