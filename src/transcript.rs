@@ -3,6 +3,7 @@
 
 mod edited;
 mod prompt;
+mod prompted;
 mod queue;
 mod routine;
 mod stored;
@@ -240,8 +241,8 @@ pub struct Transcript {
     results: Vec<BackgroundResult>,
 }
 
-/// What a task in the background had to say, which was started with `/bg` in another app, or what became of
-/// new routines. Hermes sends it once and doesn't store it.
+/// What a task in the background had to say, which was started with `/bg` in another app, what became of new
+/// routines, or what a command said. Hermes sends it once and doesn't store it.
 struct BackgroundResult {
     id: String,
     /// When it came, in seconds since the Unix epoch.
@@ -336,6 +337,19 @@ impl Transcript {
         self.add_result(String::new(), vec![Item::Notice(text)], at);
     }
 
+    /// Adds what a command said, which Hermes doesn't store. It comes after a reply that is being written.
+    pub fn add_output(&mut self, command: String, text: String) -> Vec<Change> {
+        let item =
+            if text.is_empty() { Item::Notice("It said nothing".into()) } else { Item::Assistant(text) };
+        self.add_result(String::new(), vec![notice(&command), item], now());
+        self.show_results()
+    }
+
+    /// Whether something waits until a reply is written.
+    pub fn has_hidden_results(&self) -> bool {
+        self.results.iter().any(|it| it.shown.is_none())
+    }
+
     /// The event of a result can come twice.
     fn add_result(&mut self, id: String, items: Vec<Item>, at: f64) {
         if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
@@ -418,7 +432,15 @@ impl Transcript {
 
     /// Shows a message that the user sends. It waits if a turn is running or lost, or others wait already.
     pub fn send(&mut self, submission: &SubmissionId, text: String, now: f64) -> Vec<Change> {
-        let message = Queued::new(submission, text);
+        self.send_message(Queued::new(submission, text), now)
+    }
+
+    /// The same for a command that Hermes makes a longer message of. Only what the user typed is shown.
+    pub fn send_command(&mut self, submission: &SubmissionId, text: String, now: f64) -> Vec<Change> {
+        self.send_message(Queued::command(submission, text), now)
+    }
+
+    fn send_message(&mut self, message: Queued, now: f64) -> Vec<Change> {
         if self.phase != Phase::Idle || self.lost.is_some() || !self.queued.is_empty() {
             self.queued.push_back(message);
             return Vec::new();
@@ -584,6 +606,13 @@ impl Transcript {
             Item::User(text) => Some((index, text)),
             _ => None,
         }
+    }
+
+    /// Whether the last message is one that Hermes made of a command, or joined from several.
+    pub fn ends_with_command(&self) -> bool {
+        let mut entries = self.entries.iter().rev();
+        let last = entries.find(|entry| matches!(entry.item, Item::User(_) | Item::Said(_)));
+        last.is_some_and(|entry| matches!(entry.item, Item::Said(_)))
     }
 
     /// How many messages of the user are here.
@@ -2203,6 +2232,34 @@ mod tests {
         ]);
         assert_eq!(items(&chat).len(), 6);
         assert_eq!((&items(&chat)[2], &items(&chat)[5]), (&assistant("42"), &Item::User("two".into())));
+    }
+
+    /// A command is shown as it was typed, also while it waits, and what one says comes after the reply that runs.
+    #[test]
+    fn shows_commands_and_what_they_say() {
+        let mut chat = Transcript::default();
+        chat.send(&"one".into(), "Hi".into(), 1.);
+        assert!(!chat.ends_with_command());
+        assert!(chat.send_command(&"two".into(), "/plan a trip".into(), 2.).is_empty());
+        assert_eq!(chat.queued[0].item, Item::Said("/plan a trip".into()));
+        assert!(chat.queued[0].why_not_pushed().is_some() && chat.queued[0].why_not_changed().is_some());
+
+        let mut chat = Transcript::default();
+        chat.send_command(&"one".into(), "/plan a trip".into(), 1.);
+        assert_eq!(items(&chat), [Item::Said("/plan a trip".into())]);
+        assert!(chat.ends_with_command() && chat.last_question().is_none());
+        let start = json!({"turn_id": "t", "user_submission_id": "one", "user_text": "The long text"});
+        chat.apply(&event("message.start", start));
+        chat.apply(&delta(0, 0, "Day one"));
+        chat.add_output("/status".into(), "Fine".into());
+        assert!(chat.has_hidden_results());
+        chat.apply(&event("message.complete", json!({"turn_id": "t", "text": "Day one"})));
+        let output = [Item::Notice("/status".into()), assistant("Fine")];
+        assert!(!chat.has_hidden_results());
+        assert_eq!(items(&chat)[2..], output);
+        chat.add_output("/diff".into(), String::new());
+        assert_eq!(items(&chat)[4..], [Item::Notice("/diff".into()), Item::Notice("It said nothing".into())]);
+        assert_eq!(items(&chat)[0], Item::Said("/plan a trip".into()));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Turns the stored rows of a chat into its entries, and finds out what they say about a turn that failed.
 
-use super::{Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, routine::Calls, string};
+use super::{
+    Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, prompted, routine::Calls, string,
+};
 use crate::{
     failure::{Failure, Turn},
     ids::SubmissionId,
@@ -369,6 +371,9 @@ fn items_of(row: &Value) -> Vec<Item> {
 /// parts apart, all of it is shown, but it isn't only what the user wrote.
 fn words_of(row: &Value, text: String) -> Vec<Item> {
     let Some(parts) = joined::split(row, &text) else {
+        if let Some(typed) = prompted::as_typed(&text) {
+            return vec![Item::Said(typed)];
+        }
         return vec![if joined::is_joined(row, &text) { Item::Said(text) } else { Item::User(text) }];
     };
     let item = |part| match part {

@@ -7,6 +7,7 @@ use super::{
     model::mutate,
     read::{newest_page, read_page},
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
+    send::Source,
     with_references,
 };
 use crate::{
@@ -290,7 +291,7 @@ impl ChatView {
         cx.emit(ChatEvent::Sent);
         // What the user was writing isn't a part of this.
         let (attachments, kept) = (std::mem::take(&mut self.attachments), std::mem::take(&mut self.kept));
-        self.send_message("Continue".into(), false, window, cx);
+        self.send_message("Continue".into(), Source::App, window, cx);
         (self.attachments, self.kept) = (attachments, kept);
     }
 
@@ -924,7 +925,7 @@ impl Ready {
         }
         attachments.append(&mut self.attachments);
         self.attachments = attachments;
-        Upload { gateway, session, message: &mut self.copy.message }
+        Upload { gateway, session, message: &mut self.copy.message, is_command: false }
             .run(&kept, &self.attachments, &words, cx)
             .await?;
         let own = self.attachments.iter().map(Attachment::reference);

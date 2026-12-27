@@ -2,7 +2,7 @@
 //! and Hermes doesn't say when it reads that. A turn that Hermes lost holds them up.
 
 use super::{
-    Change, Entry, Event, Item, Phase, Taken, ToolState, Transcript, list,
+    Change, Entry, Event, Item, Phase, Taken, ToolState, Transcript, list, prompted,
     stored::{news, text_of},
     string,
 };
@@ -54,19 +54,26 @@ impl Queued {
         }
     }
 
+    pub(super) fn command(submission: &SubmissionId, text: String) -> Self {
+        Self { item: Item::Said(text.clone()), ..Self::new(submission, text) }
+    }
+
     pub(super) fn parse(row: &Value) -> Self {
         let text = string(row, "text").to_owned();
         let item = if string(row, "display_kind") == "hidden" {
             Item::Notice("Setup note".into())
         } else if row["automation"] == Value::Bool(true) {
             news(&text)
+        } else if let Some(typed) = prompted::as_typed(&text).or_else(|| prompted::skill_as_typed(&text)) {
+            Item::Said(typed)
         } else {
             Item::User(text)
         };
+        let is_command = matches!(item, Item::Said(_));
         // Hermes hands over only the text, and reads the files that it names only at the start of a turn.
         let raw = string(row, "text");
         let can = |control: &str| list(&row["controls"]).any(|it| it == control);
-        let can_push = can("steer") && !has_files(raw);
+        let can_push = can("steer") && !has_files(raw) && !is_command;
         // It takes a picture only right after it was uploaded.
         let has_pictures = || refs::split_kept(raw).0.iter().any(|it| it.is_seen);
         let can_replace = can("replace") && matches!(item, Item::User(_)) && !has_pictures();
@@ -86,7 +93,7 @@ impl Queued {
 
     pub fn text(&self) -> &str {
         match &self.item {
-            Item::User(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
+            Item::User(text) | Item::Said(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
             _ => "",
         }
     }
@@ -107,6 +114,7 @@ impl Queued {
             }
             Item::User(_) if self.can_replace => Some("Its quote would get lost. So it waits for its turn."),
             Item::User(_) => Some("Hermes takes this message only in its own turn."),
+            Item::Said(_) => Some("Hermes runs a command only in its own turn."),
             _ => Some("Only your own messages can be pushed. This one waits for its turn."),
         }
     }
@@ -120,6 +128,7 @@ impl Queued {
                 Some("A message with a picture can't be changed, since the picture would get lost.")
             }
             Item::User(_) => Some("Hermes can't change this message."),
+            Item::Said(_) => Some("A command can't be changed while it waits."),
             _ => Some("Only your own messages can be changed."),
         }
     }
