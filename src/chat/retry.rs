@@ -54,17 +54,20 @@ struct Around<'a> {
     is_ready: bool,
     /// The message is what a routine says, and not one of the user.
     is_instruction: bool,
+    /// The message is what Hermes made of a command. The app has only its name, which isn't the same message.
+    is_command: bool,
     now: f64,
 }
 
 impl Card {
     fn new(key: u64, failure: &Failure, around: Around, zone: &TimeZone) -> Self {
-        let Around { name, model, source, is_ready, is_instruction, now } = around;
-        let is_question = failure.can_retry() && !is_instruction;
-        let can_continue = failure.can_go_on() && !is_instruction;
+        let Around { name, model, source, is_ready, is_instruction, is_command, now } = around;
+        let is_command = is_command && failure.can_retry();
+        let is_question = failure.can_retry() && !is_instruction && !is_command;
+        let can_continue = (failure.can_go_on() || is_command) && !is_instruction;
         // The message stays, but the next turn is about it too.
         let keeps_news = can_continue && failure.turn.has_news;
-        let can_try = is_question || keeps_news;
+        let can_try = is_question || keeps_news || can_continue && is_command;
         let differs = |old: &Option<String>, new: &str| old.as_ref().is_some_and(|old| old != new);
         // Hermes calls all providers that the user added like this, and then doesn't say which one it was.
         let is_unnamed = |provider: &str| provider == "custom";
@@ -169,7 +172,8 @@ impl ChatView {
         let source = next.map(|it| known(&it.provider.to_string()).unwrap_or_else(|| it.provider.clone()));
         let is_ready = self.can_rewrite(cx) && !is_changing;
         let is_instruction = self.is_instruction() == Some(true);
-        let around = Around { name, model: next, source, is_ready, is_instruction, now };
+        let is_command = self.transcript.ends_with_command();
+        let around = Around { name, model: next, source, is_ready, is_instruction, is_command, now };
         let key = self.transcript.entries()[index].key;
         let card = Card::new(key, failure, around, &user_zone());
         let change = failure.resets_at.and_then(|at| until_change(at, now));
@@ -354,7 +358,15 @@ mod tests {
 
     fn draw_in(is_instruction: bool, failure: &Failure, model: &Choice, now: f64) -> Card {
         let source = Some("Anthropic".into());
-        let around = Around { name: None, model: Some(model), source, is_ready: true, is_instruction, now };
+        let around = Around {
+            name: None,
+            model: Some(model),
+            source,
+            is_ready: true,
+            is_instruction,
+            is_command: false,
+            now,
+        };
         Card::new(1, failure, around, &TimeZone::UTC)
     }
 
@@ -464,6 +476,31 @@ mod tests {
         (unpaid.turn.is_question, unpaid.turn.has_news) = (false, true);
         assert!(draw(&unpaid, &choice("a"), NOW).is_about_money());
         assert!(!draw(&unpaid, &choice("b"), NOW).is_about_money());
+    }
+
+    #[test]
+    fn a_command_goes_on_without_a_retry() {
+        let draw = |failure: &Failure, model: &Choice| {
+            let source = Some("Anthropic".into());
+            let around = Around {
+                name: None,
+                model: Some(model),
+                source,
+                is_ready: true,
+                is_instruction: false,
+                is_command: true,
+                now: NOW,
+            };
+            Card::new(1, failure, around, &TimeZone::UTC)
+        };
+        let mut failure = failure("rate_limit", json!(null));
+        failure.turn.has_worked = true;
+        let card = draw(&failure, &choice("b"));
+        assert_eq!((card.retry, card.can_continue), (None, Some(true)));
+        assert_eq!(card.notes, ["Continue uses b."]);
+        failure.turn.is_question = false;
+        let card = draw(&failure, &choice("b"));
+        assert_eq!((card.retry, card.can_continue, card.offers_models), (None, None, false));
     }
 
     #[test]

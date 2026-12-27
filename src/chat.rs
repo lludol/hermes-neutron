@@ -4,6 +4,7 @@ mod access;
 mod answer;
 mod background;
 pub mod cards;
+mod command;
 mod context;
 mod entry;
 mod files_at;
@@ -54,6 +55,7 @@ pub use answer::Unsent;
 use anyhow::Result;
 use background::Background;
 use cards::{card_area, card_id, least_height, scroll_box};
+use command::Fate;
 use entry::Question;
 pub use entry::{Reply, ReplyPart, reply_text};
 use find::Finder;
@@ -72,6 +74,7 @@ pub use pieces::{UnsentCard, card, chip, code, code_box, column, elapsed, failur
 pub use read::Page;
 use resend::Resends;
 use rewrite::Editing;
+use send::Source;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use space::{BELOW, STATUS};
@@ -151,6 +154,18 @@ pub enum ChatEvent {
     NotSent,
     /// The chat was read, or its access to this computer changed.
     Changed,
+    /// The user typed a command for something outside of the chat.
+    Wants(Wish),
+}
+
+/// What a command in a chat does with the rest of the app.
+pub enum Wish {
+    /// A new chat of the same profile.
+    NewChat,
+    /// The page of the usage.
+    Usage,
+    /// Another name for the chat. If it is empty, the app asks for it.
+    Rename(String),
 }
 
 /// What the text of a message is if the user only adds images.
@@ -268,6 +283,8 @@ pub struct ChatView {
     recall: recall::Recall,
     /// The list that an `@` opens.
     files_at: files_at::FileList,
+    /// The list that a `/` opens, and what it runs.
+    commands: command::Commands,
     /// Choices picked for a question that takes more than one.
     picks: BTreeSet<usize>,
     /// The new routines that the user doesn't want, each with the id of its prompt. So they stay when the
@@ -330,17 +347,23 @@ impl ChatView {
                 // An earlier message that Up brought back wasn't typed.
                 let is_typed = !this.recall.shows(&composer.read(cx).value());
                 this.look_for_file(is_typed, cx);
+                this.look_for_command(is_typed, cx);
             }
             InputEvent::Blur => {
                 this.stop_waiting_for_history();
                 this.files_at.close();
+                this.commands.left();
                 cx.notify();
             }
             _ => {}
         })
         .detach();
         // It doesn't say when only the cursor moves.
-        cx.observe(&composer, |this, _, cx| this.look_for_file(false, cx)).detach();
+        cx.observe(&composer, |this, _, cx| {
+            this.look_for_file(false, cx);
+            this.look_for_command(false, cx);
+        })
+        .detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let this = cx.weak_entity();
         let messages = cx.new(|_| Messages { chat: this });
@@ -445,6 +468,7 @@ impl ChatView {
             answer_box: AnswerBox::default(),
             recall: recall::Recall::default(),
             files_at: files_at::FileList::default(),
+            commands: command::Commands::default(),
             picks: BTreeSet::new(),
             unticked: BTreeSet::new(),
             answering: None,
@@ -541,6 +565,7 @@ impl ChatView {
     pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
         self.resume_access(&gateway, cx);
         self.files_at.reset();
+        self.commands.reset();
         self.gateway = Some(gateway);
         self.session = Some(session.clone());
         self.files.update(cx, |files, cx| files.connected(session, cx));
@@ -805,9 +830,16 @@ impl ChatView {
         }
         self.stop_waiting_for_history();
         self.files_at.close();
+        self.commands.close();
         if self.is_changing_queued() {
             return self.save_queued(text, window, cx);
         }
+        let is_message = question.is_none() && self.editing.is_none();
+        let command = match is_message.then(|| self.take_command(&text, window, cx)) {
+            Some(Fate::Done) => return,
+            Some(Fate::Prompt(command)) => Some(command),
+            Some(Fate::Message) | None => None,
+        };
         self.context.error = None;
         cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
@@ -815,6 +847,8 @@ impl ChatView {
             self.answer_question(&prompt, text, cx);
         } else if self.editing.is_some() {
             return self.finish_edit(text, window, cx);
+        } else if let Some(command) = command {
+            self.send_message(command, Source::Command, window, cx);
         } else {
             self.send(text, window, cx);
         }
@@ -1071,7 +1105,7 @@ impl ChatView {
             .child(self.with_recall(text, cx));
         // The list comes first, so that Escape closes only it.
         let composer = self
-            .with_files(composer, theme, cx)
+            .with_lists(composer, theme, window, cx)
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
             .children(self.access_line(theme, cx))
             .children(extras);
@@ -1251,6 +1285,9 @@ impl Render for ChatView {
         ];
         let has_cards = cards.iter().any(Option::is_some);
         self.files_at.follow_cards(has_cards, Instant::now());
+        if has_cards && self.commands.close() {
+            self.files_at.covered_commands(Instant::now());
+        }
         let queue = self.queue(theme, window, cx);
         let question = self.transcript.prompts.first().map(card_id);
         let wants = Wants {
@@ -1267,7 +1304,13 @@ impl Render for ChatView {
         let queue_height = self.queue_height(window, cx);
         let has_line = !share.is_tight && self.sizes.has_limits(wants, queue_height, window.rem_size());
         let limits = (!share.is_tight).then(|| self.limits_line(has_line, theme, window, cx));
-        let below = [self.activity(theme, cx), self.todo_line(wants, queue_height, theme, window, cx), queue];
+        let command = self.command_line(theme).map(IntoElement::into_any_element);
+        let below = [
+            self.activity(theme, cx),
+            command,
+            self.todo_line(wants, queue_height, theme, window, cx),
+            queue,
+        ];
         let extras = self.extras(share, theme, window, cx);
         let has_extras = extras.is_some();
         let (above, extras) = match share.is_tight {
@@ -1315,6 +1358,7 @@ impl Render for ChatView {
                                 .flex_col()
                                 .gap_2()
                                 .children(problems)
+                                .children(self.command_note(theme))
                                 .child(self.composer(extras, share.is_tight, theme, window, cx)),
                         ),
                     )
@@ -1328,6 +1372,8 @@ struct Upload<'a> {
     gateway: &'a Gateway,
     session: &'a Session,
     message: &'a mut Value,
+    /// Hermes reads only what comes after the name of a command as its words.
+    is_command: bool,
 }
 
 impl Upload<'_> {
@@ -1364,7 +1410,11 @@ impl Upload<'_> {
         }
         let is_only_images = text.is_empty() && references.is_empty();
         let text = if is_only_images { IMAGE_QUESTION } else { text };
-        self.message["text"] = with_references(&references, text).into();
+        self.message["text"] = match self.is_command && !references.is_empty() {
+            true => format!("{text}\n\n{}", references.join("\n")),
+            false => with_references(&references, text),
+        }
+        .into();
         if !images.is_empty() {
             self.message["attachments"] = images.into();
         }

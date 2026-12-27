@@ -4,6 +4,7 @@ mod aside;
 mod ask;
 mod attachment;
 mod chat;
+mod commands;
 mod config;
 mod context;
 mod device;

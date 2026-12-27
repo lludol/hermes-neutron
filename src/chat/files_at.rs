@@ -17,8 +17,8 @@ use crate::{
 };
 use anyhow::Result;
 use gpui::{
-    Context, Deferred, Div, EntityInputHandler, ScrollHandle, SharedString, Task, Window, div, prelude::*,
-    relative, rems,
+    Context, Deferred, Div, EntityInputHandler, KeyUpEvent, ScrollHandle, SharedString, Task, Window, div,
+    prelude::*, relative, rems,
 };
 use gpui_kit::component::{Icon, IconName, Sizable};
 use serde_json::{Value, json};
@@ -60,6 +60,16 @@ impl FileList {
         (self.open, self.closed_at, self.is_unsupported) = (None, None, false);
     }
 
+    /// Whether a card is above the box, which a list would cover.
+    pub fn has_card(&self) -> bool {
+        self.has_card
+    }
+
+    /// Where the lists open.
+    pub fn place(&self) -> &Place {
+        &self.place
+    }
+
     /// Follows the cards as they are drawn. One that comes closes the list at once.
     pub fn follow_cards(&mut self, has_card: bool, now: Instant) {
         self.has_card = has_card;
@@ -68,7 +78,12 @@ impl FileList {
         }
     }
 
-    /// Whether a card closed the list a moment ago, so that Enter and Tab were meant for the list.
+    /// The card closed the list of the commands.
+    pub fn covered_commands(&mut self, now: Instant) {
+        self.covered = Some(now);
+    }
+
+    /// Whether a card closed a list a moment ago, so that Enter and Tab were meant for that.
     fn has_just_closed(&self, now: Instant) -> bool {
         self.covered.is_some_and(|at| now.saturating_duration_since(at) < LOOK)
     }
@@ -338,7 +353,18 @@ impl ChatView {
         if !found.is_folder {
             self.files_at.close();
         }
-        // One step for “Undo”.
+        self.write_taken(range, new, cursor, window, cx);
+    }
+
+    /// Writes what was taken from a list in one step for “Undo”.
+    pub(super) fn write_taken(
+        &mut self,
+        range: Range<usize>,
+        new: String,
+        cursor: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.composer.update(cx, |composer, cx| {
             composer.unmark_text(window, cx);
             composer.begin_undo_group();
@@ -351,9 +377,24 @@ impl ChatView {
         cx.notify();
     }
 
-    /// Gives the message box the list and its keys.
-    pub(super) fn with_files(&self, composer: Div, theme: Theme, cx: &mut Context<Self>) -> Div {
-        suggest::with_keys(composer, &self.files_at.place, cx).children(self.file_list(theme, cx))
+    /// Gives the message box its two lists and their keys. Only one of them is open.
+    pub(super) fn with_lists(
+        &self,
+        composer: Div,
+        theme: Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let commands = self.command_list(theme, window, cx);
+        let released = cx.listener(|this, event: &KeyUpEvent, _, _| {
+            if event.keystroke.key == "enter" {
+                this.commands.enter_released();
+            }
+        });
+        suggest::with_keys(composer, &self.files_at.place, cx)
+            .capture_key_up(released)
+            .children(self.file_list(theme, cx))
+            .children(commands)
     }
 
     fn file_list(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Deferred> {
@@ -404,7 +445,6 @@ impl ChatView {
 impl Suggests for ChatView {
     /// While the list is open, or about to be, no message goes out by mistake.
     fn take_chosen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = self.files_shown();
         let is_waiting = self.is_waiting_for_files();
         // The keys are for the list of the input method then.
         let is_composing = self.composer.read(cx).is_composing();
@@ -412,6 +452,13 @@ impl Suggests for ChatView {
         if self.files_at.has_just_closed(Instant::now()) && !is_composing {
             return cx.stop_propagation();
         }
+        if self.commands.keeps_enter(Instant::now()) && !is_composing {
+            return cx.stop_propagation();
+        }
+        if self.take_choice(true, window, cx) {
+            return cx.stop_propagation();
+        }
+        let shown = self.files_shown();
         if shown.is_empty() && (!is_waiting || is_composing) {
             return;
         }
@@ -423,7 +470,18 @@ impl Suggests for ChatView {
         }
     }
 
+    /// What is written already, Enter runs, and Tab only makes ready for what comes after it.
+    fn complete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.take_choice(false, window, cx) {
+            return cx.stop_propagation();
+        }
+        self.take_chosen(window, cx);
+    }
+
     fn step(&mut self, is_down: bool, cx: &mut Context<Self>) {
+        if self.step_choice(is_down, cx) {
+            return cx.stop_propagation();
+        }
         let shown = self.files_shown();
         if shown.is_empty() {
             return;
@@ -442,6 +500,9 @@ impl Suggests for ChatView {
     }
 
     fn escape(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.close_choices(cx) {
+            return cx.stop_propagation();
+        }
         if self.files_shown().is_empty() || self.composer.read(cx).is_composing() {
             return;
         }
@@ -452,6 +513,7 @@ impl Suggests for ChatView {
     }
 
     fn leave(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.close_choices(cx);
         self.files_at.close();
         cx.notify();
     }

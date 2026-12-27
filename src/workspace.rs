@@ -16,7 +16,9 @@ use self::{
 };
 use crate::{
     api::{Refusal, Session},
-    chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, resend::Resends},
+    chat::{
+        ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, Wish, resend::Resends,
+    },
     config::{self, Machine},
     device::{self, Route},
     files::{self, Copies},
@@ -523,6 +525,20 @@ impl Workspace {
         let key = ChatKey { machine, profile, id: ChatId::default() };
         self.open(&ChatRef { key: key.clone(), title: "New chat".into() }, window, cx);
         self.find(&key, cx)
+    }
+
+    /// Does what a command in a chat wants from the rest of the app.
+    fn grant(&mut self, wish: &Wish, chat: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = chat.read(cx);
+        let (key, title) = (chat.key.clone(), chat.title().clone());
+        match wish {
+            Wish::NewChat => _ = self.open_new(key.machine, key.profile, window, cx),
+            Wish::Usage => self.show_usage(true, cx),
+            Wish::Rename(name) => {
+                let chat = ChatRef { key, title };
+                self.sidebar.update(cx, |sidebar, cx| sidebar.rename(chat, name, window, cx));
+            }
+        }
     }
 
     fn tiles_event(
@@ -1155,6 +1171,7 @@ impl Workspace {
         let chat = cx.new(|cx| ChatView::new(chat, window, cx));
         cx.subscribe_in(&chat, window, |this, chat, event, window, cx| {
             let text = match event {
+                ChatEvent::Wants(wish) => return this.grant(wish, chat, window, cx),
                 ChatEvent::Created => {
                     this.mark_active(cx);
                     return this.save_chats(cx);
