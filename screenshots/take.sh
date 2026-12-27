@@ -42,6 +42,7 @@ done
 # The second chat below the two pinned ones and the three projects. The first one just got something new.
 xdotool mousemove 400 718 click 1
 sleep 3
-xdotool mousemove 1800 1300
+# The empty part of the rail, where nothing shows up. The pointer of this screen gets no further than 1279, 1023.
+xdotool mousemove 46 900
 sleep 1
 ffmpeg -loglevel error -y -f x11grab -draw_mouse 0 -video_size 2400x1600 -i "$DISPLAY" -frames:v 1 "$here/$2.png"
