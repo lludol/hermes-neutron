@@ -430,7 +430,7 @@ impl ChatView {
         let buttons = if has_buttons { file_buttons() } else { div() }.children(undo).children(open);
         let id = SharedString::from(format!("saved-{entry}"));
         let note = note.map(|note| (note, color));
-        let shown = named_box(id, routines_icon(), name, note, error.is_some(), buttons, theme);
+        let shown = named_box(id, routines_icon(), div().child(name), note, error.is_some(), buttons, theme);
         let shown = div().max_w_full().child(shown);
         match saves.looks.get(&saved.id).filter(|_| saved.is_unasked) {
             Some(look) => guard(shown, look).into_any_element(),

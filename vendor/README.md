@@ -4,9 +4,23 @@ Each has a line in `[patch.crates-io]` of `Cargo.toml`. When you update GPUI, lo
 
 ## gpui_platform_linux
 
-Version 0.3.0 from [crates.io](https://crates.io/crates/gpui_platform_linux), under the Apache License 2.0. Only `src/linux/wayland/client.rs` is changed: it uses the first seat of Wayland, which is the user's, and ignores others. The release uses the last one, so the app gets no mouse and no keyboard while the plugin of `cua-driver` is loaded in Hyprland.
+Version 0.3.0 from [crates.io](https://crates.io/crates/gpui_platform_linux), under the Apache License 2.0. Two things are changed, both only for Wayland:
 
-Check whether the new release still does that. If not, delete the copy and its `[patch.crates-io]`. If it does, copy the new release here and change it again.
+- **The first seat**, in `src/linux/wayland/client.rs`. The copy uses the first seat, which is the user's, and ignores others. The release uses the last one, so the app gets no mouse and no keyboard while the plugin of `cua-driver` is loaded in Hyprland.
+- **Pictures and files in the clipboard**. The release offers every item as text, and sends its text for whatever type a program asks for. So a picture can't be pasted anywhere, and a file is pasted as its path.
+  - `src/linux/wayland/clipboard/offer.rs` is new. It says which types an item is offered as, and what is sent for each. Text is offered and sent as in the release.
+  - `write_to_clipboard` in `client.rs`, and `send` in `clipboard.rs`, use it.
+  - `send_bytes` in `clipboard.rs` makes the pipe non-blocking. The release writes all at once, so the app would stand still until the other program has read a picture.
+
+The changes for the clipboard have a comment with `Changed:`. `cargo test` runs the tests of `offer.rs`, through `tests/vendor.rs`.
+
+With a new release, check for each of the two whether it is still needed:
+
+- Which seat is used, in `client.rs`.
+- Which types `write_to_clipboard` offers, what `send` does with the type, and whether `send_bytes` can block. Then copy a picture of 20 MB and a file in the app, look at `wl-paste --list-types`, and compare `wl-paste -t image/png` with the original. Paste the file in a file manager, and copy a text.
+- Whether X11 (`write_to_clipboard` in `src/linux/x11/client.rs`), macOS and Windows write pictures and files now. Then change `Takes` in `src/files/clip.rs`.
+
+If neither is needed, delete the copy and its `[patch.crates-io]`. If not, copy the new release here and change it again.
 
 ## cosmic-text
 

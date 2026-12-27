@@ -82,9 +82,23 @@ pub fn from_paths(paths: Vec<PathBuf>) -> Read {
 /// The images and files of the clipboard. If there are none, the message box pastes the text.
 pub fn from_clipboard(item: &ClipboardItem) -> Option<Read> {
     let has_text = item.text().is_some_and(|text| !text.trim().is_empty());
+    let picture = item.entries().iter().find_map(|entry| match entry {
+        ClipboardEntry::Image(image) => Some(image.clone()),
+        _ => None,
+    });
     item.entries().iter().find_map(|entry| match entry {
+        // A picture that was copied in this app is there as both, and is attached once, with its name.
         ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
-            Some(from_paths(paths.paths().to_vec()))
+            let (paths, picture) = (paths.paths().to_vec(), picture.clone());
+            let read: Read = Box::new(move || match (&paths[..], picture) {
+                // The file may be gone since, but the clipboard still has the picture.
+                ([path], Some(picture)) if !path.exists() => {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                    vec![Attachment::new(name, picture.bytes, None)]
+                }
+                _ => from_paths(paths)(),
+            });
+            Some(read)
         }
         // Programs that copy text often add a picture of it.
         ClipboardEntry::Image(image) if !has_text => {
@@ -158,5 +172,26 @@ mod tests {
         assert_eq!(read(&[&image]).unwrap()[0].as_ref().unwrap().name, "Pasted image.png");
         assert!(read(&[&text]).is_none() && read(&[&text, &image]).is_none() && read(&[]).is_none());
         assert!(read(&[&text, &paths]).unwrap()[0].is_err());
+    }
+
+    #[test]
+    fn a_picture_with_its_file_is_attached_once() {
+        let path = std::env::temp_dir().join(format!("hermes-neutron-test-{}.png", uuid::Uuid::new_v4()));
+        let image = ClipboardEntry::Image(Image::from_bytes(ImageFormat::Png, b"picture".to_vec()));
+        let file = ClipboardEntry::ExternalPaths(ExternalPaths([path.clone()].into_iter().collect()));
+        let item = ClipboardItem { entries: vec![image, file] };
+        let read = || {
+            let mut files = from_clipboard(&item).unwrap()();
+            assert_eq!(files.len(), 1);
+            files.remove(0).unwrap()
+        };
+        let name = path.file_name().unwrap().to_str().unwrap();
+        // Without the file, there is still the picture.
+        let alone = read();
+        assert_eq!((&*alone.name, &**alone.bytes, alone.path), (name, &b"picture"[..], None));
+        fs::write(&path, "the file").unwrap();
+        let whole = read();
+        fs::remove_file(&path).unwrap();
+        assert_eq!((&*whole.name, &**whole.bytes, whole.path), (name, &b"the file"[..], Some(path.clone())));
     }
 }
