@@ -1,10 +1,15 @@
-//! Renames and deletes a group. Its row in the list, its tab and the button beside the tabs have the same menu.
+//! Renames and deletes a group, and gives it other agents. Its row in the list, its tab and the button beside the tabs
+//! have the same menu.
 //!
 //! Only the machine that has the group can do that. It takes a new name only once for each id, so that a lost
 //! answer can be asked for again. To delete a group, it stops the agents, and takes the grants back at the machines
 //! of the others. If it can't reach one of these, it keeps the group, so that no grant is left that works.
 
-use super::{Changed, Groups, GroupsEvent, Machine, RETRIES, reason, rooms};
+use super::{
+    Changed, Groups, GroupsEvent, Machine, RETRIES,
+    members::{self, Choice, Wanted},
+    reason, rooms,
+};
 use crate::{
     ask,
     chat::Status,
@@ -14,7 +19,7 @@ use crate::{
         rooms::{Room, RoomKey, RoomRef},
         setup::Calls,
     },
-    ids::{EventId, RoomId},
+    ids::{EventId, ProfileId, RoomId},
     room::outbox::Stage,
     sidebar::notice_box,
     store,
@@ -46,17 +51,22 @@ const PAUSE: Duration = Duration::from_secs(2);
 /// How many new names are remembered. A name matters only until something else happens in the group.
 const MAX_RENAMED: usize = 100;
 
-#[derive(Clone, Copy, PartialEq)]
+const CHANGING: &str = "Changing the agents";
+
+#[derive(Clone, Copy)]
 enum Change {
     Rename,
+    Agents,
     Delete,
 }
 
 /// What didn't work.
 enum Notice {
-    NotDeleted(SharedString),
+    Deletion(SharedString),
     /// With the name that the user wanted.
-    NotRenamed(RoomRef, SharedString, SharedString),
+    Name(RoomRef, SharedString, SharedString),
+    /// With what should be different.
+    Agents(RoomRef, Choice, SharedString),
 }
 
 #[derive(Default)]
@@ -71,6 +81,16 @@ pub(super) struct Changes {
 impl Changes {
     pub fn is_going(&self, room: &RoomId) -> bool {
         self.going.contains_key(room)
+    }
+
+    /// Why no message can be sent to a room now: nobody would read it any more, or others than those that the user saw
+    /// would be asked.
+    fn blocker(&self, room: &RoomId) -> Option<&'static str> {
+        match self.going.get(room)?.0 {
+            Change::Rename => None,
+            Change::Agents => Some(CHANGING),
+            Change::Delete => Some("Deleting this group"),
+        }
     }
 
     /// A row stays where it is until its change is over.
@@ -89,11 +109,11 @@ impl Changes {
 
 /// Why nothing changed, or nobody knows it.
 #[derive(Debug)]
-enum Failure {
+pub(super) enum Failure {
     Refused(Error),
     /// Hermes may have done it.
     Unclear,
-    /// Hermes didn't answer, and still has the group.
+    /// Hermes didn't answer, and still has the group as it was.
     Kept,
 }
 
@@ -124,10 +144,11 @@ pub(super) fn can_change(capabilities: &Value) -> bool {
 }
 
 /// The machine that has a room.
-struct Home {
+pub(super) struct Home {
     name: SharedString,
-    gateway: Arc<Gateway>,
-    room: Room,
+    pub gateway: Arc<Gateway>,
+    pub room: Room,
+    can_change_agents: bool,
 }
 
 /// The short name of a refusal. Some have a sentence as their message.
@@ -135,7 +156,7 @@ fn code(refusal: &Refusal) -> &str {
     refusal.data["reason"].as_str().unwrap_or(&refusal.message)
 }
 
-fn failure(error: Error) -> Failure {
+pub(super) fn failure(error: Error) -> Failure {
     match error.downcast_ref::<Refusal>() {
         Some(refusal) if refusal.is_sure() && code(refusal) != "storage_unavailable" => {
             Failure::Refused(error)
@@ -203,6 +224,9 @@ async fn is_there<C: Calls>(gateway: &C, room: &RoomKey) -> Option<bool> {
 /// Why Hermes refuses a change. `guests` are the other machines with agents of the group.
 fn why(error: &Error, home: &str, guests: &str) -> String {
     let Some(refusal) = error.downcast_ref::<Refusal>() else { return reason(error) };
+    if let Some(why) = members::why(code(refusal)) {
+        return why.into();
+    }
     match code(refusal) {
         "peer_unreachable" => format!(
             "{home} can't reach {guests}, where it has to take back its access to the agents. The agents were \
@@ -293,7 +317,10 @@ pub fn add_group_menu(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     let this = groups.read(cx);
-    let problem = this.home_of(&room.room.id).err();
+    let home = this.home_of(&room.room.id);
+    // An older Hermes can do the rest.
+    let has_agents = home.as_ref().map_or(true, |home| home.can_change_agents);
+    let problem = home.err();
     let is_fixed = problem.is_some() || this.changes.is_going(&room.room.id);
     let item = |label: &'static str, ask: fn(&Entity<Groups>, &RoomRef, &mut Window, &mut App)| {
         let (groups, room) = (groups.clone(), room.clone());
@@ -304,7 +331,11 @@ pub fn add_group_menu(
         let old = groups.read(cx).title_of(room);
         ask_for_name(groups.clone(), room.clone(), old, window, cx);
     });
-    let menu = menu.item(rename).item(item("Delete…", ask_to_delete).danger());
+    let agents = item("Change agents…", |groups, room, window, cx| {
+        members::open(groups.clone(), room.clone(), Choice::default(), window, cx);
+    });
+    let menu = menu.item(rename).when(has_agents, |menu| menu.item(agents));
+    let menu = menu.item(item("Delete…", ask_to_delete).danger());
     match problem {
         Some(problem) => menu.separator().label(problem),
         None => menu,
@@ -368,7 +399,7 @@ async fn connection(
 
 impl Groups {
     /// The machine that can change a room, or why none can.
-    fn home_of(&self, id: &RoomId) -> Result<Home, String> {
+    pub(super) fn home_of(&self, id: &RoomId) -> Result<Home, String> {
         let find = |machine: &Machine| machine.rooms.iter().find(|room| room.key.id == *id).cloned();
         let machines = self.machines.iter().filter_map(|machine| Some((machine, find(machine)?)));
         let standing = |(machine, room): &(&Machine, Room)| {
@@ -380,7 +411,8 @@ impl Groups {
         };
         match (standing(&(machine, room.clone())), &machine.gateway) {
             (Standing::Ready, Some(gateway)) => {
-                Ok(Home { name: machine.name.clone(), gateway: gateway.clone(), room })
+                let can_change_agents = machine.can_change_agents;
+                Ok(Home { name: machine.name.clone(), gateway: gateway.clone(), room, can_change_agents })
             }
             (Standing::Elsewhere, _) => Err(match self.name_of_installation(&room.authority) {
                 Some(name) => format!("Only {name} can change this group"),
@@ -401,8 +433,13 @@ impl Groups {
         self.rows.iter().find(|it| it.key.id == *room).map(|it| it.updated_at)
     }
 
-    pub fn is_deleting(&self, room: &RoomId) -> bool {
-        self.changes.going.get(room).is_some_and(|(change, _)| *change == Change::Delete)
+    /// Why no message can be sent to a room now. `shown` is what its tab knows, which may still have the agents of
+    /// before.
+    pub fn blocker(&self, key: &RoomKey, shown: Option<&Room>) -> Option<&'static str> {
+        let machine = self.machines.iter().find(|it| it.id == key.machine);
+        let known = machine.and_then(|it| it.rooms.iter().find(|room| room.key.id == key.id));
+        let is_behind = shown.zip(known).is_some_and(|(shown, known)| has_newer_agents(known, shown));
+        self.changes.blocker(&key.id).or(is_behind.then_some(CHANGING))
     }
 
     /// The other machines with agents of a room.
@@ -458,7 +495,7 @@ impl Groups {
         // The group may have got another name meanwhile, so it is asked for when the notice is made.
         let refused = move |this: &Self, why: String| {
             let text = not_renamed(&this.title_of(&at), &wanted, &why);
-            Notice::NotRenamed(at.clone(), wanted.clone(), text.into())
+            Notice::Name(at.clone(), wanted.clone(), text.into())
         };
         let home = match self.home_of(&room.room.id) {
             Ok(home) => home,
@@ -491,7 +528,7 @@ impl Groups {
             this.update(cx, |this, cx| {
                 let notice = match result {
                     Ok(answer) => {
-                        this.renamed(&key, before, &answer);
+                        this.replaced(&key, before.1, renamed_at(before.0, &answer), &answer["room"]);
                         None
                     }
                     Err(Failure::Refused(error)) => Some(refused(this, why(&error, &home.name, &guests))),
@@ -504,11 +541,79 @@ impl Groups {
         .detach();
     }
 
-    /// Hermes has the new name. `before` is the last event that the room had, and when that was.
-    fn renamed(&mut self, key: &RoomKey, before: (u64, f64), answer: &Value) {
-        let Some(room) = Room::parse(&key.machine, &key.profile, &answer["room"]) else { return };
-        if let Some(at) = renamed_at(before.0, answer) {
-            self.unfinished.renamed.insert(key.id.clone(), (at, before.1));
+    /// Lets other agents take part. `wanted` says too which ones the user saw there.
+    pub(super) fn change_agents(&mut self, room: &RoomRef, wanted: Wanted, cx: &mut Context<Self>) {
+        let (at, choice) = (room.clone(), wanted.choice.clone());
+        let refused = move |this: &Self, why: String| {
+            let text = format!("Couldn't change the agents of “{}”. {why}", this.title_of(&at));
+            Notice::Agents(at.clone(), choice.clone(), text.into())
+        };
+        let home = match self.home_of(&room.room.id) {
+            Ok(home) => home,
+            Err(problem) => {
+                self.changes.notice = Some(refused(self, format!("{problem}.")));
+                return self.tell(&room.room.id, cx);
+            }
+        };
+        if !self.begin(&room.room.id, Change::Agents, cx) {
+            return;
+        }
+        let before = (home.room.latest, self.shown_at(&room.room.id).unwrap_or(home.room.updated_at));
+        let guests = words::names(&self.guests(&home.room));
+        let event = EventId::new(uuid::Uuid::new_v4().to_string());
+        cx.spawn(async move |this, cx| {
+            let (key, end) = (home.room.key, Instant::now() + PATIENCE);
+            let mut result = members::change(&home.gateway, &key, &event, &wanted).await;
+            // It isn't sent again. The group says what became of it.
+            while matches!(result, Err(Failure::Unclear)) && Instant::now() < end {
+                cx.background_executor().timer(PAUSE).await;
+                let Some(gateway) = connection(&this, &key.machine, Some(end), cx).await else { break };
+                result = members::look(&gateway, &key, &wanted).await;
+            }
+            this.update(cx, |this, cx| {
+                let notice = match result {
+                    Ok(room) => {
+                        this.replaced(&key, before.1, changed_at(before.0, &room), &room);
+                        None
+                    }
+                    Err(Failure::Refused(error)) => Some(refused(this, why(&error, &home.name, &guests))),
+                    Err(Failure::Kept) => Some(refused(
+                        this,
+                        format!("{} didn't answer, and nothing has changed so far.", home.name),
+                    )),
+                    Err(Failure::Unclear) => {
+                        let why =
+                            "didn't answer, so they may be others already. The group shows who takes part.";
+                        Some(refused(this, format!("{} {why}", home.name)))
+                    }
+                };
+                this.end(&key, notice, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The profiles of a machine that the user wants to see.
+    pub(super) fn shown_on(&self, machine: &SharedString) -> Vec<ProfileId> {
+        self.machines.iter().find(|it| it.id == *machine).map(|it| it.shown.clone()).unwrap_or_default()
+    }
+
+    /// How many agents the dialog will probably have, as far as the app knows before it asks.
+    pub(super) fn expected_rows(&self, key: &RoomKey) -> usize {
+        let room = self.rows.iter().find(|room| room.key.id == key.id);
+        let members = room.map(|room| &room.members[..]).unwrap_or_default();
+        let is_in =
+            |profile: &ProfileId| members.iter().any(|it| it.peer.is_none() && it.profile == *profile);
+        members.len() + self.shown_on(&key.machine).iter().filter(|profile| !is_in(profile)).count()
+    }
+
+    /// Hermes has changed a room `at` this time, if nothing else happened there. `before` is when it had something new
+    /// for the user.
+    fn replaced(&mut self, key: &RoomKey, before: f64, at: Option<f64>, room: &Value) {
+        let Some(room) = Room::parse(&key.machine, &key.profile, room) else { return };
+        if let Some(at) = at {
+            self.unfinished.renamed.insert(key.id.clone(), (at, before));
             forget_first(&mut self.unfinished.renamed);
             drop(self.save_unfinished());
         }
@@ -522,7 +627,7 @@ impl Groups {
     /// `agreed` is the message that the user knows to be lost with the group.
     fn delete(&mut self, room: &RoomRef, agreed: Option<EventId>, cx: &mut Context<Self>) {
         let title = self.title_of(room);
-        let kept = move |why: String| Notice::NotDeleted(format!("Couldn't delete “{title}”. {why}").into());
+        let kept = move |why: String| Notice::Deletion(format!("Couldn't delete “{title}”. {why}").into());
         let home = match self.home_of(&room.room.id) {
             Ok(home) => home,
             Err(problem) => {
@@ -537,14 +642,14 @@ impl Groups {
         let title = self.title_of(room);
         let cancel = uuid::Uuid::new_v4().to_string();
         cx.spawn(async move |this, cx| {
-            let Home { name, gateway, room } = home;
+            let Home { name, gateway, room, .. } = home;
             let key = &room.key;
             let pause = async || cx.background_executor().timer(STOP_PAUSE).await;
             let mut result = delete(&gateway, key, &cancel, pause).await;
             if matches!(result, Err(Failure::Unclear)) {
                 let text = delete_unclear(&name, &title);
                 let say = |this: &mut Self, cx: &mut Context<Self>| {
-                    this.changes.notice = Some(Notice::NotDeleted(text.into()));
+                    this.changes.notice = Some(Notice::Deletion(text.into()));
                     this.tell(&key.id, cx);
                 };
                 this.update(cx, say).ok();
@@ -561,7 +666,7 @@ impl Groups {
                 let notice = match result {
                     Ok(()) => return this.forget(&room, agreed, cx),
                     Err(Failure::Refused(error)) => Some(kept(why(&error, &name, &guests))),
-                    Err(Failure::Kept) => Some(Notice::NotDeleted(still_there(&title).into())),
+                    Err(Failure::Kept) => Some(Notice::Deletion(still_there(&title).into())),
                     // What was said about it still holds.
                     Err(Failure::Unclear) => None,
                 };
@@ -609,8 +714,18 @@ impl Groups {
             }))
         };
         let (text, buttons) = match self.changes.notice.as_ref()? {
-            Notice::NotDeleted(text) => (text.clone(), vec![close("OK")]),
-            Notice::NotRenamed(room, name, text) => {
+            Notice::Deletion(text) => (text.clone(), vec![close("OK")]),
+            Notice::Agents(room, choice, text) => {
+                let (room, choice) = (room.clone(), choice.clone());
+                let again = button("agents-again", "Change agents");
+                let groups = cx.entity();
+                // The dialog reads the groups, so it isn't opened from inside of them.
+                let again = again.on_click(move |_, window, cx| {
+                    members::open(groups.clone(), room.clone(), choice.clone(), window, cx);
+                });
+                (text.clone(), vec![close("Cancel"), again])
+            }
+            Notice::Name(room, name, text) => {
                 let (room, name) = (room.clone(), name.clone());
                 let again = button("rename-again", "Change the name");
                 let again = again.on_click(cx.listener(move |_, _, window, cx| {
@@ -623,10 +738,21 @@ impl Groups {
     }
 }
 
+/// Whether other agents take part in a room than in what was read of it before.
+fn has_newer_agents(known: &Room, shown: &Room) -> bool {
+    let ids = |room: &Room| room.members.iter().map(|member| member.id.clone()).collect::<Vec<_>>();
+    known.latest > shown.latest && ids(known) != ids(shown)
+}
+
 /// When a room got its name, if nothing else happened since its `latest` event that is known here.
 fn renamed_at(latest: u64, answer: &Value) -> Option<f64> {
     let event = &answer["room"]["event"];
     event["created_at"].as_f64().filter(|_| event["seq"].as_u64() == Some(latest + 1))
+}
+
+/// When a room got other agents. The answer has no event, but the room says how many there are now.
+fn changed_at(latest: u64, room: &Value) -> Option<f64> {
+    room["updated_at"].as_f64().filter(|_| room["latest_seq"].as_u64() == Some(latest + 1))
 }
 
 /// Keeps only the last new names. A list can miss a room because its machine isn't connected, so that says nothing.
@@ -795,6 +921,33 @@ mod tests {
     }
 
     #[test]
+    fn other_agents_are_not_news_either() {
+        let room = json!({"latest_seq": 8, "updated_at": 50.});
+        assert_eq!(changed_at(7, &room), Some(50.));
+        assert_eq!(changed_at(6, &room), None, "somebody wrote before it");
+    }
+
+    #[test]
+    fn no_message_goes_to_other_agents_than_those_in_view() {
+        let mut changes = Changes::default();
+        assert_eq!(changes.blocker(&"a".into()), None);
+        for (change, is_blocked) in [(Change::Rename, false), (Change::Agents, true), (Change::Delete, true)]
+        {
+            changes.going.insert("a".into(), (change, None));
+            assert_eq!(changes.blocker(&"a".into()).is_some(), is_blocked);
+        }
+        // The change is done, and the tab hasn't read it yet.
+        let shown = rooms::tests::room();
+        let mut known = Room { latest: shown.latest + 1, ..shown.clone() };
+        assert!(!has_newer_agents(&known, &shown), "only something new was written");
+        known.members.pop();
+        assert!(has_newer_agents(&known, &shown));
+        assert!(!has_newer_agents(&shown, &known), "the tab knows more than the list");
+        known.latest = shown.latest;
+        assert!(!has_newer_agents(&known, &shown));
+    }
+
+    #[test]
     fn only_the_last_new_names_are_remembered() {
         let mut renamed: BTreeMap<_, _> =
             (0..=MAX_RENAMED).map(|id| (RoomId::new(id.to_string()), (1000. - id as f64, 0.))).collect();
@@ -839,8 +992,18 @@ mod tests {
             "Home didn't answer, so it isn't clear whether “Trip” was deleted. The app is checking."
         );
         assert_eq!(still_there("Trip"), "“Trip” wasn't deleted. You can try again.");
-        for reason in ["room_stop_pending", "peer_revoke_unsupported", "invalid_params", "authority_conflict"]
-        {
+        let reasons = [
+            "room_stop_pending",
+            "peer_revoke_unsupported",
+            "invalid_params",
+            "authority_conflict",
+            "room_membership_busy",
+            "room_membership_conflict",
+            "room_membership_lead",
+            "room_membership_identity",
+            "room_membership_peer",
+        ];
+        for reason in reasons {
             assert!(!say(reason).contains('_') && !say(reason).contains("Hermes says"), "{reason}");
         }
     }

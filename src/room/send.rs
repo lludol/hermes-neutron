@@ -68,9 +68,13 @@ impl RoomView {
     /// Why the user can't send anything.
     pub(super) fn is_ready(&self, cx: &gpui::App) -> bool {
         let is_free = self.sending(cx).is_none() && self.attaching == 0;
-        // Nobody would read it any more.
-        let is_free = is_free && !self.groups.read(cx).is_deleting(&self.key.id);
+        let is_free = is_free && self.blocker(cx).is_none();
         self.is_live() && self.state.status.is_some() && is_free
+    }
+
+    /// Why the group takes no message now, although it is there.
+    pub(super) fn blocker(&self, cx: &gpui::App) -> Option<&'static str> {
+        self.groups.read(cx).blocker(&self.key, self.room.as_ref())
     }
 
     /// The thread that a message goes on with now. Agents only see what is new in a thread, so the talk stays

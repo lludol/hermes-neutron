@@ -2,7 +2,10 @@
 //! lost or come twice, and older ones can be read when the user scrolls up.
 
 use crate::{
-    groups::rooms::{Room, clean},
+    groups::{
+        rooms::{Member, Room, clean, members},
+        what_changed,
+    },
     ids::{EventId, MemberId},
     transcript::one_line,
 };
@@ -147,9 +150,28 @@ impl Log {
         (is_open && (continued.count() as u64) < most).then_some(discussion)
     }
 
+    /// The agents that left the room. What they wrote before that is still theirs, and the event of when they left comes
+    /// after it, so it is here too.
+    pub fn former(&self, room: &Room) -> Vec<Member> {
+        let changes = self.events.iter().rev().filter(|event| event.kind == "room.members_changed");
+        let mut rows: Vec<Value> = Vec::new();
+        for row in changes.flat_map(|it| [&it.payload["members"], &it.payload["previous_members"]]) {
+            for row in row.as_array().into_iter().flatten() {
+                if !rows.iter().any(|known| known["member_id"] == row["member_id"]) {
+                    rows.push(row.clone());
+                }
+            }
+        }
+        // Read together with the others, they get letters that nobody else has.
+        let mut all = members(&Value::Array(rows));
+        all.retain(|member| room.member(&member.id).is_none());
+        all
+    }
+
     /// What the log shows. `paused` is the discussion that something else shows as paused.
     pub fn items(&self, room: &Room, paused: Option<&str>) -> Vec<Item> {
         let mut items: Vec<Item> = Vec::new();
+        let former = self.former(room);
         for (index, event) in self.events.iter().enumerate() {
             let is_continued = || {
                 let id = event.text("discussion_event_id");
@@ -167,7 +189,7 @@ impl Log {
                 }
                 continue;
             }
-            let Some(kind) = kind(event, room, paused, is_continued) else { continue };
+            let Some(kind) = kind(event, room, &former, paused, is_continued) else { continue };
             let last = items.last().map(|item| &item.kind);
             // Hermes tries again and again to reach a member.
             if matches!(kind, Kind::Notice(_)) && last == Some(&kind) {
@@ -255,11 +277,18 @@ fn files(event: &Event) -> Vec<RoomFile> {
 }
 
 /// What an event says to the user. Most of them are only for Hermes itself.
-fn kind(event: &Event, room: &Room, paused: Option<&str>, is_continued: impl Fn() -> bool) -> Option<Kind> {
+fn kind(
+    event: &Event,
+    room: &Room,
+    former: &[Member],
+    paused: Option<&str>,
+    is_continued: impl Fn() -> bool,
+) -> Option<Kind> {
     let name = || {
         let id = Some(event.text("member_id")).filter(|id| !id.is_empty());
+        let id = id.or(event.actor["id"].as_str()).unwrap_or_default();
         // The member may have left since.
-        let member = room.member(id.or(event.actor["id"].as_str()).unwrap_or_default());
+        let member = room.member(id).or_else(|| former.iter().find(|member| *member.id == *id));
         member.map_or_else(|| "An agent".to_owned(), |member| member.called.to_string())
     };
     let notice = |text: &str| Some(Kind::Notice(text.to_owned().into()));
@@ -298,7 +327,7 @@ fn kind(event: &Event, room: &Room, paused: Option<&str>, is_continued: impl Fn(
         "room.renamed" => {
             notice(&clean(event.text("name")).map_or("Renamed".into(), |name| format!("Renamed to “{name}”")))
         }
-        "room.members_changed" => notice("Other agents take part now"),
+        "room.members_changed" => notice(&what_changed(&event.payload)),
         "room.disbanded" => notice("This group was ended"),
         "authority.claimed" => notice("Another machine has this group now"),
         _ => None,
@@ -447,6 +476,29 @@ mod tests {
             "- Renamed to “New name”",
         ];
         assert_eq!(shown(&log, None), all);
+    }
+
+    #[test]
+    fn keeps_the_name_of_an_agent_that_left() {
+        let now = crate::groups::rooms::tests::two_machines()["members"].clone();
+        let mut before = now.as_array().unwrap().clone();
+        before
+            .push(json!({"member_id": "work", "profile": "work", "handle": "work", "display_name": "Wanda"}));
+        let log = log(vec![
+            said("work", "Done."),
+            ("turn.failed", json!({"member_id": "work", "error": "No credits left."})),
+            ("room.members_changed", json!({"previous_members": before, "members": now})),
+            said("gone", "Who am I?"),
+        ]);
+        let all =
+            ["work: Done.", "! Wanda couldn't answer. No credits left.", "- Wanda left", "gone: Who am I?"];
+        assert_eq!(shown(&log, None), all);
+        let former = log.former(&room());
+        assert_eq!(
+            former.iter().map(|it| (&*it.called, &*it.initials)).collect::<Vec<_>>(),
+            [("Wanda", "W")]
+        );
+        assert!(former.iter().all(|it| room().member(&it.id).is_none()));
     }
 
     #[test]
