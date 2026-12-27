@@ -11,6 +11,7 @@ mod stored;
 use crate::{
     ago::now,
     failure::{self, Failure, Turn},
+    goal,
     ids::{AdmissionId, ChatId, RequestId, SubmissionId},
     quote::Quote,
     routines::saved::Call,
@@ -229,6 +230,8 @@ pub struct Transcript {
     is_question: bool,
     /// It answers news of Hermes too.
     has_news: bool,
+    /// The running turn is a run of a loop and answers nobody, as far as Hermes said what it is.
+    pub is_run: bool,
     /// Where the running turn began, if this app saw that.
     begun: Option<Begun>,
     /// The gateway tells its queue, and so what it calls a message before the turn of that message starts.
@@ -376,7 +379,7 @@ impl Transcript {
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
         (self.turn, self.begun) = (None, None);
-        self.misses_question = false;
+        (self.misses_question, self.is_run) = (false, false);
         self.has_queue = snapshot["pending"].is_array();
         if self.has_queue {
             // The gateway doesn't know what is still being sent. That comes, or it fails, which says so.
@@ -539,10 +542,22 @@ impl Transcript {
         if count == 0 {
             return self.join_messages(&rows).into_iter().collect();
         }
+        let is_shown = begun.is_shown;
+        // The start of a turn for a goal or a loop says nothing about it.
+        if let [row] = rows[..]
+            && !is_shown
+            && goal::is_own_turn(string(row, "input_id"))
+        {
+            let change = self.insert(self.reply_place(), Queued::parse(row).item);
+            (self.misses_question, self.is_stale) = (false, true);
+            if let Some(begun) = &mut self.begun {
+                (begun.last, begun.is_shown) = (Some(self.next_key), true);
+            }
+            return vec![change];
+        }
         if self.has_news || count == rows.len() {
             return Vec::new();
         }
-        let is_shown = begun.is_shown;
         let own = |row: &Value| self.queued.iter().find(|it| &*it.submission == string(row, "input_id"));
         let others = rows.iter().filter(|row| !is_shown || !is_first(row));
         let items = others
@@ -641,6 +656,11 @@ impl Transcript {
         let mut entries = self.entries.iter().rev();
         let last = entries.find(|entry| matches!(entry.item, Item::User(_) | Item::Said(_)));
         last.is_some_and(|entry| matches!(entry.item, Item::Said(_)))
+    }
+
+    /// Whether nothing waits but turns of a goal or a loop. Its own line says that it goes on.
+    pub fn begins_by_itself(&self) -> bool {
+        !self.is_paused && self.queued.iter().all(|it| goal::is_own_turn(&it.submission))
     }
 
     /// How many messages of the user are here.
@@ -1101,6 +1121,7 @@ impl Transcript {
         self.started_at = None;
         // The turn may have answered more than this app knows.
         let is_told = self.begun.take().is_none_or(|begun| begun.is_told);
+        self.is_run = false;
         self.is_stale |= self.has_queue && !is_told;
         // What Hermes does in the background can still wait for this computer. It says so when it gives up.
         self.prompts.retain(Prompt::is_command);
@@ -1848,6 +1869,55 @@ mod tests {
         assert_eq!(items(&chat), [Item::User("one\n\ntwo".into()), assistant("Hi")]);
         // Only the stored rows say whether it can be sent again.
         assert!(!chat.is_question && chat.is_stale);
+    }
+
+    /// Hermes says what a turn for a goal is about only beside its start.
+    #[test]
+    fn a_turn_for_a_goal_says_so_before_its_reply() {
+        let row = |status: &str| {
+            json!({
+                "admission_id": "id-g", "input_id": r#"["goal-continuation","a","1"]"#, "status": status,
+                "text": "[Continuing toward your standing goal]\nGoal: Tidy up", "automation": true,
+            })
+        };
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": false, "pending": [row("queued")]}), &[], None);
+        assert!(chat.begins_by_itself());
+        follow(&mut chat, &[starts("id-g", ""), delta(0, 0, "Hi"), running(json!([row("started")]))]);
+        let shown = items(&chat);
+        assert!(matches!(&shown[..], [Item::News { .. }, Item::Assistant { .. }]), "{shown:?}");
+        assert!(!chat.is_question && !chat.is_run);
+        // It is there once, however often Hermes says it.
+        follow(&mut chat, &[running(json!([row("started")]))]);
+        assert_eq!(items(&chat), shown);
+
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": false, "pending": [waiting("one", "queued")]}), &[], None);
+        assert!(!chat.begins_by_itself());
+    }
+
+    /// Only a run of a loop ends with it, also if the chat was opened in the middle of the turn.
+    #[test]
+    fn knows_whether_the_turn_is_a_run_of_a_loop() {
+        let run = |status: &str| {
+            json!({
+                "admission_id": "id-l", "input_id": r#"["loop-tick","a","1"]"#, "status": status,
+                "text": "[/loop wakeup #2, every 5m]", "automation": true,
+            })
+        };
+        let opened = |rows: Value| {
+            let mut chat = Transcript::default();
+            chat.join(&json!({"running": true, "pending": rows}), &[], None);
+            chat
+        };
+        assert!(opened(json!([run("started")])).is_run);
+        // It waits for the end of an answer to the user.
+        let mut chat = opened(json!([waiting("one", "started"), run("queued")]));
+        assert!(!chat.is_run);
+        follow(&mut chat, &[running(json!([run("started")]))]);
+        assert!(chat.is_run);
+        chat.join(&json!({"running": true}), &[], None);
+        assert!(!chat.is_run);
     }
 
     /// The start of a turn as Hermes says it since 1.1.1, with the message that it answers.

@@ -25,7 +25,7 @@ use gpui_kit::{
         Disableable, GlobalState, Icon, IconName, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         input::AnyInputState,
-        menu::{ContextMenuExt, DropdownMenu, PopupMenu},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -769,8 +769,17 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
     Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
         let (named, status) = (ChatRef { key: view.key.clone(), title: view.title().clone() }, view.status());
+        let can_offer_goal = view.can_offer_goal();
         let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
-        add_chat_menu(menu, &sidebar, &named, status, window, cx)
+        let menu = add_chat_menu(menu, &sidebar, &named, status, window, cx);
+        if !can_offer_goal {
+            return menu;
+        }
+        // It costs money, so it stands apart, and only opens a form.
+        let chat = chat.clone();
+        menu.separator().item(PopupMenuItem::new("Set a goal or loop…").on_click(move |_, window, cx| {
+            chat.update(cx, |chat, cx| chat.open_goal_form(window, cx));
+        }))
     }))
 }
 

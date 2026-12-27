@@ -10,6 +10,8 @@ mod entry;
 mod files_at;
 mod find;
 mod follow;
+mod goal;
+mod goal_form;
 pub mod guard;
 mod limits;
 mod model;
@@ -322,6 +324,8 @@ pub struct ChatView {
     saves: saved::Saves,
     /// What the user asks besides the messages.
     side: side::Side,
+    /// What Hermes goes on with by itself.
+    goals: goal::Goals,
     /// How high its parts were, which decides how high they can get.
     sizes: space::Drawn,
     /// How many lines the message box has at most now.
@@ -506,6 +510,7 @@ impl ChatView {
             context: context::State::default(),
             saves: saved::Saves::default(),
             side: side::Side::default(),
+            goals: goal::Goals::default(),
             sizes: space::Drawn::default(),
             rows: space::MOST_ROWS,
         }
@@ -516,8 +521,9 @@ impl ChatView {
     }
 
     pub fn status(&self) -> Status {
-        let compressing = if self.context.is_compressing() { Status::Working } else { Status::Idle };
-        self.turn_status().max(self.background.status()).max(compressing)
+        let is_busy = self.context.is_compressing() || self.goals.is_checking();
+        let busy = if is_busy { Status::Working } else { Status::Idle };
+        self.turn_status().max(self.background.status()).max(busy)
     }
 
     fn turn_status(&self) -> Status {
@@ -579,7 +585,12 @@ impl ChatView {
 
     /// Whether what the user wrote is on its way, and would be lost with the app.
     pub fn is_sending(&self) -> bool {
-        self.sending > 0 || self.follow.is_sending()
+        self.sending > 0 || self.follow.is_sending() || self.is_starting_goal()
+    }
+
+    /// Whether a goal or a loop is being made, which can still lack its limit.
+    pub fn is_starting_goal(&self) -> bool {
+        self.goals.is_starting
     }
 
     /// Whether there is something to come back to after the user leaves the chat.
@@ -646,6 +657,7 @@ impl ChatView {
         self.subscription = None;
         self.background.clear();
         self.context.stop_asking();
+        self.goals.disconnected();
         self.problem = problem;
         // The next connection reads the chat again.
         self.loading = Loading::Busy;
@@ -674,6 +686,7 @@ impl ChatView {
         self.reading = Task::ready(());
         self.background.clear();
         self.context.stop_asking();
+        self.goals.clear();
         self.keep_edit(cx);
         let draft = self.take_draft(cx);
         (self.looking, self.taken_back) = (None, None);
@@ -743,6 +756,7 @@ impl ChatView {
             changes.extend(self.transcript.apply(event));
             self.model.follow(event);
             self.follow_context(event);
+            self.follow_goals(event, cx);
         }
         self.end_todos();
         if is_ours {
@@ -769,6 +783,8 @@ impl ChatView {
                 if !was_idle
                     && !was_stopping
                     && !self.transcript.has_next()
+                    // The goal tells once it is over, and not after each of its turns.
+                    && !self.goals.goes_on()
                     && self.transcript.lost.is_none() =>
             {
                 cx.emit(ChatEvent::Finished);
@@ -903,7 +919,11 @@ impl ChatView {
         };
         self.is_stopping = true;
         cx.notify();
-        let params = self.params(json!({"execution_generation": generation}));
+        let mut params = self.params(json!({"execution_generation": generation}));
+        if self.goals.goes_on() {
+            // With this, Hermes takes it for the stop of a person, and pauses the goal too. The queue goes on.
+            params["hold_queue"] = false.into();
+        }
         cx.spawn(async move |this, cx| {
             if gateway.call("session.interrupt", params).await.is_err() {
                 // The turn may have ended meanwhile, so look at what is true now.
@@ -1004,10 +1024,12 @@ impl ChatView {
         } else if self.context.is_compressing() {
             Some("Compressing the chat".into())
         } else {
-            let activity = self.transcript.activity(Preferences::of(cx).shows_steps);
-            activity.or_else(|| self.hides_side().then(String::new))
+            let turn = self.transcript.activity(Preferences::of(cx).shows_steps);
+            let turn = turn.or_else(|| self.goals.is_checking().then(|| "Checking the goal".into()));
+            turn.or_else(|| self.hides_side().then(String::new))
         }?;
         let is_timed = !is_offline && self.transcript.lost.is_none();
+        let is_timed = is_timed && (self.context.is_compressing() || self.transcript.phase != Phase::Idle);
         let since = self.context.since().or(self.transcript.started_at);
         let elapsed = since.filter(|_| is_timed).map(|start| elapsed(now() - start));
         let row = div()
@@ -1026,6 +1048,7 @@ impl ChatView {
                     Some(Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element())
                 }
                 _ if self.context.is_compressing() => Some(loader(12., theme.accent).into_any_element()),
+                _ if self.goals.is_checking() => Some(loader(12., theme.accent).into_any_element()),
                 Status::Working => Some(loader(12., theme.accent).into_any_element()),
                 Status::Idle | Status::Running => None,
             }))
@@ -1323,6 +1346,7 @@ impl Render for ChatView {
             &self.rewrite_error,
             &self.access_error,
             &self.context.error,
+            &self.goals.error().cloned(),
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
@@ -1356,6 +1380,7 @@ impl Render for ChatView {
         let queue_height = self.queue_height(window, cx);
         let has_line = !share.is_tight && self.sizes.has_limits(wants, queue_height, window.rem_size());
         let limits = (!share.is_tight).then(|| self.limits_line(has_line, theme, window, cx));
+        let goals = self.goal_lines(theme, window, cx);
         let below = [
             self.activity(theme, window, cx),
             self.command_line(theme).map(IntoElement::into_any_element),
@@ -1410,6 +1435,7 @@ impl Render for ChatView {
                                 .gap_2()
                                 .children(problems)
                                 .children(self.command_note(theme))
+                                .children(goals)
                                 .child(self.composer(extras, share.is_tight, theme, window, cx)),
                         ),
                     )

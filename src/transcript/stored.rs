@@ -6,6 +6,7 @@ use super::{
 };
 use crate::{
     failure::{Failure, Turn},
+    goal,
     ids::SubmissionId,
     joined::{self, Part},
     quote::Quote,
@@ -343,6 +344,10 @@ fn items_of(row: &Value) -> Vec<Item> {
         // What the user added while Hermes worked.
         "steer" if !text.is_empty() => return vec![Item::User(text)],
         "skill_invocation" if !text.is_empty() => return vec![Item::Said(text)],
+        // Hermes says of these too that a person wrote them, since the goal is in the words of one.
+        "internal_notification" if goal::is_own_turn(string(&row["display_metadata"], "submission_id")) => {
+            return vec![news(&text)];
+        }
         // A person wrote it somewhere else, such as in the chat of another agent. Only Hermes 1.1.0 says so.
         "internal_notification" if !text.is_empty() && row["display_metadata"]["presentation"] == "user" => {
             return vec![Item::Said(text)];
@@ -431,6 +436,9 @@ fn brief(text: &str) -> Cow<'_, str> {
     // Hermes puts its own messages in brackets.
     if !start.starts_with('[') {
         return text.into();
+    }
+    if let Some(turn) = goal::brief(&start) {
+        return turn.into();
     }
     let has = |words: &str| start.contains(words);
     // It is on one of the first lines, before the output.
@@ -706,6 +714,23 @@ mod tests {
         let shown = items(&chat);
         assert_eq!(shown[0], Item::Said("one\ntwo".into()));
         assert!(!shown[1..].iter().any(|item| matches!(item, Item::Said(_) | Item::User(_))), "{shown:?}");
+    }
+
+    #[test]
+    fn a_turn_for_a_goal_is_not_the_message_of_a_person() {
+        let row = |submission: &str| {
+            json!({
+                "role": "user", "text": "[Continuing toward your standing goal]\nGoal: Tidy up",
+                "display_kind": "internal_notification",
+                "display_metadata": {"presentation": "user", "submission_id": submission},
+            })
+        };
+        let mut chat = Transcript::default();
+        chat.replace(&[row(r#"["goal-continuation","a","1"]"#), row("0b1c")]);
+        let shown = items(&chat);
+        assert!(matches!(&shown[0], Item::News { .. }), "{shown:?}");
+        // Only the name says whose it is, never the words.
+        assert!(matches!(&shown[1], Item::Said(_)), "{shown:?}");
     }
 
     #[test]

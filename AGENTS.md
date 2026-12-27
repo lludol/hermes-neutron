@@ -47,6 +47,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/steps.rs`, `src/chat/follow.rs`, `src/work.rs`, `src/chat/background.rs` | [subagents.md](docs/agents/subagents.md) | what runs in the background, or following and correcting a subagent |
 | `src/context.rs`, `src/chat/context.rs`, `src/chat/limits.rs` | [context.md](docs/agents/context.md) | how full the context of a chat is, or compressing a chat |
 | `src/side.rs`, `src/chat/side.rs` | [side.md](docs/agents/side.md) | questions on the side, while Hermes works |
+| `src/goal.rs`, `src/chat/goal.rs`, `src/chat/goal_form.rs` | [goals.md](docs/agents/goals.md) | goals and loops, with which Hermes goes on by itself, or how they start and end |
 | `src/sign_ins.rs`, `src/sign_ins/`, `src/chat/sign_in.rs`, `src/workspace/sign_ins.rs` | [sign-ins.md](docs/agents/sign-ins.md) | what the app says about the sign-in of a provider, or how it is renewed |
 | `src/groups.rs`, `src/groups/`, `src/room.rs`, `src/room/`, `src/workspace/rooms.rs`, `src/store.rs` | [groups.md](docs/agents/groups.md) | groups, their agents, or the files with the arrangement of the tabs |
 | `src/commands.rs`, `src/chat/command.rs`, `src/transcript/prompted.rs`, `src/suggest.rs` | [commands.md](docs/agents/commands.md) | the list after `/`, what a command does, or how its output or its message looks |

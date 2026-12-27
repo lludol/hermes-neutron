@@ -171,10 +171,13 @@ impl Workspace {
             Some(titles).filter(|titles| !titles.is_empty())
         };
         let ends = titles(|chat, _| chat.is_using_computer()).map(|titles| ask::what_ends(&titles));
-        let sends = titles(is_only_here).map(|titles| ask::what_may_not_arrive(&titles, act));
-        let asks =
-            titles(|chat, _| chat.is_asked_aside()).map(|titles| ask::what_is_not_answered(&titles, act));
-        let lost = ends.into_iter().chain(sends).chain(asks).collect::<Vec<_>>();
+        let sends = titles(|chat, cx| is_only_here(chat, cx) && !chat.is_starting_goal());
+        let sends = sends.map(|titles| ask::what_may_not_arrive(&titles, act));
+        let starts =
+            titles(|chat, _| chat.is_starting_goal()).map(|titles| ask::what_may_start(&titles, act));
+        let asks = titles(|chat, _| chat.is_asked_aside());
+        let asks = asks.map(|titles| ask::what_is_not_answered(&titles, act));
+        let lost = ends.into_iter().chain(sends).chain(starts).chain(asks).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))
     }
 

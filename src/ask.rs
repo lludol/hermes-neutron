@@ -169,6 +169,18 @@ pub fn what_files_go(titles: &[SharedString], act: &str) -> String {
     }
 }
 
+/// Says what can happen if the user does this now, while a goal or a loop is being made in these chats.
+pub fn what_may_start(titles: &[SharedString], act: &str) -> String {
+    let (names, it) = match &named(titles)[..] {
+        [name] => (format!(" {name}. "), "this chat"),
+        names => (format!(" these chats:\n{}\n\n", names.join("\n")), "these chats"),
+    };
+    format!(
+        "A goal or loop is just being started in{names}If you {act} now, what you wrote may be lost, and {it} may \
+         keep a goal without your limit."
+    )
+}
+
 /// Says what is lost if these chats lose the access to the computer now, for a question.
 pub fn what_ends(titles: &[SharedString]) -> String {
     let names = named(titles);
@@ -239,6 +251,17 @@ mod tests {
                 the access and everything that they run {end}"
             )
         );
+    }
+
+    #[test]
+    fn says_what_a_goal_leaves_behind() {
+        assert_eq!(
+            what_may_start(&["Roof".into()], "close the app"),
+            "A goal or loop is just being started in “Roof”. If you close the app now, what you wrote may be lost, \
+             and this chat may keep a goal without your limit."
+        );
+        let two = what_may_start(&["Roof".into(), "Tests".into()], "close the app");
+        assert!(two.contains("in these chats:\n“Roof”\n“Tests”\n\nIf you"), "{two}");
     }
 
     #[test]

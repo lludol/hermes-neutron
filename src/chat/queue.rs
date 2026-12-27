@@ -188,7 +188,7 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let queued = &self.transcript.queued;
         let count = queued.len();
-        if count == 0 {
+        if count == 0 || self.transcript.begins_by_itself() {
             return None;
         }
         let is_paused = self.transcript.is_paused;
@@ -254,7 +254,7 @@ impl ChatView {
 
     /// How high the queue is where it has all the space that it wants, with the space below it.
     pub(super) fn queue_height(&self, window: &mut Window, cx: &mut Context<Self>) -> Pixels {
-        if self.transcript.queued.is_empty() {
+        if self.transcript.queued.is_empty() || self.transcript.begins_by_itself() {
             return Pixels::ZERO;
         }
         let rem = window.rem_size();
