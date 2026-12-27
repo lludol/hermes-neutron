@@ -3,7 +3,7 @@
 
 use super::{Action, Row, Sidebar, SidebarEvent, ask_for_name, export, projects};
 use crate::chat::{ChatKey, ChatRef, Status};
-use gpui::{Context, WeakEntity, Window};
+use gpui::{ClipboardItem, Context, WeakEntity, Window};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 
 /// What the list knows of a chat when its menu opens.
@@ -84,7 +84,18 @@ pub fn add_chat_menu(
     // Hermes doesn't delete a chat that it works in.
     let delete = remove("Delete…", true).danger().disabled(is_leaving || status > Status::Running);
     let menu = export::add_item(menu.item(rename), sidebar, chat, is_leaving, cx);
-    menu.item(archive).item(delete)
+    add_copy_id(menu, &chat.key).item(archive).item(delete)
+}
+
+/// Adds a way to copy the id that Hermes gives a chat. A new chat has none yet.
+pub fn add_copy_id(menu: PopupMenu, key: &ChatKey) -> PopupMenu {
+    if key.is_new() {
+        return menu;
+    }
+    let id = key.id.to_string();
+    menu.item(PopupMenuItem::new("Copy chat ID").on_click(move |_, _, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(id.clone()));
+    }))
 }
 
 /// Adds a way to mark a chat as unread, or as read if it is unread. It is only in the menus of a right-click. Nothing

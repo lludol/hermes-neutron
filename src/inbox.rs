@@ -16,7 +16,7 @@ use crate::{
     gateway::{Gateway, Refusal},
     ids::ProfileId,
     origin::{self, OriginWidths},
-    sidebar::{Sidebar, notice_box},
+    sidebar::{Sidebar, add_copy_id, notice_box},
     theme::{BAR_HEIGHT, Theme, title_tooltip},
     tiles::{DragLabel, Dragged},
 };
@@ -662,6 +662,7 @@ impl Inbox {
         let menu = menu.item(mark.on_click(move |_, _, cx| {
             inbox.update(cx, |inbox, cx| inbox.mark(chat.clone(), is_unread, cx));
         }));
+        let menu = add_copy_id(menu, key);
         if !self.can_delete(&key.machine) {
             return menu;
         }
