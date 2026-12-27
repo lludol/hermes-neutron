@@ -8,7 +8,7 @@ mod reading;
 mod reads;
 mod unsent;
 
-pub use menu::{add_chat_menu, add_read_item};
+pub use menu::{add_chat_menu, add_copy_id, add_read_item};
 
 use self::{
     profiles::Origin,
