@@ -29,7 +29,7 @@ const BOX: Rems = rems(3.);
 /// The space below what else is in the message box.
 const GAP: Rems = rems(0.5);
 
-/// The line about access to the computer, with the space below it.
+/// The line about access to the computer, or one about the microphone or the voice, with the space below it.
 const ACCESS: Rems = rems(1.75);
 
 /// The space below the message box, which is a part of `AROUND`.
@@ -89,6 +89,8 @@ pub(super) struct Wants {
     /// The least height of the question of Hermes, or nothing.
     pub question: Pixels,
     pub has_access: bool,
+    /// How many lines there are about the microphone and the voice. Each is as high as the one about access.
+    pub voice_lines: usize,
     /// How high the list of what runs in the background is, if it is open.
     pub work: Pixels,
 }
@@ -96,8 +98,8 @@ pub(super) struct Wants {
 /// What the parts of the message box get.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Share {
-    /// The message box has only the line about access, the text and the button that sends. All else scrolls with the
-    /// cards.
+    /// The message box has only the lines about access and the voice, the text and the button that sends. All else
+    /// scrolls with the cards.
     pub is_tight: bool,
     pub rows: usize,
     /// How high these can get.
@@ -124,7 +126,7 @@ impl Drawn {
             true => question.min(MOST_CARD.to_pixels(rem)).max(CARD.to_pixels(rem)),
             false => Pixels::ZERO,
         };
-        let least = self.around_text(wants.has_access, rem) + text + files + work;
+        let least = self.around_text(wants, rem) + text + files + work;
         let space = tile - AROUND.to_pixels(rem) - card - least;
         if space < Pixels::ZERO {
             return Share { is_tight: true, rows: LEAST_ROWS, ..whole };
@@ -136,11 +138,12 @@ impl Drawn {
     }
 
     /// The message box with the errors above it, but without its text, the files and the list of what runs.
-    fn around_text(&self, has_access: bool, rem: Pixels) -> Pixels {
-        let access = if has_access { ACCESS.to_pixels(rem) } else { Pixels::ZERO };
+    fn around_text(&self, wants: Wants, rem: Pixels) -> Pixels {
+        let lines = wants.voice_lines + usize::from(wants.has_access);
+        let lines = ACCESS.to_pixels(rem) * lines as f32;
         let gap = if self.extras > Pixels::ZERO { GAP.to_pixels(rem) } else { Pixels::ZERO };
         let extras = self.extras + gap - self.files - self.work;
-        BOX.to_pixels(rem) + px(2.) + access + self.problems + extras
+        BOX.to_pixels(rem) + px(2.) + lines + self.problems + extras
     }
 
     /// What is left for the to-do list once everything else has its space. If it is less than nothing, there is no space
@@ -148,7 +151,7 @@ impl Drawn {
     pub fn space(&self, wants: Wants, queue: Pixels, rem: Pixels) -> Pixels {
         let Some(tile) = self.tile else { return Pixels::ZERO };
         let card = if wants.has_cards { CARD.to_pixels(rem) } else { Pixels::ZERO };
-        let below = self.around_text(wants.has_access, rem) + self.text + self.files + self.work;
+        let below = self.around_text(wants, rem) + self.text + self.files + self.work;
         tile - LEAST.to_pixels(rem).max(ABOVE.to_pixels(rem) + queue + below + card)
     }
 

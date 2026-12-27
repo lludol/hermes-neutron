@@ -11,7 +11,7 @@ use crate::{
     sidebar::{Sidebar, add_chat_menu, add_read_item},
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
-        profile_hue, routines_icon, terminal_icon, title_tooltip,
+        profile_hue, routines_icon, terminal_icon, title_tooltip, voice_icon,
     },
 };
 use gpui::{
@@ -647,6 +647,8 @@ impl Tiles {
             }
             Status::Idle => profile_dot(color).into_any_element(),
         };
+        let is_listening = tab.chat().is_some_and(|chat| chat.read(cx).is_listening());
+        let is_speaking = tab.chat().is_some_and(|chat| chat.read(cx).is_reading_aloud());
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet.
         let menu = tab_menu(tab, &self.sidebar, true).filter(|_| !tab.key(cx).2.is_empty());
@@ -714,6 +716,12 @@ impl Tiles {
             .child(div().flex_1().min_w_0().truncate().child(title))
             .when(has_computer, |tab| {
                 tab.child(beside_text().child(monitor_icon().xsmall().text_color(theme.warning)))
+            })
+            .when(is_listening, |tab| {
+                tab.child(beside_text().child(Icon::new(IconName::Mic).xsmall().text_color(theme.warning)))
+            })
+            .when(is_speaking, |tab| {
+                tab.child(beside_text().child(voice_icon().xsmall().text_color(theme.accent)))
             })
             .child(
                 beside_text().child(

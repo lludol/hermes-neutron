@@ -3,7 +3,7 @@
 //! answer. In the same way, an answer that comes too late never goes out as a message without a word about it. One
 //! that Hermes may have already stays out of the box, so that it isn't sent twice.
 
-use super::{ChatView, follow::Correction, guard::LOOK, rewrite::Editing, side};
+use super::{ChatView, dictate::Said, follow::Correction, guard::LOOK, rewrite::Editing, side};
 use crate::{
     attachment::Attachment,
     ids::RequestId,
@@ -54,6 +54,8 @@ pub(super) enum Receipt {
 /// What the user wrote and didn't send, for when the chat is left.
 #[derive(Default)]
 pub struct Unsent {
+    /// How the chat is called.
+    pub title: SharedString,
     pub text: SharedString,
     /// Answers that Hermes may have.
     pub answers: String,
@@ -65,12 +67,20 @@ pub struct Unsent {
     pub side: side::Kept,
     /// What the user wrote to subagents.
     pub corrections: Vec<Correction>,
+    /// What the user said, and isn't written down yet.
+    pub said: Option<Said>,
 }
 
 impl Unsent {
     pub fn is_empty(&self) -> bool {
         let is_empty = self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty();
-        is_empty && self.quote.is_none() && self.side.is_empty() && self.corrections.is_empty()
+        let has_more = self.quote.is_some() || self.said.is_some();
+        is_empty && !has_more && self.side.is_empty() && self.corrections.is_empty()
+    }
+
+    /// The title of the chat, if something that the user said there is only in this.
+    pub fn title_if_said(&self) -> Option<SharedString> {
+        self.said.as_ref().map(|_| self.title.clone())
     }
 }
 
@@ -113,11 +123,38 @@ fn next(current: Option<&RequestId>, asked: Option<&RequestId>, is_empty: bool) 
     }
 }
 
+/// Where words go that the user dictated.
+#[derive(Debug, PartialEq)]
+enum Place {
+    Box,
+    /// Into the box, but the question that they were meant for is over.
+    Late,
+    /// To the message that comes back after the answer.
+    Aside,
+}
+
+/// Finds the place for words that are `meant` for a question, or for a message, if the box is for the question `current`,
+/// and the question `asked` waits now.
+fn place(meant: Option<&RequestId>, current: Option<&RequestId>, asked: Option<&RequestId>) -> Place {
+    match current {
+        _ if meant == current => Place::Box,
+        Some(_) => Place::Aside,
+        // The user took the box back for a message.
+        None if meant == asked => Place::Box,
+        None => Place::Late,
+    }
+}
+
 fn joined(first: &str, second: &str) -> String {
     [first.trim(), second.trim()].into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
 impl AnswerBox {
+    /// The question that the box takes the answer for.
+    pub fn question(&self) -> Option<&RequestId> {
+        self.question.as_ref()
+    }
+
     /// Whether the box takes an answer.
     pub fn is_open(&self) -> bool {
         self.question.is_some()
@@ -350,6 +387,27 @@ impl ChatView {
         self.answer_box.is_open()
     }
 
+    /// Whether words that were dictated go into the box now. They never become the answer to another question, and those
+    /// for one that is over don't go out as a message without a word about it. If not, this keeps them.
+    pub(super) fn takes_dictated(&mut self, meant: Option<&RequestId>, words: &str) -> bool {
+        let asked = self.question().map(|prompt| &prompt.id);
+        match place(meant, self.answer_box.question(), asked) {
+            Place::Box => true,
+            Place::Aside if meant.is_some() => !self.put_aside(words, &[], &None),
+            Place::Aside => {
+                let draft = self.answer_box.draft.get_or_insert_default();
+                draft.text = joined(&draft.text, words);
+                false
+            }
+            Place::Late => {
+                let is_behind = self.put_aside(words, &[], &None);
+                self.answer_box.note =
+                    Some(if is_behind { Note::Behind } else { Note::Late(Instant::now()) });
+                !is_behind
+            }
+        }
+    }
+
     /// All words that weren't sent, for when the chat is left.
     pub(super) fn take_draft(&mut self, cx: &gpui::App) -> Unsent {
         let mut typed = self.composer.read(cx).value();
@@ -369,8 +427,11 @@ impl ChatView {
         let (now, others, quote) = self.editing.take().map_or(typed, Editing::into_draft);
         files.extend(others);
         let text = if before.is_empty() { now } else { joined(&before, &now).into() };
+        let (said, dictated) = self.speech.dictation.take();
+        let text = dictated.map_or(text.clone(), |dictated| joined(&text, &dictated).into());
         let (quote, side, corrections) = (quote.or(first), self.take_side(cx), self.follow.take(cx));
-        Unsent { text, answers: answers.kept, attachments: files, quote, side, corrections }
+        let (title, answers) = (self.title.clone(), answers.kept);
+        Unsent { title, text, answers, attachments: files, quote, side, corrections, said }
     }
 
     /// Whether the user wrote or added something here that Hermes doesn't have for sure.
@@ -382,6 +443,7 @@ impl ChatView {
         has_text
             || has_files
             || has_answer
+            || self.has_words()
             || self.editing.is_some()
             || self.is_sending()
             || self.has_side_draft(cx)
@@ -395,6 +457,7 @@ impl ChatView {
         self.answer_box.kept = unsent.answers;
         self.attachments = unsent.attachments;
         self.quote = unsent.quote;
+        self.speech.dictation.put_back(unsent.said);
         self.set_side(unsent.side, window, cx);
         self.restore_corrections(unsent.corrections, window, cx);
     }
@@ -475,6 +538,19 @@ mod tests {
         // An answer doesn't go to the next question.
         assert_eq!(next(Some(&"a".into()), Some(&"b".into()), false), Step::End);
         assert_eq!(next(Some(&"a".into()), None, false), Step::End);
+    }
+
+    #[test]
+    fn dictated_words_stay_with_what_they_were_said_for() {
+        let (a, b) = (RequestId::from("a"), RequestId::from("b"));
+        let (a, b) = (Some(&a), Some(&b));
+        assert_eq!(place(None, None, None), Place::Box);
+        assert_eq!(place(a, a, a), Place::Box);
+        assert_eq!(place(None, a, a), Place::Aside, "a message, and Hermes asked meanwhile");
+        assert_eq!(place(a, b, b), Place::Aside, "Hermes gave up on the question, and asks another one");
+        assert_eq!(place(a, None, None), Place::Late, "the question is over");
+        assert_eq!(place(a, None, b), Place::Late, "and the box has a draft");
+        assert_eq!(place(a, None, a), Place::Box, "the user wants the box for a message");
     }
 
     #[test]

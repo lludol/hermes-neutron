@@ -1,11 +1,13 @@
 //! The open chat: its messages, what Hermes does now, its questions, and the composer.
 
 mod access;
+mod aloud;
 mod answer;
 mod background;
 pub mod cards;
 mod command;
 mod context;
+mod dictate;
 mod entry;
 mod files_at;
 mod find;
@@ -56,6 +58,7 @@ use crate::{
     store,
     theme::{Theme, icon_slot, loader, message_box, paperclip_icon, stop_icon},
     transcript::{Change, Event, Item, Phase, Transcript},
+    voice::Voice,
     work,
 };
 pub use access::{MOVED, is_hidden, visible};
@@ -326,6 +329,8 @@ pub struct ChatView {
     side: side::Side,
     /// What Hermes goes on with by itself.
     goals: goal::Goals,
+    /// What the user dictates, and what is read aloud.
+    speech: aloud::Speech,
     /// How high its parts were, which decides how high they can get.
     sizes: space::Drawn,
     /// How many lines the message box has at most now.
@@ -421,6 +426,7 @@ impl ChatView {
         cx.observe(&limits, |_, _, cx| cx.notify()).detach();
         let sign_ins = SignIns::of(cx);
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<Voice>(|this, cx| this.follow_offer(cx)).detach();
         // What the user made of a waiting message is only here until it is saved.
         cx.on_release(|this, cx| this.keep_edit(cx)).detach();
         cx.on_app_quit(|this, cx| {
@@ -511,6 +517,7 @@ impl ChatView {
             saves: saved::Saves::default(),
             side: side::Side::default(),
             goals: goal::Goals::default(),
+            speech: aloud::Speech::default(),
             sizes: space::Drawn::default(),
             rows: space::MOST_ROWS,
         }
@@ -554,6 +561,8 @@ impl ChatView {
         self.key.is_new()
             && self.transcript.entries().is_empty()
             && self.attachments.is_empty()
+            && !self.is_listening()
+            && !self.has_words()
             && self.composer.read(cx).value().is_empty()
     }
 
@@ -615,6 +624,7 @@ impl ChatView {
         self.has_asked_names = false;
         self.side.reset();
         self.load_history(cx);
+        self.ask_offer(cx);
         self.open(cx);
     }
 
@@ -675,11 +685,14 @@ impl ChatView {
     /// The user closed the chat, but may come back to it.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.end_access(device::NOT_OPEN, cx);
+        self.stop_listening("Stopped with its tab", cx);
+        self.stop_reading(cx);
     }
 
     /// Stops the chat's events, and returns the text that wasn't sent.
     pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, Unsent) {
         self.end_access(device::NOT_OPEN, cx);
+        self.stop_reading(cx);
         self.gateway = None;
         self.subscription = None;
         // What is still being read isn't for this chat any more, and would follow it again.
@@ -874,6 +887,9 @@ impl ChatView {
 
     /// Sends the composer's text, as an answer if Hermes waits for one.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_by_enter(window, cx) {
+            return;
+        }
         self.drop_returned(window, cx);
         let text = self.composer.read(cx).value().trim().to_owned();
         let question = self.answered_question().cloned();
@@ -899,6 +915,7 @@ impl ChatView {
         self.context.error = None;
         // The user wants to see it among the messages.
         self.close_subagent(cx);
+        self.speech.error = None;
         cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
             self.answer_box.send(&prompt.id, &text);
@@ -1177,6 +1194,7 @@ impl ChatView {
             .with_lists(composer, theme, window, cx)
             .capture_action(cx.listener(|this, _: &Escape, window, cx| this.step_back(window, cx)))
             .children(self.access_line(theme, cx))
+            .children(self.voice_lines(theme, cx))
             .children(extras);
         let send = self.send_button(cx);
         if is_tight {
@@ -1228,6 +1246,7 @@ impl ChatView {
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
             .children(self.access_button(cx))
+            .children(self.dictate_button(theme, cx))
             .child(
                 div()
                     .on_children_prepainted(self.follow_model(cx))
@@ -1244,6 +1263,7 @@ impl ChatView {
         let is_changing = self.is_changing_queued();
         let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
         let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
+        let missing = self.speech.dictation.blocks_sending();
         // What the user wrote can still be sent while Hermes works.
         let can_stop =
             is_empty && !is_changing && self.gateway.is_some() && self.transcript.phase == Phase::Working;
@@ -1262,12 +1282,18 @@ impl ChatView {
                 .flex_none()
                 .icon(if is_changing { IconName::Check } else { IconName::ArrowUp })
                 .tooltip(match () {
+                    _ if let Some(why) = missing => why,
                     _ if is_question => "Send your answer (Enter)",
                     _ if self.context.is_compressing() => "You can send again once the chat is compressed",
                     _ if is_changing => "Save the waiting message (Enter)",
                     _ => "Send (Enter)",
                 })
-                .disabled(is_empty || !self.is_ready() || is_changing && !self.can_save_queued())
+                .disabled(
+                    is_empty
+                        || missing.is_some()
+                        || !self.is_ready()
+                        || is_changing && !self.can_save_queued(),
+                )
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
         }
     }
@@ -1302,6 +1328,7 @@ impl Render for ChatView {
         self.update_answer_box(window, cx);
         self.restore_edit(window, cx);
         self.follow_queued_edit();
+        self.insert_dictated(window, cx);
         self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
         self.follow_card(window, cx);
         self.follow_saved(window, cx);
@@ -1347,6 +1374,8 @@ impl Render for ChatView {
             &self.access_error,
             &self.context.error,
             &self.goals.error().cloned(),
+            &self.speech.dictation.error,
+            &self.speech.error,
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
@@ -1370,6 +1399,8 @@ impl Render for ChatView {
             has_cards,
             question: question.map_or(Pixels::ZERO, |id| least_height(&id, window, cx)),
             has_access: self.has_computer(),
+            voice_lines: usize::from(self.has_words() || self.is_listening())
+                + usize::from(self.is_reading_aloud()),
             work: self.background.list_height().to_pixels(window.rem_size()),
         };
         let share = self.sizes.share(wants, window.rem_size());

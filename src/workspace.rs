@@ -60,7 +60,7 @@ use std::{
     time::Duration,
 };
 
-gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find, AskAside]);
+gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find, AskAside, Dictate]);
 
 #[derive(Clone, Copy)]
 enum Shortcut {
@@ -69,12 +69,13 @@ enum Shortcut {
     NewChat,
     Find,
     AskAside,
+    Dictate,
 }
 
 pub fn bind_keys(cx: &mut App) {
-    let [close, new, find, aside] = match cfg!(target_os = "macos") {
-        true => ["cmd-w", "cmd-n", "cmd-f", "cmd-b"],
-        false => ["ctrl-w", "ctrl-n", "ctrl-f", "ctrl-b"],
+    let [close, new, find, aside, dictate] = match cfg!(target_os = "macos") {
+        true => ["cmd-w", "cmd-n", "cmd-f", "cmd-b", "cmd-shift-d"],
+        false => ["ctrl-w", "ctrl-n", "ctrl-f", "ctrl-b", "ctrl-shift-d"],
     };
     cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -85,6 +86,7 @@ pub fn bind_keys(cx: &mut App) {
         // Text fields would search in themselves.
         KeyBinding::new(find, Find, Some("Input")),
         KeyBinding::new(aside, AskAside, None),
+        KeyBinding::new(dictate, Dictate, None),
     ]);
 }
 
@@ -316,13 +318,14 @@ impl Workspace {
             });
         };
         let (next, previous, close, find) = (run.clone(), run.clone(), run.clone(), run.clone());
-        let aside = run.clone();
+        let (aside, dictate) = (run.clone(), run.clone());
         let app: &mut App = cx;
         app.on_action(move |_: &NextTab, cx| next(Shortcut::Go { is_before: false }, cx));
         app.on_action(move |_: &PreviousTab, cx| previous(Shortcut::Go { is_before: true }, cx));
         app.on_action(move |_: &CloseTab, cx| close(Shortcut::CloseTab, cx));
         app.on_action(move |_: &Find, cx| find(Shortcut::Find, cx));
         app.on_action(move |_: &AskAside, cx| aside(Shortcut::AskAside, cx));
+        app.on_action(move |_: &Dictate, cx| dictate(Shortcut::Dictate, cx));
         app.on_action(move |_: &NewChat, cx| run(Shortcut::NewChat, cx));
     }
 
@@ -361,6 +364,10 @@ impl Workspace {
             (Shortcut::AskAside, Some(Tab::Chat(chat))) => {
                 chat.update(cx, |chat, cx| chat.toggle_side(window, cx));
             }
+            // The microphone is only for a chat that the user sees, so this comes after it was covered.
+            (Shortcut::Dictate, Some(Tab::Chat(chat))) => {
+                chat.update(cx, |chat, cx| chat.dictate_by_key(window, cx));
+            }
             (Shortcut::CloseTab, Some(tab)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.close(&tab, window, cx));
             }
@@ -368,7 +375,7 @@ impl Workspace {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
             (Shortcut::Find, Some(Tab::Routine(_)))
-            | (Shortcut::AskAside, Some(Tab::Room(_) | Tab::Routine(_)))
+            | (Shortcut::AskAside | Shortcut::Dictate, Some(Tab::Room(_) | Tab::Routine(_)))
             | (_, None) => {}
         }
     }

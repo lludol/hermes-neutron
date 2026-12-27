@@ -163,7 +163,7 @@ impl Workspace {
     }
 
     /// Says what is lost if the user does this to these chats now, such as “close the app”: what they do on the computer,
-    /// messages that are being sent, and answers to questions on the side.
+    /// messages that are being sent, answers to questions on the side, and what the user said.
     fn what_ends(&self, is_it: impl Fn(&ChatKey) -> bool, act: &str, cx: &App) -> Option<String> {
         let titles = |does: fn(&ChatView, &App) -> bool| {
             let chats = self.chats_with(does, cx).filter(|chat| is_it(&chat.key));
@@ -177,7 +177,11 @@ impl Workspace {
             titles(|chat, _| chat.is_starting_goal()).map(|titles| ask::what_may_start(&titles, act));
         let asks = titles(|chat, _| chat.is_asked_aside());
         let asks = asks.map(|titles| ask::what_is_not_answered(&titles, act));
-        let lost = ends.into_iter().chain(sends).chain(starts).chain(asks).collect::<Vec<_>>();
+        // A new chat, or one that was closed long ago, isn't kept, but what was said there still is.
+        let left = self.drafts.iter().filter(|(key, _)| is_it(key)).filter_map(|(_, it)| it.title_if_said());
+        let said = titles(|chat, _| chat.has_words()).into_iter().flatten().chain(left).collect::<Vec<_>>();
+        let said = (!said.is_empty()).then(|| ask::what_was_said(&said));
+        let lost = ends.into_iter().chain(sends).chain(starts).chain(asks).chain(said).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))
     }
 

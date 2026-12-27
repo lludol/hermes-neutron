@@ -267,8 +267,11 @@ impl ChatView {
         let is_line_here = is_line(&entries[index].item);
         let is_after_line = shows_steps && index > 0 && is_line(&entries[index - 1].item);
         let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
+        let is_answer = matches!(entries[index].item, Item::Assistant(_));
+        let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
         column()
-            .when(!is_line_here, |it| it.pb_3())
+            .group("answer")
+            .when(!is_line_here && aloud.is_none(), |it| it.pb_3())
             // Each question starts a new part of the chat.
             .when(is_question && !is_after_line, |it| it.pt_3())
             // A row with a box below it is still one of the list.
@@ -283,6 +286,7 @@ impl ChatView {
                 }
                 false => it.child(content),
             })
+            .children(aloud)
             .into_any_element()
     }
 

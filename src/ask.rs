@@ -195,6 +195,19 @@ pub fn what_ends(titles: &[SharedString]) -> String {
     format!("{who}{lost} {whose} on it. What isn't finished is lost.")
 }
 
+/// Says that what the user dictated in these chats isn't written down yet, for a question.
+pub fn what_was_said(titles: &[SharedString]) -> String {
+    match &named(titles)[..] {
+        [name] => format!("What you said in {name} isn't written down yet, and will be lost."),
+        names => {
+            format!(
+                "What you said in these chats isn't written down yet, and will be lost:\n{}",
+                names.join("\n")
+            )
+        }
+    }
+}
+
 /// Asks for a name in a dialog, and calls `act` with it. Enter agrees, and Escape cancels.
 pub fn name(
     title: &'static str,
