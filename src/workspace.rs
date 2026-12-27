@@ -60,7 +60,7 @@ use std::{
     time::Duration,
 };
 
-gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find]);
+gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find, AskAside]);
 
 #[derive(Clone, Copy)]
 enum Shortcut {
@@ -68,12 +68,13 @@ enum Shortcut {
     CloseTab,
     NewChat,
     Find,
+    AskAside,
 }
 
 pub fn bind_keys(cx: &mut App) {
-    let [close, new, find] = match cfg!(target_os = "macos") {
-        true => ["cmd-w", "cmd-n", "cmd-f"],
-        false => ["ctrl-w", "ctrl-n", "ctrl-f"],
+    let [close, new, find, aside] = match cfg!(target_os = "macos") {
+        true => ["cmd-w", "cmd-n", "cmd-f", "cmd-b"],
+        false => ["ctrl-w", "ctrl-n", "ctrl-f", "ctrl-b"],
     };
     cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -83,6 +84,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(find, Find, None),
         // Text fields would search in themselves.
         KeyBinding::new(find, Find, Some("Input")),
+        KeyBinding::new(aside, AskAside, None),
     ]);
 }
 
@@ -314,11 +316,13 @@ impl Workspace {
             });
         };
         let (next, previous, close, find) = (run.clone(), run.clone(), run.clone(), run.clone());
+        let aside = run.clone();
         let app: &mut App = cx;
         app.on_action(move |_: &NextTab, cx| next(Shortcut::Go { is_before: false }, cx));
         app.on_action(move |_: &PreviousTab, cx| previous(Shortcut::Go { is_before: true }, cx));
         app.on_action(move |_: &CloseTab, cx| close(Shortcut::CloseTab, cx));
         app.on_action(move |_: &Find, cx| find(Shortcut::Find, cx));
+        app.on_action(move |_: &AskAside, cx| aside(Shortcut::AskAside, cx));
         app.on_action(move |_: &NewChat, cx| run(Shortcut::NewChat, cx));
     }
 
@@ -354,13 +358,18 @@ impl Workspace {
             (_, Some(tab)) if was_covered => {
                 self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
             }
+            (Shortcut::AskAside, Some(Tab::Chat(chat))) => {
+                chat.update(cx, |chat, cx| chat.toggle_side(window, cx));
+            }
             (Shortcut::CloseTab, Some(tab)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.close(&tab, window, cx));
             }
             (Shortcut::Go { is_before }, Some(_)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
-            (Shortcut::Find, Some(Tab::Routine(_))) | (_, None) => {}
+            (Shortcut::Find, Some(Tab::Routine(_)))
+            | (Shortcut::AskAside, Some(Tab::Room(_) | Tab::Routine(_)))
+            | (_, None) => {}
         }
     }
 
@@ -559,9 +568,11 @@ impl Workspace {
             }
             TilesEvent::Closed(Tab::Room(room)) => self.leave_room(room, cx),
             TilesEvent::Closed(Tab::Routine(routine)) => self.leave_routine(routine, cx),
-            // A message that is on its way still has a place to come back to if it fails.
+            // A message that is on its way still has a place to come back to if it fails, and so has an answer on the side.
             TilesEvent::Closed(Tab::Chat(chat))
-                if !chat.read(cx).can_be_kept() && !chat.read(cx).is_sending() =>
+                if !chat.read(cx).can_be_kept()
+                    && !chat.read(cx).is_sending()
+                    && !chat.read(cx).can_hear_aside() =>
             {
                 self.leave(chat, cx)
             }
@@ -569,7 +580,9 @@ impl Workspace {
                 // Nobody would see what it does there.
                 chat.update(cx, |chat, cx| chat.close(cx));
                 self.kept.push(chat.clone());
-                let oldest = self.kept.iter().position(|chat| !chat.read(cx).is_sending());
+                // An answer on the side would come to nobody.
+                let is_needed = |chat: &ChatView| chat.is_sending() || chat.is_asked_aside();
+                let oldest = self.kept.iter().position(|chat| !is_needed(chat.read(cx)));
                 if let Some(oldest) = oldest.filter(|_| self.kept.len() > MAX_KEPT) {
                     let oldest = self.kept.remove(oldest);
                     self.leave(&oldest, cx);
@@ -1050,7 +1063,7 @@ impl Workspace {
         let connection = self.host(&chat.key.machine).and_then(|host| host.connection.clone());
         kept.update(cx, |kept, cx| {
             kept.set_title(chat.title.clone(), cx);
-            // Kept chats don't come back on their own after a lost connection.
+            // Most kept chats don't come back on their own after a lost connection.
             if let Some((gateway, session)) = connection.filter(|_| !kept.is_connected()) {
                 kept.connected(gateway, session, cx);
             }
@@ -1205,14 +1218,21 @@ impl Workspace {
                 ChatEvent::Failed if chat.read(cx).stopped() == Some("Limit") => "Hermes reached a limit.",
                 ChatEvent::Failed => "Hermes ran into an error.",
                 ChatEvent::Asks => "Hermes needs your answer.",
+                ChatEvent::AnsweredAside => "Hermes is done with your question on the side.",
             };
-            if !window.is_window_active() {
+            // Nothing in the list or the tab says it.
+            let is_behind = matches!(event, ChatEvent::AnsweredAside) && !this.is_in_view(chat, cx);
+            if !window.is_window_active() || is_behind {
                 let (tag, title) = (tag(chat.read(cx).key.parts()), chat.read(cx).title().clone());
                 this.notify(tag, title, text, cx);
             }
         })
         .detach();
         chat
+    }
+
+    fn is_in_view(&self, chat: &Entity<ChatView>, cx: &App) -> bool {
+        !self.is_covered() && self.tiles.read(cx).in_view().iter().any(|tab| tab.chat() == Some(chat))
     }
 
     /// Shows a notification. The lock screen may show it, so one of a chat or a group says nothing of what Hermes
@@ -1271,7 +1291,11 @@ impl Workspace {
             host.needs_user = false;
             host.connection = Some((gateway.clone(), session.clone()));
         }
-        for chat in self.open_chats_of(id, cx) {
+        let mut chats = self.open_chats_of(id, cx);
+        // An answer on the side comes only to a chat that is followed.
+        let kept = self.kept.iter().filter(|chat| chat.read(cx).key.machine == *id);
+        chats.extend(kept.filter(|chat| chat.read(cx).can_hear_aside()).cloned());
+        for chat in chats {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
         for room in self.rooms_of(id, cx) {

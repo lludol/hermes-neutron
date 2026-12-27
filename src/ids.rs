@@ -87,6 +87,8 @@ ids! {
     AdmissionId,
     /// A question of Hermes that the user or the app answers.
     RequestId,
+    /// What Hermes calls a question on the side that it works on.
+    TaskId,
 }
 
 texts!(ProfileId ChatId RoomId);

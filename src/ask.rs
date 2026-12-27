@@ -141,6 +141,20 @@ pub fn what_isnt_saved(titles: &[SharedString], why: &str, act: &str) -> String 
     }
 }
 
+/// Says that answers to questions on the side are lost if the user does this now, such as “close the app”.
+pub fn what_is_not_answered(titles: &[SharedString], act: &str) -> String {
+    match &named(titles)[..] {
+        [name] => format!(
+            "Hermes is still answering a question on the side in {name}. If you {act} now, the answer is lost."
+        ),
+        names => format!(
+            "Hermes is still answering questions on the side in these chats:\n{}\n\nIf you {act} now, the \
+             answers are lost.",
+            names.join("\n")
+        ),
+    }
+}
+
 /// The same for the files of messages to these groups that weren't sent. Their words are saved.
 pub fn what_files_go(titles: &[SharedString], act: &str) -> String {
     let again = format!("If you {act} now, you have to add them again.");
@@ -257,6 +271,20 @@ mod tests {
             what_files_go(&["Garden".into()], "close the app"),
             "Your message in “Garden” isn't sent yet, and its files aren't saved. If you close the app now, you \
              have to add them again."
+        );
+    }
+
+    #[test]
+    fn says_which_answers_are_lost() {
+        assert_eq!(
+            what_is_not_answered(&["Roof".into()], "close the app"),
+            "Hermes is still answering a question on the side in “Roof”. If you close the app now, the answer is \
+             lost."
+        );
+        assert_eq!(
+            what_is_not_answered(&["Roof".into(), "Trip".into()], "close the app"),
+            "Hermes is still answering questions on the side in these chats:\n“Roof”\n“Trip”\n\nIf you close the \
+             app now, the answers are lost."
         );
     }
 

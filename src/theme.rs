@@ -156,6 +156,11 @@ pub fn usage_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/chart-column.svg"))
 }
 
+/// A question that isn't a message of the chat.
+pub fn side_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/message-circle-question.svg"))
+}
+
 pub fn mention_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/at-sign.svg"))
 }
