@@ -1336,6 +1336,7 @@ impl Render for ChatView {
         self.find_fill(cx);
         self.find_side(cx);
         let side = self.side_card(theme, window, cx);
+        let view = self.take_view();
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
@@ -1430,8 +1431,9 @@ impl Render for ChatView {
             }
             false => (Vec::new(), extras),
         };
+        let shown = view.map(|view| view.index(cards.iter().flatten().count()));
         let cards = cards.into_iter().chain([side]).chain(below).chain(above).flatten().collect();
-        let cards = card_area(cards, window, cx);
+        let cards = card_area(cards, shown, window, cx);
         div()
             .on_children_prepainted(self.follow_tile(has_line, window.rem_size(), cx))
             .size_full()

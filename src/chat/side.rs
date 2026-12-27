@@ -64,6 +64,16 @@ pub(super) struct Side {
     offer: Offer,
     /// A new question is at the top, so the card has to show that.
     goes_to_top: bool,
+    /// What the user has to see in a low tile, where the cards scroll.
+    view: Option<View>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    /// The user opened the card, and types there.
+    Card,
+    /// It is hidden again, and a question of Hermes comes first.
+    Top,
 }
 
 /// Whether Hermes can answer such questions in this chat.
@@ -83,6 +93,16 @@ pub struct Kept {
     questions: Questions,
     draft: SharedString,
     is_open: bool,
+}
+
+impl View {
+    /// Which of the cards that is, if the one for the side has `before` others above it.
+    pub fn index(self, before: usize) -> usize {
+        match self {
+            Self::Card => before,
+            Self::Top => 0,
+        }
+    }
 }
 
 impl Kept {
@@ -199,12 +219,19 @@ impl ChatView {
     /// Shows the card, and leaves the cursor where it is.
     pub(super) fn show_side(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         self.side.is_open = true;
+        self.side.view = Some(View::Card);
         cx.notify();
         self.side_field(window, cx)
     }
 
+    /// What has to come into view with this frame.
+    pub(super) fn take_view(&mut self) -> Option<View> {
+        self.side.view.take()
+    }
+
     fn close_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.side.is_open = false;
+        self.side.view = Some(View::Top);
         self.focus(window, cx);
         cx.notify();
     }
@@ -565,4 +592,16 @@ fn answer(reply: &Reply, theme: Theme) -> LazyColumn {
         // As much as between the paragraphs of one text.
         div().w_full().when(index > 0, |it| it.pt(rems(0.75))).child(text).into_any_element()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shows_the_card_below_the_others_or_the_first_of_them() {
+        assert_eq!(View::Card.index(0), 0);
+        assert_eq!(View::Card.index(2), 2);
+        assert_eq!(View::Top.index(2), 0);
+    }
 }

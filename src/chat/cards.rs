@@ -201,7 +201,18 @@ pub fn scrolling_rows(
 
 /// What is above a message box, such as cards. If even the least of them is higher than the tile, they scroll together, and the
 /// message box stays.
-pub fn card_area(cards: Vec<AnyElement>, window: &mut Window, cx: &mut App) -> Option<Div> {
+/// With an `index`, it scrolls just as far as that card needs to be in view.
+pub fn card_area(
+    cards: Vec<AnyElement>,
+    index: Option<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Div> {
     let area = div().flex().flex_col().gap_2();
+    if let Some(index) = index {
+        // The one of `scroll_box`.
+        let handle = window.use_keyed_state(SharedString::from("cards"), cx, |_, _| ScrollHandle::new());
+        handle.read(cx).scroll_to_item(index);
+    }
     (!cards.is_empty()).then(|| scroll_box("cards".into(), area.children(cards), -1., window, cx))
 }

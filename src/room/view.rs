@@ -689,7 +689,7 @@ impl Render for RoomView {
         let takes_files = self.takes_files();
         let failure = failure.map(IntoElement::into_any_element);
         let cards = [failure, self.question(theme, window, cx), self.uncertain(theme, window, cx)];
-        let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
+        let cards = card_area(cards.into_iter().flatten().collect(), None, window, cx);
         div()
             .size_full()
             .flex()
