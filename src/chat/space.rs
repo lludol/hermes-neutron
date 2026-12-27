@@ -54,6 +54,8 @@ pub(super) const MOST_ROWS: usize = 10;
 pub(super) struct Drawn {
     /// All of it, without the bar for searching.
     pub tile: Option<Pixels>,
+    /// How wide it is.
+    pub width: Option<Pixels>,
     /// The errors above the message box, with the space below them.
     problems: Pixels,
     /// The text that the user writes, as much of it as is in view.
@@ -179,6 +181,7 @@ impl ChatView {
             // The last two are the messages and all that is below them.
             if let [.., messages, last] = parts {
                 drawn.tile = Some(last.bottom() - messages.top());
+                drawn.width = Some(messages.size.width);
                 drawn.follow_messages(messages.size.height, has_line, rem);
             }
         })

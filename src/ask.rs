@@ -114,6 +114,20 @@ pub fn what_may_not_arrive(titles: &[SharedString], act: &str) -> String {
     )
 }
 
+/// Says that answers to questions on the side are lost if the user does this now, such as “close the app”.
+pub fn what_is_not_answered(titles: &[SharedString], act: &str) -> String {
+    match &named(titles)[..] {
+        [name] => format!(
+            "Hermes is still answering a question on the side in {name}. If you {act} now, the answer is lost."
+        ),
+        names => format!(
+            "Hermes is still answering questions on the side in these chats:\n{}\n\nIf you {act} now, the \
+             answers are lost.",
+            names.join("\n")
+        ),
+    }
+}
+
 /// Says what is lost if these chats lose the access to the computer now, for a question.
 pub fn what_ends(titles: &[SharedString]) -> String {
     let names = named(titles);
@@ -197,6 +211,20 @@ mod tests {
             what_may_not_arrive(&["Roof".into(), "Trip".into()], "close the app"),
             "Your messages in these chats are still on their way to Hermes:\n“Roof”\n“Trip”\n\nIf you close the \
              app now, they may not arrive, and what you wrote is lost."
+        );
+    }
+
+    #[test]
+    fn says_which_answers_are_lost() {
+        assert_eq!(
+            what_is_not_answered(&["Roof".into()], "close the app"),
+            "Hermes is still answering a question on the side in “Roof”. If you close the app now, the answer is \
+             lost."
+        );
+        assert_eq!(
+            what_is_not_answered(&["Roof".into(), "Trip".into()], "close the app"),
+            "Hermes is still answering questions on the side in these chats:\n“Roof”\n“Trip”\n\nIf you close the \
+             app now, the answers are lost."
         );
     }
 

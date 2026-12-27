@@ -1,6 +1,7 @@
 //! What the app asks before chats lose the access to the computer while they aren't done. To close the window,
 //! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
-//! The same goes for a message that is still on its way to Hermes. It also asks before results are deleted from the inbox.
+//! The same goes for a message that is still on its way to Hermes, and for a question on the side without an answer.
+//! It also asks before results are deleted from the inbox.
 
 use super::{Section, Workspace};
 use crate::{
@@ -61,7 +62,7 @@ impl Workspace {
     }
 
     /// Says what is lost if the user does this to these chats now, such as “close the app”: what they do on the computer,
-    /// and messages that are being sent.
+    /// messages that are being sent, and answers to questions on the side.
     fn what_ends(&self, is_it: impl Fn(&ChatKey) -> bool, act: &str, cx: &App) -> Option<String> {
         let open = self.tiles.read(cx).chats();
         // Chats that are only kept have no access, but can still be sending.
@@ -73,7 +74,8 @@ impl Workspace {
         };
         let ends = titles(ChatView::is_using_computer).map(|titles| ask::what_ends(&titles));
         let sends = titles(ChatView::is_sending).map(|titles| ask::what_may_not_arrive(&titles, act));
-        let lost = ends.into_iter().chain(sends).collect::<Vec<_>>();
+        let asks = titles(ChatView::is_asked_aside).map(|titles| ask::what_is_not_answered(&titles, act));
+        let lost = ends.into_iter().chain(sends).chain(asks).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))
     }
 

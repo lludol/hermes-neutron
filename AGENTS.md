@@ -45,6 +45,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/settings.rs`, `src/settings/`, `src/page.rs` | [settings.md](docs/agents/settings.md) | the settings, their pages, or a page of its own beside the rail |
 | `src/limits.rs`, `src/chat/limits.rs`, `src/usage/plans.rs` | [limits.md](docs/agents/limits.md) | the limits of a plan, also on the page of the usage |
 | `src/context.rs`, `src/chat/context.rs`, `src/chat/limits.rs` | [context.md](docs/agents/context.md) | how full the context of a chat is, or compressing a chat |
+| `src/side.rs`, `src/chat/side.rs` | [side.md](docs/agents/side.md) | questions on the side, while Hermes works |
 | `src/sign_ins.rs`, `src/sign_ins/`, `src/chat/sign_in.rs`, `src/workspace/sign_ins.rs` | [sign-ins.md](docs/agents/sign-ins.md) | what the app says about the sign-in of a provider, or how it is renewed |
 | `src/groups.rs`, `src/groups/`, `src/room.rs`, `src/room/`, `src/workspace/rooms.rs`, `src/store.rs` | [groups.md](docs/agents/groups.md) | groups, their agents, or the files with the arrangement of the tabs |
 | `src/files.rs`, `src/files/`, `src/refs.rs`, `src/suggest.rs`, `src/attachment.rs`, `src/chat/files_at.rs`, `src/room/files.rs`, `src/settings/opened.rs` | [files.md](docs/agents/files.md) | files in messages, or what is opened, saved or deleted on this computer |
@@ -140,7 +141,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ## Connection
 
 - Hermes takes messages, files and answers only for a chat that this connection follows, and has one subscription for each. So nothing but `Subscription` in `src/gateway.rs` ends one, once no part of the app needs it and no question for one is on its way.
-- A chat takes events only while it has a connection. A closed one gets none after a reconnect, and reads all again when it is opened.
+- A chat takes events only while it has a connection. A closed one gets none after a reconnect, and reads all again when it is opened, unless an answer on the side can still come: `side.md`.
 - The clock of a machine can differ from the one of this computer. So compare the times of its chats only with each other, never with `now()`.
 
 ## Security

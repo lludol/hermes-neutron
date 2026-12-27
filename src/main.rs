@@ -39,6 +39,7 @@ mod secret;
 mod seen;
 mod settings;
 mod shell;
+mod side;
 mod sidebar;
 mod sign_ins;
 mod snippet;

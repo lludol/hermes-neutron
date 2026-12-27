@@ -109,7 +109,7 @@ impl Kept {
             Self::Unread => format!("{count} that {are} unread"),
             Self::Replied => format!("{count} that you replied to"),
             Self::MaybeReplied => format!("{count} that you may have replied to"),
-            Self::Draft => format!("{count} with a message that you didn't send"),
+            Self::Draft => format!("{count} with a draft or a question on the side"),
         }
     }
 
@@ -120,7 +120,7 @@ impl Kept {
             Self::Unread => "It is unread again.",
             Self::Replied => "There is a reply now.",
             Self::MaybeReplied => "Hermes doesn't say whether there is a reply now. Try again later.",
-            Self::Draft => "You wrote something there meanwhile.",
+            Self::Draft => "There is a draft or a question on the side now.",
         }
     }
 }
@@ -201,7 +201,7 @@ impl Question {
                 Reply::Yes => Some("You replied to it, and all of that is lost too."),
                 Reply::Unknown => Some("If you replied to it, all of that is lost too."),
             };
-            let draft = has_draft.then_some("What you wrote there and didn't send is lost too.");
+            let draft = has_draft.then_some("Drafts and questions on the side there are lost too.");
             for more in replies.into_iter().chain(draft) {
                 text += &format!("\n\n{more}");
             }
@@ -928,8 +928,8 @@ mod tests {
         assert_eq!(
             text,
             "This will permanently delete 2 read results, each a whole run with all that Hermes did in it, on all \
-             your apps. This cannot be undone. The routines go on.\n\nThese stay: 1 that you replied to, 1 that you may have replied to, 1 with a message that you \
-             didn't send. What is on “My server” stays, since the app can't delete it there now."
+             your apps. This cannot be undone. The routines go on.\n\nThese stay: 1 that you replied to, 1 that you may have replied to, 1 with a draft or a \
+             question on the side. What is on “My server” stays, since the app can't delete it there now."
         );
         assert_eq!(plan.keys, [item("a").key, item("c").key]);
         assert_eq!((plan.terms, plan.name), (Terms::default(), None));
@@ -960,8 +960,8 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "{start}\n\nYou replied to it, and all of that is lost too.\n\nWhat you wrote there and didn't send \
-                 is lost too."
+                "{start}\n\nYou replied to it, and all of that is lost too.\n\nDrafts and questions on the side there \
+                 are lost too."
             )
         );
         assert_eq!(terms, Terms { unread: true, replies: true, draft: true });

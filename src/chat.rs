@@ -22,6 +22,7 @@ mod rewrite;
 mod run;
 mod schedule;
 mod send;
+mod side;
 mod sign_in;
 mod space;
 mod todo;
@@ -149,6 +150,8 @@ pub enum ChatEvent {
     Sent,
     /// A message may not have reached Hermes, and is where the user writes again.
     NotSent,
+    /// Hermes answered a question on the side, or couldn't.
+    AnsweredAside,
     /// The chat was read, or its access to this computer changed.
     Changed,
 }
@@ -284,6 +287,8 @@ pub struct ChatView {
     plan: todo::Plan,
     /// How full its context is.
     context: context::State,
+    /// What the user asks besides the messages.
+    side: side::Side,
     /// How high its parts were, which decides how high they can get.
     sizes: space::Drawn,
     /// How many lines the message box has at most now.
@@ -357,6 +362,7 @@ impl ChatView {
             // The steps take space or not, and the text may have another size.
             this.replies.values().for_each(|reply| reply.heights.borrow_mut().forget_all());
             this.plan.forget_heights();
+            this.side.forget_heights();
             this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             cx.notify();
         })
@@ -453,6 +459,7 @@ impl ChatView {
             background: Background::default(),
             plan: todo::Plan::default(),
             context: context::State::default(),
+            side: side::Side::default(),
             sizes: space::Drawn::default(),
             rows: space::MOST_ROWS,
         }
@@ -546,13 +553,17 @@ impl ChatView {
         self.files.update(cx, |files, cx| files.connected(session, cx));
         self.problem = None;
         self.has_asked_names = false;
+        self.side.reset();
         self.load_history(cx);
         self.open(cx);
     }
 
     /// Whether an elapsed time is shown.
     fn is_timed(&self) -> bool {
-        self.transcript.phase != Phase::Idle || self.background.is_timed() || self.context.is_compressing()
+        self.transcript.phase != Phase::Idle
+            || self.background.is_timed()
+            || self.context.is_compressing()
+            || self.side.is_waiting()
     }
 
     /// Keeps the elapsed times right while Hermes works.
@@ -630,7 +641,7 @@ impl ChatView {
     /// to `serve` instead, for one chat only.
     pub fn receive(&mut self, events: &[Event], cx: &mut Context<Self>) {
         if self.gateway.is_none() {
-            // A closed chat isn't connected again until the user opens it, and all is read then.
+            // Most closed chats aren't connected again until the user opens them, and all is read then.
             return;
         }
         if self.loading == Loading::Busy {
@@ -653,6 +664,9 @@ impl ChatView {
                 return self.open(cx);
             }
             self.remember(event);
+            if self.hear_side(event, cx) {
+                continue;
+            }
             has_work_changed |= self.follow_work(event, cx) | self.follow_todos(event);
             if work::is_ours(event) || crate::todo::is_ours(event) {
                 // There can be many of them, and they change nothing else.
@@ -916,7 +930,7 @@ impl ChatView {
     }
 
     /// What Hermes does now, and for how long.
-    fn activity(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn activity(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let is_offline = self.gateway.is_none();
         let activity = if is_offline {
             Some(match &self.problem {
@@ -928,7 +942,8 @@ impl ChatView {
         } else if self.context.is_compressing() {
             Some("Compressing the chat".into())
         } else {
-            self.transcript.activity(Preferences::of(cx).shows_steps)
+            let activity = self.transcript.activity(Preferences::of(cx).shows_steps);
+            activity.or_else(|| self.hides_side().then(String::new))
         }?;
         let is_timed = !is_offline && self.transcript.lost.is_none();
         let since = self.context.since().or(self.transcript.started_at);
@@ -953,7 +968,8 @@ impl ChatView {
                 Status::Idle | Status::Running => None,
             }))
             .child(div().min_w_0().truncate().child(activity))
-            .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)));
+            .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)))
+            .children(self.side_button(window, cx));
         Some(row.into_any_element())
     }
 
@@ -1202,6 +1218,8 @@ impl Render for ChatView {
         self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
         self.follow_card(window, cx);
         self.find_fill(cx);
+        self.find_side(cx);
+        let side = self.side_card(theme, window, cx);
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
@@ -1251,6 +1269,7 @@ impl Render for ChatView {
         ];
         let has_cards = cards.iter().any(Option::is_some);
         self.files_at.follow_cards(has_cards, Instant::now());
+        let has_cards = has_cards || side.is_some();
         let queue = self.queue(theme, window, cx);
         let question = self.transcript.prompts.first().map(card_id);
         let wants = Wants {
@@ -1267,7 +1286,8 @@ impl Render for ChatView {
         let queue_height = self.queue_height(window, cx);
         let has_line = !share.is_tight && self.sizes.has_limits(wants, queue_height, window.rem_size());
         let limits = (!share.is_tight).then(|| self.limits_line(has_line, theme, window, cx));
-        let below = [self.activity(theme, cx), self.todo_line(wants, queue_height, theme, window, cx), queue];
+        let below =
+            [self.activity(theme, window, cx), self.todo_line(wants, queue_height, theme, window, cx), queue];
         let extras = self.extras(share, theme, window, cx);
         let has_extras = extras.is_some();
         let (above, extras) = match share.is_tight {
@@ -1279,7 +1299,7 @@ impl Render for ChatView {
             }
             false => (Vec::new(), extras),
         };
-        let cards = cards.into_iter().chain(below).chain(above).flatten().collect();
+        let cards = cards.into_iter().chain([side]).chain(below).chain(above).flatten().collect();
         let cards = card_area(cards, window, cx);
         div()
             .on_children_prepainted(self.follow_tile(has_line, window.rem_size(), cx))

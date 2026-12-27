@@ -3,7 +3,7 @@
 //! answer. In the same way, an answer that comes too late never goes out as a message without a word about it. One
 //! that Hermes may have already stays out of the box, so that it isn't sent twice.
 
-use super::{ChatView, guard::LOOK, rewrite::Editing};
+use super::{ChatView, guard::LOOK, rewrite::Editing, side};
 use crate::{
     attachment::Attachment,
     ids::RequestId,
@@ -58,11 +58,13 @@ pub struct Unsent {
     pub answers: String,
     /// The files that go with the text.
     pub attachments: Vec<Attachment>,
+    /// The questions on the side, with their answers. Hermes has none of it.
+    pub side: side::Kept,
 }
 
 impl Unsent {
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty()
+        self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty() && self.side.is_empty()
     }
 }
 
@@ -354,7 +356,7 @@ impl ChatView {
         let (now, others) = self.editing.take().map_or(typed, Editing::into_draft);
         files.extend(others);
         let text = if before.is_empty() { now } else { joined(&before, &now).into() };
-        Unsent { text, answers: answers.kept, attachments: files }
+        Unsent { text, answers: answers.kept, attachments: files, side: self.take_side(cx) }
     }
 
     /// Whether the user wrote or added something here that Hermes doesn't have for sure.
@@ -363,7 +365,13 @@ impl ChatView {
         let has_files = !self.attachments.is_empty() || !self.kept.is_empty();
         let has_answer = answers.draft.is_some() || answers.sent.is_some() || answers.returned.is_some();
         let has_text = !self.composer.read(cx).value().trim().is_empty() || !answers.kept.is_empty();
-        has_text || has_files || has_answer || self.editing.is_some() || self.is_sending()
+        has_text
+            || has_files
+            || has_answer
+            || self.editing.is_some()
+            || self.is_sending()
+            || self.has_side_draft(cx)
+            || self.has_side_questions()
     }
 
     /// Takes back what wasn't sent the last time.
@@ -371,6 +379,7 @@ impl ChatView {
         self.set_draft(unsent.text, window, cx);
         self.answer_box.kept = unsent.answers;
         self.attachments = unsent.attachments;
+        self.set_side(unsent.side, window, cx);
     }
 
     /// The answers that Hermes may have. They go into the box only by a click, so that Enter alone sends none twice.
