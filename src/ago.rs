@@ -132,6 +132,20 @@ pub fn until_reset(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
     }
 }
 
+/// How long something still has, after its name: `2h 40m left`, or `until Friday`.
+pub fn left(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
+    let until = until_reset(time, now, user);
+    match until.strip_prefix("in ") {
+        Some(span) => format!("{span} left"),
+        None => format!("until {until}"),
+    }
+}
+
+/// When something that is all used is there again: `back in 2h 40m`, or `back Friday`.
+pub fn back(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
+    format!("back {}", until_reset(time, now, user))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +188,16 @@ mod tests {
         assert_eq!(resets("2026-02-09T09:00:00Z"), "Monday");
         assert_eq!(resets("2026-02-10T09:00:00Z"), "10 Feb", "today is a Tuesday too");
         assert_eq!(resets("2026-03-01T09:00:00Z"), "1 Mar");
+
+        let said = |time: &str| {
+            let time = at(&format!("2026-02-{time}"));
+            [left(time, now, &berlin), back(time, now, &berlin)]
+        };
+        assert_eq!(said("03T09:40:00Z"), ["40m left", "back in 40m"]);
+        assert_eq!(said("03T11:40:00Z"), ["2h 40m left", "back in 2h 40m"]);
+        assert_eq!(said("04T09:00:00Z"), ["until tomorrow", "back tomorrow"]);
+        assert_eq!(said("06T09:00:00Z"), ["until Friday", "back Friday"]);
+        assert_eq!(said("10T09:00:00Z"), ["until 10 Feb", "back 10 Feb"]);
 
         let second = |second: i64| Timestamp::from_second(second).unwrap();
         let until = |seconds: i64| until(second(1000 + seconds), second(1000));

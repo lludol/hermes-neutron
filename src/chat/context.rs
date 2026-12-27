@@ -9,9 +9,9 @@ use super::{BUTTON, ChatView, Loading, read::read_page};
 use crate::{
     ago::now,
     api::Session,
-    context::{Asked, Gauge, Now, Outcome, Part, has_compressed, is_compressing, last_summary, parts},
+    context::{Asked, Fill, Gauge, Now, Outcome, Part, has_compressed, is_compressing, last_summary, parts},
     gateway::{self, Gateway, Refusal, is_unknown},
-    theme::{Theme, loader, ring, small_text_width},
+    theme::{Theme, beside_text, loader, ring, small_text_width},
     transcript::{Event, Phase},
     usage::words::short,
 };
@@ -32,6 +32,9 @@ use std::{pin::Pin, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 const NAME: &str = "Context";
+
+/// The size of the ring, in pixels if the text has its usual size.
+const RING: f32 = 12.;
 
 /// How often the app asks for the present state of a chat that changes all the time.
 const TRIES: usize = 3;
@@ -257,53 +260,58 @@ impl ChatView {
         cx.notify();
     }
 
-    /// The end of the line below the message box, and how much space it takes, also if there is nothing to draw yet.
-    /// `rest` is the space that it can have with the limits of the plan as they are at their longest, and `space` is
-    /// all of it. The word goes before the limits get shorter, and the ring with its number stays.
+    /// Whether the line below the message box has the end with the context: its number, if that is known, and whether
+    /// it has a ring.
+    fn context_end(&self) -> Option<(Option<Fill>, bool)> {
+        let is_empty = self.key.is_new() || self.transcript.entries().is_empty();
+        let fill = self.context.gauge.fill(self.model.current.as_ref()).filter(|_| !is_empty);
+        let has_ring = fill.is_some() || self.context.popup.is_some();
+        let can_ask = !is_empty && !self.context.is_too_old && self.is_live();
+        (has_ring || can_ask).then_some((fill, has_ring))
+    }
+
+    /// How wide the end of the line is, with the word and without, also if there is nothing to draw yet. The space is
+    /// that of the widest number, so that nothing moves when it comes.
+    pub(super) fn context_widths(&self, window: &Window) -> Option<(Pixels, Pixels)> {
+        self.context_end()?;
+        let rem = window.rem_size();
+        let width = |text: &'static str, weight| small_text_width(text.into(), weight, window).ceil();
+        let gap = rems(0.5).to_pixels(rem);
+        // What the button has at its start. At its end, that is beside the edge.
+        let button = rems(0.25).to_pixels(rem);
+        let bare = button + number_width(window);
+        Some((bare + gap + width(NAME, None), bare))
+    }
+
+    /// The end of the line below the message box. The word goes before the number does.
     pub(super) fn context_sign(
         &self,
-        rest: Pixels,
-        space: Pixels,
+        has_word: bool,
         theme: Theme,
         window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<(Option<AnyElement>, Pixels)> {
-        let is_open = self.context.popup.is_some();
-        let is_empty = self.key.is_new() || self.transcript.entries().is_empty();
-        let fill = self.context.gauge.fill(self.model.current.as_ref()).filter(|_| !is_empty);
-        let rem = window.rem_size();
-        // The ring stands a little further from the number than the number from the word.
-        let (gap, size) = (rems(0.25).to_pixels(rem), rems(0.875).to_pixels(rem));
-        let width = |text: SharedString| small_text_width(text, None, window).ceil() + gap;
-        let number = fill.map(|fill| fill.percent_text());
-        let has_ring = fill.is_some() || is_open;
-        let can_ask = !is_empty && !self.context.is_too_old && self.is_live();
-        if !has_ring && !can_ask {
-            return None;
-        }
-        // The space is that of the widest number, also while there is none, so that nothing moves when it comes.
-        let widest = width("100%".into()) + size;
-        let has_word = widest + width(NAME.into()) <= rest.min(space);
-        let taken = if has_word { widest + width(NAME.into()) } else { widest };
+    ) -> Option<AnyElement> {
+        let (fill, has_ring) = self.context_end()?;
         // Where nothing is known, the word alone leads to the popup, and says nothing that could be taken for a 0.
         if !has_ring && !has_word {
-            return Some((None, taken));
+            return None;
         }
+        let is_open = self.context.popup.is_some();
         let color = fill.and_then(|fill| fill.color(theme));
-        let label = div().flex().items_center().gap(gap).text_xs().text_color(theme.faint);
-        // The word is at the edge, so that it stays where it is when the number comes or goes.
+        let label = div().flex().items_center().gap_2().text_xs().text_color(theme.faint);
         let label = label
-            .when(has_ring, |it| {
-                let share = fill.map_or(0., |fill| fill.share());
-                it.child(div().pr(rems(0.125)).child(ring(
-                    share,
-                    12.,
-                    color.unwrap_or(theme.faint),
-                    theme.border,
-                )))
-            })
-            .children(number.map(|it| div().when_some(color, |it, color| it.text_color(color)).child(it)))
-            .children(has_word.then_some(NAME));
+            .children(has_word.then(|| div().when_some(color, |it, color| it.text_color(color)).child(NAME)));
+        // The number ends at the edge, and the word stands before the space of the widest one.
+        let end = div().flex_none().w(number_width(window)).flex().justify_end().items_center().gap_2();
+        let end = end.when(has_ring, |it| {
+            let share = fill.map_or(0., |fill| fill.share());
+            it.child(beside_text().child(ring(share, RING, color.unwrap_or(theme.muted), theme.border)))
+        });
+        let number = fill.map(|fill| {
+            let number = div().font_weight(FontWeight::MEDIUM).text_color(color.unwrap_or(theme.text));
+            number.child(fill.percent_text())
+        });
+        let label = label.child(end.children(number));
         let hint = match fill {
             Some(fill) => [Some(fill.text()), self.context.gauge.compressed()].into_iter().flatten(),
             None => [Some("What fills the context".to_owned()), None].into_iter().flatten(),
@@ -340,7 +348,7 @@ impl ChatView {
             .content(move |_, _, _| div().children(popup.borrow_mut().take()));
         // The area under the pointer is a little wider than what is at the edge.
         let sign = div().flex_none().mr(rems(-0.25)).child(popover);
-        Some((Some(sign.into_any_element()), taken))
+        Some(sign.into_any_element())
     }
 
     fn context_popup(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -389,6 +397,13 @@ impl ChatView {
             div().w(rems(19.)).max_w_full().flex().flex_col().gap_3().text_sm().text_color(theme.text);
         popup.child(head).children(fills).child(below)
     }
+}
+
+/// The space of the ring with the widest number.
+fn number_width(window: &Window) -> Pixels {
+    let rem = window.rem_size();
+    let widest = small_text_width("100%".into(), Some(FontWeight::MEDIUM), window).ceil();
+    rems(RING / 16.).to_pixels(rem) + rems(0.5).to_pixels(rem) + widest
 }
 
 /// A bar that is divided like the context, and what its parts are.

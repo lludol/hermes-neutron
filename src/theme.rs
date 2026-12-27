@@ -12,7 +12,7 @@ use gpui::{
     AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, FontWeight, Global, Hsla, Pixels, Rems,
     Rgba, ShapedLine, SharedString, Stateful, StyleRefinement, Svg, TextAlign, TextStyle,
     TimedTransformation, Transformation, Window, WindowAppearance, canvas, div, font, hsla, point,
-    prelude::*, px, rems, rgb, svg,
+    prelude::*, px, relative, rems, rgb, svg,
 };
 use gpui_kit::{
     base::{SelectableText, TextViewStyle},
@@ -389,6 +389,15 @@ pub fn ring(share: f64, size: f32, color: Hsla, track: Hsla) -> Div {
     };
     let ring = div().relative().flex_none().size(rems(size / 16.)).child(circle(100., track));
     ring.children((percent > 0.).then(|| circle(percent, color)))
+}
+
+/// A small bar that is filled up to `share`, with round ends. Its width is in rems.
+pub fn bar(share: f64, width: f32, color: Hsla, track: Hsla) -> Div {
+    let height = rems(0.25);
+    // A little is not nothing.
+    let fill = div().h_full().rounded_full().bg(color).w(relative(share.clamp(0., 1.) as f32)).min_w(height);
+    let bar = div().flex_none().w(rems(width)).h(height).rounded_full().bg(track);
+    bar.children((share > 0.).then_some(fill))
 }
 
 /// How much of its color a filled button keeps under the pointer, and while it is pressed.

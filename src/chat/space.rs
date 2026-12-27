@@ -32,6 +32,12 @@ const GAP: Rems = rems(0.5);
 /// The line about access to the computer, with the space below it.
 const ACCESS: Rems = rems(1.75);
 
+/// The space below the message box, which is a part of `AROUND`.
+pub(super) const BELOW: Rems = rems(1.);
+
+/// The status line, which takes the place of that space, and needs more than it.
+pub(super) const STATUS: Rems = rems(2.125);
+
 /// A line of the draft.
 const LINE: Rems = rems(1.25);
 
@@ -65,6 +71,8 @@ pub(super) struct Drawn {
     pub model: Option<Pixels>,
     /// How wide the place for the limits of the plan is.
     pub limits: Option<Pixels>,
+    /// There is no space for the status line without making something else smaller.
+    is_squeezed: bool,
 }
 
 /// What else the tile has now.
@@ -88,6 +96,11 @@ pub(super) struct Share {
     /// How high these can get.
     pub files: Pixels,
     pub work: Pixels,
+}
+
+/// How much more height the status line needs than the space that is below the message box anyway.
+fn status_needs(rem: Pixels) -> Pixels {
+    STATUS.to_pixels(rem) - BELOW.to_pixels(rem)
 }
 
 impl Drawn {
@@ -132,10 +145,19 @@ impl Drawn {
         tile - LEAST.to_pixels(rem).max(ABOVE.to_pixels(rem) + queue + below + card)
     }
 
-    /// Whether the limits of the plan are shown. They take no height, but in a low tile there is enough to look at. So
-    /// they go first, before the line of the to-do list does.
+    /// Whether the status line with the limits of the plan is shown. In a low tile there is enough to look at. So it
+    /// goes first, before the line of the to-do list does, and before anything gets smaller for it.
     pub fn has_limits(&self, wants: Wants, queue: Pixels, rem: Pixels) -> bool {
-        self.space(wants, queue, rem) >= LINE.to_pixels(rem)
+        let needed = LINE.to_pixels(rem) + status_needs(rem);
+        !self.is_squeezed && self.space(wants, queue, rem) >= needed
+    }
+
+    /// Takes over how high the messages are, which have all that nothing else needs. So a card or a list that is higher
+    /// than was counted shows here. What is decided from it is the same with the line and without, or it would come and
+    /// go: with it, something has to be left of the messages, and without it, more than the line would take.
+    fn follow_messages(&mut self, height: Pixels, has_line: bool, rem: Pixels) {
+        let least = if has_line { Pixels::ZERO } else { status_needs(rem) };
+        self.is_squeezed = height <= least + px(0.5);
     }
 
     /// Below this, the to-do list is cut off without a bar that says so. How high its items are is only known once they
@@ -149,12 +171,15 @@ impl ChatView {
     /// Remembers how high the tile is, from where its parts are.
     pub(super) fn follow_tile(
         &self,
+        has_line: bool,
+        rem: Pixels,
         cx: &mut Context<Self>,
     ) -> impl Fn(Parts, &mut Window, &mut App) + 'static {
-        self.follow_heights(cx, |drawn, parts| {
+        self.follow_heights(cx, move |drawn, parts| {
             // The last two are the messages and all that is below them.
             if let [.., messages, last] = parts {
                 drawn.tile = Some(last.bottom() - messages.top());
+                drawn.follow_messages(messages.size.height, has_line, rem);
             }
         })
     }
@@ -282,16 +307,48 @@ mod tests {
     #[test]
     fn the_limits_go_first() {
         let has_limits = |tile, rows, cards| drawn(tile, rows).has_limits(wants(cards), Pixels::ZERO, REM);
-        assert!(has_limits(14.25, 1, false) && !has_limits(14.2, 1, false));
-        assert!(has_limits(24.5, 1, true) && !has_limits(23.5, 1, true), "a card needs its space");
+        // Its own line and what it needs more than the space below the box.
+        assert!(has_limits(15.375, 1, false) && !has_limits(15.3, 1, false));
+        assert!(has_limits(25.25, 1, true) && !has_limits(25.2, 1, true), "a card needs its space");
         for tile in (80..700).map(|it| it as f32 / 16.) {
             for (rows, cards) in [(1, false), (10, false), (1, true), (10, true)] {
-                let has_all =
-                    has_line(tile, rows, cards) && !drawn(tile, rows).share(wants(cards), REM).is_tight;
-                assert!(has_all || !has_limits(tile, rows, cards), "{tile} {rows} {cards}");
+                if !has_limits(tile, rows, cards) {
+                    continue;
+                }
+                let share = drawn(tile, rows).share(wants(cards), REM);
+                assert!(has_line(tile, rows, cards) && !share.is_tight, "{tile} {rows} {cards}");
+                // The line takes no line of the draft, and its height is left beside all that is counted.
+                let less = drawn(tile - 1.125, rows);
+                let most = less.share(wants(cards), REM).rows;
+                assert!(most >= rows.min(share.rows), "{tile} {rows} {cards}");
+                assert!(less.space(wants(cards), Pixels::ZERO, REM) >= height(1.25), "{tile} {rows} {cards}");
             }
         }
         assert!(!Drawn::default().has_limits(wants(false), Pixels::ZERO, REM), "before it was drawn");
+    }
+
+    #[test]
+    fn the_line_goes_before_anything_gets_smaller() {
+        // The messages have all that is left. The line needs 18 pixels more than the space below the box.
+        let after = |messages: f32, has_line| {
+            let mut drawn = drawn(30., 1);
+            drawn.follow_messages(px(messages), has_line, REM);
+            drawn.has_limits(wants(false), Pixels::ZERO, REM)
+        };
+        assert!(after(1., true) && !after(0., true), "something else would get smaller");
+        assert!(after(19., false) && !after(18., false));
+        // At each height, what is decided stays, however the card and the list are counted.
+        for spare in (0..400).map(|it| it as f32 / 8.) {
+            let mut now = drawn(30., 1);
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let has_line = now.has_limits(wants(false), Pixels::ZERO, REM);
+                let messages = if has_line { spare - 18. } else { spare };
+                now.follow_messages(px(messages.max(0.)), has_line, REM);
+                seen.push(now.has_limits(wants(false), Pixels::ZERO, REM));
+            }
+            assert_eq!(seen[1..], seen[..3], "{spare}");
+        }
     }
 
     #[test]
