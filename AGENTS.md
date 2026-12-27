@@ -44,6 +44,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/usage.rs`, `src/usage/`, `src/workspace/usage.rs` | [usage.md](docs/agents/usage.md) | the page of the usage |
 | `src/settings.rs`, `src/settings/`, `src/page.rs` | [settings.md](docs/agents/settings.md) | the settings, their pages, or a page of its own beside the rail |
 | `src/limits.rs`, `src/chat/limits.rs`, `src/usage/plans.rs` | [limits.md](docs/agents/limits.md) | the limits of a plan, also on the page of the usage |
+| `src/steps.rs`, `src/chat/follow.rs`, `src/work.rs`, `src/chat/background.rs` | [subagents.md](docs/agents/subagents.md) | what runs in the background, or following and correcting a subagent |
 | `src/context.rs`, `src/chat/context.rs`, `src/chat/limits.rs` | [context.md](docs/agents/context.md) | how full the context of a chat is, or compressing a chat |
 | `src/side.rs`, `src/chat/side.rs` | [side.md](docs/agents/side.md) | questions on the side, while Hermes works |
 | `src/sign_ins.rs`, `src/sign_ins/`, `src/chat/sign_in.rs`, `src/workspace/sign_ins.rs` | [sign-ins.md](docs/agents/sign-ins.md) | what the app says about the sign-in of a provider, or how it is renewed |

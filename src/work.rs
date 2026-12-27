@@ -59,6 +59,8 @@ pub struct Job {
     /// The goal of a subagent, or the command.
     pub text: String,
     pub last_tool: Option<String>,
+    /// The subagent that sent this one off, if it wasn't Hermes itself.
+    pub parent: Option<String>,
     /// In seconds since the Unix epoch. There is none as long as it waits for others to end.
     pub started_at: Option<f64>,
     /// Hermes goes on when this command ends. The others can run forever, such as a server.
@@ -181,6 +183,7 @@ impl Work {
             kind: Kind::Subagent,
             text: one_line(string(payload, "goal")),
             last_tool: tool,
+            parent: parent(payload),
             started_at: (!is_queued).then_some(now),
             is_awaited: false,
             is_stopping: false,
@@ -299,7 +302,11 @@ impl Work {
     }
 
     pub fn has(&self, id: &str) -> bool {
-        self.jobs.iter().any(|job| job.id == id)
+        self.job(id).is_some()
+    }
+
+    pub fn job(&self, id: &str) -> Option<&Job> {
+        self.jobs.iter().find(|job| job.id == id)
     }
 
     fn has_ended(&self, id: &str) -> bool {
@@ -312,6 +319,10 @@ impl Work {
     }
 }
 
+fn parent(value: &Value) -> Option<String> {
+    value["parent_id"].as_str().filter(|id| !id.is_empty()).map(str::to_owned)
+}
+
 impl Job {
     fn of_subagent(row: &Value, now: f64) -> Option<Self> {
         // One that waits for a free slot hasn't started, whatever its time says.
@@ -321,6 +332,7 @@ impl Job {
             kind: Kind::Subagent,
             text: one_line(string(row, "goal")),
             last_tool: row["last_tool"].as_str().filter(|tool| !tool.is_empty()).map(str::to_owned),
+            parent: parent(row),
             started_at: (!is_queued).then(|| row["started_at"].as_f64().unwrap_or(now)),
             is_awaited: false,
             is_stopping: false,
@@ -342,6 +354,7 @@ impl Job {
             kind: Kind::Command,
             text: one_line(command) + end,
             last_tool: None,
+            parent: None,
             started_at: Some(row["started_epoch"].as_f64().unwrap_or(now)),
             is_awaited: row["notify_on_complete"] == true,
             is_stopping: false,
@@ -439,6 +452,21 @@ mod tests {
         assert_eq!(work.jobs()[0].last_tool.as_deref(), Some("web_search"));
         assert!(work.apply(&event("complete", "a"), 6.));
         assert!(work.is_empty() && !work.apply(&event("complete", "a"), 6.));
+    }
+
+    #[test]
+    fn knows_who_sent_a_subagent_off() {
+        let mut work = Work::default();
+        let mut start = event("start", "b");
+        start.payload["parent_id"] = "a".into();
+        work.apply(&start, 1.);
+        assert_eq!(work.job("b").unwrap().parent.as_deref(), Some("a"));
+        let mut answer = agents(&["a", "b"]);
+        answer["subagents"][0]["parent_id"] = Value::Null;
+        answer["subagents"][1]["parent_id"] = "a".into();
+        work.read(Some(&answer), None, work.moment(), 2.);
+        let parent = |id: &str| work.job(id).unwrap().parent.clone();
+        assert_eq!((parent("a"), parent("b").as_deref()), (None, Some("a")));
     }
 
     #[test]

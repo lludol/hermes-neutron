@@ -83,6 +83,8 @@ pub enum Written<'a> {
 pub trait Searched: Sized + 'static {
     const PLACEHOLDER: &'static str;
 
+    /// Closes what is in the place of the messages.
+    fn show_messages(&mut self, _: &mut Context<Self>) {}
     fn finder(&self) -> Option<&Finder>;
     fn finder_mut(&mut self) -> &mut Option<Finder>;
     /// How many entries there are, also those that aren't searched.
@@ -106,6 +108,7 @@ pub trait Searched: Sized + 'static {
     fn focus_box(&self, window: &mut Window, cx: &mut Context<Self>);
 
     fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_messages(cx);
         if self.finder().is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(Self::PLACEHOLDER));
             cx.subscribe_in(&input, window, |this, input, event, _, cx| match event {

@@ -13,6 +13,11 @@ use std::collections::HashMap;
 impl Searched for ChatView {
     const PLACEHOLDER: &'static str = "Find in this chat";
 
+    /// It searches the messages, which a subagent hides.
+    fn show_messages(&mut self, cx: &mut Context<Self>) {
+        self.close_subagent(cx);
+    }
+
     fn finder(&self) -> Option<&Finder> {
         self.finder.as_ref()
     }

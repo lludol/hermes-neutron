@@ -3,7 +3,7 @@
 //! answer. In the same way, an answer that comes too late never goes out as a message without a word about it. One
 //! that Hermes may have already stays out of the box, so that it isn't sent twice.
 
-use super::{ChatView, guard::LOOK, rewrite::Editing, side};
+use super::{ChatView, follow::Correction, guard::LOOK, rewrite::Editing, side};
 use crate::{
     attachment::Attachment,
     ids::RequestId,
@@ -63,12 +63,14 @@ pub struct Unsent {
     pub quote: Option<Quote>,
     /// The questions on the side, with their answers. Hermes has none of it.
     pub side: side::Kept,
+    /// What the user wrote to subagents.
+    pub corrections: Vec<Correction>,
 }
 
 impl Unsent {
     pub fn is_empty(&self) -> bool {
         let is_empty = self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty();
-        is_empty && self.quote.is_none() && self.side.is_empty()
+        is_empty && self.quote.is_none() && self.side.is_empty() && self.corrections.is_empty()
     }
 }
 
@@ -367,8 +369,8 @@ impl ChatView {
         let (now, others, quote) = self.editing.take().map_or(typed, Editing::into_draft);
         files.extend(others);
         let text = if before.is_empty() { now } else { joined(&before, &now).into() };
-        let (quote, side) = (quote.or(first), self.take_side(cx));
-        Unsent { text, answers: answers.kept, attachments: files, quote, side }
+        let (quote, side, corrections) = (quote.or(first), self.take_side(cx), self.follow.take(cx));
+        Unsent { text, answers: answers.kept, attachments: files, quote, side, corrections }
     }
 
     /// Whether the user wrote or added something here that Hermes doesn't have for sure.
@@ -384,6 +386,7 @@ impl ChatView {
             || self.is_sending()
             || self.has_side_draft(cx)
             || self.has_side_questions()
+            || self.follow.has_words(cx)
     }
 
     /// Takes back what wasn't sent the last time.
@@ -393,6 +396,17 @@ impl ChatView {
         self.attachments = unsent.attachments;
         self.quote = unsent.quote;
         self.set_side(unsent.side, window, cx);
+        self.restore_corrections(unsent.corrections, window, cx);
+    }
+
+    /// Puts words that were meant for something else before the message that the user writes.
+    pub(super) fn take_words(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.put_aside(words, &[], &None) {
+            let text = joined(words, &self.composer.read(cx).value());
+            self.write(text, window, cx);
+        }
+        self.focus(window, cx);
+        cx.notify();
     }
 
     /// The answers that Hermes may have. They go into the box only by a click, so that Enter alone sends none twice.

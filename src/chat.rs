@@ -9,6 +9,7 @@ mod context;
 mod entry;
 mod files_at;
 mod find;
+mod follow;
 pub mod guard;
 mod limits;
 mod model;
@@ -311,6 +312,8 @@ pub struct ChatView {
     is_stopping: bool,
     /// What goes on besides the turn.
     background: Background,
+    /// The subagents that the user looks at.
+    follow: follow::Follow,
     /// The to-do list of Hermes.
     plan: todo::Plan,
     /// How full its context is.
@@ -498,6 +501,7 @@ impl ChatView {
             fields: None,
             is_stopping: false,
             background: Background::default(),
+            follow: follow::Follow::default(),
             plan: todo::Plan::default(),
             context: context::State::default(),
             saves: saved::Saves::default(),
@@ -535,6 +539,7 @@ impl ChatView {
         self.live_status().is_some()
             && !self.transcript.is_stale
             && self.formatting.is_none()
+            && !self.follow.is_open()
             && !self.scroller.read(cx).is_scrolled_up()
     }
 
@@ -574,7 +579,7 @@ impl ChatView {
 
     /// Whether what the user wrote is on its way, and would be lost with the app.
     pub fn is_sending(&self) -> bool {
-        self.sending > 0
+        self.sending > 0 || self.follow.is_sending()
     }
 
     /// Whether there is something to come back to after the user leaves the chat.
@@ -606,6 +611,7 @@ impl ChatView {
     fn is_timed(&self) -> bool {
         self.transcript.phase != Phase::Idle
             || self.background.is_timed()
+            || self.follow.is_timed()
             || self.context.is_compressing()
             || self.side.is_waiting()
     }
@@ -875,6 +881,8 @@ impl ChatView {
             Some(Fate::Message) | None => None,
         };
         self.context.error = None;
+        // The user wants to see it among the messages.
+        self.close_subagent(cx);
         cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
             self.answer_box.send(&prompt.id, &text);
@@ -1097,6 +1105,7 @@ impl ChatView {
         let parts = [
             self.sign_in_line(theme, cx),
             self.work_line(share.work, theme, window, cx),
+            self.corrections_line(theme, cx),
             self.kept_line(theme, cx),
             self.answer_line(theme),
             self.editing_line(theme, cx),
@@ -1305,6 +1314,8 @@ impl Render for ChatView {
                 div().flex_1().min_h_0().child(messages).into_any_element()
             }
         };
+        let body =
+            if has_entries || self.is_live() { self.followed(theme, cx) } else { None }.unwrap_or(body);
         let problems = [
             &self.queue_error,
             &self.attach_error,
