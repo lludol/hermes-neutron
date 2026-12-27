@@ -116,6 +116,7 @@ impl RoomFiles {
             cx.background_spawn(show).detach();
         } else {
             let (source, copies, running) = (source.clone(), Copies::of(cx), transfer.clone());
+            let room = self.room.id.clone();
             let takes = Takes::of(cx);
             // It can wait long, and must not keep the threads of the app from others.
             thread::spawn(move || {
@@ -125,15 +126,13 @@ impl RoomFiles {
                     running.copy(Some(bytes.len() as u64), &mut &bytes[..], &mut running.open(part)?)
                 };
                 let file = match target {
-                    Target::Downloads | Target::Folder => {
-                        copies.save(&source, &running, load).map(Fetched::File)
-                    }
+                    Target::Downloads => copies.save(&source, &running, load).map(Fetched::File),
                     Target::Clipboard => {
                         let read = |path: &Path| read_for_clipboard(path, takes);
-                        copies.use_file(&source, &running, load, read).map(Fetched::Item)
+                        copies.use_file(&source, &room, &running, load, read).map(Fetched::Item)
                     }
-                    Target::Program | Target::Message => {
-                        copies.open(&source, &running, load).map(Fetched::File)
+                    Target::Program | Target::Folder | Target::Message => {
+                        copies.open(&source, &room, &running, load).map(Fetched::File)
                     }
                 };
                 sender.send(file).ok();
@@ -145,7 +144,7 @@ impl RoomFiles {
                 // Also for the others that show this file.
                 cx.update(Copies::changed);
             }
-            if let (Target::Downloads | Target::Folder, Ok(Fetched::File(path))) = (target, &result) {
+            if let (Target::Downloads, Ok(Fetched::File(path))) = (target, &result) {
                 cx.update(|cx| follow(&source, path, cx));
             }
             this.update(cx, |this, cx| {

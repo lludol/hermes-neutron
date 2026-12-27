@@ -10,7 +10,7 @@ pub enum Action {
     Open,
     Copy,
     Save,
-    /// Shows it in its folder, and saves it first if it isn't.
+    /// Shows it in its folder, the one of the chat or of the saved files.
     Show,
 }
 
@@ -30,7 +30,7 @@ impl Action {
 pub enum Place {
     /// It comes from Hermes, or from the web if the user has loaded it.
     Theirs { is_here: bool, is_saved: bool },
-    /// The user attached it. A picture that he pasted has no folder, and that of the cache is never shown.
+    /// The user attached it. A picture that he pasted has no folder.
     Own { has_folder: bool },
     /// An image on the web that wasn't loaded.
     Web,

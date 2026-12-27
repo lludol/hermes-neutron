@@ -1,10 +1,13 @@
-//! Where the files are that the user opened or saved. A file that he opens is a copy in the cache, which goes again:
-//! `clean.rs`. One that he saves is his, and nothing here deletes it. There is one copy of a file for all tabs, and
-//! also after a restart.
+//! Where the files are that the user opened or saved. A file that he opens is a copy in the cache, in the folder of its
+//! chat, which goes again: `clean.rs`. One that he saves is his, and nothing here deletes it. There is one copy of a
+//! file for all tabs, and also after a restart.
 //!
 //! The own files of the user, which he attached to a message, never get here.
 
-use super::transfer::{Transfer, cant_write};
+use super::{
+    place::{Spot, chat_folder, is_chat_folder, numbered, split_name},
+    transfer::{Transfer, cant_write},
+};
 use crate::{
     ago::now,
     ids::{ProfileId, RoomId},
@@ -15,7 +18,7 @@ use futures::executor::block_on;
 use gpui::{App, BorrowAppContext, Global, SharedString};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
@@ -30,6 +33,9 @@ const SAVED: &str = "Hermes";
 const SAVE_DELAY: Duration = Duration::from_secs(1);
 
 const DAY: u64 = 24 * 60 * 60;
+
+/// So many files can have the same name in one folder.
+const MAX_NUMBER: usize = 10_000;
 
 /// How long the app remembers which chats show a file that isn't here, in days. It is only for the copy that another of
 /// these chats may get.
@@ -62,16 +68,26 @@ impl Source {
         Self { machine, profile, group, path: id.to_owned(), name: name.to_owned() }
     }
 
-    #[cfg(test)]
+    /// The name of its copy, if no other file has it.
     pub fn file_name(&self) -> String {
         safe_name(&self.name)
     }
 
-    /// The name of its folder in the cache. The hash is FNV-1a, since the one of the standard library may change, and
-    /// then the app wouldn't find its copies any more.
+    /// What names it in the record. Earlier versions had a folder with this name for each file.
     pub fn id(&self) -> String {
+        self.hash(&self.path)
+    }
+
+    /// Whether the other one is of the same profile, or of the same group.
+    fn is_near(&self, other: &Self) -> bool {
+        (&self.machine, &self.profile, &self.group) == (&other.machine, &other.profile, &other.group)
+    }
+
+    /// The hash of something in the same profile or group. It is FNV-1a, since the one of the standard library may
+    /// change, and then the app wouldn't find its copies any more.
+    pub(super) fn hash(&self, what: &str) -> String {
         let group = self.group.as_deref().unwrap_or_default();
-        let parts = [&*self.machine, &*self.profile, group, &*self.path];
+        let parts = [&*self.machine, &*self.profile, group, what];
         // No text has this byte, so the parts can't run into each other.
         let bytes = parts.iter().flat_map(|part| part.bytes().chain([0xff]));
         let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
@@ -104,7 +120,7 @@ impl Stamp {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
     #[serde(flatten)]
-    source: Source,
+    pub(super) source: Source,
     /// The chats that showed it, or its group.
     pub(super) chats: Vec<SharedString>,
     #[serde(default)]
@@ -119,6 +135,10 @@ pub struct Entry {
     pub(super) is_moved: bool,
     #[serde(default)]
     saved: Option<PathBuf>,
+    /// The place of the copy. Without one, it is where an earlier version put it. It stays after the copy was saved, so
+    /// that no other file gets the name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) spot: Option<Spot>,
     /// The saved file was there the last time that the app looked, and no newer copy.
     #[serde(skip)]
     is_saved: bool,
@@ -126,19 +146,30 @@ pub struct Entry {
 
 impl Entry {
     fn new(source: Source) -> Self {
-        let (chats, copy, saved) = Default::default();
+        let (chats, copy, saved, spot) = Default::default();
         let (shown_at, opened_at, is_moved, is_saved) = Default::default();
-        Self { source, chats, shown_at, copy, opened_at, is_moved, saved, is_saved }
+        Self { source, chats, shown_at, copy, opened_at, is_moved, saved, spot, is_saved }
     }
 
-    /// The name of the copy.
+    /// The name of the copy where an earlier version put it.
     pub(super) fn name(&self) -> String {
-        safe_name(&self.source.name)
+        self.source.file_name()
+    }
+
+    /// Whether the app has put a copy into the cache, or has moved it away from there.
+    pub(super) fn has_copy(&self) -> bool {
+        self.copy.is_some() || self.is_moved
+    }
+
+    /// The folder and the name of the copy, computed again each time.
+    pub(super) fn place(&self) -> Option<(String, &str)> {
+        let spot = self.spot.as_ref().filter(|_| self.has_copy())?;
+        Some((spot.folder(&self.source), &spot.name))
     }
 
     /// Whether anything of it was ever on this computer.
     fn is_here(&self) -> bool {
-        self.copy.is_some() || self.is_moved || self.saved.is_some()
+        self.has_copy() || self.saved.is_some()
     }
 }
 
@@ -148,6 +179,10 @@ pub(super) struct Book {
     pub(super) entries: HashMap<String, Entry>,
     /// A part of the record was lost, so a copy that isn't in it may have been edited.
     pub(super) is_incomplete: bool,
+    /// The folders of chats that the app has made, so that it knows them also after it forgot their files.
+    pub(super) folders: BTreeSet<String>,
+    /// Those that a file is on its way to, once for each file.
+    filling: Vec<String>,
     /// The files that are being downloaded, moved or deleted. Only who has put one here touches its copy.
     busy: HashSet<String>,
     /// Something isn't written down yet.
@@ -158,6 +193,80 @@ pub(super) struct Book {
     pub(super) problem: Option<SharedString>,
     /// The file that the app gave to the clipboard last. Another program may have replaced it there since.
     clipped: Option<PathBuf>,
+}
+
+/// Two names that some file systems take for the same one.
+fn folded(folder: &str, name: &str) -> (String, String) {
+    (folder.to_lowercase(), name.to_lowercase())
+}
+
+impl Book {
+    /// Whether another chat has the folder with the plain name of this id. A chat keeps the folder that it has.
+    fn needs_hash(&self, source: &Source, chat: &str) -> bool {
+        let spots = self.entries.values().filter_map(|it| Some((&it.source, it.spot.as_ref()?)));
+        let same = spots.filter(|(_, spot)| spot.chat == *chat).collect::<Vec<_>>();
+        let own = same.iter().find(|(other, _)| other.is_near(source)).map(|(_, spot)| spot.with_hash);
+        own.unwrap_or_else(|| same.iter().any(|(_, spot)| !spot.with_hash))
+    }
+
+    fn folder_for(&self, source: &Source, chat: &str) -> String {
+        chat_folder(source, chat, self.needs_hash(source, chat))
+    }
+
+    /// Takes a place in the folder of this chat for a copy that `taken` doesn't have. No other entry has it then, also
+    /// if two files with the same name come at the same moment.
+    pub(super) fn reserve(&mut self, source: &Source, chat: &str, taken: &HashSet<String>) -> Option<Spot> {
+        let id = source.id();
+        let with_hash = self.needs_hash(source, chat);
+        let folder = chat_folder(source, chat, with_hash);
+        let others = self.entries.iter().filter(|(other, _)| **other != id);
+        let others = others.filter_map(|(_, it)| Some((it.spot.as_ref()?, &it.source)));
+        let others = others.filter(|(spot, source)| spot.folder(source) == folder);
+        let others = others.map(|(spot, _)| spot.name.to_lowercase()).collect::<HashSet<_>>();
+        let is_free = |name: &String| !others.contains(&name.to_lowercase()) && !taken.contains(name);
+        // One that was there before gets its name again.
+        let before = self.entries.get(&id).and_then(|it| it.spot.as_ref()).filter(|it| it.chat == *chat);
+        let before = before.map(|it| it.name.clone());
+        let base = source.file_name();
+        let names = [0].into_iter().chain(2..MAX_NUMBER).map(|count| numbered(&base, count));
+        let name = before.into_iter().chain(names).find(is_free)?;
+        let spot = Spot { chat: chat.to_owned().into(), name, with_hash };
+        let entry = self.entries.entry(id).or_insert_with(|| Entry::new(source.clone()));
+        entry.spot = Some(spot.clone());
+        self.is_changed = true;
+        Some(spot)
+    }
+
+    /// The ids of the files that have a place in the folder of a chat, by the folder and the name.
+    pub(super) fn owners(&self) -> HashMap<(String, &str), &str> {
+        self.entries.iter().filter_map(|(id, entry)| Some((entry.place()?, id.as_str()))).collect()
+    }
+
+    /// Whether a program may still write to this folder, or a file is on its way there.
+    pub(super) fn needs(&self, folder: &str) -> bool {
+        let is_kept = |(id, entry): (&String, &Entry)| {
+            (entry.is_moved || self.busy.contains(id)) && entry.place().is_some_and(|(its, _)| its == folder)
+        };
+        self.filling.iter().any(|it| it == folder) || self.entries.iter().any(is_kept)
+    }
+
+    /// The folders that can have copies, besides those of earlier versions.
+    pub(super) fn known_folders(&self) -> HashSet<String> {
+        let places = self.entries.values().filter_map(|entry| Some(entry.place()?.0));
+        self.folders.iter().cloned().chain(places).collect()
+    }
+}
+
+/// Keeps the folder of a chat for a file that is on its way there.
+struct Filling<'a>(&'a Copies, String);
+
+impl Drop for Filling<'_> {
+    fn drop(&mut self) {
+        let mut book = self.0.book();
+        if let Some(index) = book.filling.iter().position(|it| *it == self.1) {
+            book.filling.swap_remove(index);
+        }
+    }
 }
 
 pub struct Copies {
@@ -181,6 +290,20 @@ impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.book().busy.remove(&self.1);
         self.0.free.notify_all();
+    }
+}
+
+/// Two entries never have the same place. If a wrong record says so, nobody knows whose copy it is.
+fn drop_shared(entries: &mut HashMap<String, Entry>) {
+    let place = |entry: &Entry| entry.place().map(|(folder, name)| folded(&folder, name));
+    let mut counts = HashMap::<_, usize>::new();
+    for place in entries.values().filter_map(place) {
+        *counts.entry(place).or_default() += 1;
+    }
+    for entry in entries.values_mut() {
+        if place(entry).is_some_and(|it| counts.get(&it).is_some_and(|count| *count > 1)) {
+            entry.spot = None;
+        }
     }
 }
 
@@ -223,9 +346,16 @@ impl Copies {
             let name = entry.name();
             entry.saved.take_if(|path| !is_saved_as(path, downloads.as_deref(), &name));
             entry.is_saved = entry.saved.is_some();
+            // The same goes for the copy. If it isn't there, it stays as something that the app doesn't know.
+            let is_whole = entry.has_copy();
+            entry.spot.take_if(|spot| !is_whole || !spot.is_for(&entry.source));
             (entry.source.id(), entry)
         });
-        let book = Book { entries: entries.collect(), is_incomplete, ..Default::default() };
+        let mut entries = entries.collect::<HashMap<_, _>>();
+        drop_shared(&mut entries);
+        let folders = record.as_deref().map(store::copies_folders).unwrap_or_default();
+        let folders = folders.into_iter().filter(|it| is_chat_folder(it)).collect();
+        let book = Book { entries, folders, is_incomplete, ..Default::default() };
         Self { folder, downloads, record, book: Mutex::new(book), free: Condvar::new() }
     }
 
@@ -239,24 +369,97 @@ impl Copies {
         drop(self.save_record());
     }
 
-    fn save_record(&self) -> impl Future<Output = store::Saved> + use<> {
+    pub(super) fn save_record(&self) -> impl Future<Output = store::Saved> + use<> {
         let mut book = self.book();
         book.is_changed = false;
         store::save_copies(self.record.clone(), book.entries.values().cloned().collect())
     }
 
-    /// Writes down what a new copy is, before it has its name. Without that, nobody would know after a restart that the
-    /// user edited it, and it would be deleted.
-    fn note_copy(&self, source: &Source, copy: Option<Stamp>) -> Result<()> {
-        let mut before = Default::default();
-        self.change(source, |entry| {
-            before = (entry.copy, entry.is_moved);
-            (entry.copy, entry.is_moved) = (copy, false);
-        });
-        block_on(self.save_record()).map_err(|why| {
-            self.change(source, |entry| (entry.copy, entry.is_moved) = before);
-            anyhow!("Can't open the file, since the app can't keep a record of it on this computer: {why}.")
-        })
+    /// Gives a new copy its name in the folder of the chat. What it is gets written down before that. Otherwise nobody
+    /// would know after a restart that the user edited it, or whose it is.
+    fn keep_copy(&self, new: &Path, source: &Source, chat: &str) -> Result<PathBuf> {
+        let before = self.book().entries.get(&source.id()).cloned();
+        // A program may have written to its old place meanwhile, and that isn't replaced.
+        if let Some(path) = before.as_ref().and_then(|entry| self.copy_of(&source.id(), entry)) {
+            fs::remove_file(new).ok();
+            return Ok(path);
+        }
+        let kept = self.name_copy(new, source, chat);
+        if kept.is_err() {
+            self.change(source, |entry| {
+                let before = before.unwrap_or_else(|| Entry::new(source.clone()));
+                (entry.copy, entry.is_moved, entry.spot) = (before.copy, before.is_moved, before.spot);
+            });
+        }
+        kept
+    }
+
+    fn name_copy(&self, new: &Path, source: &Source, chat: &str) -> Result<PathBuf> {
+        let mut taken = HashSet::new();
+        loop {
+            // Until the place is known to be free, it isn't the one of the copy.
+            self.change(source, |entry| (entry.copy, entry.is_moved) = (None, false));
+            let (path, name) = self.free_place(source, chat, &mut taken)?;
+            // It is another folder if a chat with the same id got the plain one meanwhile.
+            let _filling = self.fill(source, chat)?;
+            self.change(source, |entry| entry.copy = Stamp::read(new));
+            block_on(self.save_record()).map_err(|why| {
+                anyhow!(
+                    "Can't open the file, since the app can't keep a record of it on this computer: {why}."
+                )
+            })?;
+            match move_to_free(new, &path) {
+                Ok(()) => return Ok(path),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => _ = taken.insert(name),
+                Err(error) => return Err(cant_write(path.parent().unwrap_or(&path).display(), error)),
+            }
+        }
+    }
+
+    /// Reserves a place where no file is. `taken` gets the names that something else has.
+    pub(super) fn free_place(
+        &self,
+        source: &Source,
+        chat: &str,
+        taken: &mut HashSet<String>,
+    ) -> Result<(PathBuf, String)> {
+        let root = self.folder.as_ref().context("There is no home folder.")?;
+        loop {
+            let spot = self.book().reserve(source, chat, taken);
+            let spot =
+                spot.with_context(|| format!("There are too many files named {}.", source.file_name()))?;
+            let path = root.join(spot.folder(source)).join(&spot.name);
+            if fs::symlink_metadata(&path).is_err() {
+                return Ok((path, spot.name));
+            }
+            taken.insert(spot.name);
+        }
+    }
+
+    /// Makes the folder of a chat, and keeps it until the guard is dropped.
+    pub(super) fn fill(&self, source: &Source, chat: &str) -> Result<(PathBuf, impl Drop + use<'_>)> {
+        let root = self.folder.as_ref().context("There is no home folder.")?;
+        let (name, is_new, folders) = {
+            let mut book = self.book();
+            let name = book.folder_for(source, chat);
+            book.filling.push(name.clone());
+            let is_new = book.folders.insert(name.clone());
+            (name, is_new, book.folders.clone())
+        };
+        let filling = Filling(self, name.clone());
+        if is_new {
+            // Without it, the app finds the folder only by its files.
+            drop(store::save_copies_folders(self.record.as_deref(), folders));
+        }
+        let folder = root.join(name);
+        store::create_private_folder(&folder).map_err(|error| match error.downcast() {
+            Ok(error) => cant_write(folder.display(), error),
+            Err(error) => error,
+        })?;
+        if !is_folder(&folder) {
+            bail!("{} is a link, so the app doesn't write there.", folder.display());
+        }
+        Ok((folder, filling))
     }
 
     /// Does so before the app ends, if something is new.
@@ -284,13 +487,9 @@ impl Copies {
 
     /// The place of the copy in the cache, if that is what the clipboard got last.
     pub fn clipped(&self, source: &Source) -> Option<PathBuf> {
-        let copy = self.folder.as_ref()?.join(source.id()).join(safe_name(&source.name));
-        self.book().clipped.clone().filter(|path| *path == copy)
-    }
-
-    /// Whether a file is in the cache. Its folder is never shown to the user.
-    pub fn has(&self, path: &Path) -> bool {
-        self.folder.as_ref().is_some_and(|folder| path.starts_with(folder))
+        let book = self.book();
+        let places = self.places(&source.id(), book.entries.get(&source.id())?);
+        book.clipped.clone().filter(|path| places.contains(path))
     }
 
     /// Remembers that a chat or group shows a file, so that its copy stays as long as one of them does.
@@ -341,9 +540,10 @@ impl Copies {
         entries.retain(|id, entry| {
             if entry.is_here() {
                 let is_there = self.find(id, entry) != Place::Nowhere;
-                // After a move, a program may still write to the place of the copy as long as its folder is there.
+                // After a move, a program may still write to the place of the copy as long as that is kept for it.
                 let has_folder = self.folder.as_ref().is_some_and(|it| it.join(id).exists());
-                return !(entry.chats.is_empty() && !is_there && !has_folder);
+                let is_kept = has_folder || entry.is_moved && entry.spot.is_some();
+                return !(entry.chats.is_empty() && !is_there && !is_kept);
             }
             !entry.chats.is_empty() && now.saturating_sub(entry.shown_at) < REMEMBERED * DAY
         });
@@ -353,7 +553,7 @@ impl Copies {
     }
 
     /// Waits until nothing else happens to a file.
-    fn begin(&self, id: &str, transfer: &Transfer) -> Result<Busy<'_>> {
+    pub(super) fn begin(&self, id: &str, transfer: &Transfer) -> Result<Busy<'_>> {
         let mut book = self.book();
         while book.busy.contains(id) {
             transfer.check()?;
@@ -375,13 +575,24 @@ impl Copies {
         book.is_changed = true;
     }
 
+    /// Where the copy of a file can be: where an earlier version put it, and in the folder of a chat. While the app moves
+    /// it from there to here, also if that ended too early, the first one is the right one.
+    fn places(&self, id: &str, entry: &Entry) -> Vec<PathBuf> {
+        let Some(root) = &self.folder else { return Vec::new() };
+        let place = entry.place().map(|(folder, name)| root.join(folder).join(name));
+        [root.join(id).join(entry.name())].into_iter().chain(place).collect()
+    }
+
+    /// The copy that is there. It is a real file in a real folder, and no link.
+    pub(super) fn copy_of(&self, id: &str, entry: &Entry) -> Option<PathBuf> {
+        let is_there = |path: &PathBuf| path.parent().is_some_and(is_folder) && Stamp::read(path).is_some();
+        self.places(id, entry).into_iter().find(is_there)
+    }
+
     /// Looks where a file is. If a copy came back after it was saved, or was changed beside the saved file, a program
     /// still had the copy open. So it is newer, and not saved yet.
     fn find(&self, id: &str, entry: &Entry) -> Place {
-        let folder = self.folder.as_ref().map(|folder| folder.join(id));
-        let folder = folder.filter(|it| fs::symlink_metadata(it).is_ok_and(|info| info.is_dir()));
-        let copy = folder.map(|folder| folder.join(entry.name()));
-        let copy = copy.and_then(|path| Some((Stamp::read(&path)?, path)));
+        let copy = self.copy_of(id, entry).and_then(|path| Some((Stamp::read(&path)?, path)));
         let saved = entry.saved.clone().filter(|path| path.is_file());
         match (copy, saved) {
             (Some((stamp, _)), Some(saved)) if entry.copy == Some(stamp) => Place::Saved(saved),
@@ -432,20 +643,22 @@ impl Copies {
         Some(path)
     }
 
-    /// The file for another program. `load` downloads it, if it isn't here.
+    /// The file for another program. `load` downloads it into the folder of this chat or group, if it isn't here.
     pub fn open(
         &self,
         source: &Source,
+        chat: &str,
         transfer: &Transfer,
         load: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<PathBuf> {
-        self.use_file(source, transfer, load, |path| Ok(path.to_owned()))
+        self.use_file(source, chat, transfer, load, |path| Ok(path.to_owned()))
     }
 
     /// Like [`Self::open`], and nothing else happens to the file before `act` is done with it.
     pub fn use_file<T>(
         &self,
         source: &Source,
+        chat: &str,
         transfer: &Transfer,
         load: impl FnOnce(&Path) -> Result<()>,
         act: impl FnOnce(&Path) -> Result<T>,
@@ -454,26 +667,8 @@ impl Copies {
         let path = match self.find_source(source) {
             Place::Saved(path) | Place::Copy(path) => path,
             Place::Nowhere => {
-                let folder = self.folder.as_ref().context("There is no home folder.")?.join(source.id());
-                store::create_private_folder(&folder).map_err(|error| match error.downcast() {
-                    Ok(error) => cant_write(folder.display(), error),
-                    Err(error) => error,
-                })?;
-                if !fs::symlink_metadata(&folder).is_ok_and(|info| info.is_dir()) {
-                    bail!("{} is a link, so the app doesn't write there.", folder.display());
-                }
-                let path = folder.join(safe_name(&source.name));
-                transfer.run(part(&folder), load, |new| {
-                    // A program may have written there meanwhile, and that isn't replaced.
-                    if Stamp::read(&path).is_none() {
-                        // Its new name changes neither its size nor its time.
-                        self.note_copy(source, Stamp::read(new))?;
-                        return fs::rename(new, &path).map_err(|error| cant_write(folder.display(), error));
-                    }
-                    fs::remove_file(new).ok();
-                    Ok(())
-                })?;
-                path
+                let (folder, _filling) = self.fill(source, chat)?;
+                transfer.run(part(&folder), load, |new| self.keep_copy(new, source, chat))?
             }
         };
         self.change(source, |entry| entry.opened_at = now() as u64);
@@ -496,7 +691,11 @@ impl Copies {
             Place::Saved(path) => return Ok(path),
             Place::Copy(copy) => {
                 let (path, left) = move_file(&copy, folder, &name, transfer)?;
-                self.change(source, |entry| (entry.copy, entry.is_moved) = (left, left.is_none()));
+                self.change(source, |entry| {
+                    (entry.copy, entry.is_moved) = (left, left.is_none());
+                    // Its place is kept for the program that may have it open, counted from now.
+                    entry.opened_at = now() as u64;
+                });
                 path
             }
             Place::Nowhere => save_new(folder, &name, transfer, load)?,
@@ -504,6 +703,30 @@ impl Copies {
         self.change(source, |entry| (entry.saved, entry.is_saved) = (Some(path.clone()), true));
         self.write_down();
         Ok(path)
+    }
+}
+
+pub(super) fn is_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|info| info.is_dir())
+}
+
+/// Gives a file another name on the same disk, and never replaces one. A new link does that in one step, where the file
+/// system knows links. For others, it looks right before.
+pub(super) fn move_to_free(file: &Path, path: &Path) -> io::Result<()> {
+    match fs::hard_link(file, path) {
+        Ok(()) => {
+            // If this fails, the file has two names, and nothing is lost.
+            fs::remove_file(file).ok();
+            return Ok(());
+        }
+        Err(error) if matches!(error.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound) => {
+            return Err(error);
+        }
+        Err(_) => {}
+    }
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(ErrorKind::AlreadyExists.into()),
+        Err(_) => fs::rename(file, path),
     }
 }
 
@@ -605,11 +828,6 @@ fn give_name(file: &Path, folder: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The name without its ending, and the ending with its dot.
-fn split_name(name: &str) -> (&str, &str) {
-    name.rfind('.').map_or((name, ""), |dot| name.split_at(dot))
-}
-
 /// Makes a new empty file, so that no other file is replaced.
 fn free_path(folder: &Path, name: &str) -> Result<PathBuf> {
     let (stem, extension) = split_name(name);
@@ -644,6 +862,7 @@ mod tests {
     use crate::files::{
         clean::Rule,
         clip::{self, Takes},
+        place::is_id,
     };
     use std::thread;
 
@@ -656,14 +875,14 @@ mod tests {
         let load = |part: &Path| kit.load(part);
         let item = || {
             kit.copies
-                .use_file(&source, &Transfer::new(), load, |path| clip::read(path, Takes::Files))
+                .use_file(&source, "chat", &Transfer::new(), load, |path| clip::read(path, Takes::Files))
                 .unwrap()
         };
         // A file that no chat shows goes sooner.
         kit.copies.note(&source, &"chat".into(), now() as u64);
         assert!(!kit.copies.is_here(&source.id()));
         assert_eq!(clip::path_in(&item()), Some(&*kit.cached(&source)));
-        assert!(kit.copies.is_here(&source.id()) && kit.copies.has(&kit.cached(&source)));
+        assert!(kit.copies.is_here(&source.id()));
         // It stays where the clipboard says for as long as one that was opened.
         kit.copies.clean(Rule::Due(1), now() as u64 + DAY - 60);
         assert!(kit.cached(&source).exists());
@@ -673,7 +892,7 @@ mod tests {
         item();
         let saved = kit.save(&source).unwrap();
         assert_eq!(clip::path_in(&item()), Some(&*saved));
-        assert!(kit.loads.get() == 2 && !kit.copies.has(&saved));
+        assert_eq!(kit.loads.get(), 2);
     }
 
     #[test]
@@ -725,8 +944,8 @@ mod tests {
     }
 
     #[test]
-    fn each_file_has_its_own_folder() {
-        // Copies are found by it after an update of the app, so it must never change.
+    fn each_file_has_its_own_id() {
+        // The copies of earlier versions are found by it, so it must never change.
         assert_eq!(file(PATH).id(), "0e574cfa3fe77b29");
         let [a, b, c] = ["a", "b", "ab"].map(SharedString::from);
         let in_chat = |machine: &SharedString, chat: &SharedString, path| {
@@ -740,6 +959,226 @@ mod tests {
             Source::in_group(&RoomId::new(a.clone()), "/x", "x"),
         ];
         assert_eq!(ids.iter().map(Source::id).collect::<HashSet<_>>().len(), ids.len());
+    }
+
+    fn dark(folder: &str) -> Source {
+        file(&format!("/srv/{folder}/1-dark.jpg"))
+    }
+
+    fn names(folder: &Path) -> Vec<String> {
+        let names = fs::read_dir(folder).unwrap().map(|it| it.unwrap().file_name().into_string().unwrap());
+        let mut names = names.collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// Changes the record while the app is closed.
+    fn rewrite(kit: &mut Kit, change: impl Fn(&mut Vec<serde_json::Value>)) {
+        kit.restart();
+        let record = kit.root.join("state/files.json");
+        let mut all = serde_json::from_str(&read(&record)).unwrap();
+        change(&mut all);
+        fs::write(&record, serde_json::to_vec(&all).unwrap()).unwrap();
+        kit.restart();
+    }
+
+    #[test]
+    fn the_files_of_a_chat_are_in_one_folder() {
+        let mut kit = Kit::new();
+        let id = "20261226_171408_ab12cd";
+        let sources = ["a", "b", "c"].map(dark);
+        let copies = sources.each_ref().map(|it| kit.open_in(it, id).unwrap());
+        let folder = kit.root.join("cache").join(id);
+        assert_eq!(copies, ["1-dark.jpg", "1-dark (2).jpg", "1-dark (3).jpg"].map(|name| folder.join(name)));
+        // Some file systems take these for the same name.
+        assert!(kit.open_in(&file("/srv/1-DARK.JPG"), id).unwrap().ends_with("1-DARK (4).JPG"));
+        // A second chat that shows one of them has it from there.
+        assert_eq!(kit.open_in(&sources[1], "other").unwrap(), copies[1]);
+        kit.restart();
+        for (source, copy) in sources.iter().zip(&copies) {
+            assert_eq!(kit.copies.ready(source).as_ref(), Some(copy));
+        }
+        assert_eq!((kit.loads.get(), names(&kit.root.join("cache"))), (4, vec![id.to_owned()]));
+        // Once a copy is gone, it gets its name again, and the others keep theirs.
+        fs::remove_file(&copies[1]).unwrap();
+        assert_eq!(kit.open_in(&sources[1], id).unwrap(), copies[1]);
+    }
+
+    #[test]
+    fn a_group_has_a_folder_too() {
+        let kit = Kit::new();
+        let source = Source::in_group(&"5f0c1a52-7d3e".into(), "f1", "notes.txt");
+        let copy = kit.open_in(&source, "5f0c1a52-7d3e").unwrap();
+        assert_eq!(copy, kit.root.join("cache/5f0c1a52-7d3e/notes.txt"));
+    }
+
+    #[test]
+    fn two_machines_never_share_a_folder() {
+        let mut kit = Kit::new();
+        let on = |machine: &'static str, path| Source::in_chat(&machine.into(), &"work".into(), path);
+        let folder = |path: PathBuf| path.parent().unwrap().to_owned();
+        for machine in ["a", "b"] {
+            kit.copies.note(&on(machine, "/x.txt"), &"c1".into(), now() as u64);
+        }
+        let first = folder(kit.open_in(&on("a", "/x.txt"), "c1").unwrap());
+        let second = folder(kit.open_in(&on("b", "/x.txt"), "c1").unwrap());
+        assert!(first.ends_with("c1") && first != second);
+        // Each keeps its own, also if the other one has nothing there any more.
+        kit.restart();
+        kit.copies.leave("a", &"work".into(), None, "c1");
+        kit.copies.clean(Rule::Left, now() as u64 + DAY);
+        assert!(!first.exists());
+        assert_eq!(folder(kit.open_in(&on("b", "/y.txt"), "c1").unwrap()), second);
+        // Both at the same moment.
+        thread::scope(|scope| {
+            for machine in ["c", "d", "e"] {
+                let copies = &kit.copies;
+                let load = |part: &Path| Ok(fs::write(part, SENT)?);
+                scope.spawn(move || {
+                    copies.open(&on(machine, "/x.txt"), "c2", &Transfer::new(), load).unwrap()
+                });
+            }
+        });
+        let copies = ["c", "d", "e"].map(|it| folder(kit.copies.ready(&on(it, "/x.txt")).unwrap()));
+        assert_eq!(copies.iter().collect::<HashSet<_>>().len(), 3);
+    }
+
+    #[test]
+    fn files_with_the_same_name_can_come_at_the_same_moment() {
+        for _ in 0..10 {
+            let kit = Kit::new();
+            let sources = (0..12).map(|it| dark(&it.to_string())).collect::<Vec<_>>();
+            thread::scope(|scope| {
+                for source in &sources {
+                    let copies = &kit.copies;
+                    let load = |part: &Path| Ok(fs::write(part, &source.path)?);
+                    scope.spawn(move || copies.open(source, "chat", &Transfer::new(), load).unwrap());
+                }
+            });
+            for source in &sources {
+                assert_eq!(read(&kit.copies.ready(source).unwrap()), source.path);
+            }
+            assert_eq!(names(&kit.root.join("cache/chat")).len(), 12, "and no part is left");
+        }
+    }
+
+    #[test]
+    fn never_takes_the_name_of_something_else() {
+        let kit = Kit::new();
+        let folder = kit.put("chat/1-dark.jpg", 0).parent().unwrap().to_owned();
+        fs::create_dir(folder.join("1-dark (2).jpg")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("nowhere", folder.join("1-dark (3).jpg")).unwrap();
+        let copy = kit.open(&dark("a")).unwrap();
+        assert!(copy.ends_with(if cfg!(unix) { "1-dark (4).jpg" } else { "1-dark (3).jpg" }), "{copy:?}");
+        assert_eq!(read(&folder.join("1-dark.jpg")), "old");
+        // It comes between the look and the move.
+        let part = folder.join("part");
+        fs::write(&part, "new").unwrap();
+        let error = move_to_free(&part, &folder.join("1-dark.jpg")).unwrap_err();
+        assert_eq!((error.kind(), read(&part).as_str()), (ErrorKind::AlreadyExists, "new"));
+        assert_eq!(read(&folder.join("1-dark.jpg")), "old");
+    }
+
+    #[test]
+    fn a_long_name_gets_a_number_too() {
+        let kit = Kit::new();
+        let name = format!("{}.jpg", "a".repeat(251));
+        let copies = ["a", "b"].map(|it| kit.open(&file(&format!("/{it}/{name}"))).unwrap());
+        assert!(copies[0].ends_with(&name) && copies[1].to_str().unwrap().ends_with("aa (2).jpg"));
+    }
+
+    #[test]
+    fn the_place_of_a_saved_file_stays_its_own() {
+        let mut kit = Kit::new();
+        let (source, other) = (dark("a"), dark("b"));
+        let copy = kit.open(&source).unwrap();
+        let saved = kit.save(&source).unwrap();
+        kit.restart();
+        // Another file with this name comes, and the program still has the first one open.
+        let second = kit.open(&other).unwrap();
+        assert!(second.ends_with("chat/1-dark (2).jpg"));
+        fs::write(&copy, "mine").unwrap();
+        assert!(kit.copies.look());
+        assert_eq!((kit.copies.ready(&source), kit.copies.ready(&other)), (Some(copy), Some(second)));
+        let again = kit.save(&source).unwrap();
+        assert_eq!((read(&saved).as_str(), read(&again).as_str()), (SENT, "mine"));
+    }
+
+    #[test]
+    fn a_wrong_place_in_the_record_leads_nowhere() {
+        for name in
+            ["../../precious.txt", "..", "other.jpg", "1-dark (x).jpg", ".1-dark.jpg", "", "a/1-dark.jpg"]
+        {
+            let mut kit = Kit::new();
+            let source = dark("a");
+            let copy = kit.open(&source).unwrap();
+            let precious = kit.root.join("precious.txt");
+            fs::write(&precious, "not of the app").unwrap();
+            fs::write(copy.with_file_name("other.jpg"), "not of the app").unwrap();
+            rewrite(&mut kit, |all| all[0]["spot"]["name"] = name.into());
+            assert_eq!(kit.copies.ready(&source), None, "{name}");
+            kit.copies.clean(Rule::All { with_edited: false }, now() as u64 + 400 * DAY);
+            assert!(precious.exists() && copy.with_file_name("other.jpg").exists() && copy.exists());
+        }
+        // The id is only ever a part of a computed name.
+        let mut kit = Kit::new();
+        kit.open(&dark("a")).unwrap();
+        fs::create_dir_all(kit.root.join("elsewhere")).unwrap();
+        fs::write(kit.root.join("elsewhere/1-dark.jpg"), "not of the app").unwrap();
+        rewrite(&mut kit, |all| all[0]["spot"]["chat"] = "../elsewhere".into());
+        assert_eq!(kit.copies.ready(&dark("a")), None);
+    }
+
+    #[test]
+    fn two_entries_never_have_the_same_place() {
+        let mut kit = Kit::new();
+        let (a, b) = (dark("a"), dark("b"));
+        let copies = [&a, &b].map(|it| kit.open(it).unwrap());
+        rewrite(&mut kit, |all| {
+            for entry in all {
+                entry["spot"]["name"] = "1-dark.jpg".into();
+            }
+        });
+        assert_eq!((kit.copies.ready(&a), kit.copies.ready(&b)), (None, None));
+        assert!(kit.open(&a).unwrap().ends_with("1-dark (3).jpg"));
+        assert!(copies.iter().all(|copy| copy.exists()));
+    }
+
+    /// The version before the folders of the chats reads the record without the places. For it, no copy is there, and it
+    /// looks at no folder but those with its own names.
+    #[test]
+    fn the_record_says_nothing_wrong_to_an_earlier_version() {
+        let kit = Kit::new();
+        let copy = kit.open(&file(PATH)).unwrap();
+        let entry = kit.copies.book().entries.values().next().cloned().unwrap();
+        let mut all = serde_json::to_value(entry).unwrap();
+        let spot = all.as_object_mut().unwrap().remove("spot").unwrap();
+        assert_eq!(spot, serde_json::json!({"chat": "chat", "name": "report.pdf", "with_hash": false}));
+        let fields =
+            ["machine", "profile", "group", "path", "name", "chats", "shown_at", "copy", "opened_at"];
+        let fields = fields.into_iter().chain(["is_moved", "saved"]).collect::<HashSet<_>>();
+        assert_eq!(all.as_object().unwrap().keys().map(String::as_str).collect::<HashSet<_>>(), fields);
+        assert!(!is_id(copy.parent().unwrap().file_name().unwrap().to_str().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_without_permission_takes_nothing_away() {
+        use std::os::unix::fs::PermissionsExt;
+        let kit = Kit::new();
+        let first = kit.open(&dark("a")).unwrap();
+        let folder = first.parent().unwrap();
+        let allow = |mode| fs::set_permissions(folder, PermissionsExt::from_mode(mode)).unwrap();
+        allow(0o500);
+        let result = kit.open(&dark("b"));
+        allow(0o700);
+        // Root is allowed all.
+        let Err(error) = result else { return };
+        assert!(error.to_string().starts_with("The app isn't allowed to write to "), "{error}");
+        assert_eq!(kit.copies.ready(&dark("a")), Some(first.clone()));
+        assert!(!kit.copies.is_here(&dark("b").id()));
+        assert!(kit.open(&dark("b")).unwrap().ends_with("1-dark (2).jpg"));
     }
 
     #[test]
@@ -833,12 +1272,15 @@ mod tests {
     fn a_program_that_writes_during_the_download_wins() {
         let kit = Kit::new();
         let source = file(PATH);
+        kit.open(&source).unwrap();
+        // It still has the copy open that was saved, and the user has deleted the saved file.
+        fs::remove_file(kit.save(&source).unwrap()).unwrap();
         let load = |part: &Path| {
             fs::write(kit.cached(&source), "mine")?;
             kit.load(part)
         };
-        let copy = kit.copies.open(&source, &Transfer::new(), load).unwrap();
-        assert_eq!(read(&copy), "mine");
+        let copy = kit.copies.open(&source, "chat", &Transfer::new(), load).unwrap();
+        assert_eq!((read(&copy).as_str(), &copy), ("mine", &kit.cached(&source)));
         assert_eq!(fs::read_dir(copy.parent().unwrap()).unwrap().count(), 1);
     }
 
@@ -932,7 +1374,7 @@ mod tests {
     fn a_failed_download_leaves_nothing() {
         let kit = Kit::new();
         let source = file(PATH);
-        assert!(kit.copies.open(&source, &Transfer::new(), |_| bail!("no")).is_err());
+        assert!(kit.copies.open(&source, "chat", &Transfer::new(), |_| bail!("no")).is_err());
         assert!(!kit.cached(&source).exists());
         assert!(kit.copies.save(&source, &Transfer::new(), |_| bail!("no")).is_err());
         assert_eq!(fs::read_dir(kit.root.join("downloads/Hermes")).unwrap().count(), 0);
@@ -950,7 +1392,7 @@ mod tests {
         };
         thread::scope(|scope| {
             for _ in 0..4 {
-                scope.spawn(|| copies.open(&source, &Transfer::new(), load).unwrap());
+                scope.spawn(|| copies.open(&source, "chat", &Transfer::new(), load).unwrap());
                 scope.spawn(|| copies.save(&source, &Transfer::new(), load).unwrap());
             }
         });
@@ -985,7 +1427,9 @@ mod tests {
         // What is there without a record isn't replaced.
         fs::create_dir_all(kit.cached(&source).parent().unwrap()).unwrap();
         fs::write(kit.cached(&source), "maybe edited").unwrap();
-        assert_eq!(read(&kit.open(&source).unwrap()), "maybe edited");
+        let copy = kit.open(&source).unwrap();
+        assert_eq!((read(&copy).as_str(), copy.ends_with("chat/report (2).pdf")), (SENT, true));
+        assert_eq!(read(&copy.with_file_name("report.pdf")), "maybe edited");
     }
 
     #[test]
@@ -1010,7 +1454,7 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         fs::write(other.join("report.pdf"), "not of the app").unwrap();
         fs::create_dir_all(kit.root.join("cache")).unwrap();
-        std::os::unix::fs::symlink(&other, kit.root.join("cache").join(source.id())).unwrap();
+        std::os::unix::fs::symlink(&other, kit.root.join("cache/chat")).unwrap();
         assert!(kit.open(&source).is_err());
         assert_eq!(read(&other.join("report.pdf")), "not of the app");
         // It is no copy, so it doesn't move either.

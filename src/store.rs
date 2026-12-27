@@ -19,6 +19,7 @@ use gpui::SharedString;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
+    collections::BTreeSet,
     env, fs,
     io::{self, ErrorKind, Write},
     path::{Path, PathBuf},
@@ -359,6 +360,23 @@ pub fn save_copies(
 ) -> impl Future<Output = Saved> {
     // A path that JSON can't have must not take the others with it.
     keep(file, move || copies.iter().filter_map(|it| serde_json::to_value(it).ok()).collect::<Vec<_>>())
+}
+
+/// The names of the folders that the app has made for these copies. The version before them doesn't know this file, and
+/// so doesn't change it.
+pub fn copies_folders(record: &Path) -> BTreeSet<String> {
+    read(&copies_folders_file(record)).ok().flatten().unwrap_or_default()
+}
+
+pub fn save_copies_folders(
+    record: Option<&Path>,
+    folders: BTreeSet<String>,
+) -> impl Future<Output = Saved> + use<> {
+    keep(record.map(copies_folders_file), move || folders)
+}
+
+fn copies_folders_file(record: &Path) -> PathBuf {
+    record.with_file_name("files-folders.json")
 }
 
 /// Makes a folder that only the user can look into.

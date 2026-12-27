@@ -181,6 +181,12 @@ pub fn end_all() {
     }
 }
 
+/// Whether a file is one that isn't whole yet and that a download still writes.
+pub(super) fn is_running(part: &Path) -> bool {
+    let running = RUNNING.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    running.iter().filter_map(Weak::upgrade).any(|state| state.part().as_deref() == Some(part))
+}
+
 /// What the user sees of a download. All times are in seconds since its start.
 #[derive(Default)]
 pub struct Meter {

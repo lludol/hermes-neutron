@@ -3,9 +3,11 @@
 mod clean;
 mod clip;
 mod copies;
+mod gather;
 #[cfg(test)]
 mod kit;
 mod menu;
+mod place;
 mod transfer;
 
 pub use clean::{Clearing, Overview};
@@ -18,7 +20,7 @@ use crate::{
     api::{self, Session},
     attachment::Attachment,
     chat::ChatKey,
-    ids::{ChatId, ProfileId},
+    ids::ChatId,
     picture::Picture,
     refs,
     theme::{Theme, file_name, image_icon, loader, title_tooltip},
@@ -166,7 +168,7 @@ impl Download {
 
     /// Nothing opens after its tab is closed. What the user saves still gets its file.
     pub fn leave(&self) {
-        if self.target == Target::Program {
+        if matches!(self.target, Target::Program | Target::Folder) {
             self.transfer.cancel();
         }
     }
@@ -189,7 +191,7 @@ pub enum Target {
     /// A private copy, which another program opens.
     Program,
     Downloads,
-    /// The downloads too, and then its folder is shown.
+    /// The same as for a program, but then its folder is shown.
     Folder,
     Clipboard,
 }
@@ -276,7 +278,7 @@ impl Files {
             source: source.clone(),
             own: file.own.clone().filter(|_| matches!(target, Target::Folder | Target::Clipboard)),
             takes: Takes::of(cx),
-            profile: self.owner.profile.clone(),
+            owner: self.owner.clone(),
             chat: self.chat.clone(),
             path: path.to_owned(),
             target,
@@ -307,7 +309,7 @@ impl Files {
                 // Also for the others that show this file.
                 cx.update(Copies::changed);
             }
-            if let (Target::Downloads | Target::Folder, Ok(Fetched::File(path))) = (target, &result) {
+            if let (Target::Downloads, Ok(Fetched::File(path))) = (target, &result) {
                 cx.update(|cx| follow(&source, path, cx));
             }
             this.update(cx, |this, cx| {
@@ -355,8 +357,7 @@ impl Files {
         let copies = Copies::of(cx);
         let id = self.source(path).id();
         let place = match &file.own {
-            // What was pasted from the cache is still a file of the app there.
-            Some(own) => Place::Own { has_folder: own.path.as_ref().is_some_and(|path| !copies.has(path)) },
+            Some(own) => Place::Own { has_folder: own.path.is_some() },
             None if is_remote && file.picture.is_none() => Place::Web,
             None => Place::Theirs { is_here: copies.is_here(&id), is_saved: copies.saved(&id).is_some() },
         };
@@ -744,7 +745,8 @@ struct Request {
     /// Only if it is the user's own file that is copied or shown.
     own: Option<Own>,
     takes: Takes,
-    profile: ProfileId,
+    /// The chat in the list, whose folder the copy goes to.
+    owner: ChatKey,
     chat: ChatId,
     path: String,
     target: Target,
@@ -767,7 +769,7 @@ impl Request {
             // This runs again after a new login.
             session()?.run_on_file(|client| match self.transfer.open(part) {
                 Ok(mut output) => {
-                    let (profile, chat) = (&self.profile, &self.chat);
+                    let (profile, chat) = (&self.owner.profile, &self.chat);
                     client.download_file(profile, chat, &self.path, &self.transfer, &mut output)
                 }
                 Err(error) => Ok(Err(error)),
@@ -780,19 +782,25 @@ impl Request {
                 } else {
                     session()?.run_on_file(|client| {
                         let mut bytes = Vec::new();
-                        client.download(&self.profile, &self.chat, &self.path, MAX_IMAGE, &mut bytes)?;
+                        client.download(
+                            &self.owner.profile,
+                            &self.chat,
+                            &self.path,
+                            MAX_IMAGE,
+                            &mut bytes,
+                        )?;
                         Ok(bytes)
                     })?
                 };
                 Picture::decode(&bytes).map(Fetched::Picture)
             }
-            Target::Program => copies.open(&self.source, &self.transfer, load).map(Fetched::File),
-            Target::Downloads | Target::Folder => {
-                copies.save(&self.source, &self.transfer, load).map(Fetched::File)
+            Target::Program | Target::Folder => {
+                copies.open(&self.source, &self.owner.id, &self.transfer, load).map(Fetched::File)
             }
+            Target::Downloads => copies.save(&self.source, &self.transfer, load).map(Fetched::File),
             Target::Clipboard => {
                 let read = |path: &Path| clip::read(path, self.takes);
-                copies.use_file(&self.source, &self.transfer, load, read).map(Fetched::Item)
+                copies.use_file(&self.source, &self.owner.id, &self.transfer, load, read).map(Fetched::Item)
             }
         }
     }
