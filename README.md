@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | Works | Planned |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each. Dictate a message, and have an answer read aloud. Answer questions and permissions. Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file | |
+| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud. Answer questions and permissions. Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file | |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits | |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read | |
 | **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see | Voice |
@@ -212,9 +212,9 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Passwords** are in the keyring of the OS only: the Secret Service on Linux (GNOME Keyring, KWallet or KeePassXC), the Keychain on macOS, and the Credential Manager on Windows. Without a keyring, the app says so and saves no password.
 - **Machines**, without their passwords, are in `~/.config/hermes-neutron/machines.json`.
 - **Favorite models** are in `~/.config/hermes-neutron/favorite-models.json`.
-- **Files that you open** are copied to `~/.cache/hermes-neutron/files`. A copy is deleted when you didn't open it for 30 days, or 7 or 90 if you choose that in the settings, and when you archive or delete the last chat that shows the file. “Clear now” in the settings deletes all of them. A copy that you edited is only deleted there, and only if you say so.
+- **Files that you open** are copied to `~/.cache/hermes-neutron/files`, with one folder for each chat or group. Copying a file, or showing it in its folder, counts as opening it. The files of an earlier version move there by themselves after the first start. A copy is deleted when you didn't open it for 30 days, or 7 or 90 if you choose that in the settings, and when you archive or delete the last chat that shows the file. “Clear now” in the settings deletes all of them. A copy that you edited is only deleted there, and only if you say so.
 - **Files that you save** go to the folder `Hermes` in your downloads. The copy moves there if there is one, and the app never deletes anything there. A chat that you save as a file goes where you say.
-- **Which files you opened or saved**, and which chats show them, is in `~/.local/state/hermes-neutron/files.json`.
+- **Which files you opened or saved**, and which chats show them, is in `~/.local/state/hermes-neutron/files.json`. The folders that the app made for them are in `files-folders.json` beside it.
 - **When you last saw which chat** is in `~/.local/state/hermes-neutron/seen.json`. Hermes is told which chats you read, so that its other apps know it too.
 - **When you last saw which group** is in `seen-groups.json` in the same folder. A message to a group that wasn't sent or may not have arrived, and groups of several machines that aren't complete yet, are in `groups.json` there, until that is settled. When you renamed a group or changed its notes is there too, so that this doesn't count as news.
 - **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
@@ -223,7 +223,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **Which notices about a sign-in you dismissed** is in `dismissed-sign-ins.json` in the same folder.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 
-`cargo test` runs the tests, which need no gateway. Only Linux is tested, also on GitHub for each pull request. Dependencies are only updated to versions that are at least a week old: `.cargo/config.toml`.
+`cargo test` runs the tests, which need no gateway. Only Linux is tested, also on GitHub for each pull request. Copying pictures and files works on Wayland. X11 has no “Copy” for them, and macOS and Windows have it only for pictures, which nobody has tried yet. Dependencies are only updated to versions that are at least a week old: `.cargo/config.toml`.
 
 ## License
 
