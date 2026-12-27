@@ -18,16 +18,33 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 ## What it can do
 
-| | Works | Planned |
+| | |
+|---|---|
+| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud. Answer questions and permissions. Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
+| **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
+| **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
+| **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud |
+| **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
+| **Your computer** | Commands and the screen, only after you allow it |
+| **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box |
+| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it (needs Hermes 1.1.0) |
+
+### Compared with the official app
+
+As of Hermes 1.1.1. Both talk to the same Hermes, so you can use them side by side: chats, groups, routines, and what you have read are the same in both.
+
+| | Here | Only in the official app |
 |---|---|---|
-| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud. Answer questions and permissions. Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID | |
-| **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits | |
-| **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read | |
-| **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud | |
-| **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) | |
-| **Your computer** | Commands and the screen, only after you allow it | |
-| **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box | |
-| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts and text size, how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it (needs Hermes 1.1.0) | |
+| **Chats** | Nearly all | Branching a chat, tasks in the background, suggested messages, undoing changes of files |
+| **Groups** | Nearly all | Choosing who leads and how agents are asked. Agents of other machines can't be added or removed later in either app |
+| **Inbox and routines** | All that I use | |
+| **Usage** | Tokens, prices, plans, OpenRouter | Billing of Nous |
+| **Your computer** | Commands and the screen, allowed for each chat | A saved permission for each agent |
+| **Voice** | Dictating and reading aloud | Live voice chat |
+| **Setting up Hermes** | Machines and default models | Skills, tools, plugins, connected apps, MCP servers, API keys, passwords, profiles, memory, messengers, signing in to other providers than Anthropic |
+| **Other parts** | | Terminal, browser preview, projects (this app only shows them), pets |
+
+What is missing is left out on purpose, see the [roadmap](#roadmap).
 
 ## Roadmap
 
