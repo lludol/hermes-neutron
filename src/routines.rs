@@ -18,6 +18,7 @@ use self::{
 use crate::{
     ago::user_zone,
     api::{Request, Session},
+    aside::About,
     chat::{ChatKey, Key},
     ids::{ProfileId, RoutineId},
     inbox::{
@@ -1084,6 +1085,15 @@ impl Routines {
                 _ => Vec::new(),
             }
         })
+    }
+
+    /// Asks a machine what a routine can be made with, which can take long.
+    pub fn choices(&self, machine: &SharedString, request: Request, cx: &mut Context<Self>) -> Task<Answer> {
+        let Some(session) = self.machine(machine).and_then(|machine| machine.session.clone()) else {
+            return Task::ready(not_connected());
+        };
+        let answer = session.aside(About::Choices, move |session| calls::send(session, &request));
+        cx.background_spawn(async move { answer.await.unwrap_or_else(|_| not_connected()) })
     }
 
     /// Why some of the routines are missing or old, a line for each reason.

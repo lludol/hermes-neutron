@@ -13,6 +13,9 @@ use ureq::{Timeout, http::Method};
 /// What Hermes says about a routine that isn't there.
 const GONE: &str = "Job not found";
 
+/// Hermes may first have to ask providers or load its plugins.
+const CHOICES_PATIENCE: Duration = Duration::from_secs(60);
+
 /// Hermes answers only when a run that was started is over.
 const LONGEST_RUN: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -114,6 +117,17 @@ pub fn targets(profile: &ProfileId) -> Request {
     request(Method::GET, "/delivery-targets", profile, None)
 }
 
+/// The templates for a new routine, which Hermes calls blueprints.
+pub fn templates(profile: &ProfileId) -> Request {
+    Request { patience: Some(CHOICES_PATIENCE), ..request(Method::GET, "/blueprints", profile, None) }
+}
+
+/// The skills of a profile, also those that are turned off.
+pub fn skills(profile: &ProfileId) -> Request {
+    let path = format!("/api/skills?profile={}", escape(profile));
+    Request { method: Method::GET, path, body: None, patience: Some(CHOICES_PATIENCE) }
+}
+
 pub fn create(profile: &ProfileId, body: Value) -> Request {
     request(Method::POST, "/jobs", profile, Some(body))
 }
@@ -189,6 +203,27 @@ pub fn listed(answer: Answer) -> Listed {
             }
         }
         Answer::Lost { why, .. } => Listed::Lost(why),
+    }
+}
+
+/// Something that the user can choose from.
+#[derive(Debug, PartialEq)]
+pub enum Offered<T> {
+    Here(T),
+    /// This Hermes has no such thing, or not for this login.
+    NotServed,
+    Failed(String),
+}
+
+/// Takes what can be chosen out of an answer. `read` finds nothing in one of another kind.
+pub fn offered<T>(answer: Answer, read: impl FnOnce(&Value) -> Option<T>) -> Offered<T> {
+    match answer {
+        // An older Hermes answers with its web page.
+        Answer::Said(200, answer) => read(&answer).map_or(Offered::NotServed, Offered::Here),
+        Answer::Said(201..300 | 403 | 405, _) => Offered::NotServed,
+        Answer::Said(404, it) if !detail(&it).is_some_and(|it| it.contains("rofile")) => Offered::NotServed,
+        Answer::Said(status, answer) => Offered::Failed(refusal(status, &answer)),
+        Answer::Lost { why, .. } => Offered::Failed(why),
     }
 }
 
@@ -348,6 +383,26 @@ mod tests {
             refused("Hermes failed with the error 502.", true, false)
         );
         assert_eq!(listed(lost(false)), Listed::Lost("Oh".into()));
+    }
+
+    #[test]
+    fn offers_only_what_hermes_has() {
+        let read = |answer: &Value| answer.as_array().map(Vec::len);
+        assert_eq!(offered(Answer::Said(200, json!([1, 2])), read), Offered::Here(2));
+        for answer in [
+            Answer::Said(200, Value::Null),
+            said(404, json!("Not Found")),
+            said(403, json!("no")),
+            said(405, json!("")),
+        ] {
+            assert_eq!(offered(answer, read), Offered::NotServed);
+        }
+        for answer in [said(500, json!("Busy")), said(404, json!("Profile 'x' does not exist.")), lost(true)]
+        {
+            assert!(matches!(offered(answer, read), Offered::Failed(_)));
+        }
+        assert_eq!(templates(&"my work".into()).path, "/api/cron/blueprints?profile=my%20work");
+        assert_eq!(skills(&"my work".into()).path, "/api/skills?profile=my%20work");
     }
 
     #[test]

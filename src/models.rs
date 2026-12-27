@@ -89,6 +89,14 @@ impl Catalog {
         self.providers.iter().find(|it| it.slug == slug).map(|it| it.name.clone())
     }
 
+    /// Whether the user can choose this model now. Without a provider, any of them is fine.
+    pub fn offers(&self, choice: &Choice) -> bool {
+        let is_asked = |it: &&Provider| choice.provider.is_empty() || it.slug == choice.provider;
+        self.providers.iter().filter(is_asked).any(|it| {
+            it.models.contains(&choice.model) && !it.unavailable.iter().any(|model| *model == *choice.model)
+        })
+    }
+
     /// The favorites, and then all models by provider. Only what has all words of `search` is there.
     fn rows(&self, favorites: &[String], search: &str) -> Vec<Row> {
         let words: Vec<_> = search.split_whitespace().map(str::to_lowercase).collect();
@@ -284,8 +292,13 @@ impl Favorites {
 /// The user picked a model.
 pub struct Picked(pub Choice);
 
+/// The user picked the row for no model of its own.
+pub struct PickedDefault;
+
 /// The list in the popup.
 pub struct ModelPicker {
+    /// What the row above all models says, if there can be no model of its own.
+    default: Option<SharedString>,
     search: Entity<InputState>,
     catalog: Option<Arc<Catalog>>,
     error: Option<SharedString>,
@@ -311,9 +324,16 @@ impl ModelPicker {
         })
         .detach();
         let scroll = UniformListScrollHandle::new();
-        let mut this = Self { search, catalog, error: None, current, rows: Vec::new(), scroll };
+        let mut this =
+            Self { default: None, search, catalog, error: None, current, rows: Vec::new(), scroll };
         this.list(cx);
         this
+    }
+
+    /// Offers to have no model of its own, which is what no `current` model means then.
+    pub fn with_default(mut self, text: impl Into<SharedString>) -> Self {
+        self.default = Some(text.into());
+        self
     }
 
     pub fn set_catalog(&mut self, catalog: Result<Arc<Catalog>, SharedString>, cx: &mut Context<Self>) {
@@ -387,6 +407,7 @@ impl ModelPicker {
 }
 
 impl EventEmitter<Picked> for ModelPicker {}
+impl EventEmitter<PickedDefault> for ModelPicker {}
 
 impl Render for ModelPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -419,6 +440,25 @@ impl Render for ModelPicker {
                     .clone()
                     .map(|error| div().flex_none().px_2().text_xs().text_color(theme.error).child(error)),
             )
+            .children(self.default.clone().map(|text| {
+                let mark = icon_slot().when(self.current.is_none(), |it| {
+                    it.child(Icon::new(IconName::Check).xsmall().text_color(theme.accent))
+                });
+                div()
+                    .id("default")
+                    .flex_none()
+                    .h(rems(1.875))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(PickedDefault)))
+                    .child(mark)
+                    .child(div().min_w_0().truncate().child(text))
+            }))
             .map(|view| match (&self.catalog, self.rows.is_empty()) {
                 (None, _) if self.error.is_some() => view,
                 (None, _) => view.child(note("".into()).child(loader(16., theme.muted))),
@@ -476,6 +516,14 @@ mod tests {
         assert!(catalog().rows(&favorites, "nothing").is_empty());
         assert_eq!(catalog().provider_name(&"b".into()), "Beta");
         assert_eq!(catalog().provider_name(&"z".into()), "z");
+    }
+
+    #[test]
+    fn knows_what_can_be_chosen() {
+        let offers = |provider, model| catalog().offers(&choice(provider, model));
+        assert!(offers("a", "opus") && offers("", "haiku"));
+        // The account can't use it, the user isn't signed in, or it is gone.
+        assert!(!offers("b", "opus") && !offers("c", "x") && !offers("a", "gone") && !offers("z", "opus"));
     }
 
     fn event(kind: &str, payload: Value) -> Event {
