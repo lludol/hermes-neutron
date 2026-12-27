@@ -39,7 +39,7 @@ use crate::{
     ago::now,
     api::Session,
     attachment::{self, Attachment, Read, from_paths, readable_size},
-    device,
+    commands, device,
     files::Files,
     find::{Finder, Searched},
     gateway::{Gateway, Subscription},
@@ -686,6 +686,12 @@ impl ChatView {
         self.end_access(device::NOT_OPEN, cx);
         self.stop_listening("Stopped with its tab", cx);
         self.stop_reading(cx);
+        self.files.update(cx, |files, _| files.set_closed(true));
+    }
+
+    /// The closed chat gets a tab again.
+    pub fn reopen(&mut self, cx: &mut Context<Self>) {
+        self.files.update(cx, |files, _| files.set_closed(false));
     }
 
     /// Stops the chat's events, and returns the text that wasn't sent.
@@ -904,6 +910,12 @@ impl ChatView {
         self.commands.close();
         if self.is_changing_queued() {
             return self.save_queued(text, window, cx);
+        }
+        if question.is_none()
+            && self.is_changing_last()
+            && let Some(why) = commands::why_no_message(&text)
+        {
+            return self.note(&text, why, cx);
         }
         let is_message = question.is_none() && self.editing.is_none();
         let command = match is_message.then(|| self.take_command(&text, window, cx)) {

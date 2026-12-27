@@ -388,6 +388,7 @@ impl Groups {
     }
 
     pub fn remove_machine(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        self.drop_notes(id, cx);
         self.machines.retain(|machine| machine.id != *id);
         self.arrange(cx);
     }

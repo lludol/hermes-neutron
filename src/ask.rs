@@ -169,6 +169,20 @@ pub fn what_files_go(titles: &[SharedString], act: &str) -> String {
     }
 }
 
+/// Says that what the user wrote in the purpose and notes of these groups is lost if the user does this now.
+pub fn what_notes_go(titles: &[SharedString], act: &str) -> String {
+    match &named(titles)[..] {
+        [name] => format!(
+            "What you changed in the purpose and notes of {name} isn't saved yet. If you {act} now, it is lost."
+        ),
+        names => format!(
+            "What you changed in the purpose and notes of these groups isn't saved yet:\n{}\n\nIf you {act} now, it \
+             is lost.",
+            names.join("\n")
+        ),
+    }
+}
+
 /// Says what can happen if the user does this now, while a goal or a loop is being made in these chats.
 pub fn what_may_start(titles: &[SharedString], act: &str) -> String {
     let (names, it) = match &named(titles)[..] {
@@ -307,6 +321,20 @@ mod tests {
             what_files_go(&["Garden".into()], "close the app"),
             "Your message in “Garden” isn't sent yet, and its files aren't saved. If you close the app now, you \
              have to add them again."
+        );
+    }
+
+    #[test]
+    fn says_which_notes_are_lost() {
+        assert_eq!(
+            what_notes_go(&["Garden".into()], "close the app"),
+            "What you changed in the purpose and notes of “Garden” isn't saved yet. If you close the app now, it is \
+             lost."
+        );
+        assert_eq!(
+            what_notes_go(&["Garden".into(), "Trip".into()], "remove the machine"),
+            "What you changed in the purpose and notes of these groups isn't saved yet:\n“Garden”\n“Trip”\n\nIf you \
+             remove the machine now, it is lost."
         );
     }
 

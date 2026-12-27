@@ -64,6 +64,8 @@ pub struct Files {
     /// The gateway's name for the chat, which decides what files it hands out.
     chat: ChatId,
     files: HashMap<String, RemoteFile>,
+    /// The chat has no tab now, and is only kept.
+    is_closed: bool,
 }
 
 /// What the app has of a file that a message names.
@@ -168,7 +170,7 @@ impl Download {
 
     /// Nothing opens after its tab is closed. What the user saves still gets its file.
     pub fn leave(&self) {
-        if matches!(self.target, Target::Program | Target::Folder) {
+        if self.target.is_for_desktop() {
             self.transfer.cancel();
         }
     }
@@ -196,6 +198,13 @@ pub enum Target {
     Clipboard,
 }
 
+impl Target {
+    /// It does something on the desktop once the file is there, which only a chat or group with a tab may do.
+    fn is_for_desktop(self) -> bool {
+        matches!(self, Self::Program | Self::Folder | Self::Clipboard)
+    }
+}
+
 /// What came of a download.
 pub enum Fetched {
     Picture(Picture),
@@ -212,7 +221,7 @@ impl Files {
             this.drop_pictures(cx);
         })
         .detach();
-        Self { session: None, chat: owner.id.clone(), owner, files: HashMap::new() }
+        Self { session: None, chat: owner.id.clone(), owner, files: HashMap::new(), is_closed: false }
     }
 
     pub fn connected(&mut self, session: Session, cx: &mut Context<Self>) {
@@ -230,6 +239,11 @@ impl Files {
 
     pub fn set_chat(&mut self, chat: &ChatId) {
         self.chat = chat.clone();
+    }
+
+    /// Whether the chat has lost its tab. What the user waited for there still comes, but nothing opens then.
+    pub fn set_closed(&mut self, is_closed: bool) {
+        self.is_closed = is_closed;
     }
 
     /// Hermes has the chat now, and this is its name in the list.
@@ -321,6 +335,7 @@ impl Files {
                 file.download = None;
                 file.state = State::Done;
                 match result {
+                    Ok(_) if this.is_closed && target.is_for_desktop() => {}
                     Ok(Fetched::Picture(picture)) => file.picture = Some(picture),
                     Ok(Fetched::File(path)) if target == Target::Program => cx.open_with_system(&path),
                     Ok(Fetched::File(path)) if target == Target::Folder => cx.reveal_path(&path),
@@ -405,8 +420,9 @@ impl Files {
         if let Some(own) = own.filter(|own| own.exists()) {
             return cx.open_with_system(&own);
         }
-        let path = path.to_owned();
-        open_copy(self.source(&path), cx, move |this, cx| this.fetch(&path, Target::Program, cx));
+        let (source, path) = (self.source(path), path.to_owned());
+        let fetch = move |this: &mut Self, cx: &mut Context<Self>| this.fetch(&path, Target::Program, cx);
+        open_copy(source, |this| !this.is_closed, cx, fetch);
     }
 
     /// Tells the record once that this chat shows a file of Hermes.
@@ -514,9 +530,11 @@ impl Files {
     }
 }
 
-/// Opens a file that is on this computer already, or lets `fetch` download it.
+/// Opens a file that is on this computer already, or lets `fetch` download it. It does neither if the view isn't
+/// `is_open` any more, since it can take a while to look.
 pub fn open_copy<V: 'static>(
     source: Source,
+    is_open: fn(&V) -> bool,
     cx: &mut Context<V>,
     fetch: impl FnOnce(&mut V, &mut Context<V>) + 'static,
 ) {
@@ -525,6 +543,7 @@ pub fn open_copy<V: 'static>(
     cx.spawn(async move |this, cx| {
         let path = looking.await;
         this.update(cx, |this, cx| match path {
+            _ if !is_open(this) => {}
             Some(path) => {
                 cx.open_with_system(&path);
                 Copies::changed(cx);
@@ -814,5 +833,24 @@ impl Request {
                 copies.use_file(&self.source, &self.owner.id, &self.transfer, load, read).map(Fetched::Item)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_saved_file_goes_on_without_its_tab() {
+        let left = |target| {
+            let transfer = Transfer::new();
+            Download::new(transfer.clone(), target).leave();
+            transfer.is_cancelled()
+        };
+        for target in [Target::Program, Target::Folder, Target::Clipboard] {
+            assert!(target.is_for_desktop() && left(target));
+        }
+        assert!(!Target::Downloads.is_for_desktop() && !left(Target::Downloads));
+        assert!(!Target::Message.is_for_desktop(), "a picture is still there when the chat is open again");
     }
 }

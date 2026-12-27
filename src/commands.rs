@@ -192,6 +192,27 @@ pub fn split(text: &str) -> Option<(&str, &str)> {
     (!own.is_empty() && !own.contains('/')).then(|| (name, words.trim()))
 }
 
+/// Why a text can't go out as a message: Hermes would run it. It looks for the command as `MessageEvent.get_command`
+/// does in all versions of Hermes, which is behind the lines that name files.
+pub fn why_no_message(text: &str) -> Option<String> {
+    let mut rest = text.trim_start();
+    while let Some(after) = after_file(rest) {
+        rest = after;
+    }
+    let (name, _) = split(rest.trim_start())?;
+    Some(format!("Hermes would take this for the command /{name}. {AS_MESSAGE}"))
+}
+
+/// What comes after the first line, if that only names a file.
+fn after_file(text: &str) -> Option<&str> {
+    let (line, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let is_file = ["@image:", "@file:", "@url:"].iter().any(|lead| {
+        line.split_at_checked(lead.len())
+            .is_some_and(|(it, path)| it.eq_ignore_ascii_case(lead) && !path.is_empty())
+    });
+    is_file.then_some(rest)
+}
+
 /// What is typed at the cursor, if it is the name of a command or its first word.
 pub fn typed(text: &str, cursor: usize) -> Option<Typed> {
     let (before, after) = text.split_at_checked(cursor)?;
@@ -526,6 +547,37 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_message_is_never_a_command() {
+        for (text, name) in [
+            ("/usage reset", "usage"),
+            ("  /Usage", "Usage"),
+            // Hermes says that it doesn't know it, and the message is gone.
+            ("/tmp is full", "tmp"),
+            ("/status@bot now", "status@bot"),
+            ("@file:/a.txt\n\n/usage reset", "usage"),
+            ("@file:`/a b.txt`\n@IMAGE:/c.png\n/undo", "undo"),
+            ("@url:https://example.org\n/undo", "undo"),
+        ] {
+            let why = why_no_message(text).unwrap_or_default();
+            assert!(why.contains(&format!("the command /{name}. To send")), "{text}: {why}");
+        }
+        for text in [
+            "",
+            "/",
+            "/ status",
+            "//status",
+            "/etc/fstab is broken",
+            "@file:/a.txt\n\n/etc/fstab",
+            "see /status",
+            "@file:/a.txt /status",
+            "@file:\n/status",
+            "@ana\n/status",
+        ] {
+            assert_eq!(why_no_message(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn each_command_goes_its_way() {
         for (text, own, words) in [
             ("/new", Own::NewChat, ""),
@@ -700,6 +752,18 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn files_never_hide_a_command(text in random::text(&["/", "/status", "@file:/a\n", "@url:", "@", "\n", " "])) {
+            let why = why_no_message(&text);
+            prop_assert!(why.is_some() || split(text.trim()).is_none());
+            // Hermes drops only one block of lines with files.
+            if !text.trim_start().starts_with('@') {
+                for files in ["@file:/a.txt\n\n", "@image:`/ü b.png`\n@file:/a.txt\n"] {
+                    prop_assert_eq!(&why_no_message(&format!("{files}{text}")), &why);
+                }
+            }
+        }
+
         #[test]
         fn any_text_can_be_typed((text, cursor) in with_cursor(random::text(&["/", "/status", "/diff ", "/plan ", " "]))) {
             let catalog = catalog();

@@ -369,7 +369,7 @@ impl ChatView {
     }
 
     /// Says why a text stays in the box.
-    fn note(&mut self, text: &str, says: String, cx: &mut Context<Self>) {
+    pub(super) fn note(&mut self, text: &str, says: String, cx: &mut Context<Self>) {
         let note =
             Note { says: says.into(), text: text.trim().to_owned(), since: Instant::now(), is_error: false };
         self.commands.note = Some(note);

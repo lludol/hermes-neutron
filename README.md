@@ -38,7 +38,6 @@ Everything that was planned works. What is left waits for something else, or is 
 
 #### Later
 
-- Sign in to Nous and OpenAI Codex within the app, with a device code (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`). Hermes doesn't let other apps do that for Anthropic.
 - Delete the copies in `vendor/` when a release of GPUI uses the first Wayland seat ([zed-industries/gpui#205](https://github.com/zed-industries/gpui/issues/205)) and doesn't read all fonts at the start ([zed-industries/gpui#92](https://github.com/zed-industries/gpui/issues/92)), see [`vendor/README.md`](vendor/README.md).
 - When GPUI doesn't need `zbus` 5 any more, or that has a fix for [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724), delete the exception for it in `deny.toml`.
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
@@ -55,6 +54,7 @@ Decided against:
 - Branching a chat, and undoing changes of files (`session.branch`, `rollback.*`).
 - Cleaning up empty and old chats at once (`/api/sessions/empty`, `/api/sessions/prune`): Hermes deletes old ones by itself, if you turn that on there (`sessions.auto_prune`, `retention_days`).
 - Stopping and going on with a message in one step (`session.redirect`): stopping already begins the message that waits, and keeps its files.
+- Signing in to Nous and OpenAI Codex within the app (`/api/providers/oauth/{id}/start`, `/api/providers/oauth/{id}/poll/{session}`): not needed for now, and Hermes doesn't let other apps do it for Anthropic.
 
 Whole areas that the app doesn't have, compared by the names in the API only:
 
