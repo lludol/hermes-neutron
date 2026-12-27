@@ -4,6 +4,7 @@
 use super::{
     ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, UnsentCard, Upload,
     cards::card_button,
+    dictate::Meant,
     model::mutate,
     read::{newest_page, read_page},
     reply,
@@ -85,6 +86,14 @@ impl Editing {
         match &self.of {
             Target::Waiting { id, .. } => Some(id),
             Target::Last { .. } => None,
+        }
+    }
+
+    /// What words are for that the user says now.
+    pub(super) fn meant(&self) -> Meant {
+        match &self.of {
+            Target::Last { row, .. } => Meant::Rewrite(*row),
+            Target::Waiting { id, .. } => Meant::Change(id.clone()),
         }
     }
 

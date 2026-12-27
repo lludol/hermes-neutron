@@ -59,7 +59,9 @@ impl ChatView {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
         let attachments = std::mem::take(&mut self.attachments);
         let kept = std::mem::take(&mut self.kept);
-        let quote = self.quote.take();
+        let is_command = matches!(source, Source::Command | Source::Made(_));
+        // A command can't be a reply, and what the user replies to waits for the next message.
+        let quote = if is_command { None } else { self.quote.take() };
         self.attach_error = None;
         self.rewrite_error = None;
         self.queue_error = None;
@@ -78,7 +80,6 @@ impl ChatView {
             creation
         });
         let home = self.home.clone();
-        let is_command = matches!(source, Source::Command | Source::Made(_));
         self.is_preparing = creation.is_some() || !attachments.is_empty() || is_command;
         self.sending += 1;
         self.returned = None;

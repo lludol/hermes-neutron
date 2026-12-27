@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 
 const TITLE: &str = "Set a goal or loop";
+const HAS_ONE: &str = "This chat has one already. Stop that first.";
 
 /// The limits to choose from, in turns or runs. Without one, Hermes takes 250 turns.
 const LIMITS: [u64; 4] = [5, 10, 20, 50];
@@ -72,6 +73,17 @@ impl GoalForm {
             is_done: false,
             error: None,
         }
+    }
+
+    /// Puts words before what is there, with the cursor at the end.
+    fn fill(&mut self, kind: Kind, words: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.kind = kind;
+        let text = filled(words, &self.text.read(cx).value());
+        self.text.update(cx, |field, cx| {
+            let end = text.len();
+            field.set_value(text, window, cx);
+            field.set_selected_range(end..end, cx);
+        });
     }
 
     fn start(&self, cx: &gpui::App) -> Start {
@@ -223,7 +235,7 @@ impl ChatView {
         let transcript = &self.transcript;
         match () {
             _ if self.gateway.is_none() || self.loading != Loading::Done => Some("Hermes isn't connected."),
-            _ if self.goals.open().is_some() => Some("This chat has one already. Stop that first."),
+            _ if self.goals.open().is_some() => Some(HAS_ONE),
             _ if !transcript.prompts.is_empty() => Some("Hermes waits for your answer in this chat."),
             _ if transcript.phase != Phase::Idle
                 || transcript.lost.is_some()
@@ -240,10 +252,51 @@ impl ChatView {
         }
     }
 
-    pub fn open_goal_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn goal_form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<GoalForm> {
         let chat = cx.weak_entity();
-        let form =
-            self.goals.form.get_or_insert_with(|| cx.new(|cx| GoalForm::new(chat, window, cx))).clone();
+        self.goals.form.get_or_insert_with(|| cx.new(|cx| GoalForm::new(chat, window, cx))).clone()
+    }
+
+    /// Opens the form with the words of `/goal` or `/loop`, or says why it can't. Nothing starts by that.
+    pub(super) fn fill_goal_form(
+        &mut self,
+        kind: Kind,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        match () {
+            _ if !self.can_offer_goal() => return Err("This Hermes can't set a goal or loop in this chat."),
+            _ if self.goals.is_starting => return Err("This chat is just starting one."),
+            _ if self.goals.open().is_some() => return Err(HAS_ONE),
+            _ => {}
+        }
+        self.goal_form(window, cx).update(cx, |form, cx| form.fill(kind, words, window, cx));
+        self.open_goal_form(window, cx);
+        Ok(())
+    }
+
+    /// What the user wrote in the form and didn't start, for when the chat is left.
+    pub(super) fn goal_draft(&self, cx: &gpui::App) -> Option<(Kind, String)> {
+        // One that is being made isn't a draft.
+        let form = self.goals.form.as_ref().filter(|_| !self.goals.is_starting)?.read(cx);
+        let words = form.text.read(cx).value().trim().to_owned();
+        (!words.is_empty()).then_some((form.kind, words))
+    }
+
+    pub(super) fn set_goal_draft(
+        &mut self,
+        draft: Option<(Kind, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((kind, words)) = draft {
+            self.goal_form(window, cx).update(cx, |form, cx| form.fill(kind, &words, window, cx));
+        }
+    }
+
+    pub fn open_goal_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let form = self.goal_form(window, cx);
         form.update(cx, |form, _| {
             if !form.is_starting {
                 form.error = None;
@@ -349,6 +402,15 @@ impl ChatView {
     }
 }
 
+/// The text of the form after a command with these words. What the user wrote there before stays.
+fn filled(words: &str, before: &str) -> String {
+    match (words.trim(), before.trim()) {
+        (words, before) if words.is_empty() || words == before => before.to_owned(),
+        (words, "") => words.to_owned(),
+        (words, before) => format!("{words}\n\n{before}"),
+    }
+}
+
 /// Has Hermes make it, and returns what the chat has then. Only a loop begins by this alone.
 async fn make(gateway: &Gateway, params: &Value, start: &Start) -> Result<Owns, Failure> {
     let with = |more: Value| {
@@ -411,5 +473,18 @@ async fn take_back(gateway: &Gateway, params: &Value, why: &str) -> Failure {
             "{why} Nothing runs, but the chat may have the goal now, without your limit. Then it stands above the \
              message box. Stop it there before you write something."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_loses_nothing_of_the_form() {
+        assert_eq!(filled(" Tidy up ", ""), "Tidy up");
+        assert_eq!(filled("", "Tidy up"), "Tidy up");
+        assert_eq!(filled("Tidy up", "Tidy up\n"), "Tidy up", "it was sent twice");
+        assert_eq!(filled("Tidy up", "Look"), "Tidy up\n\nLook");
     }
 }

@@ -14,6 +14,11 @@ pub enum Own {
     Compress,
     Context,
     Usage,
+    /// Asks something on the side, once.
+    Aside,
+    /// Only opens the form.
+    Goal,
+    Loop,
 }
 
 /// Who runs a command, and what comes of it.
@@ -49,14 +54,17 @@ struct Known {
 
 /// The built-in commands that work here, in the order of the list. All others are left out.
 #[rustfmt::skip]
-const KNOWN: [Known; 15] = [
+const KNOWN: [Known; 18] = [
     app("new", "Start a new chat", Own::NewChat, Words::None),
     app("stop", "Stop what Hermes does now", Own::Stop, Words::None),
+    app("btw", "Ask something about this chat on the side, which uses your plan", Own::Aside, Words::Any),
     app("model", "Choose the model of this chat", Own::Model, Words::None),
     app("title", "Rename this chat", Own::Title, Words::Any),
     app("compress", "Sum up the older messages, which uses your plan", Own::Compress, Words::None),
     app("context", "Show what fills the context", Own::Context, Words::None),
     app("usage", "Open the page of the usage", Own::Usage, Words::None),
+    app("goal", "Set a goal that Hermes works on until it is done", Own::Goal, Words::Any),
+    app("loop", "Have Hermes do the same again and again", Own::Loop, Words::Any),
     hermes("status", "Show the state of this chat", true, Words::None),
     hermes("diff", "Show the git changes in the folder of this chat", false, Words::One(&["staged", "all", "session"])),
     hermes("reasoning", "Choose how much the model thinks in this chat", false, Words::One(&[
@@ -122,6 +130,10 @@ pub struct Now {
     /// Hermes doesn't have the chat yet.
     pub is_new: bool,
     pub is_working: bool,
+    /// Hermes answers questions on the side here.
+    pub has_side: bool,
+    /// The chat can have a goal or a loop.
+    pub has_goals: bool,
 }
 
 /// What to do with a text that the user sends.
@@ -200,6 +212,11 @@ pub fn typed(text: &str, cursor: usize) -> Option<Typed> {
 /// The name as Hermes compares it.
 fn key(name: &str) -> String {
     name.trim_start_matches('/').to_lowercase().replace('_', "-")
+}
+
+/// Whether the app can do it before Hermes has the chat.
+fn works_in_new(own: Own) -> bool {
+    matches!(own, Own::NewChat | Own::Model | Own::Usage)
 }
 
 fn one_line(text: &str) -> String {
@@ -292,7 +309,7 @@ impl Catalog {
             _ => {}
         }
         let needs_chat = match command.way {
-            Way::App(own) => matches!(own, Own::Title | Own::Compress | Own::Context | Own::Stop),
+            Way::App(own) => !works_in_new(own),
             Way::Hermes { .. } | Way::Shell => true,
             Way::Message { .. } => false,
         };
@@ -352,7 +369,9 @@ impl Catalog {
         }
         let is_skill = |it: &&Command| matches!(it.way, Way::Message { while_working: true });
         let works = |it: &&Command| match it.way {
-            Way::App(own) => !now.is_new || matches!(own, Own::NewChat | Own::Model | Own::Usage),
+            Way::App(Own::Aside) => !now.is_new && now.has_side,
+            Way::App(Own::Goal | Own::Loop) => !now.is_new && now.has_goals,
+            Way::App(own) => !now.is_new || works_in_new(own),
             Way::Message { .. } => true,
             Way::Hermes { .. } | Way::Shell => !now.is_new,
         };
@@ -518,6 +537,9 @@ mod tests {
             ("/Compact", Own::Compress, ""),
             ("/ctx", Own::Context, ""),
             ("/title  My chat ", Own::Title, "My chat"),
+            ("/btw what is\nthis?", Own::Aside, "what is\nthis?"),
+            ("/goal pause", Own::Goal, "pause"),
+            ("/loop", Own::Loop, ""),
         ] {
             assert_eq!(verdict(text), Verdict::App(own, words.into()), "{text}");
         }
@@ -537,7 +559,7 @@ mod tests {
 
     #[test]
     fn what_is_left_out_is_never_sent() {
-        for text in ["/btw what is this?", "/bg do it", "/goal finish", "/yolo", "/update", "/skin red"] {
+        for text in ["/bg do it", "/heartbeat 5m look", "/yolo", "/update", "/skin red"] {
             assert!(matches!(verdict(text), Verdict::Refuse(_)), "{text}");
         }
         let says = |text: &str| Verdict::Refuse(text.into());
@@ -555,7 +577,7 @@ mod tests {
         refuses("/compres", "There is no command /compres. Did you mean /compress?");
         refuses("/stauts now", "There is no command /stauts. Did you mean /status?");
         refuses("/rev", "There is no command /rev. Did you mean /review?");
-        refuses("/gaol be done", "There is no command /gaol.");
+        refuses("/gaol be done", "There is no command /gaol. Did you mean /goal?");
         refuses("/etc", "There is no command /etc.");
         refuses("/stop the server", "/stop takes no words after it.");
         refuses("/diff main", "/diff takes one of these: staged, all, session.");
@@ -567,18 +589,20 @@ mod tests {
 
     #[test]
     fn some_wait_for_the_chat_or_the_turn() {
-        let (catalog, new) = (catalog(), Now { is_new: true, is_working: false });
-        for text in ["/status", "/deploy", "/ship", "/title x", "/compress", "/reasoning high"] {
+        let (catalog, new) = (catalog(), Now { is_new: true, ..Now::default() });
+        for text in
+            ["/status", "/deploy", "/ship", "/title x", "/compress", "/reasoning high", "/btw x", "/goal x"]
+        {
             assert!(matches!(catalog.verdict(text, new), Verdict::Refuse(_)), "{text}");
         }
         for text in ["/new", "/model", "/usage", "/plan x", "/work x"] {
             assert!(!matches!(catalog.verdict(text, new), Verdict::Refuse(_)), "{text}");
         }
-        let working = Now { is_new: false, is_working: true };
+        let working = Now { is_working: true, ..Now::default() };
         for text in ["/diff", "/review", "/plan x", "/reasoning low"] {
             assert!(matches!(catalog.verdict(text, working), Verdict::Refuse(_)), "{text}");
         }
-        for text in ["/status", "/stop", "/work x", "/deploy", "/ship"] {
+        for text in ["/status", "/stop", "/work x", "/deploy", "/ship", "/btw x", "/goal x"] {
             assert!(!matches!(catalog.verdict(text, working), Verdict::Refuse(_)), "{text}");
         }
     }
@@ -625,8 +649,14 @@ mod tests {
         ] {
             assert_eq!(found(text, now), [""; 0], "{text}");
         }
-        let new = Now { is_new: true, is_working: false };
-        assert_eq!(found("/|", new)[..3], ["/new", "/model", "/usage"]);
+        let new = Now { is_new: true, has_side: true, has_goals: true, ..Now::default() };
+        assert_eq!(found("/|", new)[..4], ["/new", "/model", "/usage", "/plan"]);
+        // What this Hermes can't do isn't suggested.
+        let offers = Now { has_side: true, has_goals: true, ..Now::default() };
+        for name in ["/btw", "/goal", "/loop"] {
+            assert_eq!(found(&format!("{name}|"), now), [""; 0]);
+            assert_eq!(found(&format!("{name}|"), offers), [name]);
+        }
         assert_eq!(found("/diff |", new), [""; 0]);
     }
 

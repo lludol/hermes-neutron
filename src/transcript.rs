@@ -10,10 +10,12 @@ mod stored;
 
 use crate::{
     ago::now,
+    commands,
     failure::{self, Failure, Turn},
     goal,
     ids::{AdmissionId, ChatId, RequestId, SubmissionId},
     quote::Quote,
+    refs,
     routines::saved::Call,
 };
 use edited::Edited;
@@ -1192,6 +1194,15 @@ impl Transcript {
     }
 
     /// Whether it is what a task in the background had to say.
+    /// Whether an entry is a command of the user or what one said. A reply to it makes no sense: Hermes has another text
+    /// for the first, and nothing of the second.
+    pub fn is_of_command(&self, entry: &Entry) -> bool {
+        match &entry.item {
+            Item::Said(text) => commands::split(&refs::split_message(text).1).is_some(),
+            _ => self.results.iter().any(|it| it.id.is_empty() && it.shown == Some(entry.key)),
+        }
+    }
+
     fn is_result(&self, entry: &Entry) -> bool {
         self.results.iter().any(|it| it.shown == Some(entry.key))
     }
@@ -1329,7 +1340,6 @@ pub fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{stored::news, *};
-    use crate::refs;
     use serde_json::json;
 
     pub fn event(kind: &str, payload: Value) -> Event {
@@ -2385,6 +2395,11 @@ mod tests {
         chat.add_output("/diff".into(), String::new());
         assert_eq!(items(&chat)[4..], [Item::Notice("/diff".into()), Item::Notice("It said nothing".into())]);
         assert_eq!(items(&chat)[0], Item::Said("/plan a trip".into()));
+        // Nobody can reply to the command, or to what one said.
+        chat.apply(&event(RESULT, json!({"task_id": "bg-1", "text": "42"})));
+        let of_command = |index: usize| chat.is_of_command(&chat.entries()[index]);
+        assert_eq!([0, 1, 3].map(of_command), [true, false, true]);
+        assert!(!of_command(chat.entries().len() - 1), "Hermes knows this one");
     }
 
     #[test]

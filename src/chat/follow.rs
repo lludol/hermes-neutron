@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     ago::now,
+    find::Searched,
     gateway::{self, Refusal},
     preferences::Preferences,
     steps::{Change, Log, Outcome, Step},
@@ -337,6 +338,10 @@ impl ChatView {
             return self.close_subagent(cx);
         }
         self.close_subagent(cx);
+        if Searched::finder(self).is_some() {
+            // It searches the messages, which are covered now.
+            self.close_finder(window, cx);
+        }
         self.add_subagent(job, window, cx);
         self.follow.open = Some(job.id.clone());
         if self.sizes.tile.is_some_and(|tile| tile < LOW.to_pixels(window.rem_size())) {

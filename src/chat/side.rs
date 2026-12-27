@@ -46,6 +46,8 @@ const MOST_ROWS: usize = 5;
 const NARROW: Rems = rems(26.);
 
 const NO_FILES: &str = "A question on the side can't have files.";
+const NO_REPLY: &str = "A question on the side can't be a reply. Take the reply away first.";
+const NOT_OFFERED: &str = "This Hermes can't answer questions on the side in this chat.";
 
 /// The key that opens the card, for tooltips.
 const KEY: &str = if cfg!(target_os = "macos") { "Cmd+B" } else { "Ctrl+B" };
@@ -177,18 +179,28 @@ impl ChatView {
 
     /// The key opens the card or goes to it, and in its field it closes it.
     pub fn toggle_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_focused = |field: &Entity<TextareaState>| field.focus_handle(cx).is_focused(window);
-        if self.side.is_open && self.side.field.as_ref().is_some_and(is_focused) {
+        if self.is_in_side_field(window, cx) {
             self.close_side(window, cx);
         } else if self.side.is_open || self.offers_side() || !self.side.questions.is_empty() {
             self.open_side(window, cx);
         }
     }
 
-    fn open_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Whether the user types a question on the side now.
+    pub(super) fn is_in_side_field(&self, window: &Window, cx: &gpui::App) -> bool {
+        let is_focused = |field: &Entity<TextareaState>| field.focus_handle(cx).is_focused(window);
+        self.side.is_open && self.side.field.as_ref().is_some_and(is_focused)
+    }
+
+    pub(super) fn open_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_side(window, cx).update(cx, |field, cx| field.focus(window, cx));
+    }
+
+    /// Shows the card, and leaves the cursor where it is.
+    pub(super) fn show_side(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<TextareaState> {
         self.side.is_open = true;
-        self.side_field(window, cx).update(cx, |field, cx| field.focus(window, cx));
         cx.notify();
+        self.side_field(window, cx)
     }
 
     fn close_side(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -225,20 +237,47 @@ impl ChatView {
         !self.side_text(cx).trim().is_empty()
     }
 
-    fn can_ask_aside(&self) -> bool {
+    pub(super) fn can_ask_aside(&self) -> bool {
         self.offers_side() && self.is_live()
     }
 
     /// Asks once what is in the field.
     fn ask_aside(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.side_text(cx).trim().to_owned();
-        let (Some(gateway), Some(field)) = (self.gateway.clone(), self.side.field.clone()) else { return };
-        if text.is_empty() || !self.can_ask_aside() {
+        if self.finish_by_enter(true, window, cx) {
             return;
         }
+        let text = self.side_text(cx).trim().to_owned();
+        if let Some(field) = self.side.field.clone().filter(|_| !text.is_empty() && self.can_ask_aside()) {
+            field.update(cx, |field, cx| field.set_value("", window, cx));
+            self.send_aside(text, cx);
+        }
+    }
+
+    /// Asks the words of `/btw` once, or says why it can't. Without words, it opens the card.
+    pub(super) fn ask_words_aside(
+        &mut self,
+        words: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), &'static str> {
+        match () {
+            _ if !self.can_ask_aside() => return Err(NOT_OFFERED),
+            _ if words.is_empty() => self.open_side(window, cx),
+            _ if self.has_files() || self.attaching > 0 => return Err(NO_FILES),
+            _ if self.quote.is_some() => return Err(NO_REPLY),
+            _ => {
+                self.show_side(window, cx);
+                self.send_aside(words, cx);
+            }
+        }
+        Ok(())
+    }
+
+    /// Asks once.
+    fn send_aside(&mut self, text: String, cx: &mut Context<Self>) {
+        let Some(gateway) = self.gateway.clone() else { return };
         let key = self.side.questions.ask(text.clone(), now());
         self.side.goes_to_top = true;
-        field.update(cx, |field, cx| field.set_value("", window, cx));
         let params = self.params(json!({"text": text}));
         // The answer only comes as long as the chat is followed.
         let subscription = self.subscription.clone();
@@ -346,7 +385,10 @@ impl ChatView {
         let close = Button::new("close-aside").ghost().xsmall().icon(IconName::Close);
         let close = close.tooltip(format!("Hide this ({KEY})"));
         let close = close.on_click(cx.listener(|this, _, window, cx| this.close_side(window, cx)));
-        let about = "This doesn't disturb Hermes, and none of it is saved.";
+        let about = match self.quote {
+            Some(_) => "This doesn't disturb Hermes. The reply is for your next message, and not for this.",
+            None => "This doesn't disturb Hermes, and none of it is saved.",
+        };
         let head = div()
             .flex()
             .items_center()
@@ -394,12 +436,13 @@ impl ChatView {
         let placeholder = ("Ask something about this chat…".into(), "Ask…".into());
         let text = message_box(&field, placeholder, paste, false, theme);
         let is_empty = self.side_text(cx).trim().is_empty();
+        let missing = self.speech.dictation.blocks_sending(true);
         let ask = Button::new("send-aside")
             .outline()
             .small()
             .label("Ask")
-            .tooltip("Ask on the side (Enter). It uses your plan.")
-            .disabled(is_empty || !self.can_ask_aside())
+            .tooltip(missing.unwrap_or("Ask on the side (Enter). It uses your plan."))
+            .disabled(is_empty || missing.is_some() || !self.can_ask_aside())
             .on_click(cx.listener(|this, _, window, cx| this.ask_aside(window, cx)));
         div()
             .flex()

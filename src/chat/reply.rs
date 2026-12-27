@@ -68,7 +68,7 @@ impl ChatView {
         let is_open = self.open_reply == Some(key);
         let is_edited =
             self.is_changing_last() && self.transcript.last_question().is_some_and(|it| it.0 == index);
-        if is_open || is_edited || Quote::of(entry).is_none() {
+        if is_open || is_edited || self.transcript.is_of_command(entry) || Quote::of(entry).is_none() {
             return None;
         }
         let button = Button::new(("reply", key)).icon(reply_icon()).tooltip("Reply").ghost().xsmall();

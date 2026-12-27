@@ -9,6 +9,7 @@ use crate::{
     api::Session,
     commands::{self, Catalog, Choice, Now, Own, Run, Typed, Verdict},
     gateway::{Gateway, Refusal, is_unknown},
+    goal::Kind,
     suggest::{self, around},
     theme::{Theme, icon_slot, loader},
     transcript::Phase,
@@ -28,6 +29,8 @@ use std::{
 
 /// A command that is done sooner doesn't say that it runs.
 const SOON: Duration = Duration::from_millis(400);
+
+const NO_REPLY: &str = "A command can't be a reply. Take the reply away first.";
 
 /// An output with more lines may not fit in the view.
 const MANY_LINES: usize = 20;
@@ -254,7 +257,12 @@ impl ChatView {
     }
 
     fn command_state(&self) -> Now {
-        Now { is_new: self.key.is_new(), is_working: self.transcript.phase != Phase::Idle }
+        Now {
+            is_new: self.key.is_new(),
+            is_working: self.transcript.phase != Phase::Idle,
+            has_side: self.can_ask_aside(),
+            has_goals: self.can_offer_goal(),
+        }
     }
 
     fn find_choices(&mut self) {
@@ -322,6 +330,11 @@ impl ChatView {
         };
         match catalog.verdict(text, self.command_state()) {
             Verdict::Message => Fate::Message,
+            // Hermes would put the quote before its text, and not know the command any more.
+            Verdict::Prompt(_) if self.quote.is_some() => {
+                self.note(text, NO_REPLY.into(), cx);
+                Fate::Done
+            }
             Verdict::Prompt(text) => Fate::Prompt(text),
             Verdict::Refuse(why) => {
                 self.note(text, why, cx);
@@ -383,12 +396,17 @@ impl ChatView {
                 return Err("Hermes doesn't say what fills the context of this chat.");
             }
             Own::Context => {}
+            Own::Aside => self.ask_words_aside(words, window, cx)?,
+            Own::Goal => self.fill_goal_form(Kind::Goal, &words, window, cx)?,
+            Own::Loop => self.fill_goal_form(Kind::Loop, &words, window, cx)?,
         }
         Ok(())
     }
 
     fn run_command(&mut self, run_: Run, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.clone() else { return };
+        // What it says comes among the messages.
+        self.close_subagent(cx);
         let params = self.params(json!({"command": run_.text}));
         let name = SharedString::from(name_of(&params).to_owned());
         let working = cx.background_spawn(run(session, params));

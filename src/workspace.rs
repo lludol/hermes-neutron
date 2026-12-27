@@ -72,14 +72,20 @@ enum Shortcut {
     Dictate,
 }
 
+/// All keys of the app: for the next tab, the one before, and to close, begin, find, ask on the side and dictate.
+fn keys(is_mac: bool) -> [&'static str; 7] {
+    let [next, previous] = ["ctrl-tab", "ctrl-shift-tab"];
+    match is_mac {
+        true => [next, previous, "cmd-w", "cmd-n", "cmd-f", "cmd-b", "cmd-shift-d"],
+        false => [next, previous, "ctrl-w", "ctrl-n", "ctrl-f", "ctrl-b", "ctrl-shift-d"],
+    }
+}
+
 pub fn bind_keys(cx: &mut App) {
-    let [close, new, find, aside, dictate] = match cfg!(target_os = "macos") {
-        true => ["cmd-w", "cmd-n", "cmd-f", "cmd-b", "cmd-shift-d"],
-        false => ["ctrl-w", "ctrl-n", "ctrl-f", "ctrl-b", "ctrl-shift-d"],
-    };
+    let [next, previous, close, new, find, aside, dictate] = keys(cfg!(target_os = "macos"));
     cx.bind_keys([
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new(next, NextTab, None),
+        KeyBinding::new(previous, PreviousTab, None),
         KeyBinding::new(close, CloseTab, None),
         KeyBinding::new(new, NewChat, None),
         KeyBinding::new(find, Find, None),
@@ -1624,5 +1630,20 @@ impl Render for Workspace {
                 None if self.is_in_usage => side.child(self.usage.clone()),
                 None => side.child(self.tiles.clone()),
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn no_key_does_two_things() {
+        for is_mac in [false, true] {
+            let keys = keys(is_mac);
+            assert_eq!(HashSet::from(keys).len(), keys.len());
+            keys.iter().for_each(|key| _ = KeyBinding::new(key, Find, None));
+        }
     }
 }

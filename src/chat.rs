@@ -887,7 +887,7 @@ impl ChatView {
 
     /// Sends the composer's text, as an answer if Hermes waits for one.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.finish_by_enter(window, cx) {
+        if self.finish_by_enter(false, window, cx) {
             return;
         }
         self.drop_returned(window, cx);
@@ -1196,7 +1196,9 @@ impl ChatView {
             .children(self.access_line(theme, cx))
             .children(self.voice_lines(theme, cx))
             .children(extras);
-        let send = self.send_button(cx);
+        // The microphone is always beside the button that sends, also where the others have no space.
+        let send = div().flex_none().flex().items_center().gap_1();
+        let send = send.children(self.dictate_button(theme, cx)).child(self.send_button(cx));
         if is_tight {
             let row = div().flex().items_end().gap_1();
             // The button is at the height of the last line.
@@ -1209,7 +1211,7 @@ impl ChatView {
         composer.child(text).child(buttons.child(self.tools(theme, window, cx)).child(send))
     }
 
-    /// The buttons below the text that the user writes, without the one that sends it.
+    /// The buttons below the text that the user writes, without the microphone and the one that sends it.
     fn tools(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let is_question = self.answer_box.is_open();
         let is_changing = self.is_changing_queued();
@@ -1246,7 +1248,6 @@ impl ChatView {
                     .on_click(cx.listener(|this, _, _, cx| this.pick_files(cx))),
             )
             .children(self.access_button(cx))
-            .children(self.dictate_button(theme, cx))
             .child(
                 div()
                     .on_children_prepainted(self.follow_model(cx))
@@ -1263,7 +1264,7 @@ impl ChatView {
         let is_changing = self.is_changing_queued();
         let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
         let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
-        let missing = self.speech.dictation.blocks_sending();
+        let missing = self.speech.dictation.blocks_sending(false);
         // What the user wrote can still be sent while Hermes works.
         let can_stop =
             is_empty && !is_changing && self.gateway.is_some() && self.transcript.phase == Phase::Working;

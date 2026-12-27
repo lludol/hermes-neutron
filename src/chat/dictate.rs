@@ -7,7 +7,7 @@
 use super::{ChatEvent, ChatView, elapsed, guard::LOOK};
 use crate::{
     aside::About,
-    ids::RequestId,
+    ids::{AdmissionId, RequestId},
     theme::{Theme, icon_slot, loader, title_tooltip},
     voice::{
         self, Failure, Service, Voice,
@@ -15,10 +15,13 @@ use crate::{
         words,
     },
 };
-use gpui::{AnyElement, Context, Div, EntityInputHandler, SharedString, Task, Window, div, prelude::*};
+use gpui::{
+    AnyElement, Context, Div, Entity, EntityInputHandler, SharedString, Task, Window, div, prelude::*,
+};
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
+    input::TextareaState,
 };
 use std::time::{Duration, Instant};
 
@@ -47,11 +50,25 @@ const NO_START: &str = "The recording didn't start. Look in the sound settings o
 const FIRST: &str = "First write down or throw away what you said";
 const COSTS: &str = "It may have been written down all the same, so another try can cost again.";
 
+/// What the words are for. It is what the user saw when the recording began.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Meant {
+    #[default]
+    Message,
+    /// A question of Hermes.
+    Answer(RequestId),
+    /// A change of this waiting message.
+    Change(AdmissionId),
+    /// A change of the last message, which is in this row.
+    Rewrite(i64),
+    /// A question on the side, which has a field of its own.
+    Aside,
+}
+
 #[derive(Default)]
 pub(super) struct Dictation {
     stage: Stage,
-    /// The question of Hermes that the words are for. Without one, they are for a message.
-    question: Option<RequestId>,
+    meant: Meant,
     /// Why the last recording didn't become text.
     pub error: Option<SharedString>,
     key_at: Option<Instant>,
@@ -82,8 +99,8 @@ pub struct Said {
     note: Option<SharedString>,
     /// Hermes was asked to write it down before.
     was_sent: bool,
-    /// The question that it is for, while the chat isn't open.
-    question: Option<RequestId>,
+    /// What it is for, while the chat isn't open.
+    meant: Meant,
 }
 
 /// What to do with a recording that the user didn't end.
@@ -120,13 +137,18 @@ impl Dictation {
         self.is_on() || matches!(self.stage, Stage::Writing(..) | Stage::Ready(_))
     }
 
-    /// Why nothing can be sent now, since words are still missing. What Hermes couldn't write down doesn't keep the user
-    /// from sending what they typed.
-    pub fn blocks_sending(&self) -> Option<&'static str> {
+    /// Why nothing can be sent now from the message box, or from the field for questions on the side, since words for it
+    /// are still missing. What Hermes couldn't write down doesn't keep the user from sending what they typed.
+    pub fn blocks_sending(&self, is_aside: bool) -> Option<&'static str> {
         match &self.stage {
+            _ if !self.is_for(is_aside) => None,
             Stage::Held(said) if !said.was_sent => Some(FIRST),
             _ => self.is_busy().then_some("You can send this once your words are written down"),
         }
+    }
+
+    fn is_for(&self, is_aside: bool) -> bool {
+        is_aside == (self.meant == Meant::Aside)
     }
 
     /// Whether Enter was pressed for a recording that has just ended by itself.
@@ -140,8 +162,8 @@ impl Dictation {
     }
 
     fn hold(&mut self, take: Take, note: &str) {
-        self.stage =
-            Stage::Held(Said { take, note: Some(note.to_owned().into()), was_sent: false, question: None });
+        let (note, meant) = (Some(note.to_owned().into()), Meant::default());
+        self.stage = Stage::Held(Said { take, note, was_sent: false, meant });
     }
 
     /// Turns the microphone off, and keeps what was said.
@@ -161,19 +183,19 @@ impl Dictation {
     /// What was said and what is written down of it, for when the chat is left.
     pub fn take(&mut self) -> (Option<Said>, Option<String>) {
         self.stop("Not written down yet");
-        let question = self.question.take();
+        let meant = std::mem::take(&mut self.meant);
         match std::mem::take(&mut self.stage) {
             Stage::Writing(said, _) => {
-                (Some(Said { note: Some("Not written down here".into()), question, ..said }), None)
+                (Some(Said { note: Some("Not written down here".into()), meant, ..said }), None)
             }
-            Stage::Held(said) => (Some(Said { question, ..said }), None),
+            Stage::Held(said) => (Some(Said { meant, ..said }), None),
             Stage::Ready(text) => (None, Some(text)),
             Stage::Off | Stage::Starting { .. } | Stage::On(..) => (None, None),
         }
     }
 
     pub fn put_back(&mut self, mut said: Option<Said>) {
-        self.question = said.as_mut().and_then(|said| said.question.take());
+        self.meant = said.as_mut().map(|said| std::mem::take(&mut said.meant)).unwrap_or_default();
         self.stage = said.map_or(Stage::Off, Stage::Held);
     }
 }
@@ -193,33 +215,50 @@ impl ChatView {
         let now = Instant::now();
         let before = self.speech.dictation.key_at.replace(now);
         if before.is_none_or(|before| now - before > KEY_REPEATS) {
-            self.dictate(window, cx);
+            let is_aside = self.is_in_side_field(window, cx);
+            self.dictate(is_aside, window, cx);
         }
     }
 
     /// Does the next step: turns the microphone on, or has what was said written down.
-    fn dictate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Only a key in the field for questions on the side is for that. All else is for the message box.
+    fn dictate(&mut self, is_aside: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.speech.dictation.stage {
-            Stage::Off => self.start_listening(cx),
+            Stage::Off => {
+                let meant = if is_aside { Meant::Aside } else { self.box_is_for() };
+                self.start_listening(meant, cx);
+            }
             Stage::On(..) => self.finish_dictation(window, cx),
             Stage::Held(_) => self.write_down(window, cx),
             Stage::Starting { .. } | Stage::Writing(..) | Stage::Ready(_) => {}
         }
-        self.focus(window, cx);
+        match is_aside || self.speech.dictation.has_words() && self.speech.dictation.is_for(true) {
+            true => self.open_side(window, cx),
+            false => self.focus(window, cx),
+        }
     }
 
-    /// Enter ends a recording, and sends nothing as long as words are missing. Returns whether it did that.
-    pub(super) fn finish_by_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    /// Enter ends a recording for its field, and sends nothing as long as words are missing there. Returns whether it did
+    /// that.
+    pub(super) fn finish_by_enter(
+        &mut self,
+        is_aside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.speech.dictation.is_for(is_aside) {
+            return false;
+        }
         if matches!(self.speech.dictation.stage, Stage::On(..)) {
             self.finish_dictation(window, cx);
             return true;
         }
         let dictation = &self.speech.dictation;
-        dictation.blocks_sending().is_some() || dictation.has_just_ended()
+        dictation.blocks_sending(is_aside).is_some() || dictation.has_just_ended()
     }
 
     /// Only for a click or a key. There is one microphone, and nothing is read aloud into it.
-    fn start_listening(&mut self, cx: &mut Context<Self>) {
+    fn start_listening(&mut self, meant: Meant, cx: &mut Context<Self>) {
         if self.speech.offer.dictates.is_none() || !self.is_connected() {
             return;
         }
@@ -240,10 +279,9 @@ impl ChatView {
             })
             .ok();
         });
-        let question = self.answer_box.question().cloned();
         let key_at = self.speech.dictation.key_at;
         self.speech.dictation =
-            Dictation { stage: Stage::Starting { _task: starting }, question, key_at, ..Default::default() };
+            Dictation { stage: Stage::Starting { _task: starting }, meant, key_at, ..Default::default() };
         Voice::listen(cx.weak_entity(), cx);
         self.voice_changed(cx);
     }
@@ -354,26 +392,21 @@ impl ChatView {
     }
 
     /// Puts what was written down at the cursor, in one step for “Undo”. While the text of the box is being sent or
-    /// saved, it waits.
+    /// saved, it waits. Words for a question on the side bring its card back if the user has closed it.
     pub(super) fn insert_dictated(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_preparing || !matches!(self.speech.dictation.stage, Stage::Ready(_)) {
+        let is_aside = self.speech.dictation.meant == Meant::Aside;
+        let is_waiting = self.is_preparing && !is_aside;
+        if is_waiting || !matches!(self.speech.dictation.stage, Stage::Ready(_)) {
             return;
         }
         let Stage::Ready(said) = std::mem::take(&mut self.speech.dictation.stage) else { return };
-        let question = self.speech.dictation.question.take();
-        if !self.takes_dictated(question.as_ref(), &said) {
-            return cx.notify();
+        let meant = std::mem::take(&mut self.speech.dictation.meant);
+        if is_aside {
+            let field = self.show_side(window, cx);
+            insert(&field, &said, window, cx);
+        } else if self.takes_dictated(&meant, &said) {
+            insert(&self.composer.clone(), &said, window, cx);
         }
-        self.composer.update(cx, |composer, cx| {
-            composer.unmark_text(window, cx);
-            let (range, new) = words::insertion(&composer.value(), composer.cursor(), &said);
-            let cursor = range.start + new.len();
-            composer.begin_undo_group();
-            composer.set_selected_range(range, cx);
-            composer.replace(new, window, cx);
-            composer.set_selected_range(cursor..cursor, cx);
-            composer.end_undo_group();
-        });
         cx.notify();
     }
 
@@ -394,7 +427,7 @@ impl ChatView {
             button
                 .icon(color.into_iter().fold(icon, |icon, color| icon.text_color(color)))
                 .disabled(is_waiting && !is_on)
-                .on_click(cx.listener(|this, _, window, cx| this.dictate(window, cx))),
+                .on_click(cx.listener(|this, _, window, cx| this.dictate(false, window, cx))),
         )
     }
 
@@ -406,7 +439,7 @@ impl ChatView {
                 Button::new("write-down").outline().xsmall().flex_none().label(label).tooltip(tooltip);
             button
                 .disabled(!self.is_connected() && !self.is_listening())
-                .on_click(cx.listener(|this, _, window, cx| this.dictate(window, cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.dictate(false, window, cx)))
         };
         let service = self.speech.offer.dictates.as_ref().unwrap_or(&Service::Other);
         let (place, about) = service.hears();
@@ -424,6 +457,10 @@ impl ChatView {
                     recorder.seen();
                     color = theme.warning;
                     let (length, is_heard) = recorder.progress();
+                    let place = match self.speech.dictation.meant {
+                        Meant::Aside => format!("a question on the side, {place}"),
+                        _ => place.to_string(),
+                    };
                     let text = status(length, is_heard, &place);
                     let whole = format!("{text}\n{about}").into();
                     let done = act("Done", format!("Write it down (Enter or {KEY})").into(), cx);
@@ -473,6 +510,19 @@ impl ChatView {
     }
 }
 
+fn insert(field: &Entity<TextareaState>, said: &str, window: &mut Window, cx: &mut Context<ChatView>) {
+    field.update(cx, |field, cx| {
+        field.unmark_text(window, cx);
+        let (range, new) = words::insertion(&field.value(), field.cursor(), said);
+        let cursor = range.start + new.len();
+        field.begin_undo_group();
+        field.set_selected_range(range, cx);
+        field.replace(new, window, cx);
+        field.set_selected_range(cursor..cursor, cx);
+        field.end_undo_group();
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{super::answer::Unsent, *};
@@ -501,7 +551,8 @@ mod tests {
 
     #[test]
     fn words_go_with_a_chat_that_is_left() {
-        let said = || Said { take: Take::of(&[3000; 16_000]), note: None, was_sent: false, question: None };
+        let said =
+            || Said { take: Take::of(&[3000; 16_000]), note: None, was_sent: false, meant: Meant::Message };
         let mut dictation = Dictation::default();
         assert!(!dictation.has_words());
         for stage in [Stage::Held(said()), Stage::Writing(said(), Task::ready(()))] {
@@ -518,31 +569,43 @@ mod tests {
 
     #[test]
     fn a_chat_that_is_left_knows_what_the_words_are_for() {
-        let mut dictation = Dictation { question: Some("a".into()), ..Default::default() };
+        let mut dictation = Dictation { meant: Meant::Answer("a".into()), ..Default::default() };
         dictation.hold(Take::of(&[3000; 16_000]), "");
         let (said, _) = dictation.take();
         let left = Unsent { title: "New chat".into(), said, ..Default::default() };
         assert_eq!(left.title_if_said(), Some("New chat".into()), "the app asks before it is lost");
         let mut again = Dictation::default();
         again.put_back(left.said);
-        assert_eq!(again.question, Some("a".into()));
+        assert_eq!(again.meant, Meant::Answer("a".into()));
         assert_eq!(Unsent { text: "Hello".into(), ..Default::default() }.title_if_said(), None);
     }
 
     #[test]
     fn nothing_is_sent_while_words_are_missing() {
         let mut dictation = Dictation::default();
-        assert_eq!(dictation.blocks_sending(), None);
+        assert_eq!(dictation.blocks_sending(false), None);
         // It ended by itself, and the user didn't see that yet.
         dictation.hold(Take::of(&[3000; 16_000]), "More doesn't fit");
-        assert_eq!(dictation.blocks_sending(), Some(FIRST));
-        let said = Said { take: Take::of(&[3000; 16_000]), note: None, was_sent: false, question: None };
+        assert_eq!(dictation.blocks_sending(false), Some(FIRST));
+        let said =
+            Said { take: Take::of(&[3000; 16_000]), note: None, was_sent: false, meant: Meant::Message };
         dictation.stage = Stage::Writing(said.clone(), Task::ready(()));
-        assert!(dictation.blocks_sending().is_some());
+        assert!(dictation.blocks_sending(false).is_some());
         dictation.stage = Stage::Held(Said { was_sent: true, ..said });
-        assert_eq!(dictation.blocks_sending(), None, "what is typed can go out without it");
+        assert_eq!(dictation.blocks_sending(false), None, "what is typed can go out without it");
         assert!(!dictation.has_just_ended());
         dictation.ended_at = Some(Instant::now());
         assert!(dictation.has_just_ended());
+    }
+
+    #[test]
+    fn only_the_field_that_the_words_are_for_waits_for_them() {
+        let mut dictation = Dictation { meant: Meant::Aside, ..Default::default() };
+        dictation.hold(Take::of(&[3000; 16_000]), "More doesn't fit");
+        assert_eq!(dictation.blocks_sending(false), None, "a message has nothing to do with it");
+        assert_eq!(dictation.blocks_sending(true), Some(FIRST));
+        dictation.meant = Meant::Answer("a".into());
+        assert_eq!(dictation.blocks_sending(false), Some(FIRST));
+        assert_eq!(dictation.blocks_sending(true), None);
     }
 }
