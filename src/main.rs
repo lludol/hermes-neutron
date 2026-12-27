@@ -50,6 +50,7 @@ mod tiles;
 mod todo;
 mod transcript;
 mod usage;
+mod voice;
 mod words;
 mod work;
 mod workspace;
@@ -91,6 +92,7 @@ fn main() {
             cx.on_app_quit(|cx| {
                 device::end_all();
                 files::end_all();
+                voice::end_all();
                 files::Copies::of(cx).finish();
                 store::finish()
             })

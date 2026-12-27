@@ -48,6 +48,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/sign_ins.rs`, `src/sign_ins/`, `src/chat/sign_in.rs`, `src/workspace/sign_ins.rs` | [sign-ins.md](docs/agents/sign-ins.md) | what the app says about the sign-in of a provider, or how it is renewed |
 | `src/groups.rs`, `src/groups/`, `src/room.rs`, `src/room/`, `src/workspace/rooms.rs`, `src/store.rs` | [groups.md](docs/agents/groups.md) | groups, their agents, or the files with the arrangement of the tabs |
 | `src/files.rs`, `src/files/`, `src/refs.rs`, `src/suggest.rs`, `src/attachment.rs`, `src/chat/files_at.rs`, `src/room/files.rs`, `src/settings/opened.rs` | [files.md](docs/agents/files.md) | files in messages, or what is opened, saved or deleted on this computer |
+| `src/voice.rs`, `src/voice/`, `src/chat/dictate.rs`, `src/chat/aloud.rs` | [voice.md](docs/agents/voice.md) | the microphone, dictating, or reading an answer aloud |
 | `src/device.rs`, `src/screen.rs`, `src/shell.rs`, `src/chat/access.rs`, `src/workspace/closing.rs` | [computer.md](docs/agents/computer.md) | anything that Hermes can do on the user's computer |
 
 `src/chat.rs`, `src/workspace.rs` and `src/tiles.rs` belong to several parts, so go by what you change in them.

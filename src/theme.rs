@@ -102,6 +102,11 @@ pub fn stop_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/stop.svg"))
 }
 
+/// For what is read aloud.
+pub fn voice_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/volume-2.svg"))
+}
+
 /// For a command in the background. It stands still, since a server can run forever.
 pub fn terminal_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/terminal.svg"))

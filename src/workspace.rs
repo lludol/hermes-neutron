@@ -57,7 +57,7 @@ use std::{
     time::Duration,
 };
 
-gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find]);
+gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find, Dictate]);
 
 #[derive(Clone, Copy)]
 enum Shortcut {
@@ -65,12 +65,13 @@ enum Shortcut {
     CloseTab,
     NewChat,
     Find,
+    Dictate,
 }
 
 pub fn bind_keys(cx: &mut App) {
-    let [close, new, find] = match cfg!(target_os = "macos") {
-        true => ["cmd-w", "cmd-n", "cmd-f"],
-        false => ["ctrl-w", "ctrl-n", "ctrl-f"],
+    let [close, new, find, dictate] = match cfg!(target_os = "macos") {
+        true => ["cmd-w", "cmd-n", "cmd-f", "cmd-shift-d"],
+        false => ["ctrl-w", "ctrl-n", "ctrl-f", "ctrl-shift-d"],
     };
     cx.bind_keys([
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -80,6 +81,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(find, Find, None),
         // Text fields would search in themselves.
         KeyBinding::new(find, Find, Some("Input")),
+        KeyBinding::new(dictate, Dictate, None),
     ]);
 }
 
@@ -311,11 +313,13 @@ impl Workspace {
             });
         };
         let (next, previous, close, find) = (run.clone(), run.clone(), run.clone(), run.clone());
+        let dictate = run.clone();
         let app: &mut App = cx;
         app.on_action(move |_: &NextTab, cx| next(Shortcut::Go { is_before: false }, cx));
         app.on_action(move |_: &PreviousTab, cx| previous(Shortcut::Go { is_before: true }, cx));
         app.on_action(move |_: &CloseTab, cx| close(Shortcut::CloseTab, cx));
         app.on_action(move |_: &Find, cx| find(Shortcut::Find, cx));
+        app.on_action(move |_: &Dictate, cx| dictate(Shortcut::Dictate, cx));
         app.on_action(move |_: &NewChat, cx| run(Shortcut::NewChat, cx));
     }
 
@@ -348,13 +352,17 @@ impl Workspace {
             (_, Some(tab)) if was_covered => {
                 self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
             }
+            // The microphone is only for a chat that the user sees, so this comes after it was covered.
+            (Shortcut::Dictate, Some(Tab::Chat(chat))) => {
+                chat.update(cx, |chat, cx| chat.dictate_by_key(window, cx));
+            }
             (Shortcut::CloseTab, Some(tab)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.close(&tab, window, cx));
             }
             (Shortcut::Go { is_before }, Some(_)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
-            (Shortcut::Find, Some(Tab::Room(_) | Tab::Routine(_))) | (_, None) => {}
+            (Shortcut::Find | Shortcut::Dictate, Some(Tab::Room(_) | Tab::Routine(_))) | (_, None) => {}
         }
     }
 

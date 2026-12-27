@@ -73,7 +73,11 @@ impl Workspace {
         };
         let ends = titles(ChatView::is_using_computer).map(|titles| ask::what_ends(&titles));
         let sends = titles(ChatView::is_sending).map(|titles| ask::what_may_not_arrive(&titles, act));
-        let lost = ends.into_iter().chain(sends).collect::<Vec<_>>();
+        // A new chat, or one that was closed long ago, isn't kept, but what was said there still is.
+        let left = self.drafts.iter().filter(|(key, _)| is_it(key)).filter_map(|(_, it)| it.title_if_said());
+        let said = titles(ChatView::has_words).into_iter().flatten().chain(left).collect::<Vec<_>>();
+        let said = (!said.is_empty()).then(|| ask::what_was_said(&said));
+        let lost = ends.into_iter().chain(sends).chain(said).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))
     }
 
