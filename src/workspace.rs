@@ -16,10 +16,13 @@ use self::{
 };
 use crate::{
     api::{Refusal, Session},
-    chat::{ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, resend::Resends},
+    chat::{
+        ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, Wish, resend::Resends,
+    },
     config::{self, Machine},
     device::{self, Route},
     files::{self, Copies},
+    find::Searched,
     gateway::{self, Gateway, Offer},
     groups::Groups,
     ids::{ChatId, ProfileId, RequestId},
@@ -57,7 +60,7 @@ use std::{
     time::Duration,
 };
 
-gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find]);
+gpui::actions!(hermes, [NextTab, PreviousTab, CloseTab, NewChat, Find, AskAside, Dictate]);
 
 #[derive(Clone, Copy)]
 enum Shortcut {
@@ -65,21 +68,31 @@ enum Shortcut {
     CloseTab,
     NewChat,
     Find,
+    AskAside,
+    Dictate,
+}
+
+/// All keys of the app: for the next tab, the one before, and to close, begin, find, ask on the side and dictate.
+fn keys(is_mac: bool) -> [&'static str; 7] {
+    let [next, previous] = ["ctrl-tab", "ctrl-shift-tab"];
+    match is_mac {
+        true => [next, previous, "cmd-w", "cmd-n", "cmd-f", "cmd-b", "cmd-shift-d"],
+        false => [next, previous, "ctrl-w", "ctrl-n", "ctrl-f", "ctrl-b", "ctrl-shift-d"],
+    }
 }
 
 pub fn bind_keys(cx: &mut App) {
-    let [close, new, find] = match cfg!(target_os = "macos") {
-        true => ["cmd-w", "cmd-n", "cmd-f"],
-        false => ["ctrl-w", "ctrl-n", "ctrl-f"],
-    };
+    let [next, previous, close, new, find, aside, dictate] = keys(cfg!(target_os = "macos"));
     cx.bind_keys([
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-shift-tab", PreviousTab, None),
+        KeyBinding::new(next, NextTab, None),
+        KeyBinding::new(previous, PreviousTab, None),
         KeyBinding::new(close, CloseTab, None),
         KeyBinding::new(new, NewChat, None),
         KeyBinding::new(find, Find, None),
         // Text fields would search in themselves.
         KeyBinding::new(find, Find, Some("Input")),
+        KeyBinding::new(aside, AskAside, None),
+        KeyBinding::new(dictate, Dictate, None),
     ]);
 }
 
@@ -311,11 +324,14 @@ impl Workspace {
             });
         };
         let (next, previous, close, find) = (run.clone(), run.clone(), run.clone(), run.clone());
+        let (aside, dictate) = (run.clone(), run.clone());
         let app: &mut App = cx;
         app.on_action(move |_: &NextTab, cx| next(Shortcut::Go { is_before: false }, cx));
         app.on_action(move |_: &PreviousTab, cx| previous(Shortcut::Go { is_before: true }, cx));
         app.on_action(move |_: &CloseTab, cx| close(Shortcut::CloseTab, cx));
         app.on_action(move |_: &Find, cx| find(Shortcut::Find, cx));
+        app.on_action(move |_: &AskAside, cx| aside(Shortcut::AskAside, cx));
+        app.on_action(move |_: &Dictate, cx| dictate(Shortcut::Dictate, cx));
         app.on_action(move |_: &NewChat, cx| run(Shortcut::NewChat, cx));
     }
 
@@ -344,9 +360,19 @@ impl Workspace {
             (Shortcut::Find, Some(Tab::Chat(chat))) => {
                 chat.update(cx, |chat, cx| chat.open_finder(window, cx));
             }
+            (Shortcut::Find, Some(Tab::Room(room))) => {
+                room.update(cx, |room, cx| room.open_finder(window, cx));
+            }
             // Another page was in front of the chat.
             (_, Some(tab)) if was_covered => {
                 self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
+            }
+            (Shortcut::AskAside, Some(Tab::Chat(chat))) => {
+                chat.update(cx, |chat, cx| chat.toggle_side(window, cx));
+            }
+            // The microphone is only for a chat that the user sees, so this comes after it was covered.
+            (Shortcut::Dictate, Some(Tab::Chat(chat))) => {
+                chat.update(cx, |chat, cx| chat.dictate_by_key(window, cx));
             }
             (Shortcut::CloseTab, Some(tab)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.close(&tab, window, cx));
@@ -354,7 +380,9 @@ impl Workspace {
             (Shortcut::Go { is_before }, Some(_)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
-            (Shortcut::Find, Some(Tab::Room(_) | Tab::Routine(_))) | (_, None) => {}
+            (Shortcut::Find, Some(Tab::Routine(_)))
+            | (Shortcut::AskAside | Shortcut::Dictate, Some(Tab::Room(_) | Tab::Routine(_)))
+            | (_, None) => {}
         }
     }
 
@@ -525,6 +553,20 @@ impl Workspace {
         self.find(&key, cx)
     }
 
+    /// Does what a command in a chat wants from the rest of the app.
+    fn grant(&mut self, wish: &Wish, chat: &Entity<ChatView>, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = chat.read(cx);
+        let (key, title) = (chat.key.clone(), chat.title().clone());
+        match wish {
+            Wish::NewChat => _ = self.open_new(key.machine, key.profile, window, cx),
+            Wish::Usage => self.show_usage(true, cx),
+            Wish::Rename(name) => {
+                let chat = ChatRef { key, title };
+                self.sidebar.update(cx, |sidebar, cx| sidebar.rename(chat, name, window, cx));
+            }
+        }
+    }
+
     fn tiles_event(
         &mut self,
         _: &Entity<Tiles>,
@@ -539,9 +581,11 @@ impl Workspace {
             }
             TilesEvent::Closed(Tab::Room(room)) => self.leave_room(room, cx),
             TilesEvent::Closed(Tab::Routine(routine)) => self.leave_routine(routine, cx),
-            // A message that is on its way still has a place to come back to if it fails.
+            // A message that is on its way still has a place to come back to if it fails, and so has an answer on the side.
             TilesEvent::Closed(Tab::Chat(chat))
-                if !chat.read(cx).can_be_kept() && !chat.read(cx).is_sending() =>
+                if !chat.read(cx).can_be_kept()
+                    && !chat.read(cx).is_sending()
+                    && !chat.read(cx).can_hear_aside() =>
             {
                 self.leave(chat, cx)
             }
@@ -549,7 +593,9 @@ impl Workspace {
                 // Nobody would see what it does there.
                 chat.update(cx, |chat, cx| chat.close(cx));
                 self.kept.push(chat.clone());
-                let oldest = self.kept.iter().position(|chat| !chat.read(cx).is_sending());
+                // An answer on the side would come to nobody.
+                let is_needed = |chat: &ChatView| chat.is_sending() || chat.is_asked_aside();
+                let oldest = self.kept.iter().position(|chat| !is_needed(chat.read(cx)));
                 if let Some(oldest) = oldest.filter(|_| self.kept.len() > MAX_KEPT) {
                     let oldest = self.kept.remove(oldest);
                     self.leave(&oldest, cx);
@@ -1030,7 +1076,7 @@ impl Workspace {
         let connection = self.host(&chat.key.machine).and_then(|host| host.connection.clone());
         kept.update(cx, |kept, cx| {
             kept.set_title(chat.title.clone(), cx);
-            // Kept chats don't come back on their own after a lost connection.
+            // Most kept chats don't come back on their own after a lost connection.
             if let Some((gateway, session)) = connection.filter(|_| !kept.is_connected()) {
                 kept.connected(gateway, session, cx);
             }
@@ -1155,6 +1201,7 @@ impl Workspace {
         let chat = cx.new(|cx| ChatView::new(chat, window, cx));
         cx.subscribe_in(&chat, window, |this, chat, event, window, cx| {
             let text = match event {
+                ChatEvent::Wants(wish) => return this.grant(wish, chat, window, cx),
                 ChatEvent::Created => {
                     this.mark_active(cx);
                     return this.save_chats(cx);
@@ -1162,6 +1209,11 @@ impl Workspace {
                 ChatEvent::Sent => {
                     let key = chat.read(cx).key.clone();
                     return this.sidebar.update(cx, |sidebar, cx| sidebar.opened(&key, cx));
+                }
+                ChatEvent::OpenRoutine(routine) => return this.open_routine(routine, window, cx),
+                ChatEvent::RoutinesChanged => {
+                    let machine = chat.read(cx).key.machine.clone();
+                    return this.routines.update(cx, |routines, cx| routines.routines_changed(&machine, cx));
                 }
                 // An open chat says it itself.
                 ChatEvent::NotSent if !this.reopen(chat, cx) => return,
@@ -1179,14 +1231,21 @@ impl Workspace {
                 ChatEvent::Failed if chat.read(cx).stopped() == Some("Limit") => "Hermes reached a limit.",
                 ChatEvent::Failed => "Hermes ran into an error.",
                 ChatEvent::Asks => "Hermes needs your answer.",
+                ChatEvent::AnsweredAside => "Hermes is done with your question on the side.",
             };
-            if !window.is_window_active() {
+            // Nothing in the list or the tab says it.
+            let is_behind = matches!(event, ChatEvent::AnsweredAside) && !this.is_in_view(chat, cx);
+            if !window.is_window_active() || is_behind {
                 let (tag, title) = (tag(chat.read(cx).key.parts()), chat.read(cx).title().clone());
                 this.notify(tag, title, text, cx);
             }
         })
         .detach();
         chat
+    }
+
+    fn is_in_view(&self, chat: &Entity<ChatView>, cx: &App) -> bool {
+        !self.is_covered() && self.tiles.read(cx).in_view().iter().any(|tab| tab.chat() == Some(chat))
     }
 
     /// Shows a notification. The lock screen may show it, so one of a chat or a group says nothing of what Hermes
@@ -1245,7 +1304,11 @@ impl Workspace {
             host.needs_user = false;
             host.connection = Some((gateway.clone(), session.clone()));
         }
-        for chat in self.open_chats_of(id, cx) {
+        let mut chats = self.open_chats_of(id, cx);
+        // An answer on the side comes only to a chat that is followed.
+        let kept = self.kept.iter().filter(|chat| chat.read(cx).key.machine == *id);
+        chats.extend(kept.filter(|chat| chat.read(cx).can_hear_aside()).cloned());
+        for chat in chats {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
         for room in self.rooms_of(id, cx) {
@@ -1567,5 +1630,20 @@ impl Render for Workspace {
                 None if self.is_in_usage => side.child(self.usage.clone()),
                 None => side.child(self.tiles.clone()),
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn no_key_does_two_things() {
+        for is_mac in [false, true] {
+            let keys = keys(is_mac);
+            assert_eq!(HashSet::from(keys).len(), keys.len());
+            keys.iter().for_each(|key| _ = KeyBinding::new(key, Find, None));
+        }
     }
 }

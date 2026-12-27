@@ -39,9 +39,38 @@ impl Agent {
     }
 
     /// What it is called in a group of several machines.
-    fn label(&self) -> &str {
-        if &*self.place.profile == "default" { "Hermes" } else { &self.place.profile }
+    fn label(&self) -> String {
+        label(&self.place.profile, &self.machine_name)
     }
+}
+
+fn label(profile: &ProfileId, machine: &str) -> String {
+    let name = if &**profile == "default" { "Hermes" } else { profile };
+    shorten(&format!("{name} · {machine}"))
+}
+
+/// The place that a profile of the group's own machine gets among its `members`. Hermes keeps the name of an agent that
+/// left for only this agent, so the same profile always gets the same one, whoever else of this machine is there.
+pub fn join(profile: &ProfileId, machine: &str, members: &[Value]) -> Value {
+    let text = |member: &Value, name: &str| member[name].as_str().unwrap_or_default().to_lowercase();
+    let is_peer = |member: &&Value| member["target"]["kind"] == "peer";
+    let taken = members.iter().flat_map(|member| [text(member, "member_id"), text(member, "handle")]);
+    let handle = Names(taken.collect()).add(profile, "agent");
+    let is_taken = members.iter().any(|member| text(member, "member_id") == profile.to_lowercase());
+    let id = if is_taken { handle.clone() } else { profile.to_string() };
+    let mut member = seat(&id, profile, &handle);
+    if members.iter().any(|member| is_peer(&member)) {
+        member["display_name"] = label(profile, machine).into();
+    }
+    member
+}
+
+/// An agent on the machine that has the group.
+fn seat(id: &str, profile: &ProfileId, handle: &str) -> Value {
+    json!({
+        "member_id": id, "profile": profile, "handle": handle,
+        "target": {"kind": "local", "profile": profile},
+    })
 }
 
 /// What a profile says in `groups.capabilities`.
@@ -59,6 +88,11 @@ pub struct Abilities {
 }
 
 const UPDATE: &str = "Hermes is too old there";
+
+/// Why a profile can't take part in a group of its own machine.
+pub fn not_seated(profile: &ProfileId) -> String {
+    format!("Hermes doesn't let {profile} take part in groups")
+}
 
 impl Abilities {
     pub fn parse(profile: &ProfileId, answer: &Value) -> Self {
@@ -211,9 +245,7 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
         });
         let error = match (abilities.host, missing) {
             (Err(error), _) => error.to_owned(),
-            (Ok(()), Some(missing)) => {
-                format!("Hermes doesn't let {} take part in groups", missing.place.profile)
-            }
+            (Ok(()), Some(missing)) => not_seated(&missing.place.profile),
             (Ok(()), None) if !away.is_empty() && !abilities.hosts_guests => {
                 format!("Hermes on {} can't ask agents of other machines", agent.machine_name)
             }
@@ -232,17 +264,13 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
     let mut guests = Vec::new();
     let mut names = Names::default();
     let has_guests = !away.is_empty();
-    let display = |agent: &Agent| shorten(&format!("{} · {}", agent.label(), agent.machine_name));
     for agent in &local {
         let profile = &agent.place.profile;
         let handle = names.add(profile, "agent");
         names.0.insert(profile.to_lowercase());
-        let mut member = json!({
-            "member_id": profile, "profile": profile, "handle": handle,
-            "target": {"kind": "local", "profile": profile},
-        });
+        let mut member = seat(profile, profile, &handle);
         if has_guests {
-            member["display_name"] = display(agent).into();
+            member["display_name"] = agent.label().into();
         }
         members.push(member);
     }
@@ -251,7 +279,7 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
         let digest = own.guest.clone().map_err(str::to_owned)?;
         let handle = names.add(&agent.place.profile, &slug(&agent.machine_name));
         members.push(json!({
-            "member_id": handle, "profile": agent.place.profile, "handle": handle, "display_name": display(agent),
+            "member_id": handle, "profile": agent.place.profile, "handle": handle, "display_name": agent.label(),
             "target": {
                 "kind": "peer", "peer_id": own.installation, "installation_id": own.installation,
                 "profile": agent.place.profile, "capability_digest": digest,
@@ -266,7 +294,7 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
         });
     }
     let labels = picked.iter().map(|agent| match has_guests {
-        true => display(agent),
+        true => agent.label(),
         false => agent.place.profile.to_string(),
     });
     Ok(Draft {

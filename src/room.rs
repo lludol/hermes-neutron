@@ -4,6 +4,7 @@
 //! so what they ask of this computer finds no chat here, and the workspace refuses it.
 
 mod files;
+mod find;
 mod log;
 mod mention;
 pub mod outbox;
@@ -22,15 +23,17 @@ use crate::{
     ago::now,
     attachment::Attachment,
     chat::{Reply, Status, Unsent},
+    find::{Finder, Searched},
     gateway::{self, Gateway},
     groups::{
         Groups, GroupsEvent, is_final, reason,
-        rooms::{Room, RoomKey, RoomRef},
+        rooms::{Member, Room, RoomKey, RoomRef},
     },
     highlight,
     ids::MemberId,
     preferences::Preferences,
     refs::{self, Part},
+    theme::Theme,
 };
 use anyhow::{Error, Result, bail};
 use futures::{FutureExt, select_biased};
@@ -57,6 +60,9 @@ const SLOW_POLL: Duration = Duration::from_secs(20);
 /// Many changes at nearly the same time ask once.
 const ASK_DELAY: Duration = Duration::from_millis(150);
 
+/// The most events that Hermes gives for one question.
+const LARGE_PAGE: u64 = 500;
+
 /// If more events than this were missed, the room is read from its end again.
 const MAX_MISSED: u64 = 5 * PAGE;
 
@@ -81,6 +87,8 @@ pub struct RoomView {
     problem: Option<SharedString>,
     /// Who takes part, once that is known.
     room: Option<Room>,
+    /// The agents that left it, as far as the log says who they were.
+    former: Vec<Member>,
     state: State,
     log: Log,
     items: Vec<Item>,
@@ -115,6 +123,7 @@ pub struct RoomView {
     /// The agents of other machines that the room is being connected to, or why that didn't work.
     seating: HashMap<MemberId, Option<SharedString>>,
     ticking: Option<Task<()>>,
+    finder: Option<Finder>,
 }
 
 impl EventEmitter<RoomEvent> for RoomView {}
@@ -170,6 +179,7 @@ impl RoomView {
             this.redraw(cx);
         })
         .detach();
+        cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
         cx.subscribe(&groups, |this, _, event, cx| {
             if matches!(event, GroupsEvent::Changed(room) if *room == this.key.id) {
                 this.ask.try_send(()).ok();
@@ -190,6 +200,7 @@ impl RoomView {
             gateway: None,
             problem: None,
             room: None,
+            former: Vec::new(),
             state: State::default(),
             log: Log::default(),
             items: Vec::new(),
@@ -215,7 +226,14 @@ impl RoomView {
             answering: None,
             seating: HashMap::new(),
             ticking: None,
+            finder: None,
         }
+    }
+
+    /// Who said something here, also if this agent has left.
+    fn author(&self, id: &str) -> Option<&Member> {
+        let now = self.room.as_ref().and_then(|room| room.member(id));
+        now.or_else(|| self.former.iter().find(|member| *member.id == *id))
     }
 
     pub fn groups(&self) -> &Entity<Groups> {
@@ -410,6 +428,9 @@ impl RoomView {
             self.log.start(self.state.epoch, after);
             // The numbers can mean other events now.
             self.replies.clear();
+            if let Some(finder) = &mut self.finder {
+                finder.forget();
+            }
             self.older_error = None;
         }
         // The pages were checked before they came here.
@@ -432,6 +453,8 @@ impl RoomView {
         let (key, answer) = (self.key.clone(), read.answer);
         self.groups.update(cx, |groups, cx| groups.take_state(&key, &answer, cx));
         self.tick(cx);
+        // The search may have ended without a connection.
+        self.search_again(cx);
         let status = self.status();
         match (before.0, status) {
             (Status::Idle | Status::Working, Status::Waiting) if was_read => cx.emit(RoomEvent::Asks),
@@ -463,6 +486,7 @@ impl RoomView {
         }
         let Some(room) = &self.room else { return };
         let paused = self.pause(cx);
+        self.former = self.log.former(room);
         let mut items = self.log.items(room, paused.as_deref());
         items.extend(self.sending(cx).and_then(Message::item));
         let (old, new) = difference(&self.items, &items);
@@ -484,6 +508,7 @@ impl RoomView {
             }
         });
         self.messages.update(cx, |_, cx| cx.notify());
+        self.search_again(cx);
         cx.notify();
     }
 
@@ -494,8 +519,10 @@ impl RoomView {
         let Some(gateway) = self.gateway.clone().filter(|_| is_ready && before > 0) else { return };
         self.is_reading_older = true;
         let (key, epoch) = (self.key.clone(), self.log.epoch);
+        // A search reads all of them.
+        let count = if self.finder.is_some() { LARGE_PAGE } else { PAGE };
         cx.spawn(async move |this, cx| {
-            let result = read_pages(&gateway, &key, epoch, before.saturating_sub(PAGE), before).await;
+            let result = read_pages(&gateway, &key, epoch, before.saturating_sub(count), before).await;
             this.update(cx, |this, cx| {
                 this.is_reading_older = false;
                 // The log may have started anew meanwhile.
@@ -728,7 +755,7 @@ async fn read_pages(
     let mut pages = Vec::new();
     while log.cursor() < end {
         let before = log.cursor();
-        let limit = PAGE.min(end - before);
+        let limit = LARGE_PAGE.min(end - before);
         let params = json!({"profile": key.profile, "room_id": key.id, "since_seq": before, "limit": limit});
         let page = gateway.call("groups.log", params).await?;
         if page["authority"]["epoch"].as_u64().is_some_and(|it| it != epoch) {

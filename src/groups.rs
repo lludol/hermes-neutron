@@ -2,15 +2,20 @@
 
 pub mod agents;
 mod change;
+mod members;
 mod new;
+mod notes;
 pub mod rooms;
 pub mod setup;
 
 pub use change::add_group_menu;
+pub use members::what_changed;
 
 use self::{
+    agents::{LEAST, MOST},
     change::Changes,
     new::{NewGroup, NewGroupEvent},
+    notes::Notes,
     rooms::{Room, RoomKey, RoomRef},
     setup::{Calls, Failure, Guest, Machines, Place, Plan, Unsaved},
 };
@@ -76,7 +81,7 @@ pub enum GroupsEvent {
     MachinesChanged,
     /// Something happened to the message that is on its way to this room.
     Sending(RoomId),
-    /// This room is being renamed or deleted, or that ended.
+    /// This room is being renamed, changed or deleted, or that ended.
     Changed(RoomId),
     /// There is something else to say below the list.
     Noticed,
@@ -97,7 +102,7 @@ pub struct Unfinished {
     unsent: BTreeMap<RoomId, Unsent>,
     /// When this app last let a room ask an agent of another machine, by both.
     seated: BTreeMap<String, f64>,
-    /// When this app renamed a room, and the last change before that.
+    /// When this app renamed a room or gave it other agents, and the last change before that.
     renamed: BTreeMap<RoomId, (f64, f64)>,
 }
 
@@ -151,6 +156,10 @@ struct Machine {
     has_groups: Option<bool>,
     /// Whether it can rename and delete them.
     can_change: bool,
+    /// Whether it can give them other agents.
+    can_change_agents: bool,
+    /// Whether its groups have a purpose and notes.
+    has_notes: bool,
     installation: String,
     rooms: Vec<Room>,
     /// Why the last question failed. The rooms are older then.
@@ -201,6 +210,8 @@ pub struct Groups {
     active: HashSet<RoomId>,
     selected: Option<RoomKey>,
     changes: Changes,
+    /// The purposes and notes that the user changes, or didn't save yet.
+    notes: HashMap<RoomId, Entity<Notes>>,
     /// The room whose menu was opened last. Its tooltip would cover the menu.
     menu: Option<RoomId>,
     /// What didn't work, which is said below the list.
@@ -237,6 +248,7 @@ impl Groups {
             active: HashSet::new(),
             selected: None,
             changes: Changes::default(),
+            notes: HashMap::new(),
             menu: None,
             notice: None,
             new: None,
@@ -282,6 +294,8 @@ impl Groups {
                 shown: Vec::new(),
                 has_groups: None,
                 can_change: false,
+                can_change_agents: false,
+                has_notes: false,
                 installation: String::new(),
                 rooms: Vec::new(),
                 error: None,
@@ -602,6 +616,23 @@ impl Groups {
     /// Whether the user has to decide what becomes of a message to a room.
     fn is_undecided(&self, room: &Room) -> bool {
         self.outbox.get(&room.key.id).is_some_and(Message::is_undecided)
+    }
+
+    /// Tries once more to save the messages, if there are any that Hermes may not have.
+    pub fn save_again(&mut self) -> Option<Saving> {
+        (!self.outbox.saved().is_empty()).then(|| self.save_unfinished())
+    }
+
+    /// The groups whose messages end with the app if the disk has only this, and those where only their files do.
+    pub fn only_here(&self, disk: &Unfinished) -> [Vec<SharedString>; 2] {
+        let (words, files) = self.outbox.only_here(&disk.unsent);
+        [words, files].map(|messages| {
+            let title = |room: &RoomRef| self.title_of(room);
+            let titles = messages.iter().map(|it| it.unsent.room.as_ref().map_or("A group".into(), title));
+            let mut titles = titles.collect::<Vec<_>>();
+            titles.sort();
+            titles
+        })
     }
 
     fn save_unfinished(&mut self) -> Saving {
@@ -1124,6 +1155,8 @@ async fn follow(
                             let installation = capabilities["authority_gateway_id"].as_str();
                             machine.installation = installation.unwrap_or_default().to_owned();
                             machine.can_change = change::can_change(&capabilities);
+                            machine.can_change_agents = members::can_change(&capabilities);
+                            machine.has_notes = notes::has_notes(&capabilities);
                             // The page is there while the groups are still being read.
                             machine.has_groups.get_or_insert(true);
                             this.clean_up(&id, cx);

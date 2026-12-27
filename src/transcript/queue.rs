@@ -2,11 +2,12 @@
 //! and Hermes doesn't say when it reads that. A turn that Hermes lost holds them up.
 
 use super::{
-    Change, Entry, Event, Item, Phase, Taken, ToolState, Transcript, list,
+    Change, Entry, Event, Item, Phase, Taken, ToolState, Transcript, list, prompted,
     stored::{news, text_of},
     string,
 };
 use crate::{
+    goal,
     ids::{AdmissionId, SubmissionId},
     refs,
 };
@@ -54,19 +55,26 @@ impl Queued {
         }
     }
 
+    pub(super) fn command(submission: &SubmissionId, text: String) -> Self {
+        Self { item: Item::Said(text.clone()), ..Self::new(submission, text) }
+    }
+
     pub(super) fn parse(row: &Value) -> Self {
         let text = string(row, "text").to_owned();
         let item = if string(row, "display_kind") == "hidden" {
             Item::Notice("Setup note".into())
         } else if row["automation"] == Value::Bool(true) {
             news(&text)
+        } else if let Some(typed) = prompted::as_typed(&text).or_else(|| prompted::skill_as_typed(&text)) {
+            Item::Said(typed)
         } else {
             Item::User(text)
         };
+        let is_command = matches!(item, Item::Said(_));
         // Hermes hands over only the text, and reads the files that it names only at the start of a turn.
         let raw = string(row, "text");
         let can = |control: &str| list(&row["controls"]).any(|it| it == control);
-        let can_push = can("steer") && !has_files(raw);
+        let can_push = can("steer") && !has_files(raw) && !is_command;
         // It takes a picture only right after it was uploaded.
         let has_pictures = || refs::split_kept(raw).0.iter().any(|it| it.is_seen);
         let can_replace = can("replace") && matches!(item, Item::User(_)) && !has_pictures();
@@ -86,9 +94,14 @@ impl Queued {
 
     pub fn text(&self) -> &str {
         match &self.item {
-            Item::User(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
+            Item::User(text) | Item::Said(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
             _ => "",
         }
+    }
+
+    /// Whether it can be a reply to one message. Hermes only says that by what it lets nobody do with it.
+    pub(super) fn may_have_quote(&self) -> bool {
+        self.is_listed && self.has_controls && self.can_replace && !self.can_push
     }
 
     /// Why it can't be pushed. The reasons are those of `queued_controls` in `gateway/session_queued_controls.py` of
@@ -107,6 +120,7 @@ impl Queued {
             }
             Item::User(_) if self.can_replace => Some("Its quote would get lost. So it waits for its turn."),
             Item::User(_) => Some("Hermes takes this message only in its own turn."),
+            Item::Said(_) => Some("Hermes runs a command only in its own turn."),
             _ => Some("Only your own messages can be pushed. This one waits for its turn."),
         }
     }
@@ -120,6 +134,7 @@ impl Queued {
                 Some("A message with a picture can't be changed, since the picture would get lost.")
             }
             Item::User(_) => Some("Hermes can't change this message."),
+            Item::Said(_) => Some("A command can't be changed while it waits."),
             _ => Some("Only your own messages can be changed."),
         }
     }
@@ -160,6 +175,7 @@ impl Transcript {
                 // Its turn has started already, and nobody could tell that it was this one's.
                 self.is_stale = true;
                 let change = self.insert(self.reply_place(), queued.item);
+                self.quote_newest(submission);
                 if let Some(begun) = &mut self.begun {
                     (begun.last, begun.is_shown) = (Some(self.next_key), true);
                 }
@@ -310,6 +326,9 @@ impl Transcript {
         let rows = &*self.without_replaced(rows);
         self.has_queue = true;
         self.follow_edited(rows);
+        let mut started = rows.iter().filter(|row| string(row, "status") == "started" && !is_pushed(row));
+        let is_run = |row: &Value| goal::is_run(string(row, "input_id"));
+        self.is_run = started.next().is_some_and(is_run) && started.all(is_run);
         self.is_paused = state["queue_held"].as_bool().unwrap_or(false);
         let before = self.lost.take();
         self.lost = rows.iter().find(|row| string(row, "status") == "unknown").map(Lost::parse);
@@ -414,6 +433,7 @@ fn has_files(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quote::Quote;
     use crate::transcript::tests::{
         assistant, delta, event, follow, info, items, queue, running, sending, starts, stops_at_limit,
         turn_ends, waiting, working,
@@ -435,6 +455,61 @@ mod tests {
         // Nobody here sent this one.
         chat.apply(&event("message.start", json!({})));
         assert!(chat.is_stale);
+    }
+
+    fn quote_of_row(row: i64) -> Quote {
+        let quote = json!({"author": "assistant", "excerpt": "Hello.", "message_id": "m", "row_id": row});
+        Quote::parse(&quote).unwrap()
+    }
+
+    fn quotes(chat: &Transcript) -> Vec<Option<Quote>> {
+        chat.entries().iter().map(|entry| entry.quote.clone()).collect()
+    }
+
+    /// A quote stays with its message, whether that is sent at once, waits here or waits in the queue of Hermes.
+    #[test]
+    fn a_message_keeps_what_it_answers() {
+        let (one, two) = (quote_of_row(1), quote_of_row(2));
+        let mut chat = Transcript::default();
+        chat.set_quote(&"one".into(), Some(one.clone()));
+        chat.send(&"one".into(), "one".into(), 1.);
+        assert_eq!(quotes(&chat), [Some(one.clone())]);
+        chat.apply(&event(
+            "message.start",
+            json!({"user_submission_id": "one", "user_prompt_deferred": true}),
+        ));
+        chat.set_quote(&"two".into(), Some(two.clone()));
+        chat.send(&"two".into(), "two".into(), 2.);
+        let mut row = waiting("two", "queued");
+        row["controls"] = json!(["replace"]);
+        chat.apply(&event("session.info", json!({"running": true, "pending": [row]})));
+        assert_eq!(chat.quote_of(&"two".into()), Some(&two));
+        let stored = json!({"user_row_id": 5, "final_assistant_row_id": 6});
+        let end = json!({"text": "1", "status": "complete", "persisted_turn": stored});
+        chat.apply(&event("message.complete", end));
+        // The rows of the turn are known without reading the chat again.
+        assert_eq!(chat.entries().iter().map(|it| it.row).collect::<Vec<_>>(), [Some(5), Some(6)]);
+        let start = json!({"user_submission_id": "two", "user_prompt_deferred": true});
+        chat.apply(&Event { message: Some("id-two".into()), ..event("message.start", start) });
+        assert_eq!(quotes(&chat), [Some(one), None, Some(two)]);
+        assert!(!chat.is_stale);
+        // It was taken away.
+        chat.set_quote(&"two".into(), None);
+        assert_eq!(chat.quote_of(&"two".into()), None);
+    }
+
+    /// The queue doesn't tell what a message of another app answers. So the rows have to be read.
+    #[test]
+    fn asks_for_the_quote_of_another_app() {
+        for (controls, is_quoted) in [(json!(["replace"]), true), (json!(["steer", "replace"]), false)] {
+            let mut chat = Transcript::default();
+            let mut row = waiting("other", "queued");
+            row["controls"] = controls;
+            chat.apply(&event("session.info", json!({"running": true, "pending": [row]})));
+            let start = event("message.start", json!({}));
+            chat.apply(&Event { message: Some("id-other".into()), ..start });
+            assert_eq!(chat.is_stale, is_quoted);
+        }
     }
 
     #[test]

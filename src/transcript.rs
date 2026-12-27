@@ -3,13 +3,20 @@
 
 mod edited;
 mod prompt;
+mod prompted;
 mod queue;
+mod routine;
 mod stored;
 
 use crate::{
     ago::now,
+    commands,
     failure::{self, Failure, Turn},
+    goal,
     ids::{AdmissionId, ChatId, RequestId, SubmissionId},
+    quote::Quote,
+    refs,
+    routines::saved::Call,
 };
 use edited::Edited;
 pub use edited::Fate;
@@ -17,9 +24,9 @@ pub use prompt::{Prompt, PromptKind, Secret};
 use queue::is_pushed;
 pub use queue::{Lost, Queued};
 use serde_json::Value;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 pub use stored::{
-    has_news, has_only_failed, is_submission, last_question, last_row, last_user_message, questions,
+    has_news, has_only_failed, is_submission, last_question, last_row, last_user_message, questions, quote,
 };
 use stored::{live_message, notice, said, with_files};
 
@@ -111,6 +118,8 @@ pub struct Tool {
     /// The arguments and the result.
     pub detail: String,
     pub state: ToolState,
+    /// What it did to a routine.
+    pub routine: Option<Box<Call>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,6 +134,10 @@ pub struct Entry {
     /// Names the entry for as long as it is shown, since its index can change.
     pub key: u64,
     pub item: Item,
+    /// Hermes' number for the stored row that it is from, once that is known.
+    pub row: Option<i64>,
+    /// What it answers, if the user replied to one message.
+    pub quote: Option<Quote>,
 }
 
 /// A message that the running turn has read. Hermes lists it until the turn ends, and only then says whether that is
@@ -219,6 +232,8 @@ pub struct Transcript {
     is_question: bool,
     /// It answers news of Hermes too.
     has_news: bool,
+    /// The running turn is a run of a loop and answers nobody, as far as Hermes said what it is.
+    pub is_run: bool,
     /// Where the running turn began, if this app saw that.
     begun: Option<Begun>,
     /// The gateway tells its queue, and so what it calls a message before the turn of that message starts.
@@ -234,10 +249,12 @@ pub struct Transcript {
     thinking: Option<usize>,
     status: Option<Note>,
     results: Vec<BackgroundResult>,
+    /// What the messages answer that this app has sent, since the queue of Hermes doesn't say it.
+    quotes: HashMap<SubmissionId, Quote>,
 }
 
-/// What a task in the background had to say, which was started with `/bg` in another app, or what became of
-/// new routines. Hermes sends it once and doesn't store it.
+/// What a task in the background had to say, which was started with `/bg` in another app, what became of new
+/// routines, or what a command said. Hermes sends it once and doesn't store it.
 struct BackgroundResult {
     id: String,
     /// When it came, in seconds since the Unix epoch.
@@ -332,6 +349,19 @@ impl Transcript {
         self.add_result(String::new(), vec![Item::Notice(text)], at);
     }
 
+    /// Adds what a command said, which Hermes doesn't store. It comes after a reply that is being written.
+    pub fn add_output(&mut self, command: String, text: String) -> Vec<Change> {
+        let item =
+            if text.is_empty() { Item::Notice("It said nothing".into()) } else { Item::Assistant(text) };
+        self.add_result(String::new(), vec![notice(&command), item], now());
+        self.show_results()
+    }
+
+    /// Whether something waits until a reply is written.
+    pub fn has_hidden_results(&self) -> bool {
+        self.results.iter().any(|it| it.shown.is_none())
+    }
+
     /// The event of a result can come twice.
     fn add_result(&mut self, id: String, items: Vec<Item>, at: f64) {
         if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
@@ -351,7 +381,7 @@ impl Transcript {
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
         (self.turn, self.begun) = (None, None);
-        self.misses_question = false;
+        (self.misses_question, self.is_run) = (false, false);
         self.has_queue = snapshot["pending"].is_array();
         if self.has_queue {
             // The gateway doesn't know what is still being sent. That comes, or it fails, which says so.
@@ -412,9 +442,37 @@ impl Transcript {
         }
     }
 
+    /// Remembers what a message answers that is about to go out.
+    pub fn set_quote(&mut self, submission: &SubmissionId, quote: Option<Quote>) {
+        match quote {
+            Some(quote) => _ = self.quotes.insert(submission.clone(), quote),
+            None => _ = self.quotes.remove(submission),
+        }
+    }
+
+    /// What a message of the queue answers, if this app has sent it.
+    pub fn quote_of(&self, submission: &SubmissionId) -> Option<&Quote> {
+        self.quotes.get(submission)
+    }
+
+    /// The entry that is the newest one is this message.
+    fn quote_newest(&mut self, submission: &SubmissionId) {
+        let quote = self.quotes.get(submission).cloned();
+        let newest = self.entries.iter_mut().rev().find(|entry| entry.key == self.next_key);
+        newest.into_iter().for_each(|entry| entry.quote = quote.clone());
+    }
+
     /// Shows a message that the user sends. It waits if a turn is running or lost, or others wait already.
     pub fn send(&mut self, submission: &SubmissionId, text: String, now: f64) -> Vec<Change> {
-        let message = Queued::new(submission, text);
+        self.send_message(Queued::new(submission, text), now)
+    }
+
+    /// The same for a command that Hermes makes a longer message of. Only what the user typed is shown.
+    pub fn send_command(&mut self, submission: &SubmissionId, text: String, now: f64) -> Vec<Change> {
+        self.send_message(Queued::command(submission, text), now)
+    }
+
+    fn send_message(&mut self, message: Queued, now: f64) -> Vec<Change> {
         if self.phase != Phase::Idle || self.lost.is_some() || !self.queued.is_empty() {
             self.queued.push_back(message);
             return Vec::new();
@@ -422,6 +480,7 @@ impl Transcript {
         self.phase = Phase::Sending;
         self.started_at = Some(now);
         let change = self.push(message.item.clone());
+        self.quote_newest(&message.submission);
         self.sending = Some((message, self.next_key));
         vec![change]
     }
@@ -485,10 +544,22 @@ impl Transcript {
         if count == 0 {
             return self.join_messages(&rows).into_iter().collect();
         }
+        let is_shown = begun.is_shown;
+        // The start of a turn for a goal or a loop says nothing about it.
+        if let [row] = rows[..]
+            && !is_shown
+            && goal::is_own_turn(string(row, "input_id"))
+        {
+            let change = self.insert(self.reply_place(), Queued::parse(row).item);
+            (self.misses_question, self.is_stale) = (false, true);
+            if let Some(begun) = &mut self.begun {
+                (begun.last, begun.is_shown) = (Some(self.next_key), true);
+            }
+            return vec![change];
+        }
         if self.has_news || count == rows.len() {
             return Vec::new();
         }
-        let is_shown = begun.is_shown;
         let own = |row: &Value| self.queued.iter().find(|it| &*it.submission == string(row, "input_id"));
         let others = rows.iter().filter(|row| !is_shown || !is_first(row));
         let items = others
@@ -580,6 +651,18 @@ impl Transcript {
             Item::User(text) => Some((index, text)),
             _ => None,
         }
+    }
+
+    /// Whether the last message is one that Hermes made of a command, or joined from several.
+    pub fn ends_with_command(&self) -> bool {
+        let mut entries = self.entries.iter().rev();
+        let last = entries.find(|entry| matches!(entry.item, Item::User(_) | Item::Said(_)));
+        last.is_some_and(|entry| matches!(entry.item, Item::Said(_)))
+    }
+
+    /// Whether nothing waits but turns of a goal or a loop. Its own line says that it goes on.
+    pub fn begins_by_itself(&self) -> bool {
+        !self.is_paused && self.queued.iter().all(|it| goal::is_own_turn(&it.submission))
     }
 
     /// How many messages of the user are here.
@@ -856,6 +939,12 @@ impl Transcript {
         self.is_question = !is_there && queued.as_ref().is_some_and(|it| matches!(it.item, Item::User(_)));
         // Without its name, it could be one that this app has just sent.
         let is_foreign = submission.is_some() || self.queued.iter().all(|it| it.id.is_some());
+        // The queue doesn't say what a message of another app answers, and here only its rows do.
+        let own = queued.as_ref().map(|it| it.submission.clone());
+        let is_quoted = queued.as_ref().is_some_and(Queued::may_have_quote);
+        let is_late = payload["user_prompt_deferred"] == true;
+        let is_known = own.as_ref().is_none_or(|it| self.quotes.contains_key(it));
+        self.is_stale |= !is_known && (is_quoted || is_late);
         let items = match queued {
             _ if is_there => {
                 self.is_stale = true;
@@ -883,6 +972,12 @@ impl Transcript {
         };
         let is_shown = is_there || !items.is_empty();
         changes.extend(items.into_iter().map(|item| self.push(item)).collect::<Vec<_>>());
+        if !is_there
+            && is_shown
+            && let Some(own) = &own
+        {
+            self.quote_newest(own);
+        }
         let last = self.entries.last().map(|entry| entry.key);
         if !is_there && is_shown {
             self.asked = submission.cloned().zip(last);
@@ -959,6 +1054,7 @@ impl Transcript {
         if status != "error" && !payload["response_previewed"].as_bool().unwrap_or(false) {
             changes = self.settle_reply(Default::default(), &text);
         }
+        self.name_rows(&payload["persisted_turn"]);
         let interrupted = status == "interrupted";
         let failure = (status == "error").then(|| {
             let text = if text.trim().is_empty() { "The turn failed.".into() } else { text };
@@ -974,6 +1070,20 @@ impl Transcript {
             changes.push(self.push(notice(warning)));
         }
         changes
+    }
+
+    /// Hermes says in which rows it stored the message and its answer, so that a reply to them finds them again.
+    fn name_rows(&mut self, stored: &Value) {
+        let question = self.begun.as_ref().filter(|it| it.is_shown).and_then(|it| it.last);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| Some(entry.key) == question) {
+            entry.row = stored["user_row_id"].as_i64().or(entry.row);
+        }
+        let place = self.reply_place();
+        let is_reply = |entry: &Entry| matches!(entry.item, Item::Assistant(_)) && !self.is_result(entry);
+        let reply = self.entries.iter().rposition(is_reply).filter(|index| *index >= place);
+        if let (Some(index), Some(row)) = (reply, stored["final_assistant_row_id"].as_i64()) {
+            self.entries[index].row = Some(row);
+        }
     }
 
     /// Why the current turn failed, from the event that ends it.
@@ -1013,6 +1123,7 @@ impl Transcript {
         self.started_at = None;
         // The turn may have answered more than this app knows.
         let is_told = self.begun.take().is_none_or(|begun| begun.is_told);
+        self.is_run = false;
         self.is_stale |= self.has_queue && !is_told;
         // What Hermes does in the background can still wait for this computer. It says so when it gives up.
         self.prompts.retain(Prompt::is_command);
@@ -1083,6 +1194,15 @@ impl Transcript {
     }
 
     /// Whether it is what a task in the background had to say.
+    /// Whether an entry is a command of the user or what one said. A reply to it makes no sense: Hermes has another text
+    /// for the first, and nothing of the second.
+    pub fn is_of_command(&self, entry: &Entry) -> bool {
+        match &entry.item {
+            Item::Said(text) => commands::split(&refs::split_message(text).1).is_some(),
+            _ => self.results.iter().any(|it| it.id.is_empty() && it.shown == Some(entry.key)),
+        }
+    }
+
     fn is_result(&self, entry: &Entry) -> bool {
         self.results.iter().any(|it| it.shown == Some(entry.key))
     }
@@ -1095,7 +1215,7 @@ impl Transcript {
 
     fn entry(&mut self, item: Item) -> Entry {
         self.next_key += 1;
-        Entry { key: self.next_key, item }
+        Entry { key: self.next_key, item, row: None, quote: None }
     }
 }
 
@@ -1114,6 +1234,8 @@ impl Tool {
         if let Some(result) = result {
             detail.push_str(&format!("\n{result}"));
         }
+        let answer = [&value["result"], &value["content"]].into_iter().find(|it| !it.is_null());
+        let routine = Call::parse(string(value, "name"), &value["args"], answer.unwrap_or(&Value::Null));
         if detail.len() > MAX_DETAIL {
             detail.truncate(detail.floor_char_boundary(MAX_DETAIL));
             detail.push('…');
@@ -1124,6 +1246,7 @@ impl Tool {
             summary: one_line(string(value, "context")),
             detail: detail.trim().to_owned(),
             state,
+            routine: routine.filter(|_| state != ToolState::Running).map(Box::new),
         }
     }
 }
@@ -1217,7 +1340,6 @@ pub fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{stored::news, *};
-    use crate::refs;
     use serde_json::json;
 
     pub fn event(kind: &str, payload: Value) -> Event {
@@ -1759,6 +1881,55 @@ mod tests {
         assert!(!chat.is_question && chat.is_stale);
     }
 
+    /// Hermes says what a turn for a goal is about only beside its start.
+    #[test]
+    fn a_turn_for_a_goal_says_so_before_its_reply() {
+        let row = |status: &str| {
+            json!({
+                "admission_id": "id-g", "input_id": r#"["goal-continuation","a","1"]"#, "status": status,
+                "text": "[Continuing toward your standing goal]\nGoal: Tidy up", "automation": true,
+            })
+        };
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": false, "pending": [row("queued")]}), &[], None);
+        assert!(chat.begins_by_itself());
+        follow(&mut chat, &[starts("id-g", ""), delta(0, 0, "Hi"), running(json!([row("started")]))]);
+        let shown = items(&chat);
+        assert!(matches!(&shown[..], [Item::News { .. }, Item::Assistant { .. }]), "{shown:?}");
+        assert!(!chat.is_question && !chat.is_run);
+        // It is there once, however often Hermes says it.
+        follow(&mut chat, &[running(json!([row("started")]))]);
+        assert_eq!(items(&chat), shown);
+
+        let mut chat = Transcript::default();
+        chat.join(&json!({"running": false, "pending": [waiting("one", "queued")]}), &[], None);
+        assert!(!chat.begins_by_itself());
+    }
+
+    /// Only a run of a loop ends with it, also if the chat was opened in the middle of the turn.
+    #[test]
+    fn knows_whether_the_turn_is_a_run_of_a_loop() {
+        let run = |status: &str| {
+            json!({
+                "admission_id": "id-l", "input_id": r#"["loop-tick","a","1"]"#, "status": status,
+                "text": "[/loop wakeup #2, every 5m]", "automation": true,
+            })
+        };
+        let opened = |rows: Value| {
+            let mut chat = Transcript::default();
+            chat.join(&json!({"running": true, "pending": rows}), &[], None);
+            chat
+        };
+        assert!(opened(json!([run("started")])).is_run);
+        // It waits for the end of an answer to the user.
+        let mut chat = opened(json!([waiting("one", "started"), run("queued")]));
+        assert!(!chat.is_run);
+        follow(&mut chat, &[running(json!([run("started")]))]);
+        assert!(chat.is_run);
+        chat.join(&json!({"running": true}), &[], None);
+        assert!(!chat.is_run);
+    }
+
     /// The start of a turn as Hermes says it since 1.1.1, with the message that it answers.
     fn starts_with(name: &str, text: &str, files: &[&str]) -> Event {
         let mut payload = json!({"turn_id": "t", "user_submission_id": name});
@@ -2196,6 +2367,39 @@ mod tests {
         ]);
         assert_eq!(items(&chat).len(), 6);
         assert_eq!((&items(&chat)[2], &items(&chat)[5]), (&assistant("42"), &Item::User("two".into())));
+    }
+
+    /// A command is shown as it was typed, also while it waits, and what one says comes after the reply that runs.
+    #[test]
+    fn shows_commands_and_what_they_say() {
+        let mut chat = Transcript::default();
+        chat.send(&"one".into(), "Hi".into(), 1.);
+        assert!(!chat.ends_with_command());
+        assert!(chat.send_command(&"two".into(), "/plan a trip".into(), 2.).is_empty());
+        assert_eq!(chat.queued[0].item, Item::Said("/plan a trip".into()));
+        assert!(chat.queued[0].why_not_pushed().is_some() && chat.queued[0].why_not_changed().is_some());
+
+        let mut chat = Transcript::default();
+        chat.send_command(&"one".into(), "/plan a trip".into(), 1.);
+        assert_eq!(items(&chat), [Item::Said("/plan a trip".into())]);
+        assert!(chat.ends_with_command() && chat.last_question().is_none());
+        let start = json!({"turn_id": "t", "user_submission_id": "one", "user_text": "The long text"});
+        chat.apply(&event("message.start", start));
+        chat.apply(&delta(0, 0, "Day one"));
+        chat.add_output("/status".into(), "Fine".into());
+        assert!(chat.has_hidden_results());
+        chat.apply(&event("message.complete", json!({"turn_id": "t", "text": "Day one"})));
+        let output = [Item::Notice("/status".into()), assistant("Fine")];
+        assert!(!chat.has_hidden_results());
+        assert_eq!(items(&chat)[2..], output);
+        chat.add_output("/diff".into(), String::new());
+        assert_eq!(items(&chat)[4..], [Item::Notice("/diff".into()), Item::Notice("It said nothing".into())]);
+        assert_eq!(items(&chat)[0], Item::Said("/plan a trip".into()));
+        // Nobody can reply to the command, or to what one said.
+        chat.apply(&event(RESULT, json!({"task_id": "bg-1", "text": "42"})));
+        let of_command = |index: usize| chat.is_of_command(&chat.entries()[index]);
+        assert_eq!([0, 1, 3].map(of_command), [true, false, true]);
+        assert!(!of_command(chat.entries().len() - 1), "Hermes knows this one");
     }
 
     #[test]

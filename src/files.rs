@@ -1,37 +1,45 @@
 //! The files in a chat's messages: images are shown, and other files can be opened or saved.
 
 mod clean;
+mod clip;
 mod copies;
+mod gather;
 #[cfg(test)]
 mod kit;
+mod menu;
+mod place;
 mod transfer;
 
 pub use clean::{Clearing, Overview};
+pub use clip::{Takes, Told, follow, give, read as read_for_clipboard};
 pub use copies::{Copies, Source, folder_name, save_new, saved_folder, saved_note};
+pub use menu::{Action, Facts, Place, fill as fill_menu};
 pub use transfer::{Transfer, end_all};
 
 use crate::{
     api::{self, Session},
     attachment::Attachment,
     chat::ChatKey,
-    ids::{ChatId, ProfileId},
+    ids::ChatId,
     picture::Picture,
     refs,
     theme::{Theme, file_name, image_icon, loader, title_tooltip},
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::oneshot;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Hsla, Rems, Render, SharedString, Stateful, Window, div, img,
-    prelude::*, rems,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, Div, Hsla, Rems, Render, SharedString, Stateful,
+    Window, div, img, prelude::*, rems,
 };
 use gpui_kit::component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
+    menu::{ContextMenuExt, PopupMenu},
 };
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -46,6 +54,9 @@ const TICK: Duration = Duration::from_millis(250);
 /// Enough for the name and one more line, so that nothing moves when a download starts or ends.
 const ROW_HEIGHT: Rems = rems(3.5);
 
+/// Why a file can't be used without a connection.
+pub const NOT_HERE: &str = "The file isn't on this computer, and there is no connection to Hermes.";
+
 pub struct Files {
     session: Option<Session>,
     /// The chat in the list. It has no id before its first message.
@@ -59,12 +70,37 @@ pub struct Files {
 #[derive(Default)]
 struct RemoteFile {
     picture: Option<Picture>,
-    /// Only for a file that the user attached here: where he has it, unless it was pasted.
-    own: Option<Option<PathBuf>>,
+    /// Only for a file that the user attached here.
+    own: Option<Own>,
     /// Its name in [`Copies`], once these know that the chat shows it.
     id: Option<String>,
     state: State,
     download: Option<Download>,
+    is_copied: bool,
+    /// See [`Label::menus`].
+    menus: usize,
+}
+
+/// A file of the user.
+#[derive(Clone)]
+struct Own {
+    /// Where he has it, unless it was pasted.
+    path: Option<PathBuf>,
+    /// What was pasted, since it is nowhere else.
+    pasted: Option<Arc<Vec<u8>>>,
+}
+
+impl Own {
+    /// What its menu does. It is never recorded, moved or deleted.
+    fn run(&self, target: Target, takes: Takes) -> Result<Fetched> {
+        let path = self.path.as_ref().filter(|path| path.exists());
+        match (path, &self.pasted) {
+            (Some(path), _) if target == Target::Clipboard => clip::read(path, takes).map(Fetched::Item),
+            (Some(path), _) => Ok(Fetched::File(path.clone())),
+            (None, Some(bytes)) if target == Target::Clipboard => clip::pasted(bytes).map(Fetched::Item),
+            (None, _) => bail!("The file isn't where it was any more."),
+        }
+    }
 }
 
 /// A download that the user has asked for, and so waits for.
@@ -132,7 +168,7 @@ impl Download {
 
     /// Nothing opens after its tab is closed. What the user saves still gets its file.
     pub fn leave(&self) {
-        if self.target == Target::Program {
+        if matches!(self.target, Target::Program | Target::Folder) {
             self.transfer.cancel();
         }
     }
@@ -155,12 +191,16 @@ pub enum Target {
     /// A private copy, which another program opens.
     Program,
     Downloads,
+    /// The same as for a program, but then its folder is shown.
+    Folder,
+    Clipboard,
 }
 
 /// What came of a download.
 pub enum Fetched {
     Picture(Picture),
     File(PathBuf),
+    Item(ClipboardItem),
 }
 
 impl Files {
@@ -205,10 +245,12 @@ impl Files {
     pub fn add_own(&mut self, attachment: &Attachment) {
         let file = RemoteFile {
             picture: attachment.picture.clone(),
-            own: Some(attachment.path.clone()),
-            id: None,
+            own: Some(Own {
+                path: attachment.path.clone(),
+                pasted: attachment.path.is_none().then(|| attachment.bytes.clone()),
+            }),
             state: State::Done,
-            download: None,
+            ..Default::default()
         };
         self.files.insert(attachment.key.clone(), file);
     }
@@ -220,17 +262,23 @@ impl Files {
     }
 
     fn fetch(&mut self, path: &str, target: Target, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone() else { return };
+        let session = self.session.clone();
+        // What is on this computer needs no connection.
+        if session.is_none() && target == Target::Message {
+            return;
+        }
         let source = self.source(path);
         let file = self.files.entry(path.to_owned()).or_default();
         if file.state == State::Busy {
             return;
         }
-        file.state = State::Busy;
+        (file.state, file.is_copied) = (State::Busy, false);
         let request = Request {
             session,
-            source,
-            profile: self.owner.profile.clone(),
+            source: source.clone(),
+            own: file.own.clone().filter(|_| matches!(target, Target::Folder | Target::Clipboard)),
+            takes: Takes::of(cx),
+            owner: self.owner.clone(),
             chat: self.chat.clone(),
             path: path.to_owned(),
             target,
@@ -251,13 +299,18 @@ impl Files {
         match target {
             Target::Message => cx.background_spawn(async move { run() }).detach(),
             // It can take long, and must not keep the threads of the app from others.
-            Target::Program | Target::Downloads => _ = thread::spawn(run),
+            Target::Program | Target::Downloads | Target::Folder | Target::Clipboard => {
+                _ = thread::spawn(run);
+            }
         }
         cx.spawn(async move |this, cx| {
             let result = result.await.unwrap_or_else(|_| Err(anyhow!("The download failed. Try it again.")));
             if target != Target::Message {
                 // Also for the others that show this file.
                 cx.update(Copies::changed);
+            }
+            if let (Target::Downloads, Ok(Fetched::File(path))) = (target, &result) {
+                cx.update(|cx| follow(&source, path, cx));
             }
             this.update(cx, |this, cx| {
                 let Some(file) = this.files.get_mut(&path) else { return };
@@ -270,6 +323,8 @@ impl Files {
                 match result {
                     Ok(Fetched::Picture(picture)) => file.picture = Some(picture),
                     Ok(Fetched::File(path)) if target == Target::Program => cx.open_with_system(&path),
+                    Ok(Fetched::File(path)) if target == Target::Folder => cx.reveal_path(&path),
+                    Ok(Fetched::Item(item)) => this.give(path, item, cx),
                     // The record has its place.
                     Ok(Fetched::File(_)) => {}
                     Err(error) => file.state = State::Failed(format!("{error:#}").into()),
@@ -282,6 +337,60 @@ impl Files {
         cx.notify();
     }
 
+    fn give(&mut self, path: String, item: ClipboardItem, cx: &mut Context<Self>) {
+        give(item, cx, move |this, told, cx| {
+            let Some(file) = this.files.get_mut(&path) else { return };
+            file.is_copied = matches!(told, Told::Copied);
+            // The user may be doing something else with it since.
+            if let (Told::Failed(why), State::Done) = (told, &file.state) {
+                file.state = State::Failed(why);
+            }
+            cx.notify();
+        });
+    }
+
+    /// What the menu that opens now depends on.
+    fn facts(&mut self, path: &str, is_remote: bool, cx: &mut Context<Self>) -> Option<Facts> {
+        self.files.get_mut(path)?.menus += 1;
+        cx.notify();
+        let file = self.files.get(path)?;
+        let copies = Copies::of(cx);
+        let id = self.source(path).id();
+        let place = match &file.own {
+            Some(own) => Place::Own { has_folder: own.path.is_some() },
+            None if is_remote && file.picture.is_none() => Place::Web,
+            None => Place::Theirs { is_here: copies.is_here(&id), is_saved: copies.saved(&id).is_some() },
+        };
+        // A picture that was pasted is in no file.
+        let has_file = file.own.as_ref().is_none_or(|own| own.path.is_some());
+        Some(Facts {
+            place,
+            can_open: is_remote || has_file && refs::can_open(path),
+            is_picture: is_remote || refs::is_image(path),
+            is_busy: file.state == State::Busy,
+            can_fetch: is_remote || self.session.is_some(),
+            takes: Takes::of(cx),
+        })
+    }
+
+    /// Does what the user chose in the menu of a file.
+    fn act(&mut self, path: &str, is_remote: bool, action: Action, cx: &mut Context<Self>) {
+        if action == Action::Open {
+            return if is_remote { cx.open_url(path) } else { self.open(path, cx) };
+        }
+        if is_remote {
+            // Its address is written down only now that the user keeps it.
+            self.note(path, cx);
+        }
+        let target = match action {
+            Action::Open => return,
+            Action::Copy => Target::Clipboard,
+            Action::Save => Target::Downloads,
+            Action::Show => Target::Folder,
+        };
+        self.fetch(path, target, cx);
+    }
+
     fn cancel(&mut self, path: &str, cx: &mut Context<Self>) {
         let Some(file) = self.files.get_mut(path) else { return };
         let Some(download) = file.download.take() else { return };
@@ -292,7 +401,7 @@ impl Files {
 
     fn open(&mut self, path: &str, cx: &mut Context<Self>) {
         // The user's own file may have moved since.
-        let own = self.files.get(path).and_then(|file| file.own.clone().flatten());
+        let own = self.files.get(path).and_then(|file| file.own.as_ref()?.path.clone());
         if let Some(own) = own.filter(|own| own.exists()) {
             return cx.open_with_system(&own);
         }
@@ -329,7 +438,20 @@ impl Files {
             self.note(path, cx);
         }
         let Some(file) = self.files.get(path) else { return div().into_any_element() };
-        let id = SharedString::from(format!("{}-{}-{path}", id.0, id.1));
+        // An open menu is kept by this name, so it has the chat too.
+        let ChatKey { machine, profile, id: chat } = &self.owner;
+        let id = SharedString::from(format!("{machine}-{profile}-{}-{}-{}-{path}", chat.text(), id.0, id.1));
+        let menu = {
+            let (this, path) = (cx.weak_entity(), path.to_owned());
+            move |menu: PopupMenu, _: &mut Window, cx: &mut Context<PopupMenu>| {
+                let facts = this.update(cx, |this, cx| this.facts(&path, is_remote, cx));
+                let Ok(Some(facts)) = facts else { return menu };
+                let (this, path) = (this.clone(), path.clone());
+                fill_menu(menu, facts, move |action, _, cx| {
+                    this.update(cx, |this, cx| this.act(&path, is_remote, action, cx)).ok();
+                })
+            }
+        };
         let on_click = |path: &str, act: fn(&mut Self, &str, &mut Context<Self>)| {
             let path = path.to_owned();
             cx.listener(move |this, _, _, cx| act(this, &path, cx))
@@ -344,9 +466,10 @@ impl Files {
                 State::Failed(error) => Some((error.clone(), theme.error)),
                 _ => None,
             };
-            let name = refs::name(path).to_owned().into();
-            let (download, is_busy) = (file.download.as_ref(), file.state == State::Busy);
-            return shown_picture(id, picture, name, note, download, is_busy, open, cancel, theme);
+            let label = Label { name: refs::name(path).to_owned().into(), is_image, menus: file.menus };
+            let sign = Sign::of(file.state == State::Busy, file.is_copied);
+            let download = file.download.as_ref();
+            return shown_picture(id, picture, label, note, download, sign, open, cancel, menu, theme);
         }
         let is_busy = file.state == State::Busy;
         let saved = file.id.as_ref().and_then(|id| Copies::of(cx).saved(id));
@@ -382,9 +505,12 @@ impl Files {
         let note = match &file.state {
             State::Busy => progress.map(|progress| (progress, theme.muted)),
             State::Failed(error) => Some((error.clone(), theme.error)),
+            _ if file.is_copied => Some((COPIED.into(), theme.success)),
             _ => saved.map(|path| (saved_note(&path), theme.success)),
         };
-        file_box(id, is_image, name.into(), note, is_error, buttons, theme).into_any_element()
+        let label = Label { name: name.into(), is_image, menus: file.menus };
+        let file = file_box(id, label, note, is_error, buttons, theme);
+        file.context_menu(menu).into_any_element()
     }
 }
 
@@ -438,8 +564,38 @@ pub fn look(cx: &mut App) {
     .detach();
 }
 
-/// A picture that a click opens. While it is fetched for that, and if that fails, a box like the one of any
-/// other file is below it.
+/// What stands at the start of a file's box.
+pub struct Label {
+    pub name: SharedString,
+    pub is_image: bool,
+    /// How often its menu was opened. A tooltip that is about to come would cover the menu, and GPUI only forgets it if
+    /// the text gets another id.
+    pub menus: usize,
+}
+
+/// What is said of a file for a moment after it was copied.
+pub const COPIED: &str = "Copied";
+
+/// What is on a picture for a moment, where nothing moves for it.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sign {
+    None,
+    Busy,
+    Copied,
+}
+
+impl Sign {
+    pub fn of(is_busy: bool, is_copied: bool) -> Self {
+        match (is_busy, is_copied) {
+            (true, _) => Self::Busy,
+            (false, true) => Self::Copied,
+            (false, false) => Self::None,
+        }
+    }
+}
+
+/// A picture that a click opens, with a menu for a right click. While it is fetched for one of them, and if that fails,
+/// a box like the one of any other file is below it.
 #[expect(
     clippy::too_many_arguments,
     reason = "each is a different part of the picture, and only two places draw one"
@@ -447,14 +603,16 @@ pub fn look(cx: &mut App) {
 pub fn shown_picture(
     id: SharedString,
     picture: &Picture,
-    name: SharedString,
+    label: Label,
     note: Option<(SharedString, Hsla)>,
     download: Option<&Download>,
-    is_busy: bool,
+    sign: Sign,
     open: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    menu: impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static,
     theme: Theme,
 ) -> AnyElement {
+    let is_busy = sign == Sign::Busy;
     let is_slow = download.is_some_and(Download::is_slow);
     let has_box = if is_busy { is_slow } else { note.is_some() };
     let below = has_box.then(|| {
@@ -463,12 +621,20 @@ pub fn shown_picture(
             false => file_buttons(),
         };
         let id = SharedString::from(format!("{id}-box"));
-        file_box(id, true, name, note, !is_busy, buttons, theme)
+        file_box(id, label, note, !is_busy, buttons, theme)
     });
     // It is on the picture, so that nothing moves if it is there fast.
-    let wait = (is_busy && !is_slow).then(|| {
-        div().absolute().top_2().right_2().p_1().rounded_sm().bg(theme.panel).child(loader(12., theme.accent))
-    });
+    let sign = match sign {
+        Sign::Busy if !is_slow => Some(loader(12., theme.accent).into_any_element()),
+        Sign::Copied => {
+            let check = Icon::new(IconName::Check).xsmall().text_color(theme.success);
+            let text = div().flex().items_center().gap_1().text_xs().text_color(theme.text);
+            Some(text.child(check).child(COPIED).into_any_element())
+        }
+        Sign::Busy | Sign::None => None,
+    };
+    let sign =
+        sign.map(|sign| div().absolute().top_2().right_2().p_1().rounded_sm().bg(theme.panel).child(sign));
     let image = img(picture.image.clone()).w(picture.size.width).h(picture.size.height).rounded_md();
     let image = div()
         .id(id)
@@ -479,7 +645,8 @@ pub fn shown_picture(
         .cursor_pointer()
         .on_click(open)
         .child(image)
-        .children(wait);
+        .children(sign)
+        .context_menu(menu);
     let column = div().flex().flex_col().items_start().gap_2().min_w_0().max_w_full();
     column.child(image).children(below).into_any_element()
 }
@@ -487,8 +654,24 @@ pub fn shown_picture(
 /// A file that isn't shown itself, with what can be done with it.
 pub fn file_box(
     id: SharedString,
-    is_image: bool,
-    name: SharedString,
+    label: Label,
+    note: Option<(SharedString, Hsla)>,
+    is_error: bool,
+    buttons: Div,
+    theme: Theme,
+) -> Stateful<Div> {
+    let Label { name, is_image, menus } = label;
+    let icon = if is_image { image_icon() } else { Icon::new(IconName::File) };
+    let texts = div().id(("texts", menus)).child(file_name(name));
+    named_box(id, icon, texts, note, is_error, buttons, theme)
+}
+
+/// A thing that a chat names in a box of its own, such as a file or a routine, with what can be done with it. `texts` has
+/// its name, and gets the note below it.
+pub fn named_box(
+    id: SharedString,
+    icon: Icon,
+    texts: impl Styled + ParentElement + IntoElement,
     note: Option<(SharedString, Hsla)>,
     is_error: bool,
     buttons: Div,
@@ -519,13 +702,9 @@ pub fn file_box(
                 .min_w_0()
                 .items_center()
                 .gap_3()
-                .child(
-                    if is_image { image_icon() } else { Icon::new(IconName::File) }
-                        .small()
-                        .text_color(theme.muted),
-                )
-                .child(div().flex_1().min_w_0().child(file_name(name).line_height(rems(1.375))).children(
-                    note.map(|(note, color)| {
+                .child(icon.small().text_color(theme.muted))
+                .child(texts.flex_1().min_w_0().line_height(rems(1.375)).children(note.map(
+                    |(note, color)| {
                         let line = div().text_xs().line_height(rems(1.125)).text_color(color);
                         // An error has to be read whole. Anything else must not take another line.
                         match is_error {
@@ -535,8 +714,8 @@ pub fn file_box(
                                 line.tooltip(title_tooltip(note)).into_any_element()
                             }
                         }
-                    }),
-                )),
+                    },
+                ))),
         )
         .child(buttons.ml_auto())
 }
@@ -572,9 +751,13 @@ impl Render for Files {
 }
 
 struct Request {
-    session: Session,
+    session: Option<Session>,
     source: Source,
-    profile: ProfileId,
+    /// Only if it is the user's own file that is copied or shown.
+    own: Option<Own>,
+    takes: Takes,
+    /// The chat in the list, whose folder the copy goes to.
+    owner: ChatKey,
     chat: ChatId,
     path: String,
     target: Target,
@@ -583,11 +766,21 @@ struct Request {
 
 impl Request {
     fn run(self, copies: &Copies) -> Result<Fetched> {
+        if let Some(own) = &self.own {
+            return own.run(self.target, self.takes);
+        }
+        let session = || self.session.as_ref().context(NOT_HERE);
+        let is_public = self.path.starts_with("https://");
         let load = |part: &Path| {
+            if is_public {
+                let bytes = api::fetch_public(&self.path, MAX_IMAGE)?;
+                let mut output = self.transfer.open(part)?;
+                return self.transfer.copy(Some(bytes.len() as u64), &mut &bytes[..], &mut output);
+            }
             // This runs again after a new login.
-            self.session.run_on_file(|client| match self.transfer.open(part) {
+            session()?.run_on_file(|client| match self.transfer.open(part) {
                 Ok(mut output) => {
-                    let (profile, chat) = (&self.profile, &self.chat);
+                    let (profile, chat) = (&self.owner.profile, &self.chat);
                     client.download_file(profile, chat, &self.path, &self.transfer, &mut output)
                 }
                 Err(error) => Ok(Err(error)),
@@ -595,19 +788,31 @@ impl Request {
         };
         match self.target {
             Target::Message => {
-                let bytes = if self.path.starts_with("https://") {
+                let bytes = if is_public {
                     api::fetch_public(&self.path, MAX_IMAGE)?
                 } else {
-                    self.session.run_on_file(|client| {
+                    session()?.run_on_file(|client| {
                         let mut bytes = Vec::new();
-                        client.download(&self.profile, &self.chat, &self.path, MAX_IMAGE, &mut bytes)?;
+                        client.download(
+                            &self.owner.profile,
+                            &self.chat,
+                            &self.path,
+                            MAX_IMAGE,
+                            &mut bytes,
+                        )?;
                         Ok(bytes)
                     })?
                 };
                 Picture::decode(&bytes).map(Fetched::Picture)
             }
-            Target::Program => copies.open(&self.source, &self.transfer, load).map(Fetched::File),
+            Target::Program | Target::Folder => {
+                copies.open(&self.source, &self.owner.id, &self.transfer, load).map(Fetched::File)
+            }
             Target::Downloads => copies.save(&self.source, &self.transfer, load).map(Fetched::File),
+            Target::Clipboard => {
+                let read = |path: &Path| clip::read(path, self.takes);
+                copies.use_file(&self.source, &self.owner.id, &self.transfer, load, read).map(Fetched::Item)
+            }
         }
     }
 }

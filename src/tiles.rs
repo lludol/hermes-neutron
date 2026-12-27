@@ -11,7 +11,7 @@ use crate::{
     sidebar::{Sidebar, add_chat_menu, add_read_item},
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
-        profile_hue, routines_icon, terminal_icon, title_tooltip,
+        profile_hue, routines_icon, terminal_icon, title_tooltip, voice_icon,
     },
 };
 use gpui::{
@@ -25,7 +25,7 @@ use gpui_kit::{
         Disableable, GlobalState, Icon, IconName, Sizable, WindowExt,
         button::{Button, ButtonVariants},
         input::AnyInputState,
-        menu::{ContextMenuExt, DropdownMenu, PopupMenu},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     },
 };
 use serde::{Deserialize, Serialize};
@@ -647,6 +647,8 @@ impl Tiles {
             }
             Status::Idle => profile_dot(color).into_any_element(),
         };
+        let is_listening = tab.chat().is_some_and(|chat| chat.read(cx).is_listening());
+        let is_speaking = tab.chat().is_some_and(|chat| chat.read(cx).is_reading_aloud());
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet.
         let menu = tab_menu(tab, &self.sidebar, true).filter(|_| !tab.key(cx).2.is_empty());
@@ -715,6 +717,12 @@ impl Tiles {
             .when(has_computer, |tab| {
                 tab.child(beside_text().child(monitor_icon().xsmall().text_color(theme.warning)))
             })
+            .when(is_listening, |tab| {
+                tab.child(beside_text().child(Icon::new(IconName::Mic).xsmall().text_color(theme.warning)))
+            })
+            .when(is_speaking, |tab| {
+                tab.child(beside_text().child(voice_icon().xsmall().text_color(theme.accent)))
+            })
             .child(
                 beside_text().child(
                     div()
@@ -769,8 +777,17 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
     Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
         let (named, status) = (ChatRef { key: view.key.clone(), title: view.title().clone() }, view.status());
+        let can_offer_goal = view.can_offer_goal();
         let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
-        add_chat_menu(menu, &sidebar, &named, status, window, cx)
+        let menu = add_chat_menu(menu, &sidebar, &named, status, window, cx);
+        if !can_offer_goal {
+            return menu;
+        }
+        // It costs money, so it stands apart, and only opens a form.
+        let chat = chat.clone();
+        menu.separator().item(PopupMenuItem::new("Set a goal or loop…").on_click(move |_, window, cx| {
+            chat.update(cx, |chat, cx| chat.open_goal_form(window, cx));
+        }))
     }))
 }
 

@@ -3,10 +3,19 @@
 //! answer. In the same way, an answer that comes too late never goes out as a message without a word about it. One
 //! that Hermes may have already stays out of the box, so that it isn't sent twice.
 
-use super::{ChatView, guard::LOOK, rewrite::Editing};
+use super::{
+    ChatView,
+    dictate::{Meant, Said},
+    follow::Correction,
+    guard::LOOK,
+    rewrite::Editing,
+    side,
+};
 use crate::{
     attachment::Attachment,
+    goal::Kind,
     ids::RequestId,
+    quote::Quote,
     refs::Kept,
     theme::{Theme, title_tooltip},
     transcript::Prompt,
@@ -53,16 +62,35 @@ pub(super) enum Receipt {
 /// What the user wrote and didn't send, for when the chat is left.
 #[derive(Default)]
 pub struct Unsent {
+    /// How the chat is called.
+    pub title: SharedString,
     pub text: SharedString,
     /// Answers that Hermes may have.
     pub answers: String,
     /// The files that go with the text.
     pub attachments: Vec<Attachment>,
+    /// The message that it answers.
+    pub quote: Option<Quote>,
+    /// The questions on the side, with their answers. Hermes has none of it.
+    pub side: side::Kept,
+    /// What the user wrote to subagents.
+    pub corrections: Vec<Correction>,
+    /// The words of a goal or loop that didn't start.
+    pub goal: Option<(Kind, String)>,
+    /// What the user said, and isn't written down yet.
+    pub said: Option<Said>,
 }
 
 impl Unsent {
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty()
+        let is_empty = self.text.is_empty() && self.answers.is_empty() && self.attachments.is_empty();
+        let has_more = self.quote.is_some() || self.said.is_some() || self.goal.is_some();
+        is_empty && !has_more && self.side.is_empty() && self.corrections.is_empty()
+    }
+
+    /// The title of the chat, if something that the user said there is only in this.
+    pub fn title_if_said(&self) -> Option<SharedString> {
+        self.said.as_ref().map(|_| self.title.clone())
     }
 }
 
@@ -74,6 +102,10 @@ enum Note {
     Returned,
     /// The box has a change of a waiting message again, so they come back after it.
     Behind,
+    /// They were said for a change that the user has ended since then.
+    Ended(Instant),
+    /// They were said for something else than the change that is in the box, so they come back after it.
+    Waits,
 }
 
 /// A message that isn't finished.
@@ -82,7 +114,18 @@ struct Draft {
     text: String,
     attachments: Vec<Attachment>,
     kept: Vec<Kept>,
+    quote: Option<Quote>,
     editing: Option<Editing>,
+}
+
+impl Draft {
+    /// Adds words that were dictated to what they were `meant` for: the change that is in it, or the message behind that.
+    fn add(&mut self, meant: &Meant, words: &str) {
+        match self.editing.as_mut().filter(|editing| editing.meant() != *meant) {
+            Some(editing) => editing.draft = joined(&editing.draft, words).into(),
+            None => self.text = joined(&self.text, words),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -104,6 +147,28 @@ fn next(current: Option<&RequestId>, asked: Option<&RequestId>, is_empty: bool) 
     }
 }
 
+/// Where words go that the user dictated.
+#[derive(Debug, PartialEq)]
+enum Place {
+    Box,
+    /// Into the box, but the question or the change that they were meant for is over.
+    Late,
+    /// To what comes back after the answer or the change.
+    Aside,
+}
+
+/// Finds the place for words that are `meant` for something, if the box is for `current`, and the question `asked` waits
+/// now.
+fn place(meant: &Meant, current: &Meant, asked: Option<&RequestId>) -> Place {
+    match (meant, current) {
+        _ if meant == current => Place::Box,
+        // The user took the box back for a message.
+        (Meant::Answer(question), Meant::Message) if Some(question) == asked => Place::Box,
+        (_, Meant::Message) => Place::Late,
+        _ => Place::Aside,
+    }
+}
+
 fn joined(first: &str, second: &str) -> String {
     [first.trim(), second.trim()].into_iter().filter(|it| !it.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
@@ -119,22 +184,24 @@ impl AnswerBox {
         self.draft.as_ref()?.editing.as_ref()
     }
 
-    /// Its words and files.
-    pub fn put_aside_words(&self) -> Option<(String, Vec<Kept>)> {
+    /// Its words and files, and what it answers.
+    pub fn put_aside_words(&self) -> Option<(String, Vec<Kept>, Option<Quote>)> {
         let draft = self.draft.as_ref().filter(|it| it.editing.is_some())?;
-        Some((draft.text.clone(), draft.kept.clone()))
+        Some((draft.text.clone(), draft.kept.clone(), draft.quote.clone()))
     }
 
     /// What was typed for a question before is back in the box.
     pub fn edit_ended(&mut self) {
-        if self.note == Some(Note::Behind) {
-            self.note = Some(Note::Late(Instant::now()));
+        match self.note {
+            Some(Note::Behind) => self.note = Some(Note::Late(Instant::now())),
+            Some(Note::Waits) => self.note = None,
+            _ => {}
         }
     }
 
     /// Whether what the user typed was meant for something else a moment ago.
     fn has_just_changed(&self) -> bool {
-        matches!(self.note, Some(Note::Late(since)) if since.elapsed() < LOOK)
+        matches!(self.note, Some(Note::Late(since) | Note::Ended(since)) if since.elapsed() < LOOK)
     }
 
     /// The user answered this question from the box.
@@ -214,7 +281,8 @@ impl ChatView {
 
     /// Nothing is in the box, or on its way there.
     fn is_box_empty(&self, cx: &gpui::App) -> bool {
-        let has_draft = self.has_files() || self.attaching > 0 || self.editing.is_some();
+        let has_draft =
+            self.has_files() || self.attaching > 0 || self.editing.is_some() || self.quote.is_some();
         !has_draft && !self.is_preparing && self.composer.read(cx).value().is_empty()
     }
 
@@ -261,6 +329,7 @@ impl ChatView {
             text: self.composer.read(cx).value().to_string(),
             attachments: std::mem::take(&mut self.attachments),
             kept: std::mem::take(&mut self.kept),
+            quote: self.quote.take(),
             editing: self.editing.take(),
         });
         self.answer_box.question = asked;
@@ -294,6 +363,7 @@ impl ChatView {
         }
         self.attachments.splice(0..0, draft.attachments);
         self.kept.splice(0..0, draft.kept);
+        self.quote = self.quote.take().or(draft.quote);
         self.editing = draft.editing;
         let text = if typed.trim().is_empty() { draft.text } else { joined(&draft.text, &typed) };
         self.write(text, window, cx);
@@ -320,20 +390,55 @@ impl ChatView {
 
     /// Takes a message back that wasn't sent, if the box is for an answer or for a change of a waiting message now. It
     /// comes after that.
-    pub(super) fn put_aside(&mut self, text: &str, kept: &[Kept]) -> bool {
+    pub(super) fn put_aside(&mut self, text: &str, kept: &[Kept], quote: &Option<Quote>) -> bool {
         let put_aside = self.answer_box.draft.as_mut().and_then(|it| it.editing.as_mut());
         let mut editing = self.editing.as_mut().or(put_aside);
         if let Some(editing) = editing.take_if(|it| it.waiting().is_some()) {
             editing.draft = joined(text, &editing.draft).into();
             editing.kept.splice(0..0, kept.iter().cloned());
+            editing.quote = editing.quote.take().or(quote.clone());
             return true;
         }
         if self.answer_box.is_open() {
             let draft = self.answer_box.draft.get_or_insert_default();
             draft.text = joined(text, &draft.text);
             draft.kept.splice(0..0, kept.iter().cloned());
+            draft.quote = draft.quote.take().or(quote.clone());
         }
         self.answer_box.is_open()
+    }
+
+    /// What the text in the box is for now.
+    pub(super) fn box_is_for(&self) -> Meant {
+        match &self.answer_box.question {
+            Some(question) => Meant::Answer(question.clone()),
+            None => self.editing.as_ref().map(Editing::meant).unwrap_or_default(),
+        }
+    }
+
+    /// Whether words that were dictated go into the box now. They never become a part of something else than what they
+    /// were said for, and never go out as a message without a word about it. If not, this keeps them.
+    pub(super) fn takes_dictated(&mut self, meant: &Meant, words: &str) -> bool {
+        let asked = self.question().map(|prompt| &prompt.id);
+        let current = self.box_is_for();
+        match place(meant, &current, asked) {
+            Place::Box => return true,
+            Place::Late => {
+                let now = Instant::now();
+                let is_answer = matches!(meant, Meant::Answer(_));
+                self.answer_box.note = Some(if is_answer { Note::Late(now) } else { Note::Ended(now) });
+                return true;
+            }
+            Place::Aside => {}
+        }
+        if let (Meant::Change(_) | Meant::Rewrite(_), Some(editing)) = (&current, &mut self.editing) {
+            editing.draft = joined(&editing.draft, words).into();
+            let is_answer = matches!(meant, Meant::Answer(_));
+            self.answer_box.note = Some(if is_answer { Note::Behind } else { Note::Waits });
+        } else {
+            self.answer_box.draft.get_or_insert_default().add(meant, words);
+        }
+        false
     }
 
     /// All words that weren't sent, for when the chat is left.
@@ -348,13 +453,18 @@ impl ChatView {
         if let Some(words) = sent.or(answers.returned.take().map(|(_, words)| words)) {
             answers.keep(&words);
         }
-        let Draft { text, editing, attachments, .. } = answers.draft.unwrap_or_default();
-        let (before, mut files) = editing.map_or((text.into(), attachments), Editing::into_draft);
-        let typed = (typed, std::mem::take(&mut self.attachments));
-        let (now, others) = self.editing.take().map_or(typed, Editing::into_draft);
+        let Draft { text, editing, attachments, quote, .. } = answers.draft.unwrap_or_default();
+        let put_aside = (text.into(), attachments, quote);
+        let (before, mut files, first) = editing.map_or(put_aside, Editing::into_draft);
+        let typed = (typed, std::mem::take(&mut self.attachments), self.quote.take());
+        let (now, others, quote) = self.editing.take().map_or(typed, Editing::into_draft);
         files.extend(others);
         let text = if before.is_empty() { now } else { joined(&before, &now).into() };
-        Unsent { text, answers: answers.kept, attachments: files }
+        let (said, dictated) = self.speech.dictation.take();
+        let text = dictated.map_or(text.clone(), |dictated| joined(&text, &dictated).into());
+        let (quote, side, corrections) = (quote.or(first), self.take_side(cx), self.follow.take(cx));
+        let (title, answers, goal) = (self.title.clone(), answers.kept, self.goal_draft(cx));
+        Unsent { title, text, answers, attachments: files, quote, side, corrections, goal, said }
     }
 
     /// Whether the user wrote or added something here that Hermes doesn't have for sure.
@@ -363,7 +473,16 @@ impl ChatView {
         let has_files = !self.attachments.is_empty() || !self.kept.is_empty();
         let has_answer = answers.draft.is_some() || answers.sent.is_some() || answers.returned.is_some();
         let has_text = !self.composer.read(cx).value().trim().is_empty() || !answers.kept.is_empty();
-        has_text || has_files || has_answer || self.editing.is_some() || self.is_sending()
+        has_text
+            || has_files
+            || has_answer
+            || self.has_words()
+            || self.editing.is_some()
+            || self.is_sending()
+            || self.has_side_draft(cx)
+            || self.has_side_questions()
+            || self.follow.has_words(cx)
+            || self.goal_draft(cx).is_some()
     }
 
     /// Takes back what wasn't sent the last time.
@@ -371,6 +490,21 @@ impl ChatView {
         self.set_draft(unsent.text, window, cx);
         self.answer_box.kept = unsent.answers;
         self.attachments = unsent.attachments;
+        self.quote = unsent.quote;
+        self.speech.dictation.put_back(unsent.said);
+        self.set_side(unsent.side, window, cx);
+        self.restore_corrections(unsent.corrections, window, cx);
+        self.set_goal_draft(unsent.goal, window, cx);
+    }
+
+    /// Puts words that were meant for something else before the message that the user writes.
+    pub(super) fn take_words(&mut self, words: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.put_aside(words, &[], &None) {
+            let text = joined(words, &self.composer.read(cx).value());
+            self.write(text, window, cx);
+        }
+        self.focus(window, cx);
+        cx.notify();
     }
 
     /// The answers that Hermes may have. They go into the box only by a click, so that Enter alone sends none twice.
@@ -408,6 +542,8 @@ impl ChatView {
             (Some(Note::Returned), _) => "Your answer may not have arrived. Send it again.",
             (Some(Note::Late(_)), _) => "The question is over. What you typed goes out as a message now.",
             (Some(Note::Behind), _) => "The question is over. What you typed comes back after this change.",
+            (Some(Note::Ended(_)), _) => "The change is over. What you said goes out as a message now.",
+            (Some(Note::Waits), _) => "What you said comes back after this change.",
             (None, Some(draft)) if draft.editing.is_some() => {
                 "Your change comes back once you have answered."
             }
@@ -420,7 +556,7 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::rewrite::Target, *};
 
     #[test]
     fn an_empty_box_takes_the_answer() {
@@ -439,6 +575,51 @@ mod tests {
         // An answer doesn't go to the next question.
         assert_eq!(next(Some(&"a".into()), Some(&"b".into()), false), Step::End);
         assert_eq!(next(Some(&"a".into()), None, false), Step::End);
+    }
+
+    #[test]
+    fn dictated_words_stay_with_what_they_were_said_for() {
+        let (id_a, message) = (RequestId::from("a"), Meant::Message);
+        let (a, b) = (Meant::Answer(id_a.clone()), Meant::Answer("b".into()));
+        let (change, rewrite) = (Meant::Change("one".into()), Meant::Rewrite(7));
+        let (asks_a, asks_b) = (Some(&id_a), Some(&RequestId::from("b")));
+        for same in [&message, &a, &change, &rewrite] {
+            assert_eq!(place(same, same, None), Place::Box);
+        }
+        assert_eq!(place(&message, &a, asks_a), Place::Aside, "a message, and Hermes asked meanwhile");
+        assert_eq!(
+            place(&a, &b, asks_b),
+            Place::Aside,
+            "Hermes gave up on the question, and asks another one"
+        );
+        assert_eq!(place(&a, &message, None), Place::Late, "the question is over");
+        assert_eq!(place(&a, &message, asks_b), Place::Late, "and the box has a draft");
+        assert_eq!(place(&a, &message, asks_a), Place::Box, "the user wants the box for a message");
+        for edit in [&change, &rewrite] {
+            assert_eq!(place(&message, edit, None), Place::Aside, "the user began a change meanwhile");
+            assert_eq!(place(edit, &message, None), Place::Late, "the user ended the change");
+            assert_eq!(place(edit, &a, asks_a), Place::Aside, "the change waits behind an answer");
+        }
+        assert_eq!(place(&change, &Meant::Change("two".into()), None), Place::Aside);
+    }
+
+    #[test]
+    fn dictated_words_find_the_change_or_the_message_behind_it() {
+        let editing = Editing {
+            of: Target::Last { row: 7, last: None },
+            draft: "New".into(),
+            attachments: Vec::new(),
+            kept: Vec::new(),
+            quote: None,
+        };
+        let mut draft = Draft { text: "Old".into(), editing: Some(editing), ..Draft::default() };
+        draft.add(&Meant::Rewrite(7), "and more");
+        draft.add(&Meant::Message, "words");
+        assert_eq!(draft.text, "Old\n\nand more");
+        assert_eq!(draft.editing.unwrap().draft, "New\n\nwords");
+        let mut draft = Draft::default();
+        draft.add(&Meant::Change("one".into()), "words");
+        assert_eq!(draft.text, "words", "the change is over");
     }
 
     #[test]

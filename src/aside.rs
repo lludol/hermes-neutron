@@ -17,6 +17,11 @@ pub enum About {
     Usage,
     Limits,
     SignIns,
+    /// What a routine can be made with: templates, models and skills.
+    Choices,
+    /// What is read aloud, and who can do that.
+    Speech,
+    Dictation,
 }
 
 type Work = Box<dyn FnOnce() + Send>;

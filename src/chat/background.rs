@@ -32,10 +32,13 @@ const LONG_PAUSE: u64 = 60;
 const ROW: Rems = rems(1.75);
 const MOST_LIST: Rems = rems(13.75);
 
+/// The name in a row has at least this before there is space for a detail, such as the last tool.
+const NAME: Rems = rems(8.);
+
 /// What goes on in a chat besides its turn.
 #[derive(Default)]
 pub(super) struct Background {
-    work: Work,
+    pub(super) work: Work,
     is_open: bool,
     /// What couldn't be stopped, and why.
     error: Option<(String, SharedString)>,
@@ -52,6 +55,10 @@ pub(super) struct Background {
 }
 
 impl Background {
+    pub(super) fn fold(&mut self) {
+        self.is_open = false;
+    }
+
     pub(super) fn status(&self) -> Status {
         match (self.work.count(Kind::Subagent), self.work.count(Kind::Command)) {
             (0, 0) => Status::Idle,
@@ -118,6 +125,7 @@ impl ChatView {
             self.read_work(cx);
         }
         self.work_changed();
+        self.follow_subagent(event, cx);
         has_changed
     }
 
@@ -151,8 +159,10 @@ impl ChatView {
                     background.is_asking = false;
                     background.had_work &= has_failed;
                     let (subagents, processes) = (subagents.ok(), processes.ok());
+                    let is_listed = subagents.is_some();
                     let has_changed =
                         background.work.read(subagents.as_ref(), processes.as_ref(), moment, now());
+                    this.update_subagents(is_listed, cx);
                     if has_changed {
                         pauses = PAUSES.iter();
                         this.work_changed();
@@ -293,8 +303,16 @@ impl ChatView {
             .tooltip(tooltip)
             .disabled(!can_stop)
             .on_click(cx.listener(move |this, _, window, cx| this.ask_to_stop(&stopped, window, cx)));
+        let opened = job.clone();
+        let can_open = job.kind == Kind::Subagent && self.follow.can_open(job);
         div()
             .id(SharedString::from(format!("job-{}", job.id)))
+            .when(can_open, |row| {
+                row.cursor_pointer().on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_subagent(&opened, window, cx)),
+                )
+            })
+            .when(self.follow.is_open_for(&job.id), |row| row.bg(theme.raised))
             .flex()
             .flex_none()
             .items_center()
@@ -305,19 +323,36 @@ impl ChatView {
             .hover(|style| style.bg(theme.hover))
             .child(icon_slot().child(icon.xsmall()))
             .child(
+                // Without enough space for both, the detail goes to a second line, which isn't in view.
                 div()
-                    .id("text")
                     .flex_1()
                     .min_w_0()
-                    .truncate()
-                    .text_color(theme.text)
-                    .when_some(code_font, |text, font| text.font_family(font))
-                    .tooltip(title_tooltip(whole.into()))
-                    .child(name),
+                    .h(ROW)
+                    .line_height(ROW)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_wrap()
+                    .gap_x_2()
+                    .child(
+                        div()
+                            .id("text")
+                            .flex_grow(1.)
+                            .flex_shrink(1.)
+                            .flex_basis(NAME)
+                            .min_w_0()
+                            .truncate()
+                            .text_color(theme.text)
+                            .when_some(code_font, |text, font| text.font_family(font))
+                            .tooltip(title_tooltip(whole.into()))
+                            .child(name),
+                    )
+                    .children(
+                        detail.map(|it: String| div().flex_none().max_w(rems(8.)).truncate().child(it)),
+                    ),
             )
-            .children(detail.map(|it: String| div().flex_none().max_w(rems(8.)).truncate().child(it)))
-            .child(div().flex_none().child(time))
-            .child(stop)
+            .child(div().flex_none().line_height(ROW).child(time))
+            // It lies in a row that opens on a click.
+            .child(div().id("stop").flex_none().on_click(|_, _, cx| cx.stop_propagation()).child(stop))
     }
 
     /// What a subagent has found goes back to Hermes, which can send it off again. So only a command, which

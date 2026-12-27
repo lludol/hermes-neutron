@@ -6,6 +6,7 @@ use gpui_kit::component::{
     WindowExt,
     button::ButtonVariant,
     checkbox::Checkbox,
+    dialog::DialogId,
     input::{Input, InputState},
 };
 use std::{cell::Cell, rc::Rc};
@@ -72,11 +73,23 @@ pub fn show<V: Render>(
     window: &mut Window,
     cx: &mut App,
 ) {
+    show_until(title, content, |_| {}, window, cx);
+}
+
+/// The same for something to fill in. It calls `closed` if the user closes it without one of its buttons.
+pub fn show_until<V: Render>(
+    title: impl Into<SharedString>,
+    content: Entity<V>,
+    closed: impl Fn(&mut App) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
     let title = title.into();
     window.open_dialog(cx, move |dialog, _, _| {
-        let title = div().text_xl().child(title.clone());
-        dialog.centered().close_button(false).p_6().title(title).child(content.clone())
-    });
+        let (title, closed) = (div().text_xl().child(title.clone()), closed.clone());
+        let dialog = dialog.centered().close_button(false).p_6().title(title).child(content.clone());
+        dialog.on_close(move |_, _, cx| closed(cx))
+    })
 }
 
 /// The names of these chats for a question, each in quotes.
@@ -114,6 +127,60 @@ pub fn what_may_not_arrive(titles: &[SharedString], act: &str) -> String {
     )
 }
 
+/// Says that messages of these chats and groups are lost if the user does this now, since they can't be saved. `why` goes
+/// on with the sentence.
+pub fn what_isnt_saved(titles: &[SharedString], why: &str, act: &str) -> String {
+    match &named(titles)[..] {
+        [name] => format!(
+            "Your message in {name} can't be saved on this computer: {why}. If you {act} now, it is lost."
+        ),
+        names => format!(
+            "Your messages in these chats can't be saved on this computer:\n{}\n\nWhy: {why}. If you {act} now, they are lost.",
+            names.join("\n")
+        ),
+    }
+}
+
+/// Says that answers to questions on the side are lost if the user does this now, such as “close the app”.
+pub fn what_is_not_answered(titles: &[SharedString], act: &str) -> String {
+    match &named(titles)[..] {
+        [name] => format!(
+            "Hermes is still answering a question on the side in {name}. If you {act} now, the answer is lost."
+        ),
+        names => format!(
+            "Hermes is still answering questions on the side in these chats:\n{}\n\nIf you {act} now, the \
+             answers are lost.",
+            names.join("\n")
+        ),
+    }
+}
+
+/// The same for the files of messages to these groups that weren't sent. Their words are saved.
+pub fn what_files_go(titles: &[SharedString], act: &str) -> String {
+    let again = format!("If you {act} now, you have to add them again.");
+    match &named(titles)[..] {
+        [name] => format!("Your message in {name} isn't sent yet, and its files aren't saved. {again}"),
+        names => {
+            let names = names.join("\n");
+            format!(
+                "Your messages in these groups aren't sent yet, and their files aren't saved:\n{names}\n\n{again}"
+            )
+        }
+    }
+}
+
+/// Says what can happen if the user does this now, while a goal or a loop is being made in these chats.
+pub fn what_may_start(titles: &[SharedString], act: &str) -> String {
+    let (names, it) = match &named(titles)[..] {
+        [name] => (format!(" {name}. "), "this chat"),
+        names => (format!(" these chats:\n{}\n\n", names.join("\n")), "these chats"),
+    };
+    format!(
+        "A goal or loop is just being started in{names}If you {act} now, what you wrote may be lost, and {it} may \
+         keep a goal without your limit."
+    )
+}
+
 /// Says what is lost if these chats lose the access to the computer now, for a question.
 pub fn what_ends(titles: &[SharedString]) -> String {
     let names = named(titles);
@@ -126,6 +193,19 @@ pub fn what_ends(titles: &[SharedString]) -> String {
     };
     let lost = "This ends the access and everything that";
     format!("{who}{lost} {whose} on it. What isn't finished is lost.")
+}
+
+/// Says that what the user dictated in these chats isn't written down yet, for a question.
+pub fn what_was_said(titles: &[SharedString]) -> String {
+    match &named(titles)[..] {
+        [name] => format!("What you said in {name} isn't written down yet, and will be lost."),
+        names => {
+            format!(
+                "What you said in these chats isn't written down yet, and will be lost:\n{}",
+                names.join("\n")
+            )
+        }
+    }
 }
 
 /// Asks for a name in a dialog, and calls `act` with it. Enter agrees, and Escape cancels.
@@ -187,6 +267,17 @@ mod tests {
     }
 
     #[test]
+    fn says_what_a_goal_leaves_behind() {
+        assert_eq!(
+            what_may_start(&["Roof".into()], "close the app"),
+            "A goal or loop is just being started in “Roof”. If you close the app now, what you wrote may be lost, \
+             and this chat may keep a goal without your limit."
+        );
+        let two = what_may_start(&["Roof".into(), "Tests".into()], "close the app");
+        assert!(two.contains("in these chats:\n“Roof”\n“Tests”\n\nIf you"), "{two}");
+    }
+
+    #[test]
     fn says_which_messages_may_not_arrive() {
         assert_eq!(
             what_may_not_arrive(&["Roof".into()], "close the app"),
@@ -197,6 +288,39 @@ mod tests {
             what_may_not_arrive(&["Roof".into(), "Trip".into()], "close the app"),
             "Your messages in these chats are still on their way to Hermes:\n“Roof”\n“Trip”\n\nIf you close the \
              app now, they may not arrive, and what you wrote is lost."
+        );
+    }
+
+    #[test]
+    fn says_what_is_only_in_the_app() {
+        assert_eq!(
+            what_isnt_saved(&["Garden".into()], "the disk is full", "close the app"),
+            "Your message in “Garden” can't be saved on this computer: the disk is full. If you close the app now, \
+             it is lost."
+        );
+        assert_eq!(
+            what_isnt_saved(&["Garden".into(), "Trip".into()], "the disk is full", "close the app"),
+            "Your messages in these chats can't be saved on this computer:\n“Garden”\n“Trip”\n\nWhy: the disk is full. \
+             If you close the app now, they are lost."
+        );
+        assert_eq!(
+            what_files_go(&["Garden".into()], "close the app"),
+            "Your message in “Garden” isn't sent yet, and its files aren't saved. If you close the app now, you \
+             have to add them again."
+        );
+    }
+
+    #[test]
+    fn says_which_answers_are_lost() {
+        assert_eq!(
+            what_is_not_answered(&["Roof".into()], "close the app"),
+            "Hermes is still answering a question on the side in “Roof”. If you close the app now, the answer is \
+             lost."
+        );
+        assert_eq!(
+            what_is_not_answered(&["Roof".into(), "Trip".into()], "close the app"),
+            "Hermes is still answering questions on the side in these chats:\n“Roof”\n“Trip”\n\nIf you close the \
+             app now, the answers are lost."
         );
     }
 

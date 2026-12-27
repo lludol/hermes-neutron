@@ -35,19 +35,24 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | Files | Read before | It is about |
 |---|---|---|
 | `src/theme.rs`, `src/highlight.rs` | [colors.md](docs/agents/colors.md) | a set of colors, what a color is for, or the look of GPUI Kit's widgets |
-| `src/transcript.rs`, `src/transcript/`, `src/joined.rs`, `src/chat/entry.rs`, `src/chat/pieces.rs`, `src/chat/read.rs`, `src/chat/queue.rs`, `src/chat/waiting.rs`, `src/todo.rs`, `src/chat/todo.rs` | [messages.md](docs/agents/messages.md) | what the chat shows for a message or a notice, the queue, or the to-do list |
+| `src/transcript.rs`, `src/transcript/`, `src/joined.rs`, `src/quote.rs`, `src/chat/entry.rs`, `src/chat/pieces.rs`, `src/chat/read.rs`, `src/chat/reply.rs`, `src/chat/queue.rs`, `src/chat/waiting.rs`, `src/todo.rs`, `src/chat/todo.rs`, `src/find.rs`, `src/chat/find.rs`, `src/room/find.rs` | [messages.md](docs/agents/messages.md) | what the chat shows for a message or a notice, the queue, a reply to one message, the to-do list, or the search in a chat or group |
 | `src/chat/cards.rs`, `src/chat/prompt.rs`, `src/chat/answer.rs`, `src/chat/guard.rs`, `src/chat/space.rs`, `src/transcript/prompt.rs`, `src/effect.rs` | [cards.md](docs/agents/cards.md) | a card above the message box, an answer to Hermes, or who gets how much of a low tile |
 | `src/failure.rs`, `src/chat/send.rs`, `src/chat/retry.rs`, `src/chat/rewrite.rs`, `src/chat/resend.rs`, `src/chat/run.rs`, `src/transcript/stored.rs`, `src/sidebar/unsent.rs`, `src/workspace/closing.rs` | [failed-turns.md](docs/agents/failed-turns.md) | the card of a failed turn, how a message is sent, changed or sent again, or what becomes of one that Hermes may not have |
 | `src/sidebar.rs`, `src/sidebar/`, `src/seen.rs`, `src/projects.rs` | [list.md](docs/agents/list.md) | the list of chats, its menus, projects, or what counts as read |
 | `src/inbox.rs`, `src/inbox/`, `src/workspace/rail.rs`, `src/workspace/announce.rs` | [inbox.md](docs/agents/inbox.md) | the rail, the inbox, notifications, or what deletes results |
-| `src/routine.rs`, `src/routine/`, `src/routines.rs`, `src/routines/`, `src/chat/run.rs`, `src/chat/schedule.rs`, `src/workspace/routines.rs` | [routines.md](docs/agents/routines.md) | routines, their runs, their form or their schedules |
+| `src/routine.rs`, `src/routine/`, `src/routines.rs`, `src/routines/`, `src/chat/run.rs`, `src/chat/saved.rs`, `src/chat/schedule.rs`, `src/transcript/routine.rs`, `src/workspace/routines.rs` | [routines.md](docs/agents/routines.md) | routines, their runs, their form or their schedules |
 | `src/usage.rs`, `src/usage/`, `src/workspace/usage.rs` | [usage.md](docs/agents/usage.md) | the page of the usage |
 | `src/settings.rs`, `src/settings/`, `src/page.rs` | [settings.md](docs/agents/settings.md) | the settings, their pages, or a page of its own beside the rail |
 | `src/limits.rs`, `src/chat/limits.rs`, `src/usage/plans.rs` | [limits.md](docs/agents/limits.md) | the limits of a plan, also on the page of the usage |
+| `src/steps.rs`, `src/chat/follow.rs`, `src/work.rs`, `src/chat/background.rs` | [subagents.md](docs/agents/subagents.md) | what runs in the background, or following and correcting a subagent |
 | `src/context.rs`, `src/chat/context.rs`, `src/chat/limits.rs` | [context.md](docs/agents/context.md) | how full the context of a chat is, or compressing a chat |
+| `src/side.rs`, `src/chat/side.rs` | [side.md](docs/agents/side.md) | questions on the side, while Hermes works |
+| `src/goal.rs`, `src/chat/goal.rs`, `src/chat/goal_form.rs` | [goals.md](docs/agents/goals.md) | goals and loops, with which Hermes goes on by itself, or how they start and end |
 | `src/sign_ins.rs`, `src/sign_ins/`, `src/chat/sign_in.rs`, `src/workspace/sign_ins.rs` | [sign-ins.md](docs/agents/sign-ins.md) | what the app says about the sign-in of a provider, or how it is renewed |
 | `src/groups.rs`, `src/groups/`, `src/room.rs`, `src/room/`, `src/workspace/rooms.rs`, `src/store.rs` | [groups.md](docs/agents/groups.md) | groups, their agents, or the files with the arrangement of the tabs |
+| `src/commands.rs`, `src/chat/command.rs`, `src/transcript/prompted.rs`, `src/suggest.rs` | [commands.md](docs/agents/commands.md) | the list after `/`, what a command does, or how its output or its message looks |
 | `src/files.rs`, `src/files/`, `src/refs.rs`, `src/suggest.rs`, `src/attachment.rs`, `src/chat/files_at.rs`, `src/room/files.rs`, `src/settings/opened.rs` | [files.md](docs/agents/files.md) | files in messages, or what is opened, saved or deleted on this computer |
+| `src/voice.rs`, `src/voice/`, `src/chat/dictate.rs`, `src/chat/aloud.rs` | [voice.md](docs/agents/voice.md) | the microphone, dictating, or reading an answer aloud |
 | `src/device.rs`, `src/screen.rs`, `src/shell.rs`, `src/chat/access.rs`, `src/workspace/closing.rs` | [computer.md](docs/agents/computer.md) | anything that Hermes can do on the user's computer |
 
 `src/chat.rs`, `src/workspace.rs` and `src/tiles.rs` belong to several parts, so go by what you change in them.
@@ -140,7 +145,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 ## Connection
 
 - Hermes takes messages, files and answers only for a chat that this connection follows, and has one subscription for each. So nothing but `Subscription` in `src/gateway.rs` ends one, once no part of the app needs it and no question for one is on its way.
-- A chat takes events only while it has a connection. A closed one gets none after a reconnect, and reads all again when it is opened.
+- A chat takes events only while it has a connection. A closed one gets none after a reconnect, and reads all again when it is opened, unless an answer on the side can still come: `side.md`.
 - The clock of a machine can differ from the one of this computer. So compare the times of its chats only with each other, never with `now()`.
 
 ## Security

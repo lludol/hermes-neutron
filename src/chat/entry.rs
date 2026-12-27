@@ -2,6 +2,7 @@
 
 use super::{ChatView, card, code, column, user_message};
 use crate::{
+    find::Searched,
     highlight::{self, Colors},
     lazy::{Heights, LazyColumn},
     preferences::Preferences,
@@ -13,7 +14,8 @@ use crate::{
     transcript::{Item, Tool, ToolState},
 };
 use gpui::{
-    AnyElement, Context, Div, Entity, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, rems,
+    AnyElement, Context, Div, ElementId, Entity, FontWeight, Hsla, Rems, SharedString, Stateful, Window, div,
+    prelude::*, rems,
 };
 use gpui_kit::{
     base::{TextView, TextViewState},
@@ -33,6 +35,9 @@ const FORMATTED_ABOVE: usize = 30;
 
 /// How much text of the newest replies is formatted before a chat is drawn. It fills a tall window.
 const FORMATTED_FIRST: usize = 12_000;
+
+/// The space at both sides of the messages, `px_5`.
+const ROW_SPACE: Rems = rems(1.25);
 
 /// How long a chat waits for that at most.
 const MAX_FORMATTING: Duration = Duration::from_millis(200);
@@ -164,10 +169,12 @@ impl ChatView {
             self.load_older(cx);
         }
         self.format_above(index, cx);
+        self.ask_about_routine(index, cx);
         let Some(entry) = self.transcript.entries().get(index) else { return div().into_any_element() };
         let key = entry.key;
         let shows_steps = Preferences::of(cx).shows_steps;
-        if !shows_steps && is_step(&entry.item) {
+        let saved = entry.item.saved();
+        if !shows_steps && is_step(&entry.item) && saved.is_none() {
             let older = if index == 0 { self.older_failure(theme, cx) } else { None };
             return column().children(older).into_any_element();
         }
@@ -182,7 +189,7 @@ impl ChatView {
                     let paths = paths.iter().enumerate();
                     paths.map(|(index, path)| files.element((key, index), path, false, theme, cx)).collect()
                 });
-                let marks = self.marks(key, theme);
+                let marks = self.hits_in(key, theme);
                 let text = (!text.is_empty()).then(|| {
                     let text = selectable(("message", key), text).highlights(marks.all);
                     match marks.revealed {
@@ -190,7 +197,11 @@ impl ChatView {
                         None => text,
                     }
                 });
-                user_message(files, text, self.rewrite_buttons(index, cx), theme).into_any_element()
+                let quote = self.quoted_line(index, theme, cx).map(IntoElement::into_any_element);
+                let reply = self.reply_button(index, cx).filter(|_| text.is_some());
+                let buttons = self.rewrite_buttons(index, cx).into_iter().flatten();
+                let buttons = div().flex().flex_none().children(buttons).children(reply);
+                user_message(files, quote, text, Some(buttons), theme).into_any_element()
             }
             Item::Assistant(text) => {
                 let is_open = self.open_reply == Some(key);
@@ -223,10 +234,15 @@ impl ChatView {
                         .child(block)
                         .into_any_element()
                 };
-                LazyColumn::new(reply.heights.clone(), block).into_any_element()
+                let reply = LazyColumn::new(reply.heights.clone(), block).into_any_element();
+                self.with_reply_button(index, reply, cx)
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, cx),
-            Item::Tool(tool) => self.tool(index, key, tool, theme, cx),
+            Item::Tool(tool) => {
+                let row = shows_steps.then(|| self.tool(index, key, tool, theme, cx));
+                let saved = saved.map(|saved| self.saved_routine(key, saved, theme, cx));
+                div().flex().flex_col().gap_2().children(row).children(saved).into_any_element()
+            }
             Item::Notice(line) | Item::News { line, .. } => {
                 let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
                 let row = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
@@ -247,17 +263,44 @@ impl ChatView {
         // Tools and thoughts that follow each other are lines of one list. The space depends on what is
         // above and not below, so that a new entry doesn't move the one before it.
         let entries = self.transcript.entries();
-        let is_line_here = is_step(&entries[index].item);
-        let is_after_line = shows_steps && index > 0 && is_step(&entries[index - 1].item);
+        let is_line = |item: &Item| is_step(item) && item.saved().is_none();
+        let is_line_here = is_line(&entries[index].item);
+        let is_after_line = shows_steps && index > 0 && is_line(&entries[index - 1].item);
         let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
+        let is_answer = matches!(entries[index].item, Item::Assistant(_));
+        let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
         column()
-            .when(!is_line_here, |it| it.pb_3())
+            .group("answer")
+            .when(!is_line_here && aloud.is_none(), |it| it.pb_3())
             // Each question starts a new part of the chat.
             .when(is_question && !is_after_line, |it| it.pt_3())
-            .when(!is_line_here && is_after_line, |it| it.pt_3())
+            // A row with a box below it is still one of the list.
+            .when(!is_step(&entries[index].item) && is_after_line, |it| it.pt_3())
             .when(is_line_here && self.expanded.contains(&key), |it| it.pb_2())
             .children(older)
-            .child(content)
+            .map(|it| match self.is_marked(key) {
+                // Around the text, so that nothing moves.
+                true => {
+                    let mark = div().absolute().inset(rems(-0.5)).rounded_md().bg(theme.hit());
+                    it.child(div().relative().child(mark).child(content))
+                }
+                false => it.child(content),
+            })
+            .children(aloud)
+            .into_any_element()
+    }
+
+    /// A reply with its button in the space at its left, at its end, where it covers nothing and moves nothing.
+    fn with_reply_button(&self, index: usize, reply: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let Some(button) = self.reply_button(index, cx) else { return reply };
+        let button = div().absolute().left_0().bottom_0().invisible().child(button);
+        div()
+            .relative()
+            .group("reply")
+            .ml(-ROW_SPACE)
+            .pl(ROW_SPACE)
+            .child(reply)
+            .child(button.group_hover("reply", |style| style.visible()))
             .into_any_element()
     }
 
@@ -272,30 +315,8 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let is_open = self.expanded.contains(&key);
-        div()
-            .id(("fold", key))
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_0p5()
-            .rounded_md()
-            .text_xs()
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.hover))
+        step_line(("fold", key), icon, name, summary, is_open, theme)
             .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, key, cx)))
-            .child(icon_slot().child(icon))
-            .child(
-                div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name),
-            )
-            .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
-            .child(
-                beside_text().child(
-                    Icon::new(if is_open { IconName::ChevronDown } else { IconName::ChevronRight })
-                        .xsmall()
-                        .text_color(theme.muted),
-                ),
-            )
     }
 
     fn thought(
@@ -352,6 +373,33 @@ impl ChatView {
             })
             .into_any_element()
     }
+}
+
+/// The line of a step, such as a tool or a thought. A click has to show more of it.
+pub(super) fn step_line(
+    id: impl Into<ElementId>,
+    icon: AnyElement,
+    name: SharedString,
+    summary: SharedString,
+    is_open: bool,
+    theme: Theme,
+) -> Stateful<Div> {
+    let chevron = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.hover))
+        .child(icon_slot().child(icon))
+        .child(div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name))
+        .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
+        .child(beside_text().child(Icon::new(chevron).xsmall().text_color(theme.muted)))
 }
 
 /// Draws a part of a reply.

@@ -1,9 +1,15 @@
 //! Deletes copies of files that the user opened: after some time, with their last chat, and when he says so. All of it
 //! goes through [`what_goes`], and nothing outside of the folder of the copies is ever deleted.
 //!
-//! A copy that was changed since its download is the work of the user. Only he deletes it, with “Clear now”.
+//! It decides for each file alone, so that one that goes takes no other with it. A copy that was changed since its
+//! download is the work of the user, and so is any file that the app doesn't know in the folder of a chat. Only he
+//! deletes these, with “Clear now”.
 
-use super::copies::{Book, Copies, Entry, Stamp, is_part};
+use super::{
+    copies::{Book, Copies, Entry, Stamp, is_folder, is_part},
+    place::{is_beside, is_id, is_litter},
+    transfer,
+};
 use crate::{
     ago::now,
     chat::ChatKey,
@@ -13,6 +19,7 @@ use crate::{
 use gpui::{App, AppContext, SharedString};
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     fs,
     io::{self, ErrorKind},
     path::Path,
@@ -33,18 +40,17 @@ const TICK: Duration = Duration::from_secs(60 * 60);
 /// Many chats that are deleted at nearly the same time are one cleaning.
 const LEAVE_DELAY: Duration = Duration::from_millis(500);
 
-/// A folder of the cache, which has one copy.
+/// A folder of the cache: one of a chat or group, or one that an earlier version made for one file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Found {
-    /// The name of the folder, 16 hexadecimal digits.
-    id: String,
+    pub(super) name: String,
     /// When something in it got or lost its name, in nanoseconds.
     changed: u64,
-    files: Vec<(String, Stamp)>,
+    pub(super) files: Vec<(String, Stamp)>,
     /// Downloads that ended with the app.
     parts: Vec<(String, Stamp)>,
-    /// There is something else, such as a link or a folder.
-    has_more: bool,
+    /// The names of what is no file, such as a link or a folder.
+    others: Vec<String>,
 }
 
 /// Which copies go.
@@ -58,20 +64,48 @@ pub enum Rule {
     All { with_edited: bool },
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     /// It is as Hermes sent it.
     Same,
+    /// It was changed, or a program put it beside a copy.
     Edited,
-    /// The app has no record of it.
+    /// It is as Hermes sent it, but something is beside it that may belong to it.
+    Beside,
+    /// Nobody knows whose it is, or the lost part of the record may have said that it was edited.
+    Unsure,
+    /// The app has no record of it. It is from an earlier version, since only that had a folder for each file.
     Unknown,
+    /// The rest of a download.
+    Part,
+    /// It is only a folder with nothing in it.
+    Empty,
 }
 
-/// What of a folder goes. The folder itself goes too if nothing is left in it.
+impl Kind {
+    /// Whether only the user deletes it.
+    fn stays(self) -> bool {
+        matches!(self, Self::Edited | Self::Beside | Self::Unsure)
+    }
+}
+
+/// A file that goes, or an empty folder.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Goes {
-    id: String,
-    files: Vec<(String, Stamp)>,
+    folder: String,
+    file: Option<(String, Stamp)>,
+    kind: Kind,
+    /// Whether the question names it, if it is one that stays otherwise.
+    is_named: bool,
+}
+
+impl Goes {
+    /// Whether this is what was meant before. What was beside it may be gone since, but nothing may have come.
+    fn is_still(&self, before: &Self) -> bool {
+        let is_alone_now = (before.kind, self.kind) == (Kind::Beside, Kind::Same);
+        (&self.folder, &self.file) == (&before.folder, &before.file)
+            && (self.kind == before.kind || is_alone_now)
+    }
 }
 
 /// What the settings say of the copies.
@@ -100,147 +134,169 @@ pub struct Clearing {
     pub is_unsure: bool,
 }
 
-/// Whether a file of a folder is as Hermes sent it. What a program put beside the copy is none of the app.
-fn is_same((name, stamp): &(String, Stamp), entry: &Entry) -> bool {
-    *name == entry.name() && entry.copy == Some(*stamp)
+/// The ids of the copies in the folders of chats, by the folder and the name: [`Book::owners`].
+type Owners<'a> = HashMap<(String, &'a str), &'a str>;
+
+/// What the app thinks of a file.
+struct Judged<'a> {
+    file: &'a (String, Stamp),
+    kind: Kind,
+    /// The file that this is a copy of.
+    entry: Option<&'a Entry>,
+    is_named: bool,
 }
 
-fn kind(found: &Found, book: &Book) -> Kind {
-    let entry = book.entries.get(&found.id);
-    let Some(entry) = entry.filter(|it| it.copy.is_some() || it.is_moved) else {
-        // The lost part of the record may have said that it was edited, so only the user decides.
-        return if book.is_incomplete { Kind::Edited } else { Kind::Unknown };
+/// Looks at each file of a folder.
+fn judge<'a>(folder: &'a Found, book: &'a Book, owners: &Owners<'_>) -> Vec<Judged<'a>> {
+    let is_old = is_id(&folder.name);
+    let of_old = book.entries.get(&folder.name).filter(|entry| is_old && entry.has_copy());
+    let entry = |name: &str| match is_old {
+        true => of_old.filter(|entry| entry.name() == name),
+        false => owners.get(&(folder.name.clone(), name)).and_then(|id| book.entries.get(*id)),
     };
-    if found.has_more || !found.files.iter().all(|file| is_same(file, entry)) {
-        Kind::Edited
-    } else {
-        Kind::Same
-    }
+    let entries = folder.files.iter().map(|(name, _)| entry(name)).collect::<Vec<_>>();
+    let files = || folder.files.iter().zip(&entries);
+    let strangers =
+        files().filter(|(_, entry)| entry.is_none()).map(|((name, _), _)| name).collect::<Vec<_>>();
+    // In a folder for one file, all belongs to it.
+    let belongs = |other: &str, copy: &str| is_old || is_beside(other, copy);
+    let judged = files().map(|(file, entry)| {
+        let (name, stamp) = file;
+        let has_stranger = || strangers.iter().any(|other| belongs(other, name));
+        let has_other = || folder.others.iter().any(|other| belongs(other, name));
+        let has_copy = || files().any(|((copy, _), entry)| entry.is_some() && belongs(name, copy));
+        let kind = match entry {
+            None if is_old && of_old.is_none() && !book.is_incomplete => Kind::Unknown,
+            None if book.is_incomplete || !has_copy() => Kind::Unsure,
+            None => Kind::Edited,
+            Some(entry) if entry.copy != Some(*stamp) => Kind::Edited,
+            Some(_) if has_stranger() || has_other() => Kind::Beside,
+            Some(_) => Kind::Same,
+        };
+        // What is beside a copy stands for it, if it is a file.
+        let is_named = kind.stays() && (kind != Kind::Beside || !has_stranger());
+        Judged { file, kind, entry: *entry, is_named }
+    });
+    judged.collect()
 }
 
 /// Decides what is deleted, and is the only place that does. `book` has the record.
 pub(super) fn what_goes(found: &[Found], book: &Book, rule: Rule, now: u64) -> Vec<Goes> {
-    let goes = found.iter().filter_map(|folder| {
-        let entry = book.entries.get(&folder.id);
-        let opened_at = entry.map_or(0, |entry| entry.opened_at);
-        let times = folder.files.iter().map(|(_, stamp)| stamp.changed).chain([folder.changed]);
-        let touched_at = times.max().unwrap_or(0) / 1_000_000_000;
-        // A time after now is one of a wrong clock.
-        let is_recent = |time: u64| now.abs_diff(time) < RECENT;
-        let is_old = |time: u64, days: u64| now.saturating_sub(time) >= days * DAY;
-        let kind = kind(folder, book);
-        let is_left = kind == Kind::Same && entry.is_some_and(|entry| entry.chats.is_empty());
+    let owners = book.owners();
+    found.iter().flat_map(|folder| goes_of(folder, book, &owners, rule, now)).collect()
+}
+
+fn goes_of(folder: &Found, book: &Book, owners: &Owners<'_>, rule: Rule, now: u64) -> Vec<Goes> {
+    // A time after now is one of a wrong clock.
+    let is_recent = |time: u64| now.abs_diff(time) < RECENT;
+    let is_old = |time: u64, days: u64| now.saturating_sub(time) >= days * DAY;
+    let seconds = |nanoseconds: u64| nanoseconds / 1_000_000_000;
+    // What an earlier version did with its folder says something of the file in it. In the folder of a chat, it can be
+    // about any of its files.
+    let of_old = book.entries.get(&folder.name).filter(|_| is_id(&folder.name));
+    let times = folder.files.iter().map(|(_, stamp)| stamp.changed).chain([folder.changed]);
+    let changed_at = seconds(times.max().unwrap_or(0));
+    let goes = |file: Option<&(String, Stamp)>, kind, is_named| Goes {
+        folder: folder.name.clone(),
+        file: file.cloned(),
+        kind,
+        is_named,
+    };
+    let files = judge(folder, book, owners).into_iter().filter(|Judged { file, kind, entry, .. }| {
+        let opened_at = entry.or(of_old).map_or(0, |entry| entry.opened_at);
+        let touched_at = if is_id(&folder.name) { changed_at } else { seconds(file.1.changed) };
+        let is_left = *kind == Kind::Same && entry.is_some_and(|entry| entry.chats.is_empty());
         let is_due = |days| match kind {
-            Kind::Edited => false,
-            Kind::Same if opened_at > 0 && !folder.files.is_empty() => is_old(opened_at, days),
+            Kind::Same if opened_at > 0 => is_old(opened_at, days),
             Kind::Same | Kind::Unknown => is_old(opened_at.max(touched_at), days),
+            _ => false,
         };
         let is_chosen = match rule {
-            Rule::Due(days) => is_left && !folder.files.is_empty() || is_due(days),
-            // A program may still save a moved file where it was, so an empty folder only goes by its age.
-            _ if folder.files.is_empty() => false,
+            Rule::Due(days) => is_left || is_due(days),
             Rule::Left => is_left,
-            Rule::All { with_edited } => with_edited || kind != Kind::Edited,
+            Rule::All { with_edited } => with_edited || !kind.stays(),
         };
-        let is_chosen = is_chosen && !is_recent(opened_at.max(touched_at));
-        let parts = folder.parts.iter().filter(|(_, stamp)| !is_recent(stamp.changed / 1_000_000_000));
-        let files = folder.files.iter().filter(|_| is_chosen);
-        let files = files.chain(parts).cloned().collect::<Vec<_>>();
-        (is_chosen || !files.is_empty()).then(|| Goes { id: folder.id.clone(), files })
+        is_chosen && !is_recent(opened_at.max(touched_at))
     });
-    goes.collect()
+    let files = files.map(|it| goes(Some(it.file), it.kind, it.is_named));
+    let parts = folder.parts.iter().filter(|(_, stamp)| !is_recent(seconds(stamp.changed)));
+    let mut all = files.chain(parts.map(|part| goes(Some(part), Kind::Part, false))).collect::<Vec<_>>();
+    // A program may still save a moved file where it was, so an empty folder only goes by its age.
+    let is_empty = folder.files.is_empty() && folder.parts.is_empty() && folder.others.is_empty();
+    if let (true, Rule::Due(days)) = (is_empty, rule) {
+        let opened_at = of_old.map_or(0, |entry| entry.opened_at);
+        if is_old(opened_at.max(changed_at), days) && !is_recent(changed_at) && !book.needs(&folder.name) {
+            all.push(goes(None, Kind::Empty, false));
+        }
+    }
+    all
 }
 
 fn clearing(found: &[Found], book: &Book, now: u64) -> Clearing {
     let goes = |with_edited| what_goes(found, book, Rule::All { with_edited }, now);
     let mut clearing = Clearing { unedited: goes(false), all: goes(true), ..Default::default() };
-    let folders = found.iter().map(|folder| (folder.id.as_str(), folder)).collect::<HashMap<_, _>>();
-    let kind_of = |goes: &Goes| kind(folders[goes.id.as_str()], book);
-    for goes in &clearing.unedited {
-        let files = goes.files.iter().filter(|(name, _)| !is_part(name)).count();
-        clearing.files += files;
-        clearing.size += goes.files.iter().map(|(_, stamp)| stamp.size).sum::<u64>();
-        clearing.unknown += if kind_of(goes) == Kind::Unknown { files } else { 0 };
+    for Goes { file, kind, .. } in &clearing.unedited {
+        clearing.files += usize::from(matches!(kind, Kind::Same | Kind::Unknown));
+        clearing.unknown += usize::from(*kind == Kind::Unknown);
+        clearing.size += file.as_ref().map_or(0, |(_, stamp)| stamp.size);
     }
-    let mut edited = Vec::new();
-    for goes in clearing.all.iter().filter(|goes| kind_of(goes) == Kind::Edited) {
-        let files = goes.files.iter().filter(|(name, _)| !is_part(name)).collect::<Vec<_>>();
-        let entry = book.entries.get(&goes.id);
-        clearing.is_unsure |= entry.is_none_or(|it| it.copy.is_none() && !it.is_moved);
-        let is_changed = |file: &(String, Stamp)| entry.is_none_or(|it| !is_same(file, it));
-        // If only something else is beside the copy, the copy stands for it.
-        let has_changed = files.iter().any(|file| is_changed(file));
-        edited.extend(files.into_iter().filter(|file| !has_changed || is_changed(file)));
-    }
+    let named = clearing.all.iter().filter(|goes| goes.is_named);
+    clearing.is_unsure = named.clone().any(|goes| goes.kind == Kind::Unsure);
+    let mut edited = named.filter_map(|goes| goes.file.as_ref()).collect::<Vec<_>>();
     edited.sort_by_key(|(_, stamp)| std::cmp::Reverse(stamp.changed));
     clearing.edited = edited.into_iter().map(|(name, _)| name.clone()).collect();
     clearing
 }
 
 fn overview(found: &[Found], book: &Book) -> Overview {
+    let owners = book.owners();
     let mut all = Overview::default();
     for folder in found {
-        let kind = kind(folder, book);
         all.size += folder.files.iter().chain(&folder.parts).map(|(_, stamp)| stamp.size).sum::<u64>();
-        all.files += folder.files.len();
-        match kind {
-            // What is beside an edited file belongs to it.
-            Kind::Edited => all.edited += usize::from(!folder.files.is_empty()),
-            Kind::Unknown => all.unknown += folder.files.len(),
-            Kind::Same => {}
+        for Judged { kind, entry, .. } in judge(folder, book, &owners) {
+            all.files += 1;
+            all.unknown += usize::from(kind == Kind::Unknown);
+            // What is beside a copy belongs to it.
+            all.edited += usize::from(kind == Kind::Unsure || kind.stays() && entry.is_some());
         }
     }
     all
 }
 
-fn is_id(name: &str) -> bool {
-    name.len() == 16 && name.bytes().all(|it| matches!(it, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 /// Looks into a folder of the cache. No link is followed, since what it leads to belongs to somebody else.
-fn read_folder(folder: &Path, id: &str) -> Option<Found> {
-    let path = folder.join(id);
-    let info = fs::symlink_metadata(&path).ok().filter(|info| is_id(id) && info.is_dir())?;
-    let mut found = Found { id: id.to_owned(), changed: Stamp::new(&info).changed, ..Default::default() };
+fn read_folder(root: &Path, name: &str) -> Option<Found> {
+    let path = root.join(name);
+    let info = fs::symlink_metadata(&path).ok().filter(fs::Metadata::is_dir)?;
+    let mut found = Found { name: name.to_owned(), changed: Stamp::new(&info).changed, ..Default::default() };
     for file in fs::read_dir(path).ok()? {
         // If something can't be read, nobody knows what it is.
         let file = file.ok()?;
         match (file.file_name().into_string(), Stamp::read(&file.path())) {
+            (Ok(name), _) if !is_id(&found.name) && is_litter(&name) => {}
+            // One that still runs is none of the rest.
+            (Ok(name), Some(_)) if is_part(&name) && transfer::is_running(&file.path()) => {}
             (Ok(name), Some(stamp)) if is_part(&name) => found.parts.push((name, stamp)),
             (Ok(name), Some(stamp)) => found.files.push((name, stamp)),
-            _ => found.has_more = true,
+            (name, _) => found.others.push(name.unwrap_or_else(|name| lossy(&name))),
         }
     }
     Some(found)
 }
 
-fn scan(folder: &Path) -> Vec<Found> {
-    if !fs::symlink_metadata(folder).is_ok_and(|info| info.is_dir()) {
-        return Vec::new();
-    }
-    let names = fs::read_dir(folder).into_iter().flatten().flatten();
-    let names = names.filter_map(|it| it.file_name().into_string().ok());
-    names.filter_map(|name| read_folder(folder, &name)).collect()
+fn lossy(name: &OsStr) -> String {
+    name.to_string_lossy().into_owned()
 }
 
-/// Deletes these files, if they are still the same. Returns those that are gone, and why others aren't.
-fn delete(folder: &Path, goes: &Goes) -> (Vec<String>, Vec<io::Error>) {
-    let (mut gone, mut errors) = (Vec::new(), Vec::new());
-    let folder = folder.join(&goes.id);
-    for (name, stamp) in &goes.files {
-        let path = folder.join(name);
-        if Stamp::read(&path) != Some(*stamp) {
-            continue;
-        }
-        match fs::remove_file(path) {
-            Ok(()) => gone.push(name.clone()),
-            Err(error) if error.kind() == ErrorKind::NotFound => gone.push(name.clone()),
-            Err(error) => errors.push(error),
-        }
+/// Deletes a file, if it is still the same. Returns whether it is gone.
+fn delete(root: &Path, folder: &str, (name, stamp): &(String, Stamp)) -> io::Result<bool> {
+    let path = root.join(folder).join(name);
+    if !is_folder(&root.join(folder)) || Stamp::read(&path) != Some(*stamp) {
+        return Ok(false);
     }
-    // This does nothing if something is still in it.
-    fs::remove_dir(folder).ok();
-    (gone, errors)
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(true),
+    }
 }
 
 fn problem(errors: &[io::Error]) -> Option<String> {
@@ -261,7 +317,7 @@ impl Copies {
 
     /// What [`Self::clear`] would delete now.
     pub fn clearing(&self, now: u64) -> Clearing {
-        let found = self.folder.as_deref().map(scan).unwrap_or_default();
+        let found = self.scan();
         clearing(&found, &self.book(), now)
     }
 
@@ -271,25 +327,68 @@ impl Copies {
         self.clean_only(Rule::All { with_edited }, Some(asked), now);
     }
 
+    /// The folders of the cache that the app knows. Anything else there isn't from it.
+    pub(super) fn scan(&self) -> Vec<Found> {
+        let Some(root) = self.folder.as_deref().filter(|it| is_folder(it)) else { return Vec::new() };
+        let known = self.book().known_folders();
+        let names = fs::read_dir(root).into_iter().flatten().flatten();
+        let names = names.filter_map(|it| it.file_name().into_string().ok());
+        let names = names.filter(|name| is_id(name) || known.contains(name));
+        names.filter_map(|name| read_folder(root, &name)).collect()
+    }
+
     fn clean_only(&self, rule: Rule, asked: Option<&[Goes]>, now: u64) {
-        let Some(folder) = &self.folder else { return };
-        let found = scan(folder);
-        let goes = what_goes(&found, &self.book(), rule, now);
+        let Some(root) = &self.folder else { return };
+        if let Rule::Due(days) = rule {
+            self.free_places(days, now);
+        }
+        let goes = what_goes(&self.scan(), &self.book(), rule, now);
+        let is_asked = |goes: &Goes| asked.is_none_or(|asked| asked.iter().any(|it| goes.is_still(it)));
         let mut errors = Vec::new();
-        for id in goes.into_iter().map(|goes| goes.id) {
-            let Some(_busy) = self.try_begin(&id) else { continue };
-            // Nobody else touches it from here on, so what counts is what is there now.
-            let Some(found) = read_folder(folder, &id) else { continue };
-            let goes = what_goes(&[found], &self.book(), rule, now);
-            let Some(goes) = goes.first() else { continue };
-            if asked.is_some_and(|asked| !asked.contains(goes)) {
+        for all in goes.chunk_by(|a, b| a.folder == b.folder) {
+            let Some(folder) = all.first().map(|goes| goes.folder.as_str()) else { continue };
+            // Nobody else touches a file from where its lock is held, so what counts is what is there then.
+            let look = || {
+                let found = read_folder(root, folder);
+                let goes =
+                    found.map(|found| what_goes(&[found], &self.book(), rule, now)).unwrap_or_default();
+                goes.into_iter().filter(is_asked).collect::<Vec<_>>()
+            };
+            let mut remove = |goes: &Goes| match goes.file.as_ref().map(|file| delete(root, folder, file)) {
+                Some(Ok(is_gone)) => is_gone,
+                Some(Err(error)) => {
+                    errors.push(error);
+                    false
+                }
+                None => false,
+            };
+            if is_id(folder) {
+                let Some(_busy) = self.try_begin(folder) else { continue };
+                let goes = look();
+                let gone = goes.iter().filter(|goes| remove(goes)).count();
+                self.forget_copy(folder);
+                if gone > 0 || goes.iter().any(|goes| goes.kind == Kind::Empty) {
+                    // This does nothing if something is still in it.
+                    fs::remove_dir(root.join(folder)).ok();
+                }
                 continue;
             }
-            let (gone, failed) = delete(folder, goes);
-            errors.extend(failed);
-            if let Some(entry) = self.book().entries.get_mut(&id).filter(|it| gone.contains(&it.name())) {
-                (entry.copy, entry.is_moved) = (None, false);
+            for goes in all {
+                let owner = self.owner(goes);
+                let busy = owner.as_ref().map(|id| self.try_begin(id));
+                if matches!(busy, Some(None))
+                    || self.owner(goes) != owner
+                    || !look().iter().any(|it| it.is_still(goes))
+                {
+                    continue;
+                }
+                if remove(goes)
+                    && let Some(id) = &owner
+                {
+                    self.forget_copy(id);
+                }
             }
+            self.remove_folder(folder);
         }
         if let Rule::Due(_) = rule {
             self.forget_old(now);
@@ -298,9 +397,49 @@ impl Copies {
         self.write_down();
     }
 
+    /// The id of the file that this is the copy of.
+    fn owner(&self, goes: &Goes) -> Option<String> {
+        let (name, _) = goes.file.as_ref()?;
+        self.book().owners().get(&(goes.folder.clone(), name.as_str())).map(|id| (*id).to_owned())
+    }
+
+    /// Forgets a copy that isn't there any more, and its place with it.
+    fn forget_copy(&self, id: &str) {
+        let entry = self.book().entries.get(id).cloned();
+        if entry.is_none_or(|entry| self.copy_of(id, &entry).is_some()) {
+            return;
+        }
+        if let Some(entry) = self.book().entries.get_mut(id) {
+            (entry.copy, entry.is_moved, entry.spot) = (None, false, None);
+        }
+    }
+
+    /// Removes the folder of a chat if nothing is in it, and nothing is on its way there.
+    fn remove_folder(&self, name: &str) {
+        let Some(root) = &self.folder else { return };
+        // It is held meanwhile, so that no download begins in a folder that goes.
+        let mut book = self.book();
+        if !book.needs(name) && is_folder(&root.join(name)) && fs::remove_dir(root.join(name)).is_ok() {
+            book.folders.remove(name);
+        }
+    }
+
+    /// After a file was saved, its old place was kept for a program that may still have it open. That ends some time.
+    fn free_places(&self, days: u64, now: u64) {
+        let is_old = |entry: &Entry| now.saturating_sub(entry.opened_at) >= days * DAY;
+        let entries = self.book().entries.clone();
+        let moved =
+            entries.iter().filter(|(_, entry)| entry.is_moved && entry.spot.is_some() && is_old(entry));
+        for (id, _) in moved {
+            if let Some(_busy) = self.try_begin(id) {
+                self.forget_copy(id);
+            }
+        }
+    }
+
     /// How much is there, and why the last cleaning didn't work.
     pub fn overview(&self) -> (Overview, Option<SharedString>) {
-        let found = self.folder.as_deref().map(scan).unwrap_or_default();
+        let found = self.scan();
         let book = self.book();
         (overview(&found, &book), book.problem.clone())
     }
@@ -316,7 +455,11 @@ impl Copies {
                     last = Some(time);
                     let (copies, days) =
                         cx.update(|cx| (Self::of(cx), Preferences::of(cx).keeps_opened.days()));
-                    cx.background_spawn(async move { copies.clean(Rule::Due(days), time) }).await;
+                    let tidy = move || {
+                        copies.gather(time);
+                        copies.clean(Rule::Due(days), time);
+                    };
+                    cx.background_spawn(async move { tidy() }).await;
                     cx.update(Self::changed);
                 }
                 cx.background_executor().timer(TICK).await;
@@ -381,10 +524,10 @@ mod tests {
         source
     }
 
-    /// The ids of what goes, without deleting anything.
+    /// The names of what goes, without deleting anything.
     fn goes(kit: &Kit, rule: Rule, now: u64) -> Vec<String> {
-        let goes = what_goes(&scan(&kit.root.join("cache")), &kit.copies.book(), rule, now);
-        goes.into_iter().map(|goes| goes.id).collect()
+        let goes = what_goes(&kit.copies.scan(), &kit.copies.book(), rule, now);
+        goes.into_iter().filter_map(|goes| Some(goes.file?.0)).collect()
     }
 
     #[test]
@@ -397,12 +540,126 @@ mod tests {
         }
         // To open it once more counts.
         kit.copies.book().entries.get_mut(&first.id()).unwrap().opened_at = in_days(20);
-        assert_eq!(goes(&kit, Rule::Due(30), in_days(31)), [second.id()]);
+        assert_eq!(goes(&kit, Rule::Due(30), in_days(31)), ["b.pdf"]);
         kit.copies.clean(Rule::Due(30), in_days(31));
         assert!(kit.cached(&first).exists() && !kit.cached(&second).exists());
-        assert!(!kit.cached(&second).parent().unwrap().exists());
         kit.open(&second).unwrap();
         assert_eq!(kit.loads.get(), 3);
+    }
+
+    /// All of these are in one folder.
+    #[test]
+    fn a_neighbour_is_never_deleted() {
+        let kit = Kit::new();
+        let paths = [
+            "/due/report.txt",
+            "/edited/report.txt",
+            "/new/report.txt",
+            "/x/shared.txt",
+            "/x/left.txt",
+            "/x/saved.txt",
+        ];
+        let [due, edited, new, shared, left, saved] = paths.map(|path| open(&kit, path, &["1"]));
+        kit.copies.note(&shared, &"2".into(), today());
+        let saved_copy = kit.cached(&saved);
+        kit.save(&saved).unwrap();
+        edit(&kit.cached(&edited), "mine");
+        let folder = kit.cached(&due).parent().unwrap().to_owned();
+        let foreign = folder.join("shopping list.txt");
+        std::fs::write(&foreign, "mine").unwrap();
+        std::fs::create_dir(folder.join("pictures")).unwrap();
+        let of = |source: &Source| kit.cached(source);
+        let stays = [of(&edited), of(&new), of(&shared), foreign.clone(), folder.join("pictures")];
+        let later = in_days(31);
+        for source in [&new, &shared, &left] {
+            kit.copies.book().entries.get_mut(&source.id()).unwrap().opened_at = later - 5;
+        }
+        let (due_copy, left_copy) = (of(&due), of(&left));
+        assert_eq!(goes(&kit, Rule::Due(30), later), ["report.txt"]);
+        kit.copies.clean(Rule::Due(30), later);
+        assert!(!due_copy.exists() && left_copy.exists() && stays.iter().all(|path| path.exists()));
+        // Its chat goes, and only what is in no other one.
+        kit.copies.leave("home", &"work".into(), None, "1");
+        kit.copies.clean(Rule::Left, later + RECENT);
+        assert!(!left_copy.exists() && stays[2].exists());
+        assert!(stays[0].exists() && foreign.exists() && !stays[1].exists());
+        kit.copies.clear(&kit.copies.clearing(later + DAY), false, later + DAY);
+        assert!(stays[0].exists() && foreign.exists() && !stays[2].exists());
+        // Only the user takes the rest, and what is no file stays in any case.
+        let asked = kit.copies.clearing(later + DAY);
+        assert_eq!((asked.files, asked.edited.len()), (0, 2));
+        kit.copies.clear(&asked, true, later + DAY);
+        assert!(!stays[0].exists() && !foreign.exists() && stays[4].exists());
+        assert!(!saved_copy.exists() && kit.copies.saved(&saved.id()).is_some());
+    }
+
+    #[test]
+    fn what_a_program_made_of_a_copy_keeps_both() {
+        for name in ["a.jpg~", ".a.jpg.swp", "a.png", "a_files/x.css"] {
+            let kit = Kit::new();
+            let (copy, other) =
+                (kit.cached(&open(&kit, "/a.jpg", &["1"])), kit.cached(&open(&kit, "/b.jpg", &["1"])));
+            let beside = copy.with_file_name(name);
+            std::fs::create_dir_all(beside.parent().unwrap()).unwrap();
+            std::fs::write(&beside, "mine").unwrap();
+            kit.copies.leave("home", &"work".into(), None, "1");
+            kit.copies.clean(Rule::Due(7), in_days(400));
+            kit.copies.clean(UNEDITED, in_days(400));
+            assert!(copy.exists() && beside.exists() && !other.exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn what_a_file_manager_leaves_is_no_work_of_the_user() {
+        let kit = Kit::new();
+        let copy = kit.cached(&open(&kit, "/a.jpg", &["1"]));
+        let litter = copy.with_file_name(".directory");
+        std::fs::write(&litter, "").unwrap();
+        assert_eq!((kit.copies.overview().0.files, kit.copies.overview().0.edited), (1, 0));
+        kit.copies.clean(ALL, in_days(1));
+        assert!(!copy.exists() && litter.exists());
+    }
+
+    /// The user finds it in the settings, also if the app has forgotten all else of the chat.
+    #[test]
+    fn what_is_left_in_the_folder_of_a_chat_is_still_counted() {
+        let mut kit = Kit::new();
+        let copy = kit.cached(&open(&kit, "/dark.jpg", &["1"]));
+        let export = copy.with_file_name("holiday.png");
+        std::fs::write(&export, "mine").unwrap();
+        kit.copies.leave("home", &"work".into(), None, "1");
+        kit.copies.clean(Rule::Due(30), in_days(1));
+        kit.restart();
+        assert!(!copy.exists() && kit.copies.book().entries.is_empty());
+        let asked = kit.copies.clearing(in_days(1));
+        assert_eq!((asked.files, asked.edited.as_slice()), (0, &["holiday.png".to_owned()][..]));
+        kit.copies.clear(&asked, true, in_days(1));
+        assert!(!export.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn a_file_that_came_beside_a_copy_after_the_question_keeps_it() {
+        let kit = Kit::new();
+        let (a, b) = (kit.cached(&open(&kit, "/a.jpg", &["1"])), kit.cached(&open(&kit, "/b.jpg", &["1"])));
+        let asked = kit.copies.clearing(in_days(1));
+        std::fs::write(a.with_file_name("a.png"), "mine").unwrap();
+        kit.copies.clear(&asked, true, in_days(1));
+        assert!(a.exists() && a.with_file_name("a.png").exists() && !b.exists());
+    }
+
+    #[test]
+    fn a_download_keeps_its_folder() {
+        let kit = Kit::new();
+        let copy = kit.cached(&open(&kit, "/a.jpg", &["1"]));
+        let load = |part: &Path| {
+            // It waits so long for Hermes that its part looks old, and all else of the folder goes.
+            age(part, 1);
+            kit.copies.clean(ALL, in_days(1));
+            assert!(!copy.exists() && part.exists());
+            Ok(std::fs::write(part, SENT)?)
+        };
+        let new = kit.copies.open(&file("/x/a.jpg"), "1", &Transfer::new(), load).unwrap();
+        assert_eq!(read(&new), SENT);
     }
 
     #[test]
@@ -428,14 +685,13 @@ mod tests {
     #[test]
     fn another_chat_protects_a_copy_also_if_it_only_showed_the_file() {
         let mut kit = Kit::new();
-        let source = file("/a.pdf");
-        kit.copies.note(&source, &"earlier".into(), today());
+        kit.copies.note(&file("/a.pdf"), &"earlier".into(), today());
         kit.restart();
         open(&kit, "/a.pdf", &["1"]);
         kit.copies.leave("home", &"work".into(), None, "1");
         assert!(goes(&kit, Rule::Left, today() + DAY).is_empty());
         kit.copies.leave("home", &"work".into(), None, "earlier");
-        assert_eq!(goes(&kit, Rule::Left, today() + DAY), [source.id()]);
+        assert_eq!(goes(&kit, Rule::Left, today() + DAY), ["a.pdf"]);
     }
 
     #[test]
@@ -448,7 +704,7 @@ mod tests {
         kit.copies.leave("", &"".into(), Some(&"other".into()), "other");
         assert!(goes(&kit, Rule::Left, today() + DAY).is_empty());
         kit.copies.leave("", &"".into(), Some(&"room".into()), "room");
-        assert_eq!(goes(&kit, Rule::Left, today() + DAY), [source.id()]);
+        assert_eq!(goes(&kit, Rule::Left, today() + DAY), ["notes.txt"]);
     }
 
     #[test]
@@ -506,7 +762,7 @@ mod tests {
         let kit = Kit::new();
         let (same, edited) = (open(&kit, "/a.txt", &["1"]), open(&kit, "/b.txt", &["1"]));
         let asked = kit.copies.clearing(in_days(1));
-        // Both happens while the question is there.
+        // Both happen while the question is there.
         edit(&kit.cached(&edited), "mine");
         let new = open(&kit, "/c.txt", &["1"]);
         kit.copies.clear(&asked, true, in_days(2));
@@ -551,8 +807,9 @@ mod tests {
         kit.copies.clean(ALL, in_days(1));
         kit.copies.clean(Rule::Due(30), in_days(29));
         assert!(folder.exists());
+        // Then the name is free for others too.
         kit.copies.clean(Rule::Due(30), in_days(31));
-        assert!(!folder.exists());
+        assert!(!folder.exists() && kit.copies.book().entries[&source.id()].spot.is_none());
         assert!(kit.copies.saved(&source.id()).is_some());
     }
 
@@ -576,15 +833,23 @@ mod tests {
     #[test]
     fn a_lost_record_deletes_nothing_that_is_new() {
         let mut kit = Kit::new();
-        let source = open(&kit, "/a.txt", &["1"]);
-        edit(&kit.cached(&source), "mine");
+        let copy = kit.cached(&open(&kit, "/a.txt", &["1"]));
+        edit(&copy, "mine");
         kit.copies.write_down();
         kit.restart();
-        std::fs::write(kit.root.join("state/files.json"), "{").unwrap();
-        kit.restart();
-        kit.copies.clean(Rule::Left, in_days(1));
-        kit.copies.clean(Rule::Due(30), in_days(29));
-        assert_eq!(read(&kit.cached(&source)), "mine");
+        // Without any trace of the record, nobody knows that something was lost.
+        for lost in ["{", "[]"] {
+            std::fs::write(kit.root.join("state/files.json"), lost).unwrap();
+            std::fs::remove_file(kit.root.join("state/files-unread.json")).ok();
+            kit.restart();
+            kit.copies.clean(Rule::Left, in_days(1));
+            kit.copies.clean(Rule::Due(7), in_days(400));
+            kit.copies.clean(UNEDITED, in_days(400));
+            assert_eq!(read(&copy), "mine");
+            // The user still finds it in the settings.
+            let asked = kit.copies.clearing(in_days(400));
+            assert_eq!((asked.is_unsure, asked.edited), (true, vec!["a.txt".to_owned()]));
+        }
     }
 
     #[test]
@@ -592,7 +857,8 @@ mod tests {
         for is_all_lost in [true, false] {
             let mut kit = Kit::new();
             let (edited, same) = (open(&kit, "/edited.txt", &["1"]), open(&kit, "/same.txt", &["1"]));
-            edit(&kit.cached(&edited), "mine");
+            let [edited_copy, same_copy] = [&edited, &same].map(|it| kit.cached(it));
+            edit(&edited_copy, "mine");
             kit.restart();
             let record = kit.root.join("state/files.json");
             let whole = read(&record);
@@ -616,11 +882,11 @@ mod tests {
             assert!(asked.is_unsure && asked.edited.contains(&"edited.txt".to_owned()), "{asked:?}");
             kit.copies.clear(&asked, false, in_days(400));
             kit.copies.clean(Rule::Due(7), in_days(400));
-            assert_eq!(read(&kit.cached(&edited)), "mine");
+            assert_eq!(read(&edited_copy), "mine");
             // What is still known goes as before.
-            assert_eq!(kit.cached(&same).exists(), is_all_lost);
+            assert_eq!(same_copy.exists(), is_all_lost);
             kit.copies.clear(&asked, true, in_days(400));
-            assert!(!kit.cached(&edited).exists());
+            assert!(!edited_copy.exists());
         }
     }
 
@@ -694,7 +960,7 @@ mod tests {
             assert!(part.exists());
             Ok(())
         };
-        kit.copies.open(&source, &Transfer::new(), load).unwrap();
+        kit.copies.open(&source, "chat", &Transfer::new(), load).unwrap();
         for rule in [Rule::Left, Rule::Due(7), ALL] {
             kit.copies.clean(rule, today() + RECENT / 2);
         }

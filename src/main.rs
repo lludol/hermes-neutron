@@ -4,14 +4,17 @@ mod aside;
 mod ask;
 mod attachment;
 mod chat;
+mod commands;
 mod config;
 mod context;
 mod device;
 mod effect;
 mod failure;
 mod files;
+mod find;
 mod fonts;
 mod gateway;
+mod goal;
 mod groups;
 mod highlight;
 mod history;
@@ -27,6 +30,7 @@ mod page;
 mod picture;
 mod preferences;
 mod projects;
+mod quote;
 #[cfg(test)]
 mod random;
 mod refs;
@@ -39,9 +43,11 @@ mod secret;
 mod seen;
 mod settings;
 mod shell;
+mod side;
 mod sidebar;
 mod sign_ins;
 mod snippet;
+mod steps;
 mod store;
 mod suggest;
 mod tags;
@@ -50,6 +56,7 @@ mod tiles;
 mod todo;
 mod transcript;
 mod usage;
+mod voice;
 mod words;
 mod work;
 mod workspace;
@@ -91,6 +98,7 @@ fn main() {
             cx.on_app_quit(|cx| {
                 device::end_all();
                 files::end_all();
+                voice::end_all();
                 files::Copies::of(cx).finish();
                 store::finish()
             })

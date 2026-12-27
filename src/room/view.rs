@@ -15,6 +15,7 @@ use crate::{
         chip, code, column, elapsed, failure, remove, reply_text, user_message, visible,
     },
     effect,
+    find::Searched,
     groups::rooms::Member,
     lazy::LazyColumn,
     preferences::Preferences,
@@ -25,7 +26,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, HighlightStyle, SharedString,
-    StyleRefinement, WeakEntity, Window, div, img, prelude::*, rems,
+    StyleRefinement, WeakEntity, Window, combine_highlights, div, img, prelude::*, rems,
 };
 use gpui_kit::component::{
     Disableable, Icon, IconName, Selectable, Sizable,
@@ -103,7 +104,7 @@ fn line(theme: Theme) -> Div {
 
 impl RoomView {
     fn name(&self, member: &str) -> SharedString {
-        let member = self.room.as_ref().and_then(|room| room.member(member));
+        let member = self.author(member);
         member.map_or("An agent".into(), |member| member.called.clone())
     }
 
@@ -164,7 +165,7 @@ impl RoomView {
 
     /// Who says something, above the first of its messages.
     fn speaker(&self, id: &str, key: u64, theme: Theme, cx: &gpui::App) -> AnyElement {
-        let member = self.room.as_ref().and_then(|room| room.member(id));
+        let member = self.author(id);
         let color = member.map_or(theme.muted, |member| theme.tag(member.hue));
         let name = member.map_or_else(|| self.name(id), |member| member.name.clone());
         let handle = member.map(|member| SharedString::from(format!("@{}", member.handle)));
@@ -213,7 +214,7 @@ impl RoomView {
             let line = div().id(("tools", key)).truncate().text_xs().text_color(theme.muted);
             line.tooltip(title_tooltip(tools.clone())).child(tools)
         });
-        let member = self.room.as_ref().and_then(|room| room.member(&message.member));
+        let member = self.author(&message.member);
         let picture = match is_first {
             true => avatar(member, theme),
             false => div().flex_none().w(rems(1.5)),
@@ -254,14 +255,21 @@ impl RoomView {
                     });
                     files.collect()
                 });
-                let marks = self.marks(&text, theme);
-                let text = (!text.is_empty()).then(|| selectable(("message", key), text).highlights(marks));
+                let hits = self.hits_in(key, theme);
+                let marks = combine_highlights(self.marks(&text, theme), hits.all).collect::<Vec<_>>();
+                let text = (!text.is_empty()).then(|| {
+                    let text = selectable(("message", key), text).highlights(marks);
+                    match hits.revealed {
+                        Some(range) => text.reveal_range(range),
+                        None => text,
+                    }
+                });
                 // What a routine or another app wrote isn't from this user.
                 let from = from.map(|from| {
                     let from = div().max_w_full().truncate().pb_1().text_xs().child(from);
                     div().flex().justify_end().text_color(theme.muted).child(from)
                 });
-                div().children(from).child(user_message(files, text, None, theme)).into_any_element()
+                div().children(from).child(user_message(files, None, text, None, theme)).into_any_element()
             }
             Kind::Member(message) => self.message(key, is_first, &message, theme, cx),
             Kind::Notice(text) => {
@@ -405,7 +413,7 @@ impl RoomView {
             .on_click(cx.listener(|this, _, window, cx| this.give_up(window, cx)));
         let buttons = copy.into_iter().chain(again).chain([dismiss]).collect();
         let id = SharedString::from(format!("unsent-{}", message.unsent.event));
-        let card = UnsentCard { id, title, why, about, files: String::new(), text, buttons };
+        let card = UnsentCard { id, title, why, about, files: message.file_names(), text, buttons };
         Some(card.draw(theme, window, cx))
     }
 
@@ -425,8 +433,8 @@ impl RoomView {
             };
             return vec![line(theme).child(busy(theme.warning)).child(text(problem)).into_any_element()];
         }
-        if self.groups.read(cx).is_deleting(&self.key.id) {
-            let line = line(theme).child(busy(theme.accent)).child(text("Deleting this group".into()));
+        if let Some(blocker) = self.blocker(cx) {
+            let line = line(theme).child(busy(theme.accent)).child(text(blocker.into()));
             return vec![line.into_any_element()];
         }
         if !self.is_read {
@@ -469,8 +477,7 @@ impl RoomView {
 
     /// Says that the agents stopped at the limit of a discussion.
     fn paused(&self, theme: Theme, cx: &mut Context<Self>) -> Option<Div> {
-        let discussion =
-            self.pause(cx).filter(|_| self.is_live() && !self.groups.read(cx).is_deleting(&self.key.id))?;
+        let discussion = self.pause(cx).filter(|_| self.is_live() && self.blocker(cx).is_none())?;
         let button = Button::new("continue")
             .xsmall()
             .outline()
@@ -682,7 +689,7 @@ impl Render for RoomView {
         let takes_files = self.takes_files();
         let failure = failure.map(IntoElement::into_any_element);
         let cards = [failure, self.question(theme, window, cx), self.uncertain(theme, window, cx)];
-        let cards = card_area(cards.into_iter().flatten().collect(), window, cx);
+        let cards = card_area(cards.into_iter().flatten().collect(), None, window, cx);
         div()
             .size_full()
             .flex()
@@ -696,6 +703,7 @@ impl Render for RoomView {
                 this.attach(from_paths(paths.paths().to_vec()), cx);
                 this.focus(window, cx);
             }))
+            .children(self.finder_bar(theme, cx))
             .child(body)
             .child(
                 // The cards give way as in a chat, so that the message box stays in a low tile.

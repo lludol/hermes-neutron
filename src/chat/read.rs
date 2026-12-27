@@ -2,6 +2,7 @@
 
 use super::{ChatEvent, ChatKey, ChatView, Heard, Loading};
 use crate::{
+    find::Searched,
     gateway::{Gateway, Refusal, Subscription},
     ids::{ChatId, ProfileId},
     limits::Why,
@@ -29,6 +30,8 @@ struct Opened {
     /// Those that this app hasn't seen, if no turn runs.
     missed: Vec<Event>,
     last_seq: u64,
+    /// Whether events since the last ones that this app has seen are lost.
+    has_gap: bool,
 }
 
 #[derive(PartialEq)]
@@ -115,7 +118,7 @@ impl ChatView {
     }
 
     fn show(&mut self, opened: Opened, cx: &mut Context<Self>) {
-        let Opened { snapshot, subscription, page, events, missed, last_seq } = opened;
+        let Opened { snapshot, subscription, page, events, missed, last_seq, has_gap } = opened;
         self.loading = Loading::Done;
         if let Some(id) = snapshot["session_id"].as_str() {
             self.session_id = ChatId::new(id);
@@ -141,16 +144,22 @@ impl ChatView {
         for event in &events {
             self.follow_work(event, cx);
         }
+        self.catch_up_side(events.iter().chain(&missed), has_gap, cx);
         self.read_work(cx);
+        self.read_goals(cx);
         self.heard = snapshot["replay_epoch"].as_str().map(|epoch| (epoch.to_owned(), last_seq));
         for event in std::mem::take(&mut self.early) {
             if event.session_id == self.session_id && (event.seq > last_seq || event.is_uncounted()) {
                 self.remember(&event);
+                if self.hear_side(&event, cx) {
+                    continue;
+                }
                 self.follow_work(&event, cx);
                 self.follow_todos(&event);
                 self.transcript.apply(&event);
                 self.model.follow(&event);
                 self.follow_context(&event);
+                self.follow_goals(&event, cx);
             }
         }
         self.end_todos();
@@ -236,6 +245,8 @@ impl ChatView {
                             scroller.remeasure_items(count..count + 1, cx);
                         });
                         this.find_origin(cx);
+                        // The user may have asked for them again, long after the search ended.
+                        this.search_again(cx);
                     }
                     // The rest of the chat can still be used, so only its start says so.
                     Err(error) => this.set_older_error(Some(error.to_string().into()), cx),
@@ -335,16 +346,19 @@ async fn read_chat(
     }
     // The results of tasks in the background are only among the events. Hermes gives none at all if it doesn't
     // have all of them any more, so only those are asked for that are new here.
+    let heard = heard.filter(|(epoch, _)| snapshot["replay_epoch"] == epoch.as_str());
+    let mut has_gap = heard.is_none();
     if let Some((epoch, seq)) = heard
         && events.is_empty()
-        && snapshot["replay_epoch"] == epoch.as_str()
         && seq < last_seq
     {
         since["replay_epoch"] = epoch.into();
         since["last_sequence"] = seq.into();
-        missed = gateway.call("session.events.since", since).await.map(parse).unwrap_or_default();
+        let answer = gateway.call("session.events.since", since).await;
+        has_gap = answer.as_ref().map_or(true, |answer| answer["snapshot_required"] == true);
+        missed = answer.map(parse).unwrap_or_default();
     }
-    Ok(Opened { snapshot, subscription, page, events, missed, last_seq })
+    Ok(Opened { snapshot, subscription, page, events, missed, last_seq, has_gap })
 }
 
 pub(super) async fn read_page(gateway: &Gateway, params: Value) -> Result<Page> {

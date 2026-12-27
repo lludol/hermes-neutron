@@ -437,11 +437,11 @@ fn has_extension(path: &str) -> bool {
 
 /// Follows whether a line is in a block of code, where nothing is a reference.
 #[derive(Default)]
-struct Fence(Option<(char, usize)>);
+pub struct Fence(Option<(char, usize)>);
 
 impl Fence {
     /// Whether the next line belongs to a block of code.
-    fn covers(&mut self, line: &str) -> bool {
+    pub fn covers(&mut self, line: &str) -> bool {
         let line = line.trim();
         let mark = line.chars().next().filter(|it| "`~".contains(*it)).and_then(|mark| {
             let rest = line.trim_start_matches(mark);

@@ -951,6 +951,17 @@ impl Sidebar {
         })
     }
 
+    /// Gives the chat another name, and asks for it if there is none.
+    pub fn rename(&mut self, chat: ChatRef, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        if name.is_empty() {
+            let old = chat.title.clone();
+            ask_for_name(cx.weak_entity(), chat, old, window, cx);
+        } else if *name != *chat.title {
+            self.change(chat, Action::Rename(name), cx);
+        }
+    }
+
     /// Asks Hermes to change a chat.
     fn change(&mut self, chat: ChatRef, action: Action, cx: &mut Context<Self>) {
         self.notice = None;

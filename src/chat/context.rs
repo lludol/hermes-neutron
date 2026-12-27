@@ -221,6 +221,24 @@ impl ChatView {
         cx.notify();
     }
 
+    /// Opens the popup, if this chat has one.
+    pub(super) fn open_context(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.context_end().is_none() {
+            return false;
+        }
+        self.context.popup = Some(Popup { answer: Answer::Loading });
+        self.ask_breakdown(cx);
+        cx.notify();
+        true
+    }
+
+    /// Compresses the chat, or says why that can't be done now.
+    pub(super) fn try_compress(&mut self, cx: &mut Context<Self>) -> Result<(), &'static str> {
+        self.context_now().why_not().map_or(Ok(()), Err)?;
+        self.compress(cx);
+        Ok(())
+    }
+
     fn compress(&mut self, cx: &mut Context<Self>) {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
         if self.context_now().why_not().is_some() {
@@ -338,8 +356,7 @@ impl ChatView {
                     if !*is_open {
                         this.context.popup = None;
                     } else if this.context.popup.is_none() {
-                        this.context.popup = Some(Popup { answer: Answer::Loading });
-                        this.ask_breakdown(cx);
+                        this.open_context(cx);
                     }
                     cx.notify();
                 })
@@ -445,13 +462,13 @@ impl OrUnknown for Result<Value> {
 }
 
 /// A connection for one long request.
-struct Line {
+pub(super) struct Line {
     gateway: Arc<Gateway>,
     driver: Pin<Box<dyn FusedFuture<Output = ()> + Send>>,
 }
 
 impl Line {
-    async fn open(session: &Session) -> Result<Self> {
+    pub async fn open(session: &Session) -> Result<Self> {
         // The address has a ticket in it, so it is never in an error.
         let url = session.run(|client| client.socket_url())?;
         let (gateway, _, driver) = gateway::connect(&url).await?;
@@ -464,7 +481,11 @@ impl Line {
         let mut params = params.clone();
         params["request_id"] = Uuid::new_v4().to_string().into();
         params["payload"] = payload;
-        let answer = self.gateway.work("session.mutate", params).fuse();
+        self.work("session.mutate", params).await
+    }
+
+    pub async fn work(&mut self, method: &str, params: Value) -> Result<Value> {
+        let answer = self.gateway.work(method, params).fuse();
         futures::pin_mut!(answer);
         loop {
             select_biased! {

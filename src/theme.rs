@@ -102,9 +102,19 @@ pub fn stop_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/stop.svg"))
 }
 
+/// For what is read aloud.
+pub fn voice_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/volume-2.svg"))
+}
+
 /// For a command in the background. It stands still, since a server can run forever.
 pub fn terminal_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/terminal.svg"))
+}
+
+/// Answers one message.
+pub fn reply_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/reply.svg"))
 }
 
 /// Hands a message that waits to the work that goes on.
@@ -114,6 +124,16 @@ pub fn push_icon() -> Icon {
 
 pub fn todo_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/list-todo.svg"))
+}
+
+/// For a goal that Hermes works on by itself.
+pub fn target_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/target.svg"))
+}
+
+/// For what Hermes does again and again.
+pub fn repeat_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/repeat.svg"))
 }
 
 /// Something that nobody has begun.
@@ -149,6 +169,11 @@ pub fn routines_icon() -> Icon {
 
 pub fn usage_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/chart-column.svg"))
+}
+
+/// A question that isn't a message of the chat.
+pub fn side_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/message-circle-question.svg"))
 }
 
 pub fn mention_icon() -> Icon {

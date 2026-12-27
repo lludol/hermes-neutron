@@ -14,6 +14,7 @@
 use super::{ChatKey, IMAGE_QUESTION};
 use crate::{
     ids::{AdmissionId, SubmissionId},
+    quote::Quote,
     refs::{self, Kept},
     store, transcript,
 };
@@ -105,6 +106,16 @@ impl Resend {
     /// Its files that Hermes keeps, and its words.
     pub fn parts(&self) -> (Vec<Kept>, String) {
         own_words(self.message["text"].as_str().unwrap_or_default())
+    }
+
+    /// The message that it answers.
+    pub fn quote(&self) -> Option<Quote> {
+        Quote::parse(&self.message["reply_to"])
+    }
+
+    /// Makes a normal message of it.
+    pub fn drop_quote(&mut self) {
+        self.message.as_object_mut().map(|message| message.remove("reply_to"));
     }
 
     /// Looks for the messages in a part of the chat. The newest one comes first, and there is no answer if an
@@ -218,6 +229,18 @@ impl Resends {
 
     pub fn all(cx: &App) -> &[Resend] {
         &cx.global::<Self>().0
+    }
+
+    /// Tries once more to save them.
+    pub fn save_again(cx: &App) -> Saving {
+        Box::pin(store::save_resends(Self::all(cx).to_vec(), Bytes::new()))
+    }
+
+    /// The copies that end with the app if the disk has only these.
+    pub fn only_here<'a>(disk: &[Resend], cx: &'a App) -> impl Iterator<Item = &'a Resend> {
+        Self::all(cx)
+            .iter()
+            .filter(|it| !disk.iter().any(|saved| saved.chat == it.chat && saved.id() == it.id()))
     }
 
     /// Takes a new copy instead of the one that the chat has. Nothing may be forgotten before it is saved.
@@ -341,6 +364,19 @@ mod tests {
 
     fn reply(row: i64) -> Value {
         json!({"role": "assistant", "row_id": row, "text": "Hello."})
+    }
+
+    /// The quote is a part of the message on the disk, and what is sent again is the same.
+    #[test]
+    fn keeps_the_quote_on_the_disk() {
+        let quote = json!({"author": "user", "excerpt": "One", "message_id": "m", "row_id": 1});
+        let mut copy = resend("Read it");
+        assert_eq!(copy.quote(), None);
+        copy.message["reply_to"] = quote.clone();
+        let mut read: Resend = serde_json::from_str(&serde_json::to_string(&copy).unwrap()).unwrap();
+        assert_eq!((read.quote(), &read.message), (Quote::parse(&quote), &copy.message));
+        read.drop_quote();
+        assert_eq!(read.message, resend("Read it").message);
     }
 
     #[test]

@@ -1,13 +1,19 @@
 //! The open chat: its messages, what Hermes does now, its questions, and the composer.
 
 mod access;
+mod aloud;
 mod answer;
 mod background;
 pub mod cards;
+mod command;
 mod context;
+mod dictate;
 mod entry;
 mod files_at;
 mod find;
+mod follow;
+mod goal;
+mod goal_form;
 pub mod guard;
 mod limits;
 mod model;
@@ -16,12 +22,15 @@ mod prompt;
 mod queue;
 mod read;
 mod recall;
+mod reply;
 pub mod resend;
 mod retry;
 mod rewrite;
 mod run;
+mod saved;
 mod schedule;
 mod send;
+mod side;
 mod sign_in;
 mod space;
 mod todo;
@@ -33,6 +42,7 @@ use crate::{
     attachment::{self, Attachment, Read, from_paths, readable_size},
     device,
     files::Files,
+    find::{Finder, Searched},
     gateway::{Gateway, Subscription},
     history::History,
     ids::{AdmissionId, ChatId, ProfileId, RequestId, SubmissionId},
@@ -40,12 +50,15 @@ use crate::{
     models::{Catalog, ModelPicker, Selection},
     preferences::Preferences,
     projects::Home,
+    quote::Quote,
     refs::{self, Kept},
+    routines::RoutineRef,
     secret::Fields,
     sign_ins::SignIns,
     store,
     theme::{Theme, icon_slot, loader, message_box, paperclip_icon, stop_icon},
     transcript::{Change, Event, Item, Phase, Transcript},
+    voice::Voice,
     work,
 };
 pub use access::{MOVED, is_hidden, visible};
@@ -54,9 +67,9 @@ pub use answer::Unsent;
 use anyhow::Result;
 use background::Background;
 use cards::{card_area, card_id, least_height, scroll_box};
+use command::Fate;
 use entry::Question;
 pub use entry::{Reply, ReplyPart, reply_text};
-use find::Finder;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, EventEmitter, ExternalPaths, Pixels, Rems, SharedString,
     StyleRefinement, Task, WeakEntity, Window, div, img, prelude::*, px, rems,
@@ -72,6 +85,7 @@ pub use pieces::{UnsentCard, card, chip, code, code_box, column, elapsed, failur
 pub use read::Page;
 use resend::Resends;
 use rewrite::Editing;
+use send::Source;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 pub use space::{BELOW, STATUS};
@@ -149,8 +163,25 @@ pub enum ChatEvent {
     Sent,
     /// A message may not have reached Hermes, and is where the user writes again.
     NotSent,
+    /// Hermes answered a question on the side, or couldn't.
+    AnsweredAside,
     /// The chat was read, or its access to this computer changed.
     Changed,
+    OpenRoutine(RoutineRef),
+    /// The user undid a routine here, which Hermes doesn't announce for each profile.
+    RoutinesChanged,
+    /// The user typed a command for something outside of the chat.
+    Wants(Wish),
+}
+
+/// What a command in a chat does with the rest of the app.
+pub enum Wish {
+    /// A new chat of the same profile.
+    NewChat,
+    /// The page of the usage.
+    Usage,
+    /// Another name for the chat. If it is empty, the app asks for it.
+    Rename(String),
 }
 
 /// What the text of a message is if the user only adds images.
@@ -198,6 +229,10 @@ pub struct ChatView {
     attach_error: Option<SharedString>,
     /// Files of an earlier message that go with the next one too. Hermes has them.
     kept: Vec<Kept>,
+    /// The message that the next one answers.
+    quote: Option<Quote>,
+    /// The one that the user went to from its answer.
+    marked: reply::Marked,
     editing: Option<Editing>,
     finder: Option<Finder>,
     /// What it may do on this computer, if the user lets it use that.
@@ -268,6 +303,8 @@ pub struct ChatView {
     recall: recall::Recall,
     /// The list that an `@` opens.
     files_at: files_at::FileList,
+    /// The list that a `/` opens, and what it runs.
+    commands: command::Commands,
     /// Choices picked for a question that takes more than one.
     picks: BTreeSet<usize>,
     /// The new routines that the user doesn't want, each with the id of its prompt. So they stay when the
@@ -280,10 +317,20 @@ pub struct ChatView {
     is_stopping: bool,
     /// What goes on besides the turn.
     background: Background,
+    /// The subagents that the user looks at.
+    follow: follow::Follow,
     /// The to-do list of Hermes.
     plan: todo::Plan,
     /// How full its context is.
     context: context::State,
+    /// What is known of the routines that Hermes changed here.
+    saves: saved::Saves,
+    /// What the user asks besides the messages.
+    side: side::Side,
+    /// What Hermes goes on with by itself.
+    goals: goal::Goals,
+    /// What the user dictates, and what is read aloud.
+    speech: aloud::Speech,
     /// How high its parts were, which decides how high they can get.
     sizes: space::Drawn,
     /// How many lines the message box has at most now.
@@ -297,13 +344,15 @@ struct Returned {
     /// The keys of its files.
     files: Vec<String>,
     kept: Vec<Kept>,
+    quote: Option<Quote>,
     /// Hermes has it among its rows.
     is_stored: bool,
 }
 
 impl Returned {
-    fn is_same(&self, text: &str, files: &[Attachment], kept: &[Kept]) -> bool {
-        *text == self.text && self.kept == kept && files.iter().map(|it| &it.key).eq(&self.files)
+    fn is_same(&self, text: &str, files: &[Attachment], kept: &[Kept], quote: &Option<Quote>) -> bool {
+        let is_same = *text == self.text && self.kept == kept && self.quote == *quote;
+        is_same && files.iter().map(|it| &it.key).eq(&self.files)
     }
 }
 
@@ -330,17 +379,23 @@ impl ChatView {
                 // An earlier message that Up brought back wasn't typed.
                 let is_typed = !this.recall.shows(&composer.read(cx).value());
                 this.look_for_file(is_typed, cx);
+                this.look_for_command(is_typed, cx);
             }
             InputEvent::Blur => {
                 this.stop_waiting_for_history();
                 this.files_at.close();
+                this.commands.left();
                 cx.notify();
             }
             _ => {}
         })
         .detach();
         // It doesn't say when only the cursor moves.
-        cx.observe(&composer, |this, _, cx| this.look_for_file(false, cx)).detach();
+        cx.observe(&composer, |this, _, cx| {
+            this.look_for_file(false, cx);
+            this.look_for_command(false, cx);
+        })
+        .detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
         let this = cx.weak_entity();
         let messages = cx.new(|_| Messages { chat: this });
@@ -357,6 +412,7 @@ impl ChatView {
             // The steps take space or not, and the text may have another size.
             this.replies.values().for_each(|reply| reply.heights.borrow_mut().forget_all());
             this.plan.forget_heights();
+            this.side.forget_heights();
             this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             cx.notify();
         })
@@ -370,6 +426,7 @@ impl ChatView {
         cx.observe(&limits, |_, _, cx| cx.notify()).detach();
         let sign_ins = SignIns::of(cx);
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
+        cx.observe_global::<Voice>(|this, cx| this.follow_offer(cx)).detach();
         // What the user made of a waiting message is only here until it is saved.
         cx.on_release(|this, cx| this.keep_edit(cx)).detach();
         cx.on_app_quit(|this, cx| {
@@ -401,6 +458,8 @@ impl ChatView {
             attaching: 0,
             attach_error: None,
             kept: Vec::new(),
+            quote: None,
+            marked: None,
             editing: None,
             finder: None,
             access: None,
@@ -445,14 +504,20 @@ impl ChatView {
             answer_box: AnswerBox::default(),
             recall: recall::Recall::default(),
             files_at: files_at::FileList::default(),
+            commands: command::Commands::default(),
             picks: BTreeSet::new(),
             unticked: BTreeSet::new(),
             answering: None,
             fields: None,
             is_stopping: false,
             background: Background::default(),
+            follow: follow::Follow::default(),
             plan: todo::Plan::default(),
             context: context::State::default(),
+            saves: saved::Saves::default(),
+            side: side::Side::default(),
+            goals: goal::Goals::default(),
+            speech: aloud::Speech::default(),
             sizes: space::Drawn::default(),
             rows: space::MOST_ROWS,
         }
@@ -463,8 +528,9 @@ impl ChatView {
     }
 
     pub fn status(&self) -> Status {
-        let compressing = if self.context.is_compressing() { Status::Working } else { Status::Idle };
-        self.turn_status().max(self.background.status()).max(compressing)
+        let is_busy = self.context.is_compressing() || self.goals.is_checking();
+        let busy = if is_busy { Status::Working } else { Status::Idle };
+        self.turn_status().max(self.background.status()).max(busy)
     }
 
     fn turn_status(&self) -> Status {
@@ -486,6 +552,7 @@ impl ChatView {
         self.live_status().is_some()
             && !self.transcript.is_stale
             && self.formatting.is_none()
+            && !self.follow.is_open()
             && !self.scroller.read(cx).is_scrolled_up()
     }
 
@@ -494,6 +561,8 @@ impl ChatView {
         self.key.is_new()
             && self.transcript.entries().is_empty()
             && self.attachments.is_empty()
+            && !self.is_listening()
+            && !self.has_words()
             && self.composer.read(cx).value().is_empty()
     }
 
@@ -525,7 +594,12 @@ impl ChatView {
 
     /// Whether what the user wrote is on its way, and would be lost with the app.
     pub fn is_sending(&self) -> bool {
-        self.sending > 0
+        self.sending > 0 || self.follow.is_sending() || self.is_starting_goal()
+    }
+
+    /// Whether a goal or a loop is being made, which can still lack its limit.
+    pub fn is_starting_goal(&self) -> bool {
+        self.goals.is_starting
     }
 
     /// Whether there is something to come back to after the user leaves the chat.
@@ -541,18 +615,26 @@ impl ChatView {
     pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
         self.resume_access(&gateway, cx);
         self.files_at.reset();
+        self.commands.reset();
         self.gateway = Some(gateway);
         self.session = Some(session.clone());
         self.files.update(cx, |files, cx| files.connected(session, cx));
         self.problem = None;
+        self.saves.reconnected();
         self.has_asked_names = false;
+        self.side.reset();
         self.load_history(cx);
+        self.ask_offer(cx);
         self.open(cx);
     }
 
     /// Whether an elapsed time is shown.
     fn is_timed(&self) -> bool {
-        self.transcript.phase != Phase::Idle || self.background.is_timed() || self.context.is_compressing()
+        self.transcript.phase != Phase::Idle
+            || self.background.is_timed()
+            || self.follow.is_timed()
+            || self.context.is_compressing()
+            || self.side.is_waiting()
     }
 
     /// Keeps the elapsed times right while Hermes works.
@@ -585,6 +667,7 @@ impl ChatView {
         self.subscription = None;
         self.background.clear();
         self.context.stop_asking();
+        self.goals.disconnected();
         self.problem = problem;
         // The next connection reads the chat again.
         self.loading = Loading::Busy;
@@ -602,17 +685,21 @@ impl ChatView {
     /// The user closed the chat, but may come back to it.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         self.end_access(device::NOT_OPEN, cx);
+        self.stop_listening("Stopped with its tab", cx);
+        self.stop_reading(cx);
     }
 
     /// Stops the chat's events, and returns the text that wasn't sent.
     pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, Unsent) {
         self.end_access(device::NOT_OPEN, cx);
+        self.stop_reading(cx);
         self.gateway = None;
         self.subscription = None;
         // What is still being read isn't for this chat any more, and would follow it again.
         self.reading = Task::ready(());
         self.background.clear();
         self.context.stop_asking();
+        self.goals.clear();
         self.keep_edit(cx);
         let draft = self.take_draft(cx);
         (self.looking, self.taken_back) = (None, None);
@@ -630,13 +717,14 @@ impl ChatView {
     /// to `serve` instead, for one chat only.
     pub fn receive(&mut self, events: &[Event], cx: &mut Context<Self>) {
         if self.gateway.is_none() {
-            // A closed chat isn't connected again until the user opens it, and all is read then.
+            // Most closed chats aren't connected again until the user opens them, and all is read then.
             return;
         }
         if self.loading == Loading::Busy {
             self.early.extend(events.iter().filter(|event| !event.session_id.is_empty()).cloned());
             return;
         }
+        self.follow_routines(events, cx);
         let mut changes = Vec::new();
         let mut is_ours = false;
         let mut has_work_changed = false;
@@ -653,6 +741,9 @@ impl ChatView {
                 return self.open(cx);
             }
             self.remember(event);
+            if self.hear_side(event, cx) {
+                continue;
+            }
             has_work_changed |= self.follow_work(event, cx) | self.follow_todos(event);
             if work::is_ours(event) || crate::todo::is_ours(event) {
                 // There can be many of them, and they change nothing else.
@@ -678,6 +769,7 @@ impl ChatView {
             changes.extend(self.transcript.apply(event));
             self.model.follow(event);
             self.follow_context(event);
+            self.follow_goals(event, cx);
         }
         self.end_todos();
         if is_ours {
@@ -704,6 +796,8 @@ impl ChatView {
                 if !was_idle
                     && !was_stopping
                     && !self.transcript.has_next()
+                    // The goal tells once it is over, and not after each of its turns.
+                    && !self.goals.goes_on()
                     && self.transcript.lost.is_none() =>
             {
                 cx.emit(ChatEvent::Finished);
@@ -793,6 +887,9 @@ impl ChatView {
 
     /// Sends the composer's text, as an answer if Hermes waits for one.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.finish_by_enter(false, window, cx) {
+            return;
+        }
         self.drop_returned(window, cx);
         let text = self.composer.read(cx).value().trim().to_owned();
         let question = self.answered_question().cloned();
@@ -805,16 +902,28 @@ impl ChatView {
         }
         self.stop_waiting_for_history();
         self.files_at.close();
+        self.commands.close();
         if self.is_changing_queued() {
             return self.save_queued(text, window, cx);
         }
+        let is_message = question.is_none() && self.editing.is_none();
+        let command = match is_message.then(|| self.take_command(&text, window, cx)) {
+            Some(Fate::Done) => return,
+            Some(Fate::Prompt(command)) => Some(command),
+            Some(Fate::Message) | None => None,
+        };
         self.context.error = None;
+        // The user wants to see it among the messages.
+        self.close_subagent(cx);
+        self.speech.error = None;
         cx.emit(ChatEvent::Sent);
         if let Some(prompt) = question {
             self.answer_box.send(&prompt.id, &text);
             self.answer_question(&prompt, text, cx);
         } else if self.editing.is_some() {
             return self.finish_edit(text, window, cx);
+        } else if let Some(command) = command {
+            self.send_message(command, Source::Command, window, cx);
         } else {
             self.send(text, window, cx);
         }
@@ -827,7 +936,11 @@ impl ChatView {
         };
         self.is_stopping = true;
         cx.notify();
-        let params = self.params(json!({"execution_generation": generation}));
+        let mut params = self.params(json!({"execution_generation": generation}));
+        if self.goals.goes_on() {
+            // With this, Hermes takes it for the stop of a person, and pauses the goal too. The queue goes on.
+            params["hold_queue"] = false.into();
+        }
         cx.spawn(async move |this, cx| {
             if gateway.call("session.interrupt", params).await.is_err() {
                 // The turn may have ended meanwhile, so look at what is true now.
@@ -916,7 +1029,7 @@ impl ChatView {
     }
 
     /// What Hermes does now, and for how long.
-    fn activity(&self, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn activity(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let is_offline = self.gateway.is_none();
         let activity = if is_offline {
             Some(match &self.problem {
@@ -928,9 +1041,12 @@ impl ChatView {
         } else if self.context.is_compressing() {
             Some("Compressing the chat".into())
         } else {
-            self.transcript.activity(Preferences::of(cx).shows_steps)
+            let turn = self.transcript.activity(Preferences::of(cx).shows_steps);
+            let turn = turn.or_else(|| self.goals.is_checking().then(|| "Checking the goal".into()));
+            turn.or_else(|| self.hides_side().then(String::new))
         }?;
         let is_timed = !is_offline && self.transcript.lost.is_none();
+        let is_timed = is_timed && (self.context.is_compressing() || self.transcript.phase != Phase::Idle);
         let since = self.context.since().or(self.transcript.started_at);
         let elapsed = since.filter(|_| is_timed).map(|start| elapsed(now() - start));
         let row = div()
@@ -949,11 +1065,13 @@ impl ChatView {
                     Some(Icon::new(IconName::Bell).xsmall().text_color(theme.warning).into_any_element())
                 }
                 _ if self.context.is_compressing() => Some(loader(12., theme.accent).into_any_element()),
+                _ if self.goals.is_checking() => Some(loader(12., theme.accent).into_any_element()),
                 Status::Working => Some(loader(12., theme.accent).into_any_element()),
                 Status::Idle | Status::Running => None,
             }))
             .child(div().min_w_0().truncate().child(activity))
-            .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)));
+            .children(elapsed.map(|elapsed| div().flex_none().child(elapsed)))
+            .children(self.side_button(window, cx));
         Some(row.into_any_element())
     }
 
@@ -1027,9 +1145,11 @@ impl ChatView {
         let parts = [
             self.sign_in_line(theme, cx),
             self.work_line(share.work, theme, window, cx),
+            self.corrections_line(theme, cx),
             self.kept_line(theme, cx),
             self.answer_line(theme),
             self.editing_line(theme, cx),
+            self.reply_line(theme, cx),
             self.attachments(share.files, theme, window, cx),
         ];
         parts.iter().any(Option::is_some).then(|| {
@@ -1071,11 +1191,14 @@ impl ChatView {
             .child(self.with_recall(text, cx));
         // The list comes first, so that Escape closes only it.
         let composer = self
-            .with_files(composer, theme, cx)
-            .capture_action(cx.listener(|this, _: &Escape, window, cx| this.cancel_edit(window, cx)))
+            .with_lists(composer, theme, window, cx)
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| this.step_back(window, cx)))
             .children(self.access_line(theme, cx))
+            .children(self.voice_lines(theme, cx))
             .children(extras);
-        let send = self.send_button(cx);
+        // The microphone is always beside the button that sends, also where the others have no space.
+        let send = div().flex_none().flex().items_center().gap_1();
+        let send = send.children(self.dictate_button(theme, cx)).child(self.send_button(cx));
         if is_tight {
             let row = div().flex().items_end().gap_1();
             // The button is at the height of the last line.
@@ -1088,7 +1211,7 @@ impl ChatView {
         composer.child(text).child(buttons.child(self.tools(theme, window, cx)).child(send))
     }
 
-    /// The buttons below the text that the user writes, without the one that sends it.
+    /// The buttons below the text that the user writes, without the microphone and the one that sends it.
     fn tools(&self, theme: Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let is_question = self.answer_box.is_open();
         let is_changing = self.is_changing_queued();
@@ -1141,6 +1264,7 @@ impl ChatView {
         let is_changing = self.is_changing_queued();
         let has_more = if is_question { !self.picks.is_empty() } else { self.has_files() };
         let is_empty = self.composer.read(cx).value().trim().is_empty() && !has_more;
+        let missing = self.speech.dictation.blocks_sending(false);
         // What the user wrote can still be sent while Hermes works.
         let can_stop =
             is_empty && !is_changing && self.gateway.is_some() && self.transcript.phase == Phase::Working;
@@ -1159,12 +1283,18 @@ impl ChatView {
                 .flex_none()
                 .icon(if is_changing { IconName::Check } else { IconName::ArrowUp })
                 .tooltip(match () {
+                    _ if let Some(why) = missing => why,
                     _ if is_question => "Send your answer (Enter)",
                     _ if self.context.is_compressing() => "You can send again once the chat is compressed",
                     _ if is_changing => "Save the waiting message (Enter)",
                     _ => "Send (Enter)",
                 })
-                .disabled(is_empty || !self.is_ready() || is_changing && !self.can_save_queued())
+                .disabled(
+                    is_empty
+                        || missing.is_some()
+                        || !self.is_ready()
+                        || is_changing && !self.can_save_queued(),
+                )
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
         }
     }
@@ -1199,9 +1329,14 @@ impl Render for ChatView {
         self.update_answer_box(window, cx);
         self.restore_edit(window, cx);
         self.follow_queued_edit();
+        self.insert_dictated(window, cx);
         self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
         self.follow_card(window, cx);
+        self.follow_saved(window, cx);
         self.find_fill(cx);
+        self.find_side(cx);
+        let side = self.side_card(theme, window, cx);
+        let view = self.take_view();
         let has_entries = !self.transcript.entries().is_empty();
         let is_formatting = self.is_formatting(cx);
         let center = || div().flex_1().min_h_0().flex().flex_col().items_center().justify_center().gap_3();
@@ -1231,6 +1366,8 @@ impl Render for ChatView {
                 div().flex_1().min_h_0().child(messages).into_any_element()
             }
         };
+        let body =
+            if has_entries || self.is_live() { self.followed(theme, cx) } else { None }.unwrap_or(body);
         let problems = [
             &self.queue_error,
             &self.attach_error,
@@ -1238,6 +1375,9 @@ impl Render for ChatView {
             &self.rewrite_error,
             &self.access_error,
             &self.context.error,
+            &self.goals.error().cloned(),
+            &self.speech.dictation.error,
+            &self.speech.error,
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
@@ -1251,12 +1391,18 @@ impl Render for ChatView {
         ];
         let has_cards = cards.iter().any(Option::is_some);
         self.files_at.follow_cards(has_cards, Instant::now());
+        if has_cards && self.commands.close() {
+            self.files_at.covered_commands(Instant::now());
+        }
+        let has_cards = has_cards || side.is_some();
         let queue = self.queue(theme, window, cx);
         let question = self.transcript.prompts.first().map(card_id);
         let wants = Wants {
             has_cards,
             question: question.map_or(Pixels::ZERO, |id| least_height(&id, window, cx)),
             has_access: self.has_computer(),
+            voice_lines: usize::from(self.has_words() || self.is_listening())
+                + usize::from(self.is_reading_aloud()),
             work: self.background.list_height().to_pixels(window.rem_size()),
         };
         let share = self.sizes.share(wants, window.rem_size());
@@ -1267,7 +1413,13 @@ impl Render for ChatView {
         let queue_height = self.queue_height(window, cx);
         let has_line = !share.is_tight && self.sizes.has_limits(wants, queue_height, window.rem_size());
         let limits = (!share.is_tight).then(|| self.limits_line(has_line, theme, window, cx));
-        let below = [self.activity(theme, cx), self.todo_line(wants, queue_height, theme, window, cx), queue];
+        let goals = self.goal_lines(theme, window, cx);
+        let below = [
+            self.activity(theme, window, cx),
+            self.command_line(theme).map(IntoElement::into_any_element),
+            self.todo_line(wants, queue_height, theme, window, cx),
+            queue,
+        ];
         let extras = self.extras(share, theme, window, cx);
         let has_extras = extras.is_some();
         let (above, extras) = match share.is_tight {
@@ -1279,8 +1431,9 @@ impl Render for ChatView {
             }
             false => (Vec::new(), extras),
         };
-        let cards = cards.into_iter().chain(below).chain(above).flatten().collect();
-        let cards = card_area(cards, window, cx);
+        let shown = view.map(|view| view.index(cards.iter().flatten().count()));
+        let cards = cards.into_iter().chain([side]).chain(below).chain(above).flatten().collect();
+        let cards = card_area(cards, shown, window, cx);
         div()
             .on_children_prepainted(self.follow_tile(has_line, window.rem_size(), cx))
             .size_full()
@@ -1315,6 +1468,8 @@ impl Render for ChatView {
                                 .flex_col()
                                 .gap_2()
                                 .children(problems)
+                                .children(self.command_note(theme))
+                                .children(goals)
                                 .child(self.composer(extras, share.is_tight, theme, window, cx)),
                         ),
                     )
@@ -1328,6 +1483,8 @@ struct Upload<'a> {
     gateway: &'a Gateway,
     session: &'a Session,
     message: &'a mut Value,
+    /// Hermes reads only what comes after the name of a command as its words.
+    is_command: bool,
 }
 
 impl Upload<'_> {
@@ -1364,7 +1521,11 @@ impl Upload<'_> {
         }
         let is_only_images = text.is_empty() && references.is_empty();
         let text = if is_only_images { IMAGE_QUESTION } else { text };
-        self.message["text"] = with_references(&references, text).into();
+        self.message["text"] = match self.is_command && !references.is_empty() {
+            true => format!("{text}\n\n{}", references.join("\n")),
+            false => with_references(&references, text),
+        }
+        .into();
         if !images.is_empty() {
             self.message["attachments"] = images.into();
         }
@@ -1420,7 +1581,7 @@ fn edits(changes: Vec<Change>) -> (Vec<Edit>, BTreeSet<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Attachment, Change, Edit, Returned, edits};
+    use super::{Attachment, Change, Edit, Quote, Returned, edits};
     use crate::transcript::{Event, Transcript};
     use serde_json::json;
 
@@ -1485,11 +1646,20 @@ mod tests {
         let file = |name: &str| Attachment::new(name.into(), b"a".to_vec(), None).unwrap();
         let (one, two) = (file("a.txt"), file("a.txt"));
         let (files, text) = (vec![one.key.clone()], "Hi".to_owned());
-        let returned = Returned { submission: "s".into(), text, files, kept: Vec::new(), is_stored: true };
-        assert!(returned.is_same("Hi", std::slice::from_ref(&one), &[]));
-        assert!(!returned.is_same("Hi you", std::slice::from_ref(&one), &[]));
+        let quote = Quote::parse(&json!({"author": "user", "excerpt": "Hi", "row_id": 4}));
+        let returned = Returned {
+            submission: "s".into(),
+            text,
+            files,
+            kept: Vec::new(),
+            quote: quote.clone(),
+            is_stored: true,
+        };
+        assert!(returned.is_same("Hi", std::slice::from_ref(&one), &[], &quote));
+        assert!(!returned.is_same("Hi you", std::slice::from_ref(&one), &[], &quote));
+        assert!(!returned.is_same("Hi", std::slice::from_ref(&one), &[], &None), "it answers nothing now");
         for files in [vec![], vec![two.clone()], vec![one, two]] {
-            assert!(!returned.is_same("Hi", &files, &[]));
+            assert!(!returned.is_same("Hi", &files, &[], &quote));
         }
     }
 }

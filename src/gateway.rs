@@ -19,7 +19,7 @@ use std::{
     fmt,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -103,6 +103,8 @@ pub struct Gateway {
     offer: Mutex<(u64, Offer)>,
     /// The chats whose events come, by profile and session.
     followed: Mutex<HashMap<(ProfileId, ChatId), Followed>>,
+    /// Hermes refused a message only because it was a reply to another one.
+    lacks_replies: AtomicBool,
 }
 
 #[derive(Default)]
@@ -196,6 +198,7 @@ pub async fn connect(
         next_id: AtomicU64::new(1),
         offer: Mutex::new((0, Offer::TooOld)),
         followed: Mutex::default(),
+        lacks_replies: AtomicBool::new(false),
     });
 
     let driver = async move {
@@ -248,6 +251,11 @@ pub fn is_unknown(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refusal>().is_some_and(Refusal::is_unknown_method)
 }
 
+/// Whether Hermes surely did nothing.
+pub fn is_refused(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refusal>().is_some_and(Refusal::is_sure)
+}
+
 fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<Event>) {
     if frame["method"] == "event" {
         events.try_send(Event::parse(&frame["params"])).ok();
@@ -282,6 +290,15 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
 impl Gateway {
     fn followed(&self) -> MutexGuard<'_, HashMap<(ProfileId, ChatId), Followed>> {
         self.followed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether Hermes knows replies to one message, as long as it didn't show that it doesn't.
+    pub fn has_replies(&self) -> bool {
+        !self.lacks_replies.load(Ordering::Relaxed)
+    }
+
+    pub fn takes_no_replies(&self) {
+        self.lacks_replies.store(true, Ordering::Relaxed);
     }
 
     pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
@@ -405,6 +422,7 @@ mod tests {
             next_id: AtomicU64::new(1),
             offer: Mutex::new((0, Offer::TooOld)),
             followed: Mutex::default(),
+            lacks_replies: AtomicBool::new(false),
         };
         (Arc::new(gateway), sent)
     }

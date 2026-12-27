@@ -98,6 +98,11 @@ impl Message {
         !self.unsent.is_held || self.files.len() == self.unsent.files
     }
 
+    /// The names of the files that are still here, for a line.
+    pub fn file_names(&self) -> String {
+        self.files.iter().map(|file| &*file.name).collect::<Vec<_>>().join(", ")
+    }
+
     fn is_in(&self, log: &Log) -> bool {
         match self.stage {
             Stage::Waiting | Stage::Unsent => false,
@@ -162,6 +167,17 @@ impl Outbox {
 
     pub fn get(&self, room: &RoomId) -> Option<&Message> {
         self.0.get(room)
+    }
+
+    /// What ends with the app if the disk has `saved`: the messages whose words aren't there, and those of which only
+    /// the files aren't.
+    pub fn only_here(&self, saved: &BTreeMap<RoomId, Unsent>) -> (Vec<&Message>, Vec<&Message>) {
+        let messages = self.0.iter().filter(|(_, message)| !matches!(message.stage, Stage::Arrived(_)));
+        let is_saved =
+            |room, message: &Message| saved.get(room).is_some_and(|it| it.event == message.unsent.event);
+        let (safe, words): (Vec<_>, Vec<_>) = messages.partition(|(room, message)| is_saved(*room, message));
+        let files = safe.into_iter().filter(|(_, it)| it.unsent.is_held && !it.files.is_empty());
+        (words.into_iter().map(|it| it.1).collect(), files.map(|it| it.1).collect())
     }
 
     /// All that can change of a message while it is here, to tell whether something did.
@@ -454,6 +470,7 @@ mod tests {
         let file = Attachment::new("a.txt".into(), vec![1], None).unwrap();
         let mut outbox = Outbox::default();
         outbox.start(at(ROOM), &"a".into(), payload(""), 5, vec![file]);
+        assert_eq!(outbox.get(&ROOM.into()).unwrap().file_names(), "a.txt");
         let mut again = restart(&outbox);
         assert!(!again.get(&ROOM.into()).unwrap().is_whole() && again.again(&ROOM.into()).is_none());
         // Once Hermes has them, the message only names them.
@@ -461,6 +478,29 @@ mod tests {
         let mut again = restart(&outbox);
         assert_eq!(again.again(&ROOM.into()).map(|files| files.len()), Some(0));
         assert!(!again.is_in(&ROOM.into(), &log(5, &[""])), "a message with other files");
+    }
+
+    #[test]
+    fn knows_what_only_the_app_has() {
+        let count = |outbox: &Outbox, saved: &BTreeMap<_, _>| {
+            let (words, files) = outbox.only_here(saved);
+            (words.len(), files.len())
+        };
+        let mut outbox = outbox("a", "Hi", 5);
+        let saved = outbox.saved();
+        assert_eq!((count(&outbox, &BTreeMap::new()), count(&outbox, &saved)), ((1, 0), (0, 0)));
+        // The disk still has the message before this one.
+        outbox.take(&ROOM.into());
+        let file = Attachment::new("a.txt".into(), vec![1], None).unwrap();
+        outbox.start(at(ROOM), &"b".into(), payload("Ho"), 6, vec![file]);
+        assert_eq!((count(&outbox, &saved), count(&outbox, &outbox.saved())), ((1, 0), (0, 1)));
+        // After a restart there is nothing left to lose.
+        assert_eq!(count(&restart(&outbox), &outbox.saved()), (0, 0));
+        // Once Hermes has the files, or all of it, they aren't only here.
+        outbox.go(&ROOM.into(), &"b".into(), vec![json!({"attachment_id": "f"})], 1000.);
+        assert_eq!(count(&outbox, &outbox.saved()), (0, 0));
+        outbox.answer(&ROOM.into(), &"b".into(), Answer::Arrived(Some(7)));
+        assert_eq!(count(&outbox, &BTreeMap::new()), (0, 0));
     }
 
     /// Goes through all orders of what can happen, and looks where the words are after each step.

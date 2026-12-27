@@ -1,34 +1,57 @@
 //! What the app asks before chats lose the access to the computer while they aren't done. To close the window,
 //! to archive or delete a chat, or to remove its machine, ends its access, and with it all that the chat still runs here.
-//! The same goes for a message that is still on its way to Hermes. It also asks before results are deleted from the inbox.
+//! The same goes for a message that is still on its way to Hermes, for one that only the app has, since it couldn't be
+//! saved, and for a question on the side without an answer. It also asks before results are deleted from the inbox.
 
 use super::{Section, Workspace};
 use crate::{
     ask,
     chat::{
         ChatKey, ChatRef, ChatView,
-        resend::{Resends, Stage},
+        resend::{Resend, Resends, Stage},
     },
     config::Machine,
+    groups::Unfinished,
     inbox::clean::Question as Cleaning,
+    store,
 };
-use gpui::{App, Context, Window};
+use futures::{FutureExt, select_biased};
+use gpui::{App, Context, Task, Window};
 use gpui_kit::component::WindowExt;
-use std::rc::{Rc, Weak};
+use std::{
+    rc::{Rc, Weak},
+    time::Duration,
+};
+
+/// How long the disk gets to save what isn't there yet, before the user is asked.
+const PATIENCE: Duration = Duration::from_secs(2);
 
 /// Whether the dialog is open that asks whether to close the window.
 #[derive(Default)]
-pub(super) struct Question(Weak<()>);
+pub(super) struct Question {
+    dialog: Weak<()>,
+    /// Finds out what the disk has, before the question.
+    looking: Option<Task<()>>,
+}
+
+/// What the disk has of the messages that Hermes may not have.
+#[derive(Default)]
+struct OnDisk {
+    groups: Unfinished,
+    resends: Vec<Resend>,
+    /// Why it isn't all, for the end of a sentence.
+    why: String,
+}
 
 impl Question {
     fn is_open(&self) -> bool {
-        self.0.strong_count() > 0
+        self.dialog.strong_count() > 0
     }
 
     /// The question is open as long as somebody holds the result.
     fn open(&mut self) -> Rc<()> {
         let held = Rc::new(());
-        self.0 = Rc::downgrade(&held);
+        self.dialog = Rc::downgrade(&held);
         held
     }
 }
@@ -42,38 +65,123 @@ impl Workspace {
         });
     }
 
-    /// Whether the window can close at once. If not, this asks the user, but never twice.
+    /// Whether the window can close at once. If not, it closes a moment later, or this asks the user.
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(ends) = self.what_ends(|_| true, "close the app", cx) else { return true };
+        let Some(saving) = self.save_again(cx) else { return self.ask_to_close(None, window, cx) };
+        let timer = cx.background_executor().timer(PATIENCE);
+        self.closing.looking = Some(cx.spawn_in(window, async move |this, cx| {
+            let disk = select_biased! {
+                disk = saving.fuse() => disk,
+                _ = timer.fuse() => OnDisk { why: "the disk doesn't answer".into(), ..OnDisk::default() },
+            };
+            this.update_in(cx, |this, window, cx| {
+                if this.ask_to_close(Some(&disk), window, cx) {
+                    window.remove_window();
+                }
+            })
+            .ok();
+        }));
+        false
+    }
+
+    /// Tries once more to save the messages that Hermes may not have, and reads what the disk has of them then. There is
+    /// nothing to wait for if there are none.
+    fn save_again(&self, cx: &mut Context<Self>) -> Option<impl Future<Output = OnDisk> + Unpin + use<>> {
+        let groups = self.groups.update(cx, |groups, _| groups.save_again());
+        // A change that was only begun is saved once the app ends, so it matters whether that works.
+        let has_resends =
+            !Resends::all(cx).is_empty() || self.chats_with(ChatView::has_begun_edit, cx).count() > 0;
+        let resends = has_resends.then(|| Resends::save_again(cx));
+        (groups.is_some() || resends.is_some()).then(|| {
+            Box::pin(async move {
+                let mut why = String::new();
+                if let Some(saving) = groups {
+                    why = saving.await.err().unwrap_or_default();
+                }
+                if let Some(saving) = resends
+                    && let Err(error) = saving.await
+                {
+                    why = store::why_resends_unsaved(&error);
+                }
+                let (groups, resends) = (store::groups_on_disk().await, store::resends_on_disk().await);
+                OnDisk { groups, resends, why }
+            })
+        })
+    }
+
+    /// Asks the user before anything is lost with the window, but never twice. Returns whether there is nothing to ask.
+    fn ask_to_close(&mut self, disk: Option<&OnDisk>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let act = "close the app";
+        let unsaved = disk.and_then(|disk| self.what_isnt_saved(disk, act, cx));
+        let lost = self.what_ends(|_| true, act, cx).into_iter().chain(unsaved).collect::<Vec<_>>();
+        if lost.is_empty() {
+            return true;
+        }
+        let ends = lost.join("\n\n");
         // It may be behind others, such as when it is closed from an overview of all windows.
         window.activate_window();
         if self.closing.is_open() {
             return false;
         }
-        let (held, handle) = (self.closing.open(), window.window_handle());
+        let (held, handle, this) = (self.closing.open(), window.window_handle(), cx.weak_entity());
         ask::confirm("Close the app?", ends, "Close", window, cx, move |cx| {
             // The dialog has this closure as long as it is open.
             let _ = &held;
+            // The disk may work again by now. The app waits for it before it ends.
+            this.update(cx, |this, cx| drop(this.save_again(cx))).ok();
             // The window is still busy with the click.
             cx.defer(move |cx| _ = handle.update(cx, |_, window, _| window.remove_window()));
         });
         false
     }
 
-    /// Says what is lost if the user does this to these chats now, such as “close the app”: what they do on the computer,
-    /// and messages that are being sent.
-    fn what_ends(&self, is_it: impl Fn(&ChatKey) -> bool, act: &str, cx: &App) -> Option<String> {
-        let open = self.tiles.read(cx).chats();
+    /// Says which messages only the app has, and not the disk.
+    fn what_isnt_saved(&self, disk: &OnDisk, act: &str, cx: &App) -> Option<String> {
+        let [mut words, files] = self.groups.read(cx).only_here(&disk.groups);
+        // What is said about a message that is on its way is enough.
+        let sending = self.chats_with(is_only_here, cx).map(|chat| &chat.key).collect::<Vec<_>>();
+        let chats = Resends::only_here(&disk.resends, cx).filter(|copy| !sending.contains(&&copy.chat));
+        words.extend(chats.map(|copy| copy.title.clone()));
+        if !disk.why.is_empty() {
+            words.extend(self.chats_with(ChatView::has_begun_edit, cx).map(|chat| chat.title().clone()));
+        }
+        let words = (!words.is_empty()).then(|| ask::what_isnt_saved(&words, &disk.why, act));
+        let files = (!files.is_empty()).then(|| ask::what_files_go(&files, act));
+        let lost = words.into_iter().chain(files).collect::<Vec<_>>();
+        (!lost.is_empty()).then(|| lost.join("\n\n"))
+    }
+
+    /// The chats that the app has in memory, of which this is true.
+    fn chats_with<'a>(
+        &'a self,
+        does: fn(&ChatView, &App) -> bool,
+        cx: &'a App,
+    ) -> impl Iterator<Item = &'a ChatView> {
         // Chats that are only kept have no access, but can still be sending.
-        let chats = open.iter().chain(&self.kept).map(|chat| chat.read(cx)).filter(|chat| is_it(&chat.key));
-        let chats = chats.collect::<Vec<_>>();
-        let titles = |does: fn(&ChatView) -> bool| {
-            let titles = chats.iter().filter(|chat| does(chat)).map(|chat| chat.title().clone());
-            Some(titles.collect::<Vec<_>>()).filter(|titles| !titles.is_empty())
+        let chats = self.tiles.read(cx).chats().into_iter().chain(self.kept.iter().cloned());
+        chats.map(|chat| chat.read(cx)).filter(move |chat| does(chat, cx))
+    }
+
+    /// Says what is lost if the user does this to these chats now, such as “close the app”: what they do on the computer,
+    /// messages that are being sent, answers to questions on the side, and what the user said.
+    fn what_ends(&self, is_it: impl Fn(&ChatKey) -> bool, act: &str, cx: &App) -> Option<String> {
+        let titles = |does: fn(&ChatView, &App) -> bool| {
+            let chats = self.chats_with(does, cx).filter(|chat| is_it(&chat.key));
+            let titles = chats.map(|chat| chat.title().clone()).collect::<Vec<_>>();
+            Some(titles).filter(|titles| !titles.is_empty())
         };
-        let ends = titles(ChatView::is_using_computer).map(|titles| ask::what_ends(&titles));
-        let sends = titles(ChatView::is_sending).map(|titles| ask::what_may_not_arrive(&titles, act));
-        let lost = ends.into_iter().chain(sends).collect::<Vec<_>>();
+        let ends = titles(|chat, _| chat.is_using_computer()).map(|titles| ask::what_ends(&titles));
+        let sends = titles(|chat, cx| is_only_here(chat, cx) && !chat.is_starting_goal());
+        let sends = sends.map(|titles| ask::what_may_not_arrive(&titles, act));
+        let starts =
+            titles(|chat, _| chat.is_starting_goal()).map(|titles| ask::what_may_start(&titles, act));
+        let asks = titles(|chat, _| chat.is_asked_aside());
+        let asks = asks.map(|titles| ask::what_is_not_answered(&titles, act));
+        // A new chat, or one that was closed long ago, isn't kept, but what was said there still is.
+        let left = self.drafts.iter().filter(|(key, _)| is_it(key)).filter_map(|(_, it)| it.title_if_said());
+        let said = titles(|chat, _| chat.has_words()).into_iter().flatten().chain(left).collect::<Vec<_>>();
+        let said = (!said.is_empty()).then(|| ask::what_was_said(&said));
+        let lost = ends.into_iter().chain(sends).chain(starts).chain(asks).chain(said).collect::<Vec<_>>();
         (!lost.is_empty()).then(|| lost.join("\n\n"))
     }
 
@@ -165,6 +273,11 @@ impl Workspace {
             settings.as_ref().and_then(|it| it.update(cx, |settings, cx| settings.remove(&id, cx)).ok());
         });
     }
+}
+
+/// Whether what the user sent is on its way, and nothing else has it.
+fn is_only_here(chat: &ChatView, cx: &App) -> bool {
+    chat.is_sending() || chat.is_sending_edit(cx)
 }
 
 /// Says what is only here, and goes with a machine. If the messages aren't all `are_sure`, Hermes may have some.

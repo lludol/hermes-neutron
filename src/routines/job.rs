@@ -8,6 +8,7 @@ use crate::{
     ago::{ago, until, when},
     chat::{ChatKey, ChatRef},
     ids::{ChatId, ProfileId, RoutineId},
+    models::Choice,
     routines::RoutineKey,
     theme::profile_hue,
     transcript::one_line,
@@ -161,7 +162,13 @@ pub struct Routine {
     is_spent: bool,
     problem: Option<(Issue, String)>,
     pub deliver: String,
-    /// What it uses that this app doesn't change.
+    /// Hermes loads them before each run, in this order.
+    pub skills: Vec<String>,
+    /// Without one, it is the default of the profile. Either of the two names in it can be empty.
+    pub model: Option<Choice>,
+    /// Its model is at an address of its own, and belongs to that.
+    pub has_address: bool,
+    /// What else it uses, for the page of the routine. The form names what it can't change of that.
     pub extras: Vec<(&'static str, String)>,
     /// Changes when a run starts or ends.
     pub latest: String,
@@ -276,6 +283,9 @@ impl Routine {
             deliver: text(&job["deliver"])
                 .or_else(|| texts(&job["deliver"]))
                 .unwrap_or_else(|| "local".into()),
+            skills: skills(job),
+            model: model(job),
+            has_address: text(&job["base_url"]).is_some(),
             extras: extras(job, script),
             latest: format!(
                 "{} {} {}",
@@ -449,8 +459,19 @@ fn is_last_run(job: &Value) -> bool {
     }
 }
 
-/// What a routine has that this app shows but doesn't change. It stays when the routine is edited, since Hermes
-/// gets only what changed.
+/// An older Hermes has only one, in a field of its own.
+fn skills(job: &Value) -> Vec<String> {
+    let all: Vec<_> = job["skills"].as_array().into_iter().flatten().filter_map(text).collect();
+    if all.is_empty() { text(&job["skill"]).into_iter().collect() } else { all }
+}
+
+fn model(job: &Value) -> Option<Choice> {
+    let name = |field: &str| SharedString::from(text(&job[field]).unwrap_or_default());
+    let choice = Choice { provider: name("provider"), model: name("model") };
+    (!choice.provider.is_empty() || !choice.model.is_empty()).then_some(choice)
+}
+
+/// What a routine has besides the usual. It stays when the routine is edited, since Hermes gets only what changed.
 fn extras(job: &Value, script: Option<String>) -> Vec<(&'static str, String)> {
     let model = match (text(&job["model"]), text(&job["provider"])) {
         (Some(model), Some(provider)) => Some(format!("{model} ({provider})")),
@@ -655,6 +676,18 @@ pub struct Fields {
     pub deliver: String,
     /// The zone of the user, if the schedule needs one.
     pub zone: Option<String>,
+    pub skills: Vec<String>,
+    /// There is none if it is the default of the profile.
+    pub model: Option<Choice>,
+}
+
+/// The fields for a model. Without one, they are empty, and then Hermes takes the default of the profile.
+fn model_fields(model: Option<&Choice>) -> [(&'static str, Value); 2] {
+    let value = |text: Option<&SharedString>| match text {
+        Some(text) if !text.is_empty() => Value::from(text.as_ref()),
+        _ => Value::Null,
+    };
+    [("model", value(model.map(|it| &it.model))), ("provider", value(model.map(|it| &it.provider)))]
 }
 
 impl Fields {
@@ -666,6 +699,12 @@ impl Fields {
         }
         if let Some(zone) = &self.zone {
             body["timezone"] = zone.clone().into();
+        }
+        if !self.skills.is_empty() {
+            body["skills"] = self.skills.clone().into();
+        }
+        for (field, value) in model_fields(self.model.as_ref()).into_iter().filter(|(_, it)| !it.is_null()) {
+            body[field] = value;
         }
         body
     }
@@ -688,6 +727,13 @@ impl Fields {
             && let Some(zone) = &self.zone
         {
             changes.insert("timezone".into(), zone.clone().into());
+        }
+        if self.skills != old.skills {
+            changes.insert("skills".into(), self.skills.clone().into());
+        }
+        // One without the other could be a model that the provider doesn't have.
+        if self.model != old.model {
+            changes.extend(model_fields(self.model.as_ref()).map(|(field, value)| (field.to_owned(), value)));
         }
         (!changes.is_empty()).then_some(changes.into())
     }
@@ -1040,7 +1086,8 @@ mod tests {
             prompt: "Read".into(),
             schedule: "0 9 * * *".into(),
             deliver: "local".into(),
-            zone: None,
+            skills: vec!["web".into()],
+            ..Fields::default()
         };
         assert_eq!(old.changes(&old), None);
         let new = Fields { name: "Morning".into(), ..old.clone() };
@@ -1051,10 +1098,37 @@ mod tests {
         let new = Fields { schedule: "0 8 * * *".into(), zone, ..old.clone() };
         let expected = json!({"schedule": "0 8 * * *", "timezone": "Europe/Berlin"});
         assert_eq!(new.changes(&old), Some(expected));
-        let expected =
-            json!({"name": "Morning", "prompt": "Read", "schedule": "0 9 * * *", "deliver": "local"});
+        let expected = json!({"name": "Morning", "prompt": "Read", "schedule": "0 9 * * *", "deliver": "local", "skills": ["web"]});
         assert_eq!(Fields { name: "Morning".into(), ..old.clone() }.to_new(), expected);
         assert_eq!(Fields { name: String::new(), ..old }.to_new().get("name"), None);
+    }
+
+    #[test]
+    fn changes_the_model_and_the_skills_on_their_own() {
+        let old =
+            parse(json!({"skills": ["web", "gone"], "model": "opus", "provider": "a", "script": "x.sh"}));
+        assert_eq!((&old.skills, old.has_address), (&vec!["web".into(), "gone".into()], false));
+        let old = Fields { skills: old.skills, model: old.model, ..Fields::default() };
+        let model = |provider: &'static str, model: &'static str| {
+            Some(Choice { provider: provider.into(), model: model.into() })
+        };
+        assert_eq!(old.model, model("a", "opus"));
+        let new = Fields { model: None, ..old.clone() };
+        assert_eq!(new.changes(&old), Some(json!({"model": null, "provider": null})));
+        assert_eq!(new.to_new().get("model"), None);
+        let new = Fields { model: model("b", "opus"), ..old.clone() };
+        assert_eq!(new.changes(&old), Some(json!({"model": "opus", "provider": "b"})));
+        assert_eq!((&new.to_new()["model"], &new.to_new()["provider"]), (&json!("opus"), &json!("b")));
+        let new = Fields { skills: Vec::new(), ..old.clone() };
+        assert_eq!(new.changes(&old), Some(json!({"skills": []})));
+        // What is gone in Hermes stays when something else changes.
+        let new = Fields { name: "New".into(), ..old.clone() };
+        assert_eq!(new.changes(&old), Some(json!({"name": "New"})));
+
+        assert_eq!(parse(json!({"skill": "web"})).skills, ["web"]);
+        assert_eq!(parse(json!({"provider": "a"})).model, model("a", ""));
+        assert_eq!(parse(json!({"model": "", "provider": null})).model, None);
+        assert!(parse(json!({"model": "opus", "base_url": "http://localhost:1"})).has_address);
     }
 
     #[test]

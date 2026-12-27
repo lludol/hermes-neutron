@@ -29,7 +29,7 @@ const BOX: Rems = rems(3.);
 /// The space below what else is in the message box.
 const GAP: Rems = rems(0.5);
 
-/// The line about access to the computer, with the space below it.
+/// The line about access to the computer, or one about the microphone or the voice, with the space below it.
 const ACCESS: Rems = rems(1.75);
 
 /// The space below the message box, which is a part of `AROUND`.
@@ -37,6 +37,9 @@ pub const BELOW: Rems = rems(1.);
 
 /// The status line, which takes the place of that space, and needs more than it.
 pub const STATUS: Rems = rems(2.125);
+
+/// What is in the place of the messages needs this for its title.
+const TITLE: Rems = rems(4.);
 
 /// A line of the draft.
 const LINE: Rems = rems(1.25);
@@ -54,6 +57,8 @@ pub(super) const MOST_ROWS: usize = 10;
 pub(super) struct Drawn {
     /// All of it, without the bar for searching.
     pub tile: Option<Pixels>,
+    /// How wide it is.
+    pub width: Option<Pixels>,
     /// The errors above the message box, with the space below them.
     problems: Pixels,
     /// The text that the user writes, as much of it as is in view.
@@ -73,6 +78,8 @@ pub(super) struct Drawn {
     pub limits: Option<Pixels>,
     /// There is no space for the status line without making something else smaller.
     is_squeezed: bool,
+    /// The messages have so little space that nothing in their place can be read.
+    pub is_flat: bool,
 }
 
 /// What else the tile has now.
@@ -82,6 +89,8 @@ pub(super) struct Wants {
     /// The least height of the question of Hermes, or nothing.
     pub question: Pixels,
     pub has_access: bool,
+    /// How many lines there are about the microphone and the voice. Each is as high as the one about access.
+    pub voice_lines: usize,
     /// How high the list of what runs in the background is, if it is open.
     pub work: Pixels,
 }
@@ -89,8 +98,8 @@ pub(super) struct Wants {
 /// What the parts of the message box get.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Share {
-    /// The message box has only the line about access, the text and the button that sends. All else scrolls with the
-    /// cards.
+    /// The message box has only the lines about access and the voice, the text and the button that sends. All else
+    /// scrolls with the cards.
     pub is_tight: bool,
     pub rows: usize,
     /// How high these can get.
@@ -117,7 +126,7 @@ impl Drawn {
             true => question.min(MOST_CARD.to_pixels(rem)).max(CARD.to_pixels(rem)),
             false => Pixels::ZERO,
         };
-        let least = self.around_text(wants.has_access, rem) + text + files + work;
+        let least = self.around_text(wants, rem) + text + files + work;
         let space = tile - AROUND.to_pixels(rem) - card - least;
         if space < Pixels::ZERO {
             return Share { is_tight: true, rows: LEAST_ROWS, ..whole };
@@ -129,11 +138,12 @@ impl Drawn {
     }
 
     /// The message box with the errors above it, but without its text, the files and the list of what runs.
-    fn around_text(&self, has_access: bool, rem: Pixels) -> Pixels {
-        let access = if has_access { ACCESS.to_pixels(rem) } else { Pixels::ZERO };
+    fn around_text(&self, wants: Wants, rem: Pixels) -> Pixels {
+        let lines = wants.voice_lines + usize::from(wants.has_access);
+        let lines = ACCESS.to_pixels(rem) * lines as f32;
         let gap = if self.extras > Pixels::ZERO { GAP.to_pixels(rem) } else { Pixels::ZERO };
         let extras = self.extras + gap - self.files - self.work;
-        BOX.to_pixels(rem) + px(2.) + access + self.problems + extras
+        BOX.to_pixels(rem) + px(2.) + lines + self.problems + extras
     }
 
     /// What is left for the to-do list once everything else has its space. If it is less than nothing, there is no space
@@ -141,7 +151,7 @@ impl Drawn {
     pub fn space(&self, wants: Wants, queue: Pixels, rem: Pixels) -> Pixels {
         let Some(tile) = self.tile else { return Pixels::ZERO };
         let card = if wants.has_cards { CARD.to_pixels(rem) } else { Pixels::ZERO };
-        let below = self.around_text(wants.has_access, rem) + self.text + self.files + self.work;
+        let below = self.around_text(wants, rem) + self.text + self.files + self.work;
         tile - LEAST.to_pixels(rem).max(ABOVE.to_pixels(rem) + queue + below + card)
     }
 
@@ -158,6 +168,7 @@ impl Drawn {
     fn follow_messages(&mut self, height: Pixels, has_line: bool, rem: Pixels) {
         let least = if has_line { Pixels::ZERO } else { status_needs(rem) };
         self.is_squeezed = height <= least + px(0.5);
+        self.is_flat = height < TITLE.to_pixels(rem);
     }
 
     /// Below this, the to-do list is cut off without a bar that says so. How high its items are is only known once they
@@ -179,6 +190,7 @@ impl ChatView {
             // The last two are the messages and all that is below them.
             if let [.., messages, last] = parts {
                 drawn.tile = Some(last.bottom() - messages.top());
+                drawn.width = Some(messages.size.width);
                 drawn.follow_messages(messages.size.height, has_line, rem);
             }
         })
@@ -349,6 +361,17 @@ mod tests {
             }
             assert_eq!(seen[1..], seen[..3], "{spare}");
         }
+    }
+
+    #[test]
+    fn a_subagent_is_shown_only_with_space_for_its_title() {
+        let is_flat = |messages: f32| {
+            let mut drawn = Drawn::default();
+            drawn.follow_messages(px(messages), false, REM);
+            drawn.is_flat
+        };
+        assert!(is_flat(0.) && is_flat(63.) && !is_flat(64.));
+        assert!(!Drawn::default().is_flat, "before it was drawn");
     }
 
     #[test]

@@ -4,6 +4,7 @@
 pub mod calls;
 pub mod due;
 pub mod job;
+pub mod saved;
 pub mod schedule;
 mod stop;
 
@@ -17,6 +18,7 @@ use self::{
 use crate::{
     ago::user_zone,
     api::{Request, Session},
+    aside::About,
     chat::{ChatKey, Key},
     ids::{ProfileId, RoutineId},
     inbox::{
@@ -58,7 +60,7 @@ const TICK: Duration = Duration::from_secs(30);
 const WATCH_PAUSES: [u64; 5] = [5, 10, 20, 40, 60];
 
 /// The scheduler looks once a minute for what is due. After this, a run that was due has begun.
-const START_TIME: i64 = 70;
+pub const START_TIME: i64 = 70;
 
 /// What was read longer ago is read again when the user comes back to it.
 const FRESH: Duration = Duration::from_secs(60);
@@ -1083,6 +1085,15 @@ impl Routines {
                 _ => Vec::new(),
             }
         })
+    }
+
+    /// Asks a machine what a routine can be made with, which can take long.
+    pub fn choices(&self, machine: &SharedString, request: Request, cx: &mut Context<Self>) -> Task<Answer> {
+        let Some(session) = self.machine(machine).and_then(|machine| machine.session.clone()) else {
+            return Task::ready(not_connected());
+        };
+        let answer = session.aside(About::Choices, move |session| calls::send(session, &request));
+        cx.background_spawn(async move { answer.await.unwrap_or_else(|_| not_connected()) })
     }
 
     /// Why some of the routines are missing or old, a line for each reason.

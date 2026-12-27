@@ -1,10 +1,15 @@
 //! Turns the stored rows of a chat into its entries, and finds out what they say about a turn that failed.
 
-use super::{Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, string};
+use super::{
+    Entry, Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, prompted, routine::Calls,
+    string,
+};
 use crate::{
     failure::{Failure, Turn},
+    goal,
     ids::SubmissionId,
     joined::{self, Part},
+    quote::Quote,
     refs,
 };
 use serde_json::{Value, json};
@@ -23,6 +28,7 @@ impl Transcript {
             _ => None,
         });
         self.read_stored(rows);
+        let mut calls = Calls { known: self.known_calls(), question: None };
         let failed = self.entries.drain(..).rev().find_map(|entry| match entry.item {
             Item::Failure(failure) => Some(failure),
             _ => None,
@@ -42,8 +48,8 @@ impl Transcript {
                 self.push_result(result);
             }
             reader.place = self.entries.len();
-            for item in reader.read(row) {
-                self.push(item);
+            for entry in self.entries_of(row, &mut reader, &mut calls) {
+                self.entries.push(entry);
             }
             let submission = string(&row["display_metadata"], "submission_id");
             let is_start = string(row, "role") == "user" && string(row, "display_kind") != "steer";
@@ -94,11 +100,25 @@ impl Transcript {
         }
     }
 
+    fn entries_of(&mut self, row: &Value, reader: &mut Reader, calls: &mut Calls) -> Vec<Entry> {
+        calls.follow(row);
+        let mut quote = quote(row);
+        let mut entry = |item| {
+            let is_question = matches!(item, Item::User(_) | Item::Said(_));
+            let quote = quote.take_if(|_| is_question);
+            Entry { row: row["row_id"].as_i64(), quote, ..self.entry(calls.place(item)) }
+        };
+        reader.read(row).into_iter().map(&mut entry).collect()
+    }
+
     /// Adds older rows at the start, and returns the number of new entries.
     pub fn prepend(&mut self, rows: &[Value]) -> usize {
         let mut reader = Reader::default();
-        let older: Vec<_> =
-            rows.iter().flat_map(|row| reader.read(row)).map(|item| self.entry(item)).collect();
+        let mut calls = Calls::default();
+        let older = rows.iter().flat_map(|row| self.entries_of(row, &mut reader, &mut calls));
+        let older: Vec<_> = older.collect();
+        // Those that a page began with, whose question is only here now.
+        self.entries.iter_mut().for_each(|entry| calls.ask(&mut entry.item));
         let count = older.len();
         self.entries.splice(0..0, older);
         for index in [self.segment.as_mut().and_then(|it| it.entry.as_mut()), self.thinking.as_mut()]
@@ -109,6 +129,11 @@ impl Transcript {
         }
         count
     }
+}
+
+/// What the message in this row answers, if the user replied to one message.
+pub fn quote(row: &Value) -> Option<Quote> {
+    Quote::parse(&row["display_metadata"]["reply_to"])
 }
 
 /// The time of the last message of the user among stored rows.
@@ -319,6 +344,10 @@ fn items_of(row: &Value) -> Vec<Item> {
         // What the user added while Hermes worked.
         "steer" if !text.is_empty() => return vec![Item::User(text)],
         "skill_invocation" if !text.is_empty() => return vec![Item::Said(text)],
+        // Hermes says of these too that a person wrote them, since the goal is in the words of one.
+        "internal_notification" if goal::is_own_turn(string(&row["display_metadata"], "submission_id")) => {
+            return vec![news(&text)];
+        }
         // A person wrote it somewhere else, such as in the chat of another agent. Only Hermes 1.1.0 says so.
         "internal_notification" if !text.is_empty() && row["display_metadata"]["presentation"] == "user" => {
             return vec![Item::Said(text)];
@@ -361,6 +390,9 @@ fn items_of(row: &Value) -> Vec<Item> {
 /// parts apart, all of it is shown, but it isn't only what the user wrote.
 fn words_of(row: &Value, text: String) -> Vec<Item> {
     let Some(parts) = joined::split(row, &text) else {
+        if let Some(typed) = prompted::as_typed(&text) {
+            return vec![Item::Said(typed)];
+        }
         return vec![if joined::is_joined(row, &text) { Item::Said(text) } else { Item::User(text) }];
     };
     let item = |part| match part {
@@ -404,6 +436,9 @@ fn brief(text: &str) -> Cow<'_, str> {
     // Hermes puts its own messages in brackets.
     if !start.starts_with('[') {
         return text.into();
+    }
+    if let Some(turn) = goal::brief(&start) {
+        return turn.into();
     }
     let has = |words: &str| start.contains(words);
     // It is on one of the first lines, before the output.
@@ -459,6 +494,30 @@ mod tests {
         assert_eq!(brief(agents), "News from 3 subagents");
         assert_eq!(brief("[Something new]"), "[Something new]");
         assert_eq!(brief("The background process (exit code 1)"), "The background process (exit code 1)");
+    }
+
+    #[test]
+    fn rows_have_what_they_answer() {
+        let quote = json!({"author": "user", "excerpt": "One", "message_id": "m", "row_id": 1});
+        let row = |id: i64, role: &str, meta: Value| json!({"row_id": id, "role": role, "text": "Words", "display_metadata": meta});
+        let rows = [
+            row(1, "user", Value::Null),
+            row(2, "assistant", json!({"reply_to": quote})),
+            row(3, "user", json!({"reply_to": quote})),
+            row(4, "user", json!({"reply_to": {"author": "user", "excerpt": "One"}})),
+        ];
+        let known = |chat: &Transcript| {
+            chat.entries().iter().map(|it| (it.row, it.quote.is_some())).collect::<Vec<_>>()
+        };
+        let all = [(Some(1), false), (Some(2), false), (Some(3), true), (Some(4), false)];
+        let mut chat = Transcript::default();
+        chat.replace(&rows);
+        assert_eq!(known(&chat), all);
+        // The older part is read later.
+        let mut chat = Transcript::default();
+        chat.replace(&rows[3..]);
+        chat.prepend(&rows[..3]);
+        assert_eq!(known(&chat), all);
     }
 
     #[test]
@@ -655,6 +714,23 @@ mod tests {
         let shown = items(&chat);
         assert_eq!(shown[0], Item::Said("one\ntwo".into()));
         assert!(!shown[1..].iter().any(|item| matches!(item, Item::Said(_) | Item::User(_))), "{shown:?}");
+    }
+
+    #[test]
+    fn a_turn_for_a_goal_is_not_the_message_of_a_person() {
+        let row = |submission: &str| {
+            json!({
+                "role": "user", "text": "[Continuing toward your standing goal]\nGoal: Tidy up",
+                "display_kind": "internal_notification",
+                "display_metadata": {"presentation": "user", "submission_id": submission},
+            })
+        };
+        let mut chat = Transcript::default();
+        chat.replace(&[row(r#"["goal-continuation","a","1"]"#), row("0b1c")]);
+        let shown = items(&chat);
+        assert!(matches!(&shown[0], Item::News { .. }), "{shown:?}");
+        // Only the name says whose it is, never the words.
+        assert!(matches!(&shown[1], Item::Said(_)), "{shown:?}");
     }
 
     #[test]
