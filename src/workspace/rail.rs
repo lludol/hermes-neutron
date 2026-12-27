@@ -5,8 +5,8 @@ use crate::{
     sidebar::ROW_HEIGHT,
     theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon, usage_icon},
 };
-use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, rems};
-use gpui_kit::component::{Icon, IconName, tooltip::Tooltip};
+use gpui::{Context, Div, SharedString, Stateful, Window, div, prelude::*, rems};
+use gpui_kit::component::{Icon, IconName, WindowExt, tooltip::Tooltip};
 
 /// What can be in the place of the list. A new one needs an icon here, its view in `Workspace::list`, and a
 /// place in `Workspace::sections`.
@@ -115,6 +115,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Does what the user chose to leave the settings or the usage. If that brought the tabs back, the shown one gets
+    /// the cursor, as when the user changes tabs. Only for what the user does with that aim: a page that goes for
+    /// another reason must not give the cursor to a shell.
+    pub(super) fn leave_page(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        leave: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        let was_covered = self.is_covered();
+        leave(self, cx);
+        if was_covered && !self.is_covered() && !window.has_active_dialog(cx) {
+            self.tiles.update(cx, |tiles, cx| tiles.focus_shown(window, cx));
+        }
+    }
+
     pub(super) fn listed(&self) -> Option<Section> {
         listed(self.section, self.is_covered())
     }
@@ -129,20 +145,26 @@ impl Workspace {
         let (is_in_settings, is_covered) = (self.settings.is_some(), self.is_covered());
         let sections = self.sections().into_iter().map(|(section, count)| {
             let is_active = self.section == section && !is_covered;
-            item(section.label(), section.icon(), count, is_active, theme)
-                .on_click(cx.listener(move |this, _, _, cx| this.show_section(section, cx)))
+            item(section.label(), section.icon(), count, is_active, theme).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.leave_page(window, cx, |this, cx| this.show_section(section, cx));
+                },
+            ))
         });
         let sections: Vec<_> = sections.collect();
         // It is a page of its own, without a list.
         let usage = self.unread.has_usage.then(|| {
             let is_open = self.is_in_usage;
-            item("Usage", usage_icon(), 0, is_open, theme)
-                .on_click(cx.listener(move |this, _, _, cx| this.show_usage(!is_open, cx)))
+            item("Usage", usage_icon(), 0, is_open, theme).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.leave_page(window, cx, |this, cx| this.show_usage(!is_open, cx));
+                },
+            ))
         });
         let settings = Icon::new(IconName::Settings);
         let settings = item("Settings", settings, 0, is_in_settings, theme).on_click(cx.listener(
             |this, _, window, cx| match this.settings {
-                Some(_) => this.close_settings(cx),
+                Some(_) => this.leave_page(window, cx, Self::close_settings),
                 None => this.open_settings(window, cx),
             },
         ));

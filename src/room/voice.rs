@@ -13,6 +13,8 @@ use gpui::{App, Context, SharedString, Window};
 use std::ops::Range;
 
 impl Speaks for RoomView {
+    const UNSEEN: &'static str = "Stopped, as this group wasn't in view";
+
     fn speech(&self) -> &Speech {
         &self.speech
     }
@@ -144,6 +146,11 @@ mod tests {
 
     fn at_end(text: &str, said: &str) -> (String, usize) {
         say(text, text.len(), said)
+    }
+
+    #[test]
+    fn a_group_is_not_called_a_chat() {
+        assert_eq!(<RoomView as Speaks>::UNSEEN, "Stopped, as this group wasn't in view");
     }
 
     #[test]

@@ -108,13 +108,13 @@ pub struct Said {
 }
 
 /// What to do with a recording that the user didn't end.
-fn went_off(why: Why, take: &Take) -> Result<&'static str, &'static str> {
+fn went_off(why: Why, take: &Take, unseen: &'static str) -> Result<&'static str, &'static str> {
     match why {
         Why::NoSound => Err(NO_MICROPHONE),
         Why::Ended if take.length() < TOO_SHORT => Err(NO_START),
         _ if take.is_silent() => Err(NOTHING),
         Why::Longest => Ok("More doesn't fit"),
-        Why::Unseen => Ok("Stopped, as this chat wasn't in view"),
+        Why::Unseen => Ok(unseen),
         Why::Slept => Ok("Stopped, as the computer slept"),
         Why::Ended => Ok("The microphone went off"),
     }
@@ -313,7 +313,7 @@ pub trait Dictates: Speaks {
         looking.detach();
         let take = recorder.stop();
         dictation.ended_at = Some(Instant::now());
-        match went_off(why, &take) {
+        match went_off(why, &take, Self::UNSEEN) {
             Ok(note) => dictation.hold(take, note),
             Err(error) => dictation.error = Some(error.into()),
         }
@@ -538,12 +538,12 @@ mod tests {
     fn what_was_said_is_kept_whatever_ends_it() {
         let loud = Take::of(&[3000; 16_000]);
         for why in [Why::Longest, Why::Unseen, Why::Slept, Why::Ended] {
-            assert!(went_off(why, &loud).is_ok(), "{why:?}");
+            assert!(went_off(why, &loud, "").is_ok(), "{why:?}");
         }
         let quiet = Take::of(&[1; 16_000]);
-        assert_eq!(went_off(Why::Unseen, &quiet), Err(NOTHING));
-        assert_eq!(went_off(Why::Ended, &Take::of(&[])), Err(NO_START));
-        assert_eq!(went_off(Why::NoSound, &Take::of(&[])), Err(NO_MICROPHONE));
+        assert_eq!(went_off(Why::Unseen, &quiet, ""), Err(NOTHING));
+        assert_eq!(went_off(Why::Ended, &Take::of(&[]), ""), Err(NO_START));
+        assert_eq!(went_off(Why::NoSound, &Take::of(&[]), ""), Err(NO_MICROPHONE));
     }
 
     #[test]

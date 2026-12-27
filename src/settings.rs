@@ -76,6 +76,11 @@ pub enum SettingsEvent {
         machine: Machine,
         session: Session,
     },
+    /// The user changes the address or the login of a machine, which may end something. They have to be asked first.
+    Move {
+        machine: Machine,
+        skip_check: bool,
+    },
     /// The user wants to remove a machine, and has to be asked first.
     Remove(Machine),
     /// The machine with this id.

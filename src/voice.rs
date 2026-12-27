@@ -97,6 +97,9 @@ impl Holder {
 
 /// A chat or a group that the user can speak to, and that can read an answer aloud.
 pub trait Speaks: Sized + 'static {
+    /// Says why the microphone went off when this wasn't in view any more.
+    const UNSEEN: &'static str = "Stopped, as this chat wasn't in view";
+
     fn speech(&self) -> &Speech;
     fn speech_mut(&mut self) -> &mut Speech;
     /// The machine and the profile that write down and read aloud here.

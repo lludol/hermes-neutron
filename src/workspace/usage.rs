@@ -2,13 +2,19 @@
 
 use super::Workspace;
 use crate::usage::{Source, Usage, UsageEvent};
-use gpui::{Context, Entity};
+use gpui::{Context, Entity, Window};
 
 impl Workspace {
-    pub(super) fn usage_event(&mut self, _: Entity<Usage>, event: &UsageEvent, cx: &mut Context<Self>) {
+    pub(super) fn usage_event(
+        &mut self,
+        _: &Entity<Usage>,
+        event: &UsageEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             UsageEvent::Refresh => self.wake_all(),
-            UsageEvent::Closed => self.show_usage(false, cx),
+            UsageEvent::Closed => self.leave_page(window, cx, |this, cx| this.show_usage(false, cx)),
         }
     }
 

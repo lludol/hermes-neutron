@@ -228,10 +228,7 @@ pub fn what_was_said(titles: &[SharedString]) -> String {
     match &named(titles)[..] {
         [name] => format!("What you said in {name} isn't written down yet, and will be lost."),
         names => {
-            format!(
-                "What you said in these chats isn't written down yet, and will be lost:\n{}",
-                names.join("\n")
-            )
+            format!("What you said isn't written down yet, and will be lost, in:\n{}", names.join("\n"))
         }
     }
 }

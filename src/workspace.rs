@@ -245,7 +245,7 @@ impl Workspace {
         let routines = cx.new(|cx| Routines::new(sidebar.clone(), inbox.clone(), cx));
         cx.subscribe_in(&routines, window, Self::routines_event).detach();
         let usage = cx.new(Usage::new);
-        cx.subscribe(&usage, Self::usage_event).detach();
+        cx.subscribe_in(&usage, window, Self::usage_event).detach();
         cx.observe(&sidebar, |this, sidebar, cx| {
             let shown = sidebar.read(cx).choices();
             this.groups.update(cx, |groups, cx| groups.set_profiles(shown.clone(), cx));
@@ -724,7 +724,10 @@ impl Workspace {
             }
             SettingsEvent::ComputerSwitched => self.switch_computer(cx),
             SettingsEvent::Turned(page) => self.settings_page = *page,
-            SettingsEvent::Closed => self.close_settings(cx),
+            SettingsEvent::Move { machine, skip_check } => {
+                self.ask_to_move(machine, *skip_check, window, cx);
+            }
+            SettingsEvent::Closed => self.leave_page(window, cx, Self::close_settings),
         }
         self.update_settings(cx);
     }

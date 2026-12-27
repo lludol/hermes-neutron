@@ -73,7 +73,7 @@ impl SettingsView {
             });
             cx.subscribe_in(&state, window, |this, _, event, _, cx| {
                 if let InputEvent::PressEnter { .. } = event {
-                    this.save(false, cx);
+                    this.save(false, false, cx);
                 }
             })
             .detach();
@@ -95,8 +95,9 @@ impl SettingsView {
         cx.notify();
     }
 
-    /// Checks the form's login, and then saves the machine.
-    fn save(&mut self, skip_check: bool, cx: &mut Context<Self>) {
+    /// Checks the form's login, and then saves the machine. A new address or login of a machine is saved only once
+    /// the user `is_asked`.
+    pub fn save(&mut self, skip_check: bool, is_asked: bool, cx: &mut Context<Self>) {
         let is_locked = self.is_locked;
         let Some(form) = self.form.as_mut().filter(|form| !form.is_saving && !is_locked) else { return };
         form.error = None;
@@ -126,6 +127,9 @@ impl SettingsView {
             url,
             username,
         };
+        if !is_asked && old.as_ref().is_some_and(|old| !old.is_same_login(&machine)) {
+            return cx.emit(SettingsEvent::Move { machine, skip_check });
+        }
         form.is_saving = true;
         // The view lives until this is done, even if the user closes the page.
         let this = cx.entity();
@@ -265,11 +269,11 @@ impl SettingsView {
                             .small()
                             .label(if form.is_saving { "Signing in…" } else { "Sign in and save" })
                             .disabled(form.is_saving || self.is_locked)
-                            .on_click(cx.listener(|this, _, _, cx| this.save(false, cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.save(false, false, cx))),
                     )
                     .when(form.can_skip_check, |row| {
                         let button = Button::new("skip").outline().small().label("Save anyway");
-                        row.child(button.on_click(cx.listener(|this, _, _, cx| this.save(true, cx))))
+                        row.child(button.on_click(cx.listener(|this, _, _, cx| this.save(true, false, cx))))
                     })
                     .when(can_cancel, |row| {
                         let button = Button::new("cancel").ghost().small().label("Cancel");
