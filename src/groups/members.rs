@@ -7,7 +7,7 @@
 use super::{
     Groups, LEAST, MOST,
     agents::{join, not_seated},
-    change::{Failure, failure},
+    change::{Failure, failure, has_method},
     new::{agent_list, agent_row},
     reason,
     rooms::{Member, RoomKey, RoomRef, members},
@@ -46,7 +46,7 @@ pub struct Wanted {
 
 /// Whether Hermes can change the agents of its groups, from the answer of `groups.capabilities`.
 pub(super) fn can_change(capabilities: &Value) -> bool {
-    capabilities["methods"].as_array().is_some_and(|all| all.iter().any(|it| it == "groups.members.update"))
+    has_method(capabilities, "groups.members.update")
 }
 
 fn ids(members: &[Value]) -> Vec<&str> {

@@ -20,6 +20,7 @@ use crate::{
     config::{self, Machine},
     device::{self, Route},
     files::{self, Copies},
+    find::Searched,
     gateway::{self, Gateway, Offer},
     groups::Groups,
     ids::{ChatId, ProfileId, RequestId},
@@ -344,6 +345,9 @@ impl Workspace {
             (Shortcut::Find, Some(Tab::Chat(chat))) => {
                 chat.update(cx, |chat, cx| chat.open_finder(window, cx));
             }
+            (Shortcut::Find, Some(Tab::Room(room))) => {
+                room.update(cx, |room, cx| room.open_finder(window, cx));
+            }
             // Another page was in front of the chat.
             (_, Some(tab)) if was_covered => {
                 self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
@@ -354,7 +358,7 @@ impl Workspace {
             (Shortcut::Go { is_before }, Some(_)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
-            (Shortcut::Find, Some(Tab::Room(_) | Tab::Routine(_))) | (_, None) => {}
+            (Shortcut::Find, Some(Tab::Routine(_))) | (_, None) => {}
         }
     }
 

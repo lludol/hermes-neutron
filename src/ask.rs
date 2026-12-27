@@ -6,6 +6,7 @@ use gpui_kit::component::{
     WindowExt,
     button::ButtonVariant,
     checkbox::Checkbox,
+    dialog::DialogId,
     input::{Input, InputState},
 };
 use std::{cell::Cell, rc::Rc};
@@ -72,11 +73,23 @@ pub fn show<V: Render>(
     window: &mut Window,
     cx: &mut App,
 ) {
+    show_until(title, content, |_| {}, window, cx);
+}
+
+/// The same for something to fill in. It calls `closed` if the user closes it without one of its buttons.
+pub fn show_until<V: Render>(
+    title: impl Into<SharedString>,
+    content: Entity<V>,
+    closed: impl Fn(&mut App) + Clone + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> DialogId {
     let title = title.into();
     window.open_dialog(cx, move |dialog, _, _| {
-        let title = div().text_xl().child(title.clone());
-        dialog.centered().close_button(false).p_6().title(title).child(content.clone())
-    });
+        let (title, closed) = (div().text_xl().child(title.clone()), closed.clone());
+        let dialog = dialog.centered().close_button(false).p_6().title(title).child(content.clone());
+        dialog.on_close(move |_, _, cx| closed(cx))
+    })
 }
 
 /// The names of these chats for a question, each in quotes.

@@ -2,6 +2,7 @@
 
 use super::{ChatEvent, ChatKey, ChatView, Heard, Loading};
 use crate::{
+    find::Searched,
     gateway::{Gateway, Refusal, Subscription},
     ids::{ChatId, ProfileId},
     limits::Why,
@@ -236,6 +237,8 @@ impl ChatView {
                             scroller.remeasure_items(count..count + 1, cx);
                         });
                         this.find_origin(cx);
+                        // The user may have asked for them again, long after the search ended.
+                        this.search_again(cx);
                     }
                     // The rest of the chat can still be used, so only its start says so.
                     Err(error) => this.set_older_error(Some(error.to_string().into()), cx),

@@ -15,6 +15,7 @@ use crate::{
         chip, code, column, elapsed, failure, remove, reply_text, user_message, visible,
     },
     effect,
+    find::Searched,
     groups::rooms::Member,
     lazy::LazyColumn,
     preferences::Preferences,
@@ -25,7 +26,7 @@ use crate::{
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, ExternalPaths, FontWeight, HighlightStyle, SharedString,
-    StyleRefinement, WeakEntity, Window, div, img, prelude::*, rems,
+    StyleRefinement, WeakEntity, Window, combine_highlights, div, img, prelude::*, rems,
 };
 use gpui_kit::component::{
     Disableable, Icon, IconName, Selectable, Sizable,
@@ -254,8 +255,15 @@ impl RoomView {
                     });
                     files.collect()
                 });
-                let marks = self.marks(&text, theme);
-                let text = (!text.is_empty()).then(|| selectable(("message", key), text).highlights(marks));
+                let hits = self.hits_in(key, theme);
+                let marks = combine_highlights(self.marks(&text, theme), hits.all).collect::<Vec<_>>();
+                let text = (!text.is_empty()).then(|| {
+                    let text = selectable(("message", key), text).highlights(marks);
+                    match hits.revealed {
+                        Some(range) => text.reveal_range(range),
+                        None => text,
+                    }
+                });
                 // What a routine or another app wrote isn't from this user.
                 let from = from.map(|from| {
                     let from = div().max_w_full().truncate().pb_1().text_xs().child(from);
@@ -695,6 +703,7 @@ impl Render for RoomView {
                 this.attach(from_paths(paths.paths().to_vec()), cx);
                 this.focus(window, cx);
             }))
+            .children(self.finder_bar(theme, cx))
             .child(body)
             .child(
                 // The cards give way as in a chat, so that the message box stays in a low tile.

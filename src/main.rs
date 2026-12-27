@@ -10,6 +10,7 @@ mod device;
 mod effect;
 mod failure;
 mod files;
+mod find;
 mod fonts;
 mod gateway;
 mod groups;

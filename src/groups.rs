@@ -4,6 +4,7 @@ pub mod agents;
 mod change;
 mod members;
 mod new;
+mod notes;
 pub mod rooms;
 pub mod setup;
 
@@ -14,6 +15,7 @@ use self::{
     agents::{LEAST, MOST},
     change::Changes,
     new::{NewGroup, NewGroupEvent},
+    notes::Notes,
     rooms::{Room, RoomKey, RoomRef},
     setup::{Calls, Failure, Guest, Machines, Place, Plan, Unsaved},
 };
@@ -152,9 +154,12 @@ struct Machine {
     shown: Vec<ProfileId>,
     /// Whether its Hermes knows groups, once that is known.
     has_groups: Option<bool>,
-    /// Whether it can rename and delete them, and change their agents.
+    /// Whether it can rename and delete them.
     can_change: bool,
+    /// Whether it can give them other agents.
     can_change_agents: bool,
+    /// Whether its groups have a purpose and notes.
+    has_notes: bool,
     installation: String,
     rooms: Vec<Room>,
     /// Why the last question failed. The rooms are older then.
@@ -205,6 +210,8 @@ pub struct Groups {
     active: HashSet<RoomId>,
     selected: Option<RoomKey>,
     changes: Changes,
+    /// The purposes and notes that the user changes, or didn't save yet.
+    notes: HashMap<RoomId, Entity<Notes>>,
     /// The room whose menu was opened last. Its tooltip would cover the menu.
     menu: Option<RoomId>,
     /// What didn't work, which is said below the list.
@@ -241,6 +248,7 @@ impl Groups {
             active: HashSet::new(),
             selected: None,
             changes: Changes::default(),
+            notes: HashMap::new(),
             menu: None,
             notice: None,
             new: None,
@@ -287,6 +295,7 @@ impl Groups {
                 has_groups: None,
                 can_change: false,
                 can_change_agents: false,
+                has_notes: false,
                 installation: String::new(),
                 rooms: Vec::new(),
                 error: None,
@@ -1147,6 +1156,7 @@ async fn follow(
                             machine.installation = installation.unwrap_or_default().to_owned();
                             machine.can_change = change::can_change(&capabilities);
                             machine.can_change_agents = members::can_change(&capabilities);
+                            machine.has_notes = notes::has_notes(&capabilities);
                             // The page is there while the groups are still being read.
                             machine.has_groups.get_or_insert(true);
                             this.clean_up(&id, cx);
