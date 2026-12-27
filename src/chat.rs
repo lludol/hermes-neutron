@@ -74,6 +74,7 @@ use resend::Resends;
 use rewrite::Editing;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+pub use space::{BELOW, STATUS};
 use space::{Share, Wants};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -1264,7 +1265,8 @@ impl Render for ChatView {
             self.composer.update(cx, |composer, cx| composer.set_auto_grow(1, share.rows, cx));
         }
         let queue_height = self.queue_height(window, cx);
-        let limits = (!share.is_tight).then(|| self.limits_line(wants, queue_height, theme, window, cx));
+        let has_line = !share.is_tight && self.sizes.has_limits(wants, queue_height, window.rem_size());
+        let limits = (!share.is_tight).then(|| self.limits_line(has_line, theme, window, cx));
         let below = [self.activity(theme, cx), self.todo_line(wants, queue_height, theme, window, cx), queue];
         let extras = self.extras(share, theme, window, cx);
         let has_extras = extras.is_some();
@@ -1280,7 +1282,7 @@ impl Render for ChatView {
         let cards = cards.into_iter().chain(below).chain(above).flatten().collect();
         let cards = card_area(cards, window, cx);
         div()
-            .on_children_prepainted(self.follow_tile(cx))
+            .on_children_prepainted(self.follow_tile(has_line, window.rem_size(), cx))
             .size_full()
             .flex()
             .flex_col()

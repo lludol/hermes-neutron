@@ -77,13 +77,14 @@ Before you draw something new, find the thing in the app that is most like it, a
 - `rounded_sm`: what is inside of something else, such as badges and code in a box.
 - `rounded_md`: everything else, such as boxes, rows, messages and pictures.
 - Menus and dialogs float, and keep the corners of GPUI Kit.
+- Dots, and the ends of a small bar (`bar` in `src/theme.rs`), are round.
 
 ### Text
 
 - `text_sm` is the normal size and is already set. `text_xs` is for details: times, badges, tools, hints. `text_xl` is for the title of a page or dialog, and for the sums of the usage. The one number that a page is about is larger: `main_number` in `src/theme.rs`.
 - The user chooses the fonts and the size. So code has the font `cx.theme().mono_font_family`, and all sizes are in `rems` or in steps like `gap_2`, never in pixels, or they don't grow with the text.
 - Markdown has the style `theme.markdown(..)`.
-- Titles are `SEMIBOLD`. The name of a profile before a title is too. `main_number` is too. The name in a tool row is `MEDIUM`. Nothing else is bold.
+- Titles are `SEMIBOLD`. The name of a profile before a title is too. `main_number` is too. The name in a tool row is `MEDIUM`, and so are the numbers of the status line below the message box. Nothing else is bold.
 - Text that may not fit is cut off with `truncate` and shown whole in a tooltip. The name of a file in its row is cut in the middle, so that its ending stays: `file_name` in `src/theme.rs`.
 - Times and days are written by `src/ago.rs` only, so that they have the same words everywhere: “Tomorrow at 09:00”, “in 5m”.
 - Plain text that can be selected is `selectable()`, so that it is marked and copied in its place between the replies. A selection stays in the tab where it began: `Tab::view` in `src/tiles.rs`.

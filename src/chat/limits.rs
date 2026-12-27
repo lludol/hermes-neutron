@@ -1,12 +1,15 @@
-//! The line below the message box: how much of the plan is used, for the model of the chat, and at its end how full the
+//! The status line below the message box: how much of the plan is used, for the model of the chat, and at its end how full the
 //! context of the chat is.
 
-use super::{ChatView, space::Wants};
+use super::{
+    ChatView,
+    space::{BELOW, STATUS},
+};
 use crate::{
     limits::{Key, Limits, Why},
     theme::Theme,
 };
-use gpui::{Context, Div, Pixels, Window, div, prelude::*, rems};
+use gpui::{Context, Div, Window, div, prelude::*, rems};
 
 impl ChatView {
     fn limits_key(&self) -> Key {
@@ -28,11 +31,10 @@ impl ChatView {
         Limits::of(cx).update(cx, |limits, cx| limits.heard(self.limits_key(), answer, session, cx));
     }
 
-    /// It is in the space that is below the message box anyway, so nothing moves when it comes or goes.
+    /// The status line below the message box. Without it, in a low tile, only the space below the box is left.
     pub(super) fn limits_line(
         &self,
-        wants: Wants,
-        queue: Pixels,
+        has_line: bool,
         theme: Theme,
         window: &Window,
         cx: &mut Context<Self>,
@@ -40,28 +42,33 @@ impl ChatView {
         // How wide it is is always followed, so that it is known once there is something to say.
         let place = div()
             .on_children_prepainted(self.follow_limits(cx))
-            .h(rems(1.))
+            .h(if has_line { STATUS } else { BELOW })
             .flex_none()
-            .px_2()
+            .px_1()
             .child(div().w_full());
-        let has_space = self.sizes.has_limits(wants, queue, window.rem_size());
-        let Some(space) = self.sizes.limits.filter(|_| has_space) else { return place };
+        let Some(space) = self.sizes.limits.filter(|_| has_line) else { return place };
         let limits = Limits::of(cx);
         let usage = self.model.wanted.as_ref().or(self.model.current.as_ref()).and_then(|choice| {
             let usage = limits.read(cx).usage(&self.limits_key(), &choice.provider)?;
-            Some((usage.clone(), choice.model.clone()))
+            usage.says(&choice.model).then(|| (usage.clone(), choice.model.clone()))
         });
         let gap = rems(1.).to_pixels(window.rem_size());
-        let widths = usage.as_ref().and_then(|(usage, model)| usage.widths(model, window));
-        let rest = space - widths.map_or(Pixels::ZERO, |(whole, _)| whole + gap);
-        let context = self.context_sign(rest, space, theme, window, cx);
-        let (context, width) = context.map_or((None, Pixels::ZERO), |(sign, width)| (sign, width + gap));
-        let space = space - width;
-        // Beside the context, half a number would only confuse.
-        let fits = width == Pixels::ZERO || widths.is_some_and(|(_, least)| least <= space);
-        let line = usage.filter(|_| fits);
-        let line = line.and_then(|(usage, model)| usage.draw(&model, space, theme, window));
-        let line = div().flex_1().min_w_0().children(line);
+        let context = self.context_widths(window);
+        // The limits have what the context leaves. Beside it, half a number would only confuse, so they are left out if
+        // not even the shortest way fits.
+        let line = usage.as_ref().and_then(|(usage, model)| {
+            let left = |has_word| match context {
+                Some((word, bare)) => space - gap - if has_word { word } else { bare },
+                None => space,
+            };
+            usage.fit(model, left, window)
+        });
+        let has_word = match &line {
+            Some(line) => line.has_word(),
+            None => usage.is_none() && context.is_some_and(|(word, _)| word <= space),
+        };
+        let context = self.context_sign(has_word, theme, window, cx);
+        let line = div().flex_1().min_w_0().children(line.map(|line| line.draw(theme)));
         place.child(div().h_full().flex().items_center().gap(gap).child(line).children(context))
     }
 }

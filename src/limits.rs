@@ -10,11 +10,11 @@ use crate::{
     aside::About,
     ids::ProfileId,
     routines::calls::{Answer, send},
-    theme::{Theme, small_text_width},
+    theme::{Theme, bar, beside_text, small_text_width},
 };
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FontWeight, Global, Hsla, Pixels, SharedString, Task,
-    Window, div, prelude::*, rems,
+    Window, div, prelude::*, px, rems,
 };
 use gpui_kit::component::tooltip::Tooltip;
 use jiff::{Timestamp, tz::TimeZone};
@@ -44,17 +44,12 @@ const MOST_AGE: i64 = 6 * 60 * 60;
 /// A provider that never says anything, such as one with an API key, isn't asked about after each turn for ever.
 const MOST_MISSES: u8 = 3;
 
-/// From here on, a number has a color.
-const WARNING: u8 = 75;
-const DANGER: u8 = 90;
+/// From here on, a number is red.
+const HIGH: u8 = 75;
 
 /// The color of a percentage that fills up, if it needs one. The context of a chat has the same.
 pub fn color(percent: u8, theme: Theme) -> Option<Hsla> {
-    match percent {
-        DANGER.. => Some(theme.error),
-        WARNING.. => Some(theme.warning),
-        _ => None,
-    }
+    (percent >= HIGH).then_some(theme.error)
 }
 
 /// Stands for all providers of a profile.
@@ -427,65 +422,158 @@ struct Line {
     shorter: Option<String>,
 }
 
-/// A part of the line: a number, and what goes with it.
+/// A limit as the line says it.
 #[derive(Clone, Debug, PartialEq)]
 struct Part {
-    text: SharedString,
-    more: SharedString,
-    limit: Option<Limit>,
+    limit: Limit,
+    /// How long it still has, or when it is back. Empty if that isn't known, or if there is no space for it.
+    time: SharedString,
+}
+
+/// One way to draw the line.
+#[derive(Clone, Debug, PartialEq)]
+struct Way {
+    parts: Vec<Part>,
+    note: Option<SharedString>,
+    has_bars: bool,
+    /// Whether the word of the context, beside this line, stays.
+    has_word: bool,
 }
 
 impl Line {
-    /// Everything first, then without the times, then only the fullest limit. If that one is all used, when it resets
-    /// is what counts, so it is tried alone with its time right after everything.
-    fn ways(&self, now: Timestamp, zone: &TimeZone) -> Vec<Vec<Part>> {
+    /// From the longest way to the shortest. The times go first, then the word of the context, then all but the fullest
+    /// limit, then the bars. If that limit is all used, when it is back is what counts, so it is tried alone with its
+    /// time before the times go.
+    fn ways(&self, now: Timestamp, zone: &TimeZone) -> Vec<Way> {
         let part = |limit: &Limit, has_time: bool| {
-            let resets = limit.resets.filter(|_| has_time);
-            let more = resets.map(|it| format!(", resets {}", ago::until_reset(it, now, zone)));
-            let text = format!("{} {}", limit.name, limit.used()).into();
-            Part { text, more: more.unwrap_or_default().into(), limit: Some(limit.clone()) }
+            let time = limit.resets.filter(|_| has_time).map(|resets| match limit.percent() {
+                100 => ago::back(resets, now, zone),
+                _ => ago::left(resets, now, zone),
+            });
+            Part { limit: limit.clone(), time: time.unwrap_or_default().into() }
         };
-        let with_note = |parts: Vec<Part>, note: Option<&String>| {
-            let note = note.map(|note| Part { text: note.clone().into(), more: "".into(), limit: None });
-            parts.into_iter().chain(note).collect::<Vec<_>>()
+        let way = |parts: &[Part], note: Option<&String>, has_bars, has_word| {
+            let note = note.map(|note| note.clone().into());
+            Way { parts: parts.to_vec(), note, has_bars, has_word }
         };
-        let all = |has_time| self.limits.iter().map(|it| part(it, has_time)).collect();
+        let all = |has_time| self.limits.iter().map(|it| part(it, has_time)).collect::<Vec<_>>();
         let note = self.note.as_ref();
         // The first one of those that are as full.
         let fullest = self.limits.iter().rev().max_by(|a, b| a.exact().total_cmp(&b.exact()));
+        // The note gets shorter before the bar goes, but stays longer than it.
         let notes = match &self.shorter {
             Some(shorter) => vec![note, Some(shorter), None],
             None => vec![note],
         };
-        let alone = |has_time| {
+        let alone = |has_time, has_bars, has_word, notes: &[Option<&String>]| {
             let parts: Vec<_> = fullest.map(|it| part(it, has_time)).into_iter().collect();
-            notes.iter().map(|note| with_note(parts.clone(), *note)).collect::<Vec<_>>()
+            notes.iter().map(|note| way(&parts, *note, has_bars, has_word)).collect::<Vec<_>>()
         };
-        let mut ways = vec![with_note(all(true), note)];
+        let with_note = &notes[..notes.len().saturating_sub(1).max(1)];
+        let mut ways = vec![way(&all(true), note, true, true)];
         // Before the times go, since all of them without times are shorter than this, and would always win.
         if fullest.is_some_and(|it| it.percent() == 100) {
-            ways.extend(alone(true));
+            ways.extend(alone(true, true, true, &notes));
+            ways.extend(alone(true, true, false, &notes));
+            ways.extend(alone(true, false, false, &notes));
         }
-        ways.push(with_note(all(false), note));
-        ways.extend(alone(false));
+        ways.push(way(&all(false), note, true, true));
+        ways.push(way(&all(false), note, true, false));
+        ways.extend(alone(false, true, false, with_note));
+        ways.extend(alone(false, false, false, &notes));
         ways
     }
 }
 
-fn needed(parts: &[Part], gap: Pixels, width: impl Fn(&SharedString) -> Pixels) -> Pixels {
-    let texts = parts.iter().fold(Pixels::ZERO, |sum, it| sum + width(&it.text) + width(&it.more));
-    texts + gap * parts.len().saturating_sub(1) as f32
+/// How wide what isn't text is.
+#[derive(Clone, Copy)]
+struct Sizes {
+    /// Between the parts of a limit.
+    gap: Pixels,
+    /// Between two limits, and before the note.
+    between: Pixels,
+    bar: Pixels,
 }
 
-/// The first of the ways that fits, or else the last one.
+/// The line that stands between two limits.
+const RULE: Pixels = px(1.);
+
+impl Sizes {
+    fn of(window: &Window) -> Self {
+        let size = |it: f32| rems(it).to_pixels(window.rem_size());
+        Self { gap: size(0.5), between: size(0.75), bar: size(BAR) }
+    }
+
+    /// `width` says how wide a text is, and takes whether it is a number, which is a little bolder.
+    fn needed(self, way: &Way, width: impl Fn(&str, bool) -> Pixels) -> Pixels {
+        let part = |it: &Part| {
+            let bar = if way.has_bars { self.bar + self.gap } else { Pixels::ZERO };
+            let time = match it.time.is_empty() {
+                true => Pixels::ZERO,
+                false => self.gap + width(&it.time, false),
+            };
+            width(&it.limit.name, false) + self.gap + bar + width(&it.limit.used(), true) + time
+        };
+        let parts = way.parts.iter().fold(Pixels::ZERO, |sum, it| sum + part(it));
+        let rules = (self.between * 2. + RULE) * way.parts.len().saturating_sub(1) as f32;
+        let note = way.note.as_ref().map_or(Pixels::ZERO, |note| self.between + width(note, false));
+        parts + rules + note
+    }
+}
+
+/// The first of the ways that fits whole. `space` says how much there is, with and without the word of the context.
 fn fitting(
-    mut ways: Vec<Vec<Part>>,
-    space: Pixels,
-    gap: Pixels,
-    width: impl Fn(&SharedString) -> Pixels,
-) -> Vec<Part> {
-    let last = ways.pop().unwrap_or_default();
-    ways.into_iter().find(|parts| needed(parts, gap, &width) <= space).unwrap_or(last)
+    ways: Vec<Way>,
+    space: impl Fn(bool) -> Pixels,
+    sizes: Sizes,
+    width: impl Fn(&str, bool) -> Pixels,
+) -> Option<Way> {
+    ways.into_iter().find(|way| sizes.needed(way, &width) <= space(way.has_word))
+}
+
+/// The width of the small bar of a limit, in rems.
+const BAR: f32 = 2.5;
+
+/// What the line draws.
+#[derive(Debug)]
+pub struct Fitted {
+    way: Way,
+    usage: Usage,
+}
+
+impl Fitted {
+    pub fn has_word(&self) -> bool {
+        self.way.has_word
+    }
+
+    pub fn draw(self, theme: Theme) -> AnyElement {
+        let Self { way: Way { parts, note, has_bars, .. }, usage } = self;
+        let rule = || beside_text().child(div().w(RULE).h(rems(0.75)).bg(theme.border));
+        let part = |Part { limit, time }: Part| {
+            let color = limit.color(theme);
+            let name = div().when_some(color, |name, color| name.text_color(color)).child(limit.name.clone());
+            let share = limit.exact() / 100.;
+            let filled = color.unwrap_or(theme.muted);
+            let bar = has_bars.then(|| beside_text().child(bar(share, BAR, filled, theme.border)));
+            let used = div().font_weight(FontWeight::MEDIUM).text_color(color.unwrap_or(theme.text));
+            let time = (!time.is_empty()).then(|| div().child(time));
+            let part = div().flex_none().flex().items_center().gap_2().child(name).children(bar);
+            part.child(used.child(limit.used())).children(time).into_any_element()
+        };
+        let parts = parts.into_iter().enumerate().flat_map(|(index, it)| {
+            let rule = (index > 0).then(|| rule().into_any_element());
+            rule.into_iter().chain([part(it)])
+        });
+        let line = div().id("limits").max_w_full().flex().items_center().gap_3().text_xs();
+        let line = line.text_color(theme.faint).whitespace_nowrap().children(parts);
+        let line = line.children(note.map(|note| div().flex_none().child(note)));
+        line.tooltip(move |window, cx| {
+            let usage = usage.clone();
+            Tooltip::element(move |_, cx| usage.table(Theme::of(cx), Timestamp::now(), &ago::user_zone()))
+                .build(window, cx)
+        })
+        .into_any_element()
+    }
 }
 
 impl Usage {
@@ -627,40 +715,22 @@ impl Usage {
             .into_any_element()
     }
 
-    /// How much space the line needs to say everything, and at least, so that nothing of it is cut off.
-    pub fn widths(&self, model: &str, window: &Window) -> Option<(Pixels, Pixels)> {
+    /// The line for a model, if there is something to say and it fits whole. `space` says how much there is for it,
+    /// with and without the word of the context beside it.
+    pub fn fit(&self, model: &str, space: impl Fn(bool) -> Pixels, window: &Window) -> Option<Fitted> {
         let (now, zone) = (Timestamp::now(), ago::user_zone());
         let ways = self.line(model, now)?.ways(now, &zone);
-        let gap = rems(0.75).to_pixels(window.rem_size());
-        let width =
-            |way: &Vec<Part>| needed(way, gap, |text| small_text_width(text.clone(), None, window).ceil());
-        Some((width(ways.first()?), width(ways.last()?)))
+        let width = |text: &str, is_number: bool| {
+            let weight = is_number.then_some(FontWeight::MEDIUM);
+            small_text_width(text.to_owned().into(), weight, window).ceil()
+        };
+        let way = fitting(ways, space, Sizes::of(window), width)?;
+        Some(Fitted { way, usage: self.clone() })
     }
 
-    /// The line for a model, in as much space as there is.
-    pub fn draw(&self, model: &str, space: Pixels, theme: Theme, window: &Window) -> Option<AnyElement> {
-        let (now, zone) = (Timestamp::now(), ago::user_zone());
-        let ways = self.line(model, now)?.ways(now, &zone);
-        let gap = rems(0.75).to_pixels(window.rem_size());
-        let parts = fitting(ways, space, gap, |text| small_text_width(text.clone(), None, window).ceil());
-        let last = parts.len() - 1;
-        let parts = parts.into_iter().enumerate().map(|(index, Part { text, more, limit })| {
-            let color = limit.and_then(|it| it.color(theme));
-            let text = div().when_some(color, |text, color| text.text_color(color)).child(text);
-            match index == last && more.is_empty() {
-                // If not even the shortest way fits, this one is cut off.
-                true => text.min_w_0().truncate(),
-                false => div().flex_none().flex().child(text).child(more),
-            }
-        });
-        let usage = self.clone();
-        let line = div().id("limits").max_w_full().flex().gap_3().text_xs().text_color(theme.faint);
-        let line = line.whitespace_nowrap().children(parts).tooltip(move |window, cx| {
-            let usage = usage.clone();
-            Tooltip::element(move |_, cx| usage.table(Theme::of(cx), Timestamp::now(), &ago::user_zone()))
-                .build(window, cx)
-        });
-        Some(line.into_any_element())
+    /// Whether the line has anything to say for a model.
+    pub fn says(&self, model: &str) -> bool {
+        self.line(model, Timestamp::now()).is_some()
     }
 }
 
@@ -958,20 +1028,41 @@ pub mod tests {
         }
     }
 
+    /// A way in letters. Without bars, as in `says`, it reads like the line.
+    fn text(way: &Way, has_bars: bool) -> String {
+        let bar = if has_bars && way.has_bars { "### " } else { "" };
+        let part = |it: &Part| {
+            let time = if it.time.is_empty() { String::new() } else { format!(" {}", it.time) };
+            format!("{} {bar}{}{time}", it.limit.name, it.limit.used())
+        };
+        let note = way.note.as_ref().map(|note| format!(" {note}")).unwrap_or_default();
+        way.parts.iter().map(part).collect::<Vec<_>>().join(" | ") + &note
+    }
+
     /// What the line says if there is enough space, or without times, or in the least space.
     fn says(usage: &Usage, model: &str, now: Timestamp) -> Option<[String; 3]> {
         let ways = usage.line(model, now)?.ways(now, &TimeZone::UTC);
-        let text =
-            |parts: Vec<Part>| parts.iter().map(|it| format!("{}{}", it.text, it.more)).collect::<Vec<_>>();
-        let way = |index: usize| text(ways[index].clone()).join(" | ");
-        Some([way(0), way(1), way(ways.len() - 1)])
+        let no_times = ways.iter().find(|way| way.parts.iter().all(|it| it.time.is_empty()))?;
+        Some([&ways[0], no_times, &ways[ways.len() - 1]].map(|way| text(way, false)))
     }
 
-    /// How the line reads in this much space. Each letter is as wide as a pixel, and there are 2 between the parts.
-    fn drawn(usage: &Usage, space: f32) -> String {
+    /// Each letter is as wide as a pixel. So a way is as wide as it reads, with a bar of three letters.
+    const SIZES: Sizes = Sizes { gap: px(1.), between: px(1.), bar: px(3.) };
+
+    /// How the line reads in this much space, of which the word of the context takes `word`, and whether that stays.
+    fn beside(usage: &Usage, space: f32, word: f32) -> Option<(String, bool)> {
         let ways = usage.line(OPUS, now()).unwrap().ways(now(), &TimeZone::UTC);
-        let parts = fitting(ways, px(space), px(2.), |text| px(text.len() as f32));
-        parts.iter().map(|it| format!("{}{}", it.text, it.more)).collect::<Vec<_>>().join(" | ")
+        let width = |text: &str, _: bool| px(text.len() as f32);
+        for way in &ways {
+            assert_eq!(SIZES.needed(way, width), px(text(way, true).len() as f32), "{way:?}");
+        }
+        let left = |has_word| px(if has_word { space - word } else { space });
+        fitting(ways, left, SIZES, width).map(|way| (text(&way, true), way.has_word))
+    }
+
+    /// Nothing if not even the shortest way fits, so that no number is cut in half.
+    fn drawn(usage: &Usage, space: f32) -> String {
+        beside(usage, space, 0.).map(|(text, _)| text).unwrap_or_default()
     }
 
     fn whole(usage: &Usage, model: &str) -> String {
@@ -1002,21 +1093,26 @@ pub mod tests {
     #[test]
     fn says_less_where_it_is_narrow() {
         let usage = usage(json!({"usage": {"windows": windows()}}));
-        let ways = [
-            "Session 47%, resets in 2h 40m | Week 17%, resets Friday",
-            "Session 47% | Week 17%",
-            "Session 47%",
-        ];
+        let ways =
+            ["Session 47% 2h 40m left | Week 17% until Friday", "Session 47% | Week 17%", "Session 47%"];
         assert_eq!(says(&usage, OPUS, now()).unwrap(), ways);
-        let texts = |space: f32| {
-            let ways = usage.line(OPUS, now()).unwrap().ways(now(), &TimeZone::UTC);
-            let parts = fitting(ways, px(space), px(2.), |text| px(text.len() as f32));
-            (parts.len(), !parts[0].more.is_empty())
-        };
-        assert_eq!(
-            [54., 53., 21., 20., 0.].map(texts),
-            [(2, true), (2, false), (2, false), (1, false), (1, false)]
-        );
+        // The times go first, then the word of the context, then the other limit, then the bar.
+        let both = "Session ### 47% | Week ### 17%";
+        let ways = [
+            (63., "Session ### 47% 2h 40m left | Week ### 17% until Friday", true),
+            (62., both, true),
+            (38., both, true),
+            (37., both, false),
+            (30., both, false),
+            (29., "Session ### 47%", false),
+            (15., "Session ### 47%", false),
+            (14., "Session 47%", false),
+            (11., "Session 47%", false),
+        ];
+        for (space, text, has_word) in ways {
+            assert_eq!(beside(&usage, space, 8.), Some((text.to_owned(), has_word)), "{space}");
+        }
+        assert_eq!(beside(&usage, 10., 8.), None, "half a number would only confuse");
     }
 
     #[test]
@@ -1024,12 +1120,14 @@ pub mod tests {
         let full = window("Current session", 100., Some("03T12:40:00"), "account");
         let week = window("Current week", 17., None, "account");
         let usage = usage(json!({"usage": {"windows": [full, week]}}));
-        let time = "Session 100%, resets in 2h 40m";
-        assert_eq!(drawn(&usage, 40.), format!("{time} | Week 17%"));
-        assert_eq!(drawn(&usage, 39.), time);
-        assert_eq!(drawn(&usage, 30.), time);
-        assert_eq!(drawn(&usage, 29.), "Session 100% | Week 17%");
-        assert_eq!(drawn(&usage, 21.), "Session 100%");
+        let time = "Session ### 100% back in 2h 40m";
+        assert_eq!(drawn(&usage, 46.), format!("{time} | Week ### 17%"));
+        assert_eq!(drawn(&usage, 45.), time);
+        assert_eq!(drawn(&usage, 31.), time);
+        assert_eq!(drawn(&usage, 30.), "Session 100% back in 2h 40m");
+        assert_eq!(drawn(&usage, 27.), "Session 100% back in 2h 40m");
+        assert_eq!(drawn(&usage, 26.), "Session ### 100%");
+        assert_eq!(drawn(&usage, 15.), "Session 100%");
     }
 
     #[test]
@@ -1038,18 +1136,26 @@ pub mod tests {
             let two = [account("a", "ready", Some(percent)), account("b", "ready", Some(percent))];
             usage(json!({"usage": {"accounts": two}}))
         };
-        // “Weekly 20%” has 10 letters, “1 of 2 accounts” 15 and “1 of 2” 6.
         let half = used(20.);
-        assert_eq!(drawn(&half, 27.), "Weekly 20% | 1 of 2 accounts");
-        assert_eq!(drawn(&half, 26.), "Weekly 20% | 1 of 2");
-        assert_eq!(drawn(&half, 18.), "Weekly 20% | 1 of 2");
-        assert_eq!(drawn(&half, 17.), "Weekly 20%");
-        // “Weekly 100%, resets Friday” has 26: the time counts for more than the note.
+        assert_eq!(drawn(&half, 43.), "Weekly ### 20% until Friday 1 of 2 accounts");
+        assert_eq!(drawn(&half, 42.), "Weekly ### 20% 1 of 2 accounts");
+        assert_eq!(drawn(&half, 29.), "Weekly ### 20% 1 of 2");
+        assert_eq!(drawn(&half, 20.), "Weekly 20% 1 of 2");
+        assert_eq!(drawn(&half, 16.), "Weekly 20%");
+        // The time counts for more than the note and the bar.
         let full = used(100.);
-        assert_eq!(drawn(&full, 34.), "Weekly 100%, resets Friday | 1 of 2");
-        assert_eq!(drawn(&full, 33.), "Weekly 100%, resets Friday");
-        assert_eq!(drawn(&full, 25.), "Weekly 100% | 1 of 2");
-        assert_eq!(drawn(&full, 16.), "Weekly 100%");
+        assert_eq!(drawn(&full, 34.), "Weekly ### 100% back Friday 1 of 2");
+        assert_eq!(drawn(&full, 33.), "Weekly ### 100% back Friday");
+        assert_eq!(drawn(&full, 26.), "Weekly 100% back Friday");
+        assert_eq!(drawn(&full, 22.), "Weekly ### 100% 1 of 2");
+        assert_eq!(drawn(&full, 11.), "Weekly 100%");
+    }
+
+    #[test]
+    fn a_number_is_red_from_75() {
+        let theme = crate::theme::Palette::Ink.theme(true);
+        assert_eq!(color(74, theme), None);
+        assert_eq!((color(75, theme), color(100, theme)), (Some(theme.error), Some(theme.error)));
     }
 
     #[test]
@@ -1075,8 +1181,8 @@ pub mod tests {
     fn what_has_reset_is_gone() {
         let usage = usage(json!({"usage": {"windows": windows()}}));
         let texts = |time: &str| says(&usage, OPUS, at(time)).map(|[_, short, _]| short);
-        assert_eq!(texts("03T12:39:59").unwrap(), "Session 47% | Week 17% | read 2h ago");
-        assert_eq!(texts("03T12:40:00").unwrap(), "Week 17% | read 2h ago");
+        assert_eq!(texts("03T12:39:59").unwrap(), "Session 47% | Week 17% read 2h ago");
+        assert_eq!(texts("03T12:40:00").unwrap(), "Week 17% read 2h ago");
         assert_eq!(texts("03T16:00:00"), None, "too old");
         assert_eq!(texts("06T09:00:00"), None);
     }
@@ -1096,8 +1202,7 @@ pub mod tests {
         is(100., "100%", 100);
         is(104., "100%", 100);
         // What is shown decides about the color.
-        is(74.6, "75%", WARNING);
-        is(89.5, "90%", DANGER);
+        is(74.6, "75%", HIGH);
     }
 
     #[test]
@@ -1139,20 +1244,16 @@ pub mod tests {
     fn several_accounts_have_no_average() {
         let says = |accounts: Value| whole(&usage(json!({"usage": {"accounts": accounts}})), OPUS);
         let two = [account("a", "ready", Some(90.)), account("", "ready", Some(20.))];
-        assert_eq!(says(json!(two)), "Weekly 20%, resets Friday | 1 of 2 accounts");
+        assert_eq!(says(json!(two)), "Weekly 20% until Friday 1 of 2 accounts");
         let limited = [account("a", "limited", Some(10.)), account("b", "ready", Some(80.))];
-        assert_eq!(
-            says(json!(limited)),
-            "Weekly 80%, resets Friday | 1 of 2 accounts",
-            "the other one rests"
-        );
+        assert_eq!(says(json!(limited)), "Weekly 80% until Friday 1 of 2 accounts", "the other one rests");
         let unknown = [
             account("a", "unknown", None),
             account("b", "limited", Some(100.)),
             account("c", "unavailable", None),
         ];
-        assert_eq!(says(json!(unknown)), "Weekly 100%, resets Friday | 1 of 3 accounts");
-        assert_eq!(says(json!([account("a", "ready", Some(5.))])), "Weekly 5%, resets Friday");
+        assert_eq!(says(json!(unknown)), "Weekly 100% back Friday 1 of 3 accounts");
+        assert_eq!(says(json!([account("a", "ready", Some(5.))])), "Weekly 5% until Friday");
 
         let nothing = json!([account("a", "unknown", None), account("b", "unavailable", None)]);
         assert_eq!(provider(&row(json!({"usage": {"accounts": nothing}})), now()), Said::NotYet);
@@ -1167,15 +1268,15 @@ pub mod tests {
             "retry_at": "2026-02-03T10:02:00+00:00"});
         let usage = usage(json!({"usage": {"windows": [], "last_known": last}}));
         let least = |time: &str| says(&usage, OPUS, at(time)).map(|[.., least]| least);
-        assert_eq!(least("03T10:00:00").unwrap(), "Session 47% | read 2h ago");
-        assert_eq!(least("03T13:29:00").unwrap(), "Week 17% | read 5h ago");
+        assert_eq!(least("03T10:00:00").unwrap(), "Session 47% read 2h ago");
+        assert_eq!(least("03T13:29:00").unwrap(), "Week 17% read 5h ago");
         assert_eq!(least("03T13:30:00"), None);
 
         let two = [account("a", "ready", Some(20.)), account("b", "ready", Some(20.))];
         let mut usage = self::usage(json!({"usage": {"accounts": two}}));
         usage.read_at = at("03T08:00:00");
-        assert_eq!(drawn(&usage, 99.), "Weekly 20%, resets Friday | 1 of 2 accounts, read 2h ago");
-        assert_eq!(drawn(&usage, 31.), "Weekly 20% | 1 of 2, read 2h ago");
+        assert_eq!(drawn(&usage, 99.), "Weekly ### 20% until Friday 1 of 2 accounts, read 2h ago");
+        assert_eq!(drawn(&usage, 31.), "Weekly 20% 1 of 2, read 2h ago");
     }
 
     #[test]
@@ -1378,7 +1479,7 @@ pub mod tests {
         ];
         let more = json!({"usage": {"windows": windows}});
         let usage = hear(&mut Profile::default(), "anthropic", "03T10:00:00", more);
-        assert_eq!(whole(&usage, OPUS), "Week 17%, resets Friday");
+        assert_eq!(whole(&usage, OPUS), "Week 17% until Friday");
         assert_eq!(usage.limits[0].percent(), 0, "so it has no color");
         // Another profile with the same account knows it.
         let mut known = usage.clone();
