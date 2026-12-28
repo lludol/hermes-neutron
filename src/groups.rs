@@ -18,10 +18,11 @@ use self::{
     new::{NewGroup, NewGroupEvent},
     notes::Notes,
     rooms::{Room, RoomKey, RoomRef},
-    setup::{Calls, Failure, Guest, Machines, Place, Plan, Unsaved},
+    setup::{Calls, Connection, Failure, Guest, Machines, Place, Plan, Unsaved},
 };
 use crate::{
     ago::{ago, now},
+    api::Session,
     chat::Status,
     gateway::{self, Gateway, Refusal},
     ids::{MemberId, ProfileId, RoomId},
@@ -156,6 +157,8 @@ struct Machine {
     name: SharedString,
     /// There is none while the machine isn't connected.
     gateway: Option<Arc<Gateway>>,
+    /// The login of this connection.
+    session: Option<Session>,
     /// The profiles that are shown.
     shown: Vec<ProfileId>,
     /// Whether its Hermes knows groups, once that is known.
@@ -175,6 +178,13 @@ struct Machine {
     is_loading: bool,
     changed: Sender<Changed>,
     asking: Task<()>,
+}
+
+impl Machine {
+    fn connection(&self, cx: &gpui::App) -> Option<Connection> {
+        let (gateway, session) = (self.gateway.clone()?, self.session.clone()?);
+        Some(Connection { gateway, session, background: cx.background_executor().clone() })
+    }
 }
 
 /// What Hermes should be asked about again.
@@ -299,6 +309,7 @@ impl Groups {
                 id: id.clone(),
                 name: SharedString::default(),
                 gateway: None,
+                session: None,
                 shown: Vec::new(),
                 has_groups: None,
                 can_change: false,
@@ -351,9 +362,9 @@ impl Groups {
         self.machines.iter().any(|machine| machine.id == room.machine && machine.asks_saved)
     }
 
-    fn gateways(&self) -> Machines<Arc<Gateway>> {
+    fn connections(&self, cx: &gpui::App) -> Machines<Connection> {
         let machines = self.machines.iter();
-        machines.filter_map(|machine| Some((machine.id.clone(), machine.gateway.clone()?))).collect()
+        machines.filter_map(|machine| Some((machine.id.clone(), machine.connection(cx)?))).collect()
     }
 
     /// Takes over the machines and their profiles that are shown.
@@ -380,7 +391,13 @@ impl Groups {
     }
 
     /// Takes over the connection to a machine, or that there is none.
-    pub fn set_gateway(&mut self, id: &SharedString, gateway: Option<Arc<Gateway>>, cx: &mut Context<Self>) {
+    pub fn set_connection(
+        &mut self,
+        id: &SharedString,
+        connection: Option<(Arc<Gateway>, Session)>,
+        cx: &mut Context<Self>,
+    ) {
+        let (gateway, session) = connection.unzip();
         let (changed, changes) = async_channel::unbounded();
         let asking = match &gateway {
             Some(gateway) => {
@@ -391,7 +408,8 @@ impl Groups {
         };
         let machine = self.known_machine(id);
         machine.is_loading = gateway.is_some();
-        (machine.gateway, machine.changed, machine.asking) = (gateway, changed, asking);
+        (machine.gateway, machine.session) = (gateway, session);
+        (machine.changed, machine.asking) = (changed, asking);
         // Nobody says when the work of these ends.
         let ids: Vec<_> = machine.rooms.iter().map(|room| room.key.id.clone()).collect();
         self.statuses.retain(|id, _| !ids.contains(id));
@@ -681,7 +699,7 @@ impl Groups {
 
     /// Makes a group. This goes on if nobody waits for it.
     fn make(&mut self, plan: Plan, cx: &mut Context<Self>) {
-        let machines = self.gateways();
+        let machines = self.connections(cx);
         self.active.insert(plan.room.clone());
         cx.spawn(async move |this, cx| {
             let mut plan = plan;
@@ -698,8 +716,10 @@ impl Groups {
 
     fn made(&mut self, plan: Plan, result: Result<Room, Failure>, cx: &mut Context<Self>) {
         self.active.remove(&plan.room);
-        if !matches!(result, Err(Failure::Undone { is_left: true, .. })) {
-            self.forget_plan(&plan.room);
+        match result {
+            // A seat goes on while the usual connection is lost and comes back, which nobody would hear of any more.
+            Err(Failure::Undone { is_left: true, .. }) => self.clean_up(&plan.home.machine, cx),
+            _ => self.forget_plan(&plan.room),
         }
         let failure = match result {
             Ok(room) => {
@@ -791,7 +811,7 @@ impl Groups {
 
     /// Goes on with what an earlier try to make a group left behind, as far as its machines are connected.
     fn clean_up(&mut self, machine: &SharedString, cx: &mut Context<Self>) {
-        let machines = self.gateways();
+        let machines = self.connections(cx);
         for plan in self.unfinished.plans.clone() {
             let is_needed = plan.machines().any(|it| it == machine) && !self.active.contains(&plan.room);
             if !is_needed || !machines.contains_key(&plan.home.machine) {
@@ -859,8 +879,8 @@ impl Groups {
         link: Option<Link>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let gateways = self.gateways();
-        let home = gateways.get(&room.key.machine).cloned();
+        let machines = self.connections(cx);
+        let home = machines.get(&room.key.machine).cloned();
         let home_name = self.name_of(&room.key.machine).unwrap_or_else(|| "the machine of the group".into());
         let plan = self.unfinished.plans.iter().find(|plan| plan.room == room.key.id);
         let planned = plan.and_then(|plan| plan.guests.iter().find(|guest| guest.member == *member));
@@ -911,7 +931,7 @@ impl Groups {
             let Some(guest) = guest.filter(|_| link.is_none()) else {
                 return Err(problem.unwrap_or_else(lost));
             };
-            let lender = gateways.get(&guest.place.machine).ok_or_else(lost)?;
+            let lender = machines.get(&guest.place.machine).ok_or_else(lost)?;
             // A failure takes nothing back: the room may still have an older grant that works.
             let seat = setup::seat(&home, lender, &room, &guest, is_first).await;
             seat.map_err(|error| match error.is::<setup::Changed>() {
@@ -940,7 +960,7 @@ impl Groups {
         let machines = self.machines.iter().map(|machine| new::Source {
             id: machine.id.clone(),
             name: machine.name.clone(),
-            gateway: machine.gateway.clone().filter(|_| machine.has_groups != Some(false)),
+            connection: machine.connection(cx).filter(|_| machine.has_groups != Some(false)),
             is_old: machine.has_groups == Some(false),
             shown: machine.shown.clone(),
             all: sidebar.profiles(&machine.id),

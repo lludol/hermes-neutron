@@ -3,11 +3,11 @@
 use super::{
     agents::{Abilities, Agent, Draft, LEAST, MOST, Problem, draft, shorten, to_ask},
     saved::{self, Reach, Reaches},
-    setup::{Place, Plan},
+    setup::{Calls, Connection, Place, Plan},
 };
 use crate::{
     ago::now,
-    gateway::{self, Gateway},
+    gateway,
     ids::{ProfileId, RoomId},
     theme::{Theme, beside_text, icon_slot, loader, profile_dot, profile_hue, title_tooltip},
 };
@@ -21,7 +21,7 @@ use gpui_kit::component::{
     input::{Input, InputEvent, InputState},
 };
 use serde_json::json;
-use std::{collections::HashSet, sync::Arc};
+use std::collections::HashSet;
 
 pub enum NewGroupEvent {
     Make(Box<Plan>),
@@ -33,7 +33,7 @@ pub struct Source {
     pub id: SharedString,
     pub name: SharedString,
     /// There is none while it isn't connected.
-    pub gateway: Option<Arc<Gateway>>,
+    pub connection: Option<Connection>,
     /// Its Hermes doesn't know groups.
     pub is_old: bool,
     pub shown: Vec<ProfileId>,
@@ -44,7 +44,7 @@ pub struct NewGroup {
     agents: Vec<Agent>,
     has_machines: bool,
     /// The connected machines, which are asked once about those that are saved there. The questions end with the dialog.
-    machines: Vec<(SharedString, Arc<Gateway>)>,
+    machines: Vec<(SharedString, Connection)>,
     reaches: Reaches,
     asking: Vec<Task<()>>,
     /// The indices of the chosen agents, in the order of the choice.
@@ -127,17 +127,17 @@ impl NewGroup {
         })
         .detach();
         let has_machines = sources.len() > 1;
-        let connected = |source: &Source| Some((source.id.clone(), source.gateway.clone()?));
+        let connected = |source: &Source| Some((source.id.clone(), source.connection.clone()?));
         let machines = sources.iter().filter_map(connected).collect();
         let mut agents = Vec::new();
         for source in sources {
             for profile in &source.all {
                 let place = Place { machine: source.id.clone(), profile: profile.clone() };
-                let problem = match &source.gateway {
+                let problem = match &source.connection {
                     _ if source.is_old => Some("Its Hermes is too old for groups"),
                     None => Some("Not connected"),
-                    Some(gateway) => {
-                        Self::ask(gateway.clone(), place.clone(), cx);
+                    Some(connection) => {
+                        Self::ask(connection.clone(), place.clone(), cx);
                         None
                     }
                 };
@@ -168,9 +168,9 @@ impl NewGroup {
     }
 
     /// Asks what a profile can do in groups.
-    fn ask(gateway: Arc<Gateway>, place: Place, cx: &mut Context<Self>) {
+    fn ask(connection: Connection, place: Place, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            let answer = gateway.call("groups.capabilities", json!({"profile": place.profile})).await;
+            let answer = connection.call("groups.capabilities", json!({"profile": place.profile})).await;
             let abilities = match answer {
                 Ok(answer) => Ok(Abilities::parse(&place.profile, &answer)),
                 Err(error) if gateway::is_unknown(&error) => Err("Its Hermes is too old for groups".into()),
@@ -197,16 +197,17 @@ impl NewGroup {
         if self.agents.iter().any(|agent| agent.abilities.is_none()) {
             return;
         }
-        for (machine, gateway) in &self.machines {
+        for (machine, connection) in &self.machines {
             let Some((installation, profile, others)) = to_ask(&self.agents, machine) else { continue };
             // Two connections can lead to the same Hermes.
             if self.reaches.contains_key(&installation) {
                 continue;
             }
             self.reaches.insert(installation.clone(), Reach::Asking);
-            let gateway = gateway.clone();
+            let connection = connection.clone();
             self.asking.push(cx.spawn(async move |this, cx| {
-                let reach = saved::ask(&gateway, &profile, &others).await.map_or(Reach::Failed, Reach::Known);
+                let reach =
+                    saved::ask(&connection, &profile, &others).await.map_or(Reach::Failed, Reach::Known);
                 this.update(cx, |this, cx| {
                     this.reaches.insert(installation, reach);
                     cx.notify();

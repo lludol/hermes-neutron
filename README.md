@@ -145,7 +145,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `projects.list` | The projects, and where a new chat in one starts |
 | `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, following them, searching in them, and looking whether somebody else changed the notes |
-| `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails. `groups.peer.reachable` asks which agents Hermes reaches over its saved machines, and `groups.peer.seat` lets one join over such a machine. Both only go to a Hermes that says it has them (1.1.2) |
+| `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails. `groups.peer.reachable` asks which agents Hermes reaches over its saved machines, and `groups.peer.seat` lets one join over such a machine. Both only go to a Hermes that says it has them (1.1.2), and have a connection of their own, since Hermes answers nothing else on it meanwhile |
 | `groups.rename`, `groups.members.update`, `groups.disband` | Renaming a group, changing its agents, and deleting it |
 | `groups.context` | The purpose and the notes of a group. Who answers in it is never sent, so it stays |
 | `groups.send`, `groups.stop`, `groups.continue`, `groups.approve`, `groups.retry`, `groups.attachment.*` | Talking with a group |

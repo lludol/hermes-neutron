@@ -1370,7 +1370,8 @@ impl Workspace {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
         self.inbox
             .update(cx, |inbox, cx| inbox.set_connection(id, Some((gateway.clone(), session.clone())), cx));
-        self.groups.update(cx, |groups, cx| groups.set_gateway(id, Some(gateway.clone()), cx));
+        self.groups
+            .update(cx, |groups, cx| groups.set_connection(id, Some((gateway.clone(), session.clone())), cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, Some(session), cx));
         self.update_usage(cx);
         self.update_sign_ins(cx);
@@ -1395,7 +1396,7 @@ impl Workspace {
             sidebar.set_gateway(id, None, cx);
         });
         self.inbox.update(cx, |inbox, cx| inbox.set_connection(id, None, cx));
-        self.groups.update(cx, |groups, cx| groups.set_gateway(id, None, cx));
+        self.groups.update(cx, |groups, cx| groups.set_connection(id, None, cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, None, cx));
         self.update_usage(cx);
         self.update_sign_ins(cx);

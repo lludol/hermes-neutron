@@ -12,11 +12,13 @@
 
 use super::rooms::Room;
 use crate::{
+    api::Session,
+    chat::Line,
     gateway::{Gateway, Refusal},
     ids::{ConnectionId, MemberId, ProfileId, RoomId},
 };
 use anyhow::{Error, Result, anyhow};
-use gpui::SharedString;
+use gpui::{BackgroundExecutor, SharedString};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
@@ -26,7 +28,7 @@ use std::{collections::HashMap, sync::Arc};
 const GRANT_TIME: u64 = 24 * 60 * 60;
 const RENEWAL_TIME: u64 = 30 * GRANT_TIME;
 
-/// After this time, no grant works any more, and nothing is left to take back.
+/// After this time, no grant works any more that the app carried over, and nothing is left to take back.
 const MAX_AGE: f64 = RENEWAL_TIME as f64;
 
 /// How many rooms are listed at once.
@@ -39,11 +41,33 @@ pub trait Calls {
 
 impl Calls for Arc<Gateway> {
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        match method {
-            // Hermes has to reach other machines for them first.
-            "groups.peer.reachable" | "groups.peer.seat" => Gateway::reach(self, method, params).await,
-            _ => Gateway::call(self, method, params).await,
+        Gateway::call(self, method, params).await
+    }
+}
+
+/// The connection to a machine, and what opens another one.
+#[derive(Clone)]
+pub struct Connection {
+    pub gateway: Arc<Gateway>,
+    pub session: Session,
+    pub background: BackgroundExecutor,
+}
+
+impl Calls for Connection {
+    async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        if !matches!(method, "groups.peer.reachable" | "groups.peer.seat") {
+            return self.gateway.call(method, params).await;
         }
+        // Hermes has to reach other machines for these, which takes minutes, and answers one after the other on each
+        // connection. So each has one of its own, which ends with it, also if nobody waits for it any more.
+        let (session, method) = (self.session.clone(), method.to_owned());
+        let answer = self.background.spawn(async move {
+            // Nothing was sent then. The reason stays out of it, since the address has a ticket in it.
+            let line = Line::open(&session).await;
+            let mut line = line.map_err(|_| anyhow!("The machine with the group can't be reached."))?;
+            line.reach(&method, params).await
+        });
+        answer.await
     }
 }
 
@@ -88,9 +112,10 @@ pub struct Guest {
 }
 
 impl Plan {
-    /// Whether nothing can be left of it.
+    /// Whether nothing can be left of it. Over a machine that is saved at home, Hermes renews the grant by itself, so
+    /// that one never ends with time.
     pub fn is_over(&self, now: f64) -> bool {
-        now - self.made_at > MAX_AGE
+        self.guests.iter().all(|guest| guest.saved.is_none()) && now - self.made_at > MAX_AGE
     }
 
     pub fn machines(&self) -> impl Iterator<Item = &SharedString> {
@@ -415,8 +440,19 @@ pub async fn clean<C: Calls>(plan: &Plan, machines: &Machines<C>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::executor::block_on;
-    use std::{cell::RefCell, rc::Rc};
+    use crate::{config::Config, gateway};
+    use async_io::Timer;
+    use async_tungstenite::tungstenite::{Message, accept};
+    use futures::{FutureExt, executor::block_on, select_biased};
+    use std::{
+        cell::RefCell,
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        rc::Rc,
+        sync::{Mutex, mpsc},
+        thread,
+        time::Duration,
+    };
 
     /// Two machines that remember what is there, in the way that Hermes does.
     #[derive(Default)]
@@ -896,5 +932,125 @@ mod tests {
         assert!(!saved.contains("grant"));
         assert!(!plan.is_over(20. * 86400.) && plan.is_over(31. * 86400.));
         assert_eq!(plan.machines().collect::<Vec<_>>(), ["server", "home"]);
+    }
+
+    /// A Hermes that answers one after the other on each connection. It says what comes, and which connection ends,
+    /// with its number. Methods for groups wait until `may_answer`.
+    fn hermes() -> (String, mpsc::Receiver<(usize, String)>, mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (told, heard) = mpsc::channel();
+        let (may_answer, waits) = mpsc::channel();
+        let waits = Arc::new(Mutex::new(waits));
+        thread::spawn(move || {
+            let mut count = 0;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut start = [0; 8];
+                while stream.peek(&mut start).unwrap() < start.len() {}
+                if start.starts_with(b"POST") {
+                    let mut request = BufReader::new(&stream);
+                    let (mut line, mut length) = (String::new(), 0);
+                    while line != "\r\n" {
+                        line.clear();
+                        request.read_line(&mut line).unwrap();
+                        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                    request.read_exact(&mut vec![0; length]).unwrap();
+                    let body = r#"{"ticket": "secret-ticket"}"#;
+                    let length = body.len();
+                    let head = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json";
+                    write!(stream, "{head}\r\nContent-Length: {length}\r\n\r\n{body}").unwrap();
+                    continue;
+                }
+                count += 1;
+                let (number, told, waits) = (count, told.clone(), waits.clone());
+                // The third one is refused.
+                if number == 3 {
+                    continue;
+                }
+                thread::spawn(move || {
+                    let mut socket = accept(stream).unwrap();
+                    while let Ok(message) = socket.read() {
+                        let Ok(request) = serde_json::from_str::<Value>(message.to_text().unwrap()) else {
+                            break;
+                        };
+                        let method = request["method"].as_str().unwrap();
+                        told.send((number, method.to_owned())).unwrap();
+                        if method.starts_with("groups.peer.") {
+                            waits.lock().unwrap().recv().unwrap();
+                        }
+                        let answer = json!({"id": request["id"], "result": {"registered": true}});
+                        if socket.send(Message::text(answer.to_string())).is_err() {
+                            break;
+                        }
+                    }
+                    told.send((number, "end".into())).ok();
+                });
+            }
+        });
+        (url, heard, may_answer)
+    }
+
+    #[test]
+    fn a_slow_machine_holds_up_no_chat() {
+        let (url, heard, may_answer) = hermes();
+        let next = || heard.recv_timeout(Duration::from_secs(5)).unwrap();
+        let config = Config { url: url.clone(), username: "demo".into(), password: "demo".into() };
+        let background = gpui_platform::background_executor();
+        let socket = format!("{}/api/ws", url.replacen("http", "ws", 1));
+        let (gateway, _events, driver) = block_on(gateway::connect(&socket)).unwrap();
+        background.spawn(driver).detach();
+        let home =
+            Connection { gateway, session: Session::new(config, None), background: background.clone() };
+        let start = |method: &'static str| {
+            let home = home.clone();
+            background.spawn(async move { home.call(method, json!({})).await })
+        };
+        let chat = || {
+            let answer = home.gateway.call("prompt.submit", json!({})).fuse();
+            let timeout = FutureExt::fuse(Timer::after(Duration::from_secs(5)));
+            futures::pin_mut!(answer, timeout);
+            block_on(async {
+                select_biased! { answer = answer => answer.is_ok(), _ = timeout => false }
+            })
+        };
+
+        let seat = start("groups.peer.seat");
+        assert_eq!(next(), (2, "groups.peer.seat".into()));
+        assert!(chat(), "a message waits for the seat");
+        assert_eq!(next(), (1, "prompt.submit".into()));
+        may_answer.send(()).unwrap();
+        assert_eq!(block_on(seat).unwrap()["registered"], true);
+        assert_eq!(next(), (2, "end".into()), "its connection isn't needed any more");
+
+        // If it can't be opened, nothing is sent, and the error has no ticket.
+        let error = format!("{:?}", block_on(start("groups.peer.seat")).unwrap_err());
+        assert!(
+            error.starts_with("The machine with the group can't be reached.") && !error.contains("ticket")
+        );
+
+        // Nobody waits for the answer any more.
+        let asking = start("groups.peer.reachable");
+        assert_eq!(next(), (4, "groups.peer.reachable".into()));
+        assert!(chat(), "a message waits for the question");
+        assert_eq!(next(), (1, "prompt.submit".into()));
+        drop(asking);
+        may_answer.send(()).unwrap();
+        assert_eq!(next(), (4, "end".into()));
+
+        block_on(home.call("groups.state", json!({}))).unwrap();
+        assert_eq!(next(), (1, "groups.state".into()), "all else goes over the usual connection");
+    }
+
+    #[test]
+    fn a_plan_over_a_saved_machine_is_never_over() {
+        // Hermes renews such a grant by itself.
+        assert!(!saved_plan().is_over(400. * 86400.));
+        let mut both = saved_plan();
+        both.guests.extend(plan(true).guests);
+        assert!(!both.is_over(400. * 86400.) && plan(true).is_over(31. * 86400.));
     }
 }

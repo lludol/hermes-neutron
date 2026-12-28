@@ -67,6 +67,7 @@ use anyhow::Result;
 use background::Background;
 use cards::{card_area, card_id, least_height, scroll_box};
 use command::Fate;
+pub use context::Line;
 use entry::Question;
 pub use entry::{Reply, ReplyPart, reply_text};
 use gpui::{
