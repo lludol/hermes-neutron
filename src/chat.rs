@@ -6,6 +6,7 @@ mod background;
 pub mod cards;
 mod command;
 mod context;
+mod doubt;
 mod entry;
 mod files_at;
 mod find;
@@ -56,7 +57,7 @@ use crate::{
     sign_ins::SignIns,
     store,
     theme::{Theme, icon_slot, loader, message_box, paperclip_icon, stop_icon},
-    transcript::{Change, Event, Item, Phase, Transcript},
+    transcript::{self, Change, Event, Item, Phase, Transcript},
     voice::{Dictates, ReadsAloud, Speech, Voice},
     work,
 };
@@ -287,6 +288,8 @@ pub struct ChatView {
     /// What Hermes did when the messages were drawn last, and whether a turn was lost.
     last_phase: (Phase, bool),
     loading: Loading,
+    /// Whether Hermes says something else about it.
+    doubt: doubt::Doubt,
     /// The stored rows that are shown, as long as nothing else is.
     shown: Option<Page>,
     /// Events that came while the chat was being read.
@@ -493,6 +496,7 @@ impl ChatView {
             ticking: None,
             last_phase: (Phase::Idle, false),
             loading: Loading::Busy,
+            doubt: doubt::Doubt::default(),
             shown: None,
             early: Vec::new(),
             heard: None,
@@ -742,7 +746,7 @@ impl ChatView {
         let provider = self.model.current.as_ref().map(|it| it.provider.clone());
         let id = self.session_id.clone();
         for event in events.iter().filter(|event| event.session_id == id) {
-            if event.kind == "session.replay_gap" {
+            if event.kind == transcript::GAP {
                 // The gateway gave up on us, so events are missing.
                 return self.open(cx);
             }
@@ -817,6 +821,7 @@ impl ChatView {
         if let Some((_, last)) = &mut self.heard {
             *last = event.seq.max(*last);
         }
+        self.doubt.heard(event);
     }
 
     fn changed(&mut self, changes: Vec<Change>, cx: &mut Context<Self>) {
