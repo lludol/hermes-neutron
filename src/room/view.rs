@@ -202,11 +202,12 @@ impl RoomView {
     ) -> AnyElement {
         let reply = self.reply(key, &message.text, cx);
         let (parts, heights) = (reply.parts.clone(), reply.heights.clone());
-        let block = move |index: usize, _: &mut Window, cx: &mut gpui::App| {
+        let block = move |index: usize, window: &mut Window, cx: &mut gpui::App| {
             let ReplyPart::Text { state, colors, .. } = &parts[index] else {
                 return div().into_any_element();
             };
-            let text = reply_text(state, colors, theme, cx).on_link_click(|url, _, _, cx| open_link(url, cx));
+            let text = reply_text(state, colors, theme, window, cx)
+                .on_link_click(|url, _, _, cx| open_link(url, cx));
             // As much as between the paragraphs of one text.
             div().w_full().when(index > 0, |it| it.pt(rems(0.75))).child(text).into_any_element()
         };

@@ -165,7 +165,13 @@ impl ChatView {
         cx.notify();
     }
 
-    pub(super) fn entry(&mut self, index: usize, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn entry(
+        &mut self,
+        index: usize,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if index < NEAR_START {
             self.load_older(cx);
         }
@@ -213,14 +219,14 @@ impl ChatView {
                 let reply = &self.replies[&key];
                 let parts = reply.parts.clone();
                 let files = self.files.clone();
-                let block = move |index: usize, _: &mut Window, cx: &mut gpui::App| {
+                let block = move |index: usize, window: &mut Window, cx: &mut gpui::App| {
                     let mut file = |path: &str, is_remote| {
                         files.update(cx, |files, cx| files.element((key, index), path, is_remote, theme, cx))
                     };
                     let is_text = |index: usize| matches!(parts[index], ReplyPart::Text { .. });
                     let block = match &parts[index] {
                         ReplyPart::Text { state, colors, .. } => {
-                            reply_text(state, colors, theme, cx).into_any_element()
+                            reply_text(state, colors, theme, window, cx).into_any_element()
                         }
                         ReplyPart::File(path) => file(path, false),
                         ReplyPart::Remote(url) => file(url, true),
@@ -238,7 +244,7 @@ impl ChatView {
                 let reply = LazyColumn::new(reply.heights.clone(), block).into_any_element();
                 self.with_reply_button(index, reply, cx)
             }
-            Item::Thinking(text) => self.thought(index, key, text, theme, cx),
+            Item::Thinking(text) => self.thought(index, key, text, theme, window, cx),
             Item::Tool(tool) => {
                 let row = shows_steps.then(|| self.tool(index, key, tool, theme, cx));
                 let saved = saved.map(|saved| self.saved_routine(key, saved, theme, cx));
@@ -326,6 +332,7 @@ impl ChatView {
         key: u64,
         text: &str,
         theme: Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // The newest line, which moves while Hermes thinks.
@@ -345,7 +352,7 @@ impl ChatView {
                         .text_color(theme.muted)
                         .child(
                             TextView::markdown(("thought", key), text.trim().to_owned())
-                                .style(theme.markdown(theme.muted)),
+                                .style(theme.markdown(theme.muted, window)),
                         ),
                 )
             })
@@ -404,9 +411,15 @@ pub(super) fn step_line(
 }
 
 /// Draws a part of a reply.
-pub fn reply_text(state: &Entity<TextViewState>, colors: &Colors, theme: Theme, cx: &gpui::App) -> TextView {
+pub fn reply_text(
+    state: &Entity<TextViewState>,
+    colors: &Colors,
+    theme: Theme,
+    window: &Window,
+    cx: &gpui::App,
+) -> TextView {
     TextView::new(state)
-        .style(theme.markdown(theme.text).with_code_block(code_block_with_button()))
+        .style(theme.markdown(theme.text, window).with_code_block(code_block_with_button()))
         .shared_code_block_highlighter(colors.painter(cx))
         .code_block_actions(|block, _, _| code_block_button(Clipboard::new("copy").value(block.code())))
 }
