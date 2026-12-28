@@ -149,12 +149,12 @@ fn cents(text: &str) -> Option<u64> {
     whole.parse::<u64>().ok()?.checked_mul(100)?.checked_add(cents.parse().ok()?)
 }
 
-/// Finds the document in the output of the program, which has its warnings too.
-fn document(output: &str) -> Option<Value> {
+/// Finds the document in the output of a program of Hermes, which has its warnings too.
+pub fn document(output: &str, is_it: impl Fn(&Value) -> bool) -> Option<Value> {
     output.match_indices('{').find_map(|(start, _)| {
         let mut values = serde_json::Deserializer::from_str(&output[start..]).into_iter::<Value>();
         let value = values.next()?.ok()?;
-        (value["provider"] == OPENROUTER && value["details"].is_array()).then_some(value)
+        is_it(&value).then_some(value)
     })
 }
 
@@ -233,7 +233,9 @@ fn read(answer: Result<Value>, now: Timestamp) -> Result<Spent, Missing> {
         Some(2) => return Err(Missing::TooOld),
         _ => return Err(Missing::Failed),
     }
-    let document = answer["output"].as_str().and_then(document).ok_or(Missing::Failed)?;
+    let is_it = |it: &Value| it["provider"] == OPENROUTER && it["details"].is_array();
+    let document = answer["output"].as_str().and_then(|output| document(output, is_it));
+    let document = document.ok_or(Missing::Failed)?;
     Spent::parse(&document, now).ok_or(Missing::Failed)
 }
 

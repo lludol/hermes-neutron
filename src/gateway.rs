@@ -30,6 +30,8 @@ const MAX_SILENCE: Duration = Duration::from_secs(45);
 const TIMEOUT: Duration = Duration::from_secs(60);
 /// Calls that carry a file take longer.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
+/// Hermes gives itself four minutes to sign in to another machine and to add an agent of it.
+const REACH_TIMEOUT: Duration = Duration::from_secs(250);
 /// Hermes gives itself ten minutes to sum up a chat, and the official app waits as long as this.
 const WORK_TIMEOUT: Duration = Duration::from_secs(660);
 
@@ -361,6 +363,11 @@ impl Gateway {
     /// Like `call`, for what a model has to work for.
     pub async fn work(&self, method: &str, params: Value) -> Result<Value> {
         self.call_within(WORK_TIMEOUT, method, params).await
+    }
+
+    /// Like `call`, for what Hermes has to reach other machines for.
+    pub async fn reach(&self, method: &str, params: Value) -> Result<Value> {
+        self.call_within(REACH_TIMEOUT, method, params).await
     }
 
     async fn call_within(&self, timeout: Duration, method: &str, params: Value) -> Result<Value> {
