@@ -25,6 +25,7 @@ A chat and a group do both with the same code, in `src/voice/dictate.rs` and `sr
 
 ## Reading aloud
 
+- The button below an answer is there only if the user turned it on in the settings (`offers_reading_aloud`), which is off at first. Without it, there is no empty row for it either: `aloud_row` alone decides. An answer that is being read when the button is turned off goes on, and its line keeps its Stop.
 - Only by a click, one answer at a time. Hermes gets it in pieces, and is asked for the next one only once the one before it is played, so that little is paid for in vain.
 - `words::spoken` leaves out code, the rows of tables, addresses and paths. Hermes leaves out more itself, so don't do that here again.
 - The sound is in a file that has no name any more before anything is written to it. So nothing is left of it.

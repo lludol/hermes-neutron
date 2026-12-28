@@ -11,6 +11,7 @@ use super::{
 };
 use crate::{
     aside::About,
+    preferences::Preferences,
     theme::{Theme, icon_slot, loader, stop_icon, title_tooltip, voice_icon},
 };
 use gpui::{Context, Div, SharedString, Task, div, prelude::*, rems};
@@ -155,9 +156,13 @@ pub trait ReadsAloud: Speaks {
         }
     }
 
-    /// The place below an answer, with the button that is there under the pointer. The place is always there, or the
-    /// messages would move. An answer that is still being written has no button.
+    /// The place below an answer, with the button that is there under the pointer. It is missing unless the user wants
+    /// the button. With it, the place is always there, or the messages would move. An answer that is still being written
+    /// has no button.
     fn aloud_row(&self, key: u64, cx: &mut Context<Self>) -> Option<Div> {
+        if !Preferences::of(cx).offers_reading_aloud {
+            return None;
+        }
         let service = self.speech().offer.speaks.as_ref()?;
         let row = div().flex().items_center().h(rems(1.25));
         if self.is_unfinished(key) {
