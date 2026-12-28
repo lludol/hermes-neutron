@@ -4,6 +4,7 @@
 mod announce;
 mod closing;
 mod rail;
+mod renew;
 mod rooms;
 mod routines;
 mod sign_ins;
@@ -14,6 +15,7 @@ use self::{
     announce::Announcer,
     closing::Question,
     rail::{Section, Unread},
+    renew::{Line, Renewal},
 };
 use crate::{
     api::{Refusal, Session},
@@ -229,6 +231,7 @@ struct Host {
     ask_work: Sender<()>,
     asking_work: Task<()>,
     overviews: Overviews,
+    renewal: Renewal,
 }
 
 impl Workspace {
@@ -477,6 +480,7 @@ impl Workspace {
             }
         }
         self.disconnected(&machine.id, None, cx);
+        let renewal = self.host(&machine.id).map(|host| host.renewal.of_next_host()).unwrap_or_default();
         let (wake, woken) = async_channel::bounded(1);
         let connection = Connection { machine: machine.clone(), woken };
         let task = cx.spawn(async move |this, cx| connection.keep(this, session, cx).await);
@@ -494,6 +498,7 @@ impl Workspace {
             ask_work: async_channel::bounded(1).0,
             asking_work: Task::ready(()),
             overviews: Overviews::default(),
+            renewal,
         };
         match self.hosts.iter_mut().find(|it| it.machine.id == host.machine.id) {
             Some(old) => *old = host,
@@ -950,11 +955,15 @@ impl Workspace {
                 });
                 let answers: Vec<_> = join_all(answers).await.into_iter().flatten().collect();
                 let is_busy = this.update(cx, |this, cx| {
+                    let mut has_missed = false;
                     for chat in this.chats_of(&id, cx) {
-                        chat.update(cx, |chat, cx| {
+                        has_missed |= chat.update(cx, |chat, cx| {
                             let answer = answers.iter().find(|it| it.0 == chat.key.profile);
-                            chat.compare(answer.map(|it| &it.2), cx);
+                            chat.compare(answer.map(|it| &it.2), cx)
                         });
+                    }
+                    if has_missed {
+                        this.renew(&id, cx);
                     }
                     let new = answers.into_iter().map(|(profile, new, _)| (profile, new)).collect();
                     this.update_followed(&id, cx);
@@ -1122,6 +1131,15 @@ impl Workspace {
     fn chats_of(&self, machine: &SharedString, cx: &Context<Self>) -> Vec<Entity<ChatView>> {
         let mut chats = self.open_chats_of(machine, cx);
         chats.extend(self.kept.iter().filter(|chat| chat.read(cx).key.machine == *machine).cloned());
+        chats
+    }
+
+    /// The chats of a machine that a new connection reads and follows.
+    fn chats_to_follow(&self, machine: &SharedString, cx: &Context<Self>) -> Vec<Entity<ChatView>> {
+        let mut chats = self.open_chats_of(machine, cx);
+        // An answer on the side comes only to a chat that is followed.
+        let kept = self.kept.iter().filter(|chat| chat.read(cx).key.machine == *machine);
+        chats.extend(kept.filter(|chat| chat.read(cx).can_hear_aside()).cloned());
         chats
     }
 
@@ -1361,11 +1379,7 @@ impl Workspace {
             host.needs_user = false;
             host.connection = Some((gateway.clone(), session.clone()));
         }
-        let mut chats = self.open_chats_of(id, cx);
-        // An answer on the side comes only to a chat that is followed.
-        let kept = self.kept.iter().filter(|chat| chat.read(cx).key.machine == *id);
-        chats.extend(kept.filter(|chat| chat.read(cx).can_hear_aside()).cloned());
-        for chat in chats {
+        for chat in self.chats_to_follow(id, cx) {
             chat.update(cx, |chat, cx| chat.connected(gateway.clone(), session.clone(), cx));
         }
         for room in self.rooms_of(id, cx) {
@@ -1397,6 +1411,7 @@ impl Workspace {
             host.overviews = Overviews::default();
             // Hermes doesn't wait for them any more.
             host.requests.clear();
+            host.renewal.stop();
         }
         self.sidebar.update(cx, |sidebar, cx| {
             sidebar.clear_statuses(id, cx);
@@ -1585,9 +1600,12 @@ impl Connection {
             let show = |this: &mut Workspace, cx: &mut Context<Workspace>| {
                 this.disconnected(id, problem, cx);
                 this.set_needs_user(id, is_refused);
+                this.host(id).is_some_and(|host| host.renewal.next.is_some())
             };
-            if this.update(cx, show).is_err() {
-                return;
+            match this.update(cx, show) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(_) => return,
             }
             let pause = Duration::from_secs(PAUSES[tries.min(PAUSES.len() - 1)]);
             tries += 1;
@@ -1600,7 +1618,7 @@ impl Connection {
         }
     }
 
-    /// Connects, and returns when the connection ends.
+    /// Connects, unless there is a connection already, and returns when it ends.
     async fn follow(
         &self,
         this: &WeakEntity<Workspace>,
@@ -1609,18 +1627,10 @@ impl Connection {
         cx: &mut AsyncApp,
     ) -> Result<()> {
         let id = &self.machine.id;
-        let login = session.clone();
-        let url = cx.background_spawn(async move { login.run(|client| client.socket_url()) }).await?;
-        let connecting = cx.background_spawn(async move { gateway::connect(&url).await });
-        let (gateway, events, driver) = connecting.await?;
-        cx.background_spawn(driver).detach();
-        // Questions come as events then. Passwords are asked for in requests in any case.
-        let answer = gateway.call("client.capabilities", json!({"server_requests": false})).await?;
-        if answer["device_bridge"] == Value::Bool(true) {
-            gateway.change_offer();
-        }
-        // Hermes tells a chat about the computer when the chat is opened, so this comes before.
-        offer_computer(&gateway, cx).await;
+        let Line { gateway, events } = match this.update(cx, |this, _| this.take_next(id))? {
+            Some(line) => line,
+            None => renew::open(session, cx).await?,
+        };
         *tries = 0;
         this.update(cx, |this, cx| this.connected(id, gateway, session.clone(), cx))?;
         while let Ok(event) = events.recv().await {

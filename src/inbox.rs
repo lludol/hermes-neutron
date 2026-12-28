@@ -174,6 +174,11 @@ impl Inbox {
         self.rows.iter().filter(|item| Sidebar::has_dot(item.status(), item.is_unread)).count()
     }
 
+    /// Whether several results are being changed or deleted.
+    pub fn is_working(&self) -> bool {
+        self.work.is_some()
+    }
+
     /// Whether the user waits for the items of any profile.
     pub fn is_loading(&self) -> bool {
         self.machines.iter().flat_map(|machine| &machine.boxes).any(|mailbox| mailbox.is_loading)

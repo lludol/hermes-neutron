@@ -330,6 +330,11 @@ impl RoomView {
         cx.notify();
     }
 
+    /// Whether the group is getting an agent of another machine back, which takes several calls.
+    pub fn is_seating(&self) -> bool {
+        self.seating.values().any(Option::is_none)
+    }
+
     pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
         self.problem = None;
         self.files.update(cx, |files, _| files.set_gateway(Some(gateway.clone())));

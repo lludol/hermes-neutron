@@ -76,6 +76,11 @@ impl Goals {
         *self = Self { form, told, is_starting, ..Self::default() };
     }
 
+    /// Whether a goal or a loop is being changed, which can take several calls.
+    pub fn is_acting(&self) -> bool {
+        self.acting.is_some()
+    }
+
     /// Nothing is known to go on without a connection.
     pub fn disconnected(&mut self) {
         (self.reading, self.checking, self.acting) = (None, None, None);

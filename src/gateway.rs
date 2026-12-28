@@ -15,7 +15,7 @@ use async_tungstenite::{
 use futures::{FutureExt, StreamExt, channel::oneshot, select_biased};
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -107,7 +107,13 @@ pub struct Gateway {
     followed: Mutex<HashMap<(ProfileId, ChatId), Followed>>,
     /// Hermes refused a message only because it was a reply to another one.
     lacks_replies: AtomicBool,
+    /// What Hermes wants from this computer over this connection, and has no answer to yet.
+    owed: Owed,
+    events: Receiver<Event>,
 }
+
+/// Requests, by their ids.
+type Owed = Arc<Mutex<HashSet<String>>>;
 
 #[derive(Default)]
 struct Followed {
@@ -194,6 +200,7 @@ pub async fn connect(
     let (outgoing, to_send) = async_channel::unbounded::<String>();
     let (events, receiver) = async_channel::unbounded();
     let waiting = Arc::new(Mutex::new(HashMap::new()));
+    let owed = Owed::default();
     let gateway = Arc::new(Gateway {
         outgoing,
         waiting: waiting.clone(),
@@ -201,6 +208,8 @@ pub async fn connect(
         offer: Mutex::new((0, Offer::TooOld)),
         followed: Mutex::default(),
         lacks_replies: AtomicBool::new(false),
+        owed: owed.clone(),
+        events: receiver.clone(),
     });
 
     let driver = async move {
@@ -213,7 +222,7 @@ pub async fn connect(
                     Some(Ok(Message::Text(text))) => {
                         last_heard = Instant::now();
                         if let Ok(frame) = serde_json::from_str(&text) {
-                            receive(frame, &waiting, &events);
+                            receive(frame, &waiting, &owed, &events);
                         }
                         continue;
                     }
@@ -258,9 +267,14 @@ pub fn is_refused(error: &anyhow::Error) -> bool {
     error.downcast_ref::<Refusal>().is_some_and(Refusal::is_sure)
 }
 
-fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<Event>) {
+fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, owed: &Owed, events: &Sender<Event>) {
+    let owed = || owed.lock().unwrap_or_else(PoisonError::into_inner);
     if frame["method"] == "event" {
-        events.try_send(Event::parse(&frame["params"])).ok();
+        let event = Event::parse(&frame["params"]);
+        if event.kind == "request.cancel" {
+            owed().remove(event.payload["id"].as_str().unwrap_or_default());
+        }
+        events.try_send(event).ok();
         return;
     }
     if let (Some(id), Some(_)) = (frame["id"].as_str(), frame["method"].as_str()) {
@@ -268,6 +282,9 @@ fn receive(frame: Value, waiting: &Mutex<HashMap<u64, Answer>>, events: &Sender<
         let session_id = ChatId::new(frame["params"]["session_id"].as_str().unwrap_or_default());
         let kind = REQUEST.to_owned();
         if !id.is_empty() {
+            if device::is_request(&frame) {
+                owed().insert(id.to_owned());
+            }
             events.try_send(Event { kind, session_id, payload: frame, ..Event::default() }).ok();
         }
         return;
@@ -330,6 +347,22 @@ impl Gateway {
             }
         };
         self.outgoing.try_send(answer.to_string()).ok();
+        self.owed.lock().unwrap_or_else(PoisonError::into_inner).remove(&**id);
+    }
+
+    /// Whether neither the app waits for an answer of Hermes, nor Hermes for one of this computer.
+    pub fn is_quiet(&self) -> bool {
+        self.waiting().is_empty() && self.owed.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
+
+    /// Ends the connection. What was said before still goes out.
+    pub fn close(&self) {
+        self.outgoing.close();
+        self.events.close();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.events.is_closed()
     }
 
     pub fn offer(&self) -> Offer {
@@ -430,8 +463,40 @@ mod tests {
             offer: Mutex::new((0, Offer::TooOld)),
             followed: Mutex::default(),
             lacks_replies: AtomicBool::new(false),
+            owed: Owed::default(),
+            events: async_channel::unbounded().1,
         };
         (Arc::new(gateway), sent)
+    }
+
+    /// A connection is only given up for a better one while nobody waits for an answer over it.
+    #[test]
+    fn a_connection_is_quiet_once_all_is_answered() {
+        let (gateway, sent) = gateway();
+        let (events, _heard) = async_channel::unbounded();
+        let hears = |frame: Value| receive(frame, &gateway.waiting, &gateway.owed, &events);
+        let asks = |id: &str, method: &str| hears(json!({"id": id, "method": method, "params": {}}));
+        assert!(gateway.is_quiet());
+        // A question for the user is asked again over the next connection.
+        asks("secret", "secret.request");
+        assert!(gateway.is_quiet());
+        // One for this computer isn't.
+        asks("command", "device.exec");
+        asks("grant", "device.authorize");
+        assert!(!gateway.is_quiet());
+        gateway.settle(&"command".into(), Ok(json!({})));
+        assert!(!gateway.is_quiet());
+        hears(json!({"method": "event", "params": {"type": "request.cancel", "payload": {"id": "grant"}}}));
+        assert!(gateway.is_quiet());
+
+        let mut call = Box::pin(gateway.call("prompt.submit", json!({})));
+        assert!(call.as_mut().now_or_never().is_none() && !gateway.is_quiet());
+        hears(json!({"id": 1, "result": {}}));
+        assert!(gateway.is_quiet() && call.now_or_never().is_some());
+        // What isn't waited for still goes out.
+        gateway.tell("session.detach", json!({}));
+        gateway.close();
+        assert!(gateway.is_closed() && sent.len() == 3);
     }
 
     /// Hermes refuses messages for a chat that isn't followed.

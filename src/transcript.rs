@@ -374,15 +374,20 @@ impl Transcript {
         self.results.insert(index, BackgroundResult { id, at, items, shown: None });
     }
 
-    /// Takes the state of a chat that was just opened. `events` are those of its running turn, as far as
-    /// the gateway still has them.
-    pub fn join(&mut self, snapshot: &Value, events: &[Event], last_user_message: Option<f64>) {
-        self.generation = snapshot["execution_generation"].as_u64();
+    /// Takes over what Hermes waits for.
+    pub fn take_prompts(&mut self, snapshot: &Value) {
         // Hermes doesn't repeat commands for this computer, and nobody else can answer them.
         self.prompts.retain(Prompt::is_command);
         self.prompts.extend(list(&snapshot["prompts"]).filter_map(Prompt::parse));
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
+    }
+
+    /// Takes the state of a chat that was just opened. `events` are those of its running turn, as far as
+    /// the gateway still has them.
+    pub fn join(&mut self, snapshot: &Value, events: &[Event], last_user_message: Option<f64>) {
+        self.generation = snapshot["execution_generation"].as_u64();
+        self.take_prompts(snapshot);
         (self.turn, self.begun) = (None, None);
         (self.misses_question, self.is_run) = (false, false);
         self.has_queue = snapshot["pending"].is_array();
