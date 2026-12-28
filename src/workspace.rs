@@ -946,10 +946,17 @@ impl Workspace {
                     // After a failure, the profile keeps what was known.
                     let answer =
                         gateway.call("session.active_list", json!({"profile": profile})).await.ok()?;
-                    Some((profile, statuses(&answer)))
+                    Some((profile, statuses(&answer), resting(&answer)))
                 });
-                let new = join_all(answers).await.into_iter().flatten().collect();
+                let answers: Vec<_> = join_all(answers).await.into_iter().flatten().collect();
                 let is_busy = this.update(cx, |this, cx| {
+                    for chat in this.chats_of(&id, cx) {
+                        chat.update(cx, |chat, cx| {
+                            let answer = answers.iter().find(|it| it.0 == chat.key.profile);
+                            chat.compare(answer.map(|it| &it.2), cx);
+                        });
+                    }
+                    let new = answers.into_iter().map(|(profile, new, _)| (profile, new)).collect();
                     this.update_followed(&id, cx);
                     this.sidebar.update(cx, |sidebar, cx| {
                         sidebar.set_statuses(&id, new, cx);
@@ -1370,7 +1377,8 @@ impl Workspace {
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
         self.inbox
             .update(cx, |inbox, cx| inbox.set_connection(id, Some((gateway.clone(), session.clone())), cx));
-        self.groups.update(cx, |groups, cx| groups.set_gateway(id, Some(gateway.clone()), cx));
+        self.groups
+            .update(cx, |groups, cx| groups.set_connection(id, Some((gateway.clone(), session.clone())), cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, Some(session), cx));
         self.update_usage(cx);
         self.update_sign_ins(cx);
@@ -1395,7 +1403,7 @@ impl Workspace {
             sidebar.set_gateway(id, None, cx);
         });
         self.inbox.update(cx, |inbox, cx| inbox.set_connection(id, None, cx));
-        self.groups.update(cx, |groups, cx| groups.set_gateway(id, None, cx));
+        self.groups.update(cx, |groups, cx| groups.set_connection(id, None, cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, None, cx));
         self.update_usage(cx);
         self.update_sign_ins(cx);
@@ -1472,6 +1480,14 @@ fn statuses(answer: &Value) -> Statuses {
         _ => None,
     };
     chats.filter_map(|chat| Some((ChatId::new(chat["session_key"].as_str()?), status(chat)?))).collect()
+}
+
+/// The chats of which the same answer says that nothing runs or waits in them. Hermes leaves out some chats, and all of
+/// them while it restarts a profile, so nothing is known of a missing one.
+fn resting(answer: &Value) -> HashSet<ChatId> {
+    let chats = answer["sessions"].as_array().into_iter().flatten();
+    let chats = chats.filter(|chat| chat["status"] == "idle");
+    chats.filter_map(|chat| Some(ChatId::new(chat["session_key"].as_str()?))).collect()
 }
 
 /// Reads what goes on in the chats of a profile besides their turns. There is none if Hermes is too old for it,
@@ -1690,6 +1706,14 @@ impl Render for Workspace {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn only_a_chat_that_hermes_names_rests() {
+        let chat = |id: &str, status: &str| json!({"id": id, "session_key": id, "status": status});
+        let all = ["idle", "working", "waiting", "starting"].map(|status| chat(status, status));
+        assert_eq!(resting(&json!({"sessions": all})), HashSet::from([ChatId::new("idle")]));
+        assert!(resting(&json!({"sessions": []})).is_empty() && resting(&json!({})).is_empty());
+    }
 
     #[test]
     fn no_key_does_two_things() {

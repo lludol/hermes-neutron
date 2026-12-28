@@ -20,15 +20,15 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | |
 |---|---|
-| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
+| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
-| **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud |
+| **Groups** | Talk with agents of several machines, also of those without a public address that Hermes has saved (needs Hermes 1.1.2), `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
 | **Your computer** | Commands and the screen, only after you allow it |
 | **Terminal** | A shell on the machine of Hermes in a tab, beside your chats and without SSH, such as for `hermes auth add anthropic`. Choose the machine and the profile. Colors, programs with the whole screen, the mouse, long links with Ctrl+click, and the same shell again after a lost connection |
 | **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box |
-| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts (also one of its own for the terminal) and text size, how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it and a terminal to paste it into (needs Hermes 1.1.0) |
+| **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts (also one of its own for the terminal) and text size, a button to read answers aloud (off at first), how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it and a terminal to paste it into (needs Hermes 1.1.0) |
 
 ### Compared with the official app
 
@@ -130,7 +130,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | WebSocket | For |
 |---|---|
 | `session.create`, `prompt.submit` | Starting a chat and sending messages, also as a reply to a certain one (`reply_to`) |
-| `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live, with the to-do list of Hermes (`todo_state`, events `todo.updated` and `tool.complete`) and the messages of other apps (`user_text` and `user_attachment_refs` of the event `message.start`, since Hermes 1.1.1) |
+| `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live, with the to-do list of Hermes (`todo_state`, events `todo.updated` and `tool.complete`) and the messages of other apps (`user_text` and `user_attachment_refs` of the event `message.start`, since Hermes 1.1.1). Which messages a row has that Hermes joined (`display_metadata.submission_ids`), to take off the lines about their pictures that Hermes 1.1.2 adds |
 | `session.active_list` | Showing where Hermes works or waits for you |
 | `complete.path` | Suggesting the files and folders of the chat's folder after `@`, on the machine of Hermes. A new chat has none before its first message |
 | `commands.catalog` | Suggesting the commands and skills after `/`, for this chat and its profile. Asked each time the list opens. Without it, there is no list, and a text with `/` is a normal message |
@@ -141,11 +141,11 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `session.transcript` with `subagent_id` | Looking whether a subagent has read a correction |
 | `session.control.read`, `session.control`, event `session.control.update` | Showing the goal, the loop and the heartbeat of a chat, and pausing, resuming and ending them |
 | `command.dispatch` | Only `/goal` and `/loop`, after a click on “Start” in the form: making a goal and setting its limit, or making a loop |
-| `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh” |
+| `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh”. And `hermes machines list --json`: which machines Hermes has saved, for the agents of a group. Only once when you open “New group” with several machines, or after “Connect again”. Only the ids are kept in memory, and no address or login |
 | `projects.list` | The projects, and where a new chat in one starts |
 | `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, following them, searching in them, and looking whether somebody else changed the notes |
-| `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails |
+| `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails. `groups.peer.reachable` asks which agents Hermes reaches over its saved machines, and `groups.peer.seat` lets one join over such a machine. Both only go to a Hermes that says it has them (1.1.2), and have a connection of their own, since Hermes answers nothing else on it meanwhile |
 | `groups.rename`, `groups.members.update`, `groups.disband` | Renaming a group, changing its agents, and deleting it |
 | `groups.context` | The purpose and the notes of a group. Who answers in it is never sent, so it stays |
 | `groups.send`, `groups.stop`, `groups.continue`, `groups.approve`, `groups.retry`, `groups.attachment.*` | Talking with a group |
@@ -174,8 +174,10 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 In a group, you talk with two to six agents, and they see what the others say. This needs a Hermes with groups, such as 1.0.8. The page of the groups is only there if one of your machines knows them.
 
 - Every agent that is asked answers, and each answer costs money. The line below your message says who will be asked at first, and these agents can ask others. Type `@` and choose an agent, such as `@work`, to ask only this one.
-- The agents can be on different machines, if all of these are connected in the app when you make the group. One machine keeps the group and asks the others, so it must be able to reach them, and they need a public address and their API server for that. If a part of this fails, the app takes back what is there already.
-- For each agent of another machine, that machine gives the one with the group a permission to ask it. The app hands it over and keeps it nowhere. It works for a day, and the machines renew it for up to 30 days. The app renews it too when you write.
+- The agents can be on different machines, if all of these are connected in the app when you make the group. One machine keeps the group and asks the others, so it must be able to reach them. If a part of this fails, the app takes back what is there already.
+- There are two ways to reach another machine. Hermes 1.1.2 can use the machines that are saved in it, if the other one has 1.1.2 too. These need no public address and no API server. Otherwise, the other machine needs both. The app takes the saved machine if there are both ways, and says for each agent that can't be chosen what would help.
+- The app doesn't save, change or remove machines in Hermes. Do that in Hermes itself, on the machine that keeps the group. Those of Hermes Cloud aren't offered, since asking them would wake them.
+- For each agent of another machine, that machine gives the one with the group a permission to ask it. The app hands it over and keeps it nowhere. It works for a day, and the machines renew it for up to 30 days. The app renews it too when you write. Over a saved machine, Hermes gets and renews the permission by itself, and it never passes through the app. If such a machine is off, what you ask its agent waits until it is back.
 - Agents in a group can't use your computer.
 - To rename a group, change its agents, its purpose or its notes, or delete it, right-click it, or use the button beside its tab. Only the machine that keeps the group can do that, so it must be connected.
 - A deleted group is gone for you and all its agents, and can't be brought back. Agents that still work are stopped first, and the permissions to ask agents of other machines are taken back. If one of these machines can't be reached, the group stays, and you can try again later. Hermes keeps a hidden copy for up to 90 days before it erases it.
@@ -220,7 +222,7 @@ cargo run --release
 
 To have it in the launcher of your Linux desktop, run `./install.sh`. It builds the app and puts it into `~/.local`, for your user only. Run it again after `git pull` to update, or `./install.sh remove` to take it away.
 
-To dictate, the app needs `pw-record`, and to read aloud `pw-play` or `paplay` (PipeWire or PulseAudio). Without them, the buttons aren't there.
+To dictate, the app needs `pw-record`, and to read aloud `pw-play` or `paplay` (PipeWire or PulseAudio). Without them, the buttons aren't there. The button to read an answer aloud is also off until you turn it on in the settings, under “Chats”.
 
 The first launch asks for the address, username and password of a machine that runs Hermes. The gear at the bottom left opens the settings later, to add, edit or remove machines.
 

@@ -462,10 +462,12 @@ impl OrUnknown for Result<Value> {
 }
 
 /// A connection for one long request.
-pub(super) struct Line {
+pub struct Line {
     gateway: Arc<Gateway>,
-    driver: Pin<Box<dyn FusedFuture<Output = ()> + Send>>,
+    driver: Driver,
 }
+
+type Driver = Pin<Box<dyn FusedFuture<Output = ()> + Send>>;
 
 impl Line {
     pub async fn open(session: &Session) -> Result<Self> {
@@ -485,13 +487,22 @@ impl Line {
     }
 
     pub async fn work(&mut self, method: &str, params: Value) -> Result<Value> {
-        let answer = self.gateway.work(method, params).fuse();
-        futures::pin_mut!(answer);
-        loop {
-            select_biased! {
-                answer = answer => return answer,
-                () = self.driver.as_mut() => {}
-            }
+        drive(&mut self.driver, self.gateway.work(method, params)).await
+    }
+
+    /// The same for what Hermes has to reach other machines for.
+    pub async fn reach(&mut self, method: &str, params: Value) -> Result<Value> {
+        drive(&mut self.driver, self.gateway.reach(method, params)).await
+    }
+}
+
+async fn drive(driver: &mut Driver, answer: impl Future<Output = Result<Value>>) -> Result<Value> {
+    let answer = answer.fuse();
+    futures::pin_mut!(answer);
+    loop {
+        select_biased! {
+            answer = answer => return answer,
+            () = driver.as_mut() => {}
         }
     }
 }

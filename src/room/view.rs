@@ -202,11 +202,12 @@ impl RoomView {
     ) -> AnyElement {
         let reply = self.reply(key, &message.text, cx);
         let (parts, heights) = (reply.parts.clone(), reply.heights.clone());
-        let block = move |index: usize, _: &mut Window, cx: &mut gpui::App| {
+        let block = move |index: usize, window: &mut Window, cx: &mut gpui::App| {
             let ReplyPart::Text { state, colors, .. } = &parts[index] else {
                 return div().into_any_element();
             };
-            let text = reply_text(state, colors, theme, cx).on_link_click(|url, _, _, cx| open_link(url, cx));
+            let text = reply_text(state, colors, theme, window, cx)
+                .on_link_click(|url, _, _, cx| open_link(url, cx));
             // As much as between the paragraphs of one text.
             div().w_full().when(index > 0, |it| it.pt(rems(0.75))).child(text).into_any_element()
         };
@@ -504,28 +505,40 @@ impl RoomView {
         let Some(room) = self.room.as_ref().filter(|_| self.is_live() && self.state.status.is_some()) else {
             return Vec::new();
         };
+        let home = self.groups.read(cx).name_of(&room.key.machine).unwrap_or_else(|| "its machine".into());
         let mut lines = Vec::new();
         for member in &room.members {
             let (Some(peer), route) = (&member.peer, self.state.route(member)) else { continue };
             let seating = self.seating.get(&member.id);
             let has_lender = self.groups.read(cx).lender(&peer.installation).is_some();
+            // Hermes itself keeps the permission of one that joined over a saved machine.
+            let link = self.state.link(&member.id);
+            let can_look = route == Route::Missing && self.groups.read(cx).asks_saved(&room.key);
             // The next message renews what ran out, unless that failed just now.
             let has_failed = matches!(self.groups.read(cx).renewal(&room.key.id, &member.id), Some(Some(_)));
-            let is_fine = route == Route::Ready || route == Route::Expired && has_lender && !has_failed;
+            let is_renewed = link.is_none() && has_lender && !has_failed;
+            let is_fine = route == Route::Ready || route == Route::Expired && is_renewed;
             if is_fine && !matches!(seating, Some(Some(_))) {
                 continue;
             }
             let name = &member.called;
             let text = match (seating, route) {
                 (Some(Some(error)), _) => format!("Couldn't connect {name}. {error}"),
-                (_, _) if !has_lender => {
+                (Some(None), _) if link.is_some() || can_look => {
+                    format!("Connecting {name}. This can take some minutes.")
+                }
+                (_, _) if let Some(link) = link => link.text(name, route, &home),
+                (_, _) if !has_lender && !can_look => {
                     format!("{name} can't answer. Connect its machine in this app to let it take part again.")
                 }
                 (_, Route::Unreachable) => format!("{name} can't be reached."),
                 _ => format!("{name} isn't connected to this group."),
             };
             let id = member.id.clone();
-            let button = has_lender.then(|| {
+            // While its machine is away, Hermes looks for it by itself.
+            let is_away = route == Route::Unreachable && seating.is_none();
+            let can_seat = if link.is_some() { !is_away } else { has_lender || can_look };
+            let button = can_seat.then(|| {
                 Button::new(SharedString::from(format!("seat-{id}")))
                     .xsmall()
                     .outline()

@@ -37,6 +37,8 @@ impl Keep {
 pub struct Preferences {
     /// Chats show what Hermes thinks and which tools it uses.
     pub shows_steps: bool,
+    /// Answers have a button below them that reads them aloud.
+    pub offers_reading_aloud: bool,
     /// Hermes gets to know this computer, so that chats can ask to use it.
     pub offers_computer: bool,
     /// The desktop is told about new results of routines.
@@ -63,6 +65,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             shows_steps: true,
+            offers_reading_aloud: false,
             offers_computer: true,
             notifies: true,
             notifies_text: true,
@@ -135,6 +138,19 @@ mod tests {
         );
         assert_eq!(some.keeps_opened, Keep::Month);
         assert!(!some.shows_steps && some.code_font.is_some() && some.main_font.is_none());
+    }
+
+    #[test]
+    fn the_button_to_read_aloud_is_off_until_the_user_wants_it() {
+        let read = |text: &str| serde_json::from_str::<Preferences>(text).unwrap();
+        assert!(!Preferences::default().offers_reading_aloud);
+        let old = read(r#"{"shows_steps": false, "font_size": 16}"#);
+        assert!(!old.offers_reading_aloud, "files of earlier versions don't have it");
+        assert_eq!((old.shows_steps, old.font_size), (false, 16));
+        let on = Preferences { offers_reading_aloud: true, ..old };
+        assert_eq!(read(&serde_json::to_string(&on).unwrap()), on);
+        // An earlier version reads a file of this one, as it skips what it doesn't know.
+        assert_eq!(read(r#"{"of_a_later_version": true}"#), Preferences::default());
     }
 
     #[test]

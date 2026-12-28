@@ -9,7 +9,7 @@ mod log;
 mod mention;
 pub mod outbox;
 mod send;
-mod state;
+pub mod state;
 mod view;
 mod voice;
 
@@ -696,7 +696,8 @@ impl RoomView {
         let is_first = room.member(&member).is_some_and(|it| self.state.route(it) == state::Route::Missing);
         self.seating.insert(member.clone(), None);
         cx.notify();
-        let seating = self.groups.update(cx, |groups, cx| groups.seat(room, &member, is_first, cx));
+        let link = self.state.link(&member).cloned();
+        let seating = self.groups.update(cx, |groups, cx| groups.seat(room, &member, is_first, link, cx));
         cx.spawn(async move |this, cx| {
             let result = seating.await;
             this.update(cx, |this, cx| {

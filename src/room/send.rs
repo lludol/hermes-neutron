@@ -39,14 +39,16 @@ const SEAT_PAUSE: f64 = 5. * 60.;
 
 /// Whether the permission to ask an agent is renewed before a message goes out. That is only for one that
 /// joined already: a first permission needs a click of the user for this agent. If it can't be reached,
-/// Hermes tries that itself with the next turn.
-fn is_due(route: Route, seated_at: f64, renewal: Option<Option<f64>>, now: f64) -> bool {
+/// Hermes tries that itself with the next turn. Of one that joined over a saved machine (`has_link`), Hermes renews
+/// the permission, and says so if only the user can.
+fn is_due(route: Route, has_link: bool, seated_at: f64, renewal: Option<Option<f64>>, now: f64) -> bool {
     let is_spent = match route {
         Route::Ready => now - seated_at > OLD_SEAT,
         Route::Expired => true,
         Route::Missing | Route::Unreachable => false,
     };
     is_spent
+        && !has_link
         && match renewal {
             None => true,
             // It goes on.
@@ -197,7 +199,8 @@ impl RoomView {
                 let groups = self.groups.read(cx);
                 let (room, id) = (&room.key.id, &member.id);
                 let (seated_at, renewal) = (groups.seated_at(room, id), groups.renewal(room, id));
-                is_due(self.state.route(member), seated_at, renewal, now())
+                let has_link = self.state.link(id).is_some();
+                is_due(self.state.route(member), has_link, seated_at, renewal, now())
                     && groups.lender(&peer.installation).is_some()
             });
             for member in guests.map(|member| member.id.clone()).collect::<Vec<_>>() {
@@ -523,6 +526,7 @@ mod tests {
     #[test]
     fn gives_no_permission_that_nobody_asked_for() {
         let now = 1_000_000.;
+        let is_due = |route, seated_at, renewal, now| is_due(route, false, seated_at, renewal, now);
         let long_ago = now - OLD_SEAT - 1.;
         for seated_at in [0., long_ago, now - 60.] {
             assert!(!is_due(Route::Missing, seated_at, None, now), "it never joined");
@@ -534,6 +538,12 @@ mod tests {
         assert!(!is_due(Route::Expired, 0., Some(None), now));
         assert!(!is_due(Route::Expired, 0., Some(Some(now - 60.)), now));
         assert!(is_due(Route::Expired, 0., Some(Some(now - SEAT_PAUSE - 1.)), now));
+        // Hermes keeps the permission of one that joined over a saved machine.
+        for route in [Route::Ready, Route::Missing, Route::Expired, Route::Unreachable] {
+            for seated_at in [0., long_ago, now] {
+                assert!(!super::is_due(route, true, seated_at, None, now), "{route:?}");
+            }
+        }
     }
 
     #[test]

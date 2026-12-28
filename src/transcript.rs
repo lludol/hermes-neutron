@@ -23,7 +23,7 @@ pub use edited::Fate;
 pub use prompt::{FileChange, Prompt, PromptKind, Secret};
 use queue::is_pushed;
 pub use queue::{Lost, Queued};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 pub use stored::{
     has_news, has_only_failed, is_submission, last_question, last_row, last_user_message, questions, quote,
@@ -38,6 +38,9 @@ pub const REQUEST: &str = "server.request";
 
 /// The kind of the event with the result of a task in the background.
 const RESULT: &str = "background.complete";
+
+/// The kind of the event that says that Hermes gave up on sending the events of a chat.
+pub const GAP: &str = "session.replay_gap";
 
 /// One live event of the gateway.
 #[derive(Clone, Debug, Default)]
@@ -440,6 +443,15 @@ impl Transcript {
                 _ => {}
             }
         }
+    }
+
+    /// Takes over whether a turn runs and what waits, and leaves the entries where they are. The stored rows have to be
+    /// read later.
+    pub fn catch_up(&mut self, snapshot: &Value) -> Vec<Change> {
+        let payload = json!({"running": snapshot["running"], "pending": snapshot["pending"]});
+        let changes = self.apply(&Event { kind: "session.info".into(), payload, ..Event::default() });
+        self.is_stale = true;
+        changes
     }
 
     /// Remembers what a message answers that is about to go out.
