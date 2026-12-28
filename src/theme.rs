@@ -787,11 +787,13 @@ impl Theme {
         with_luminance(color, if is_lighter { lighter.min(1.) } else { darker.max(0.) })
     }
 
-    /// The style of Markdown whose words have the color `text`.
+    /// The style of Markdown whose words have the color `text`, in this window.
     ///
-    /// GPUI Kit's own style has one mistake: it reckons with cells whose padding is that of the usual text
-    /// size, and so breaks their words at any other size. It is right if the style names the padding.
-    pub fn markdown(self, text: Hsla) -> TextViewStyle {
+    /// GPUI Kit sizes the columns of a table for cells with the padding of the usual text size, unless the
+    /// style names one. GPUI then makes each padding a whole number of device pixels, and what it gains by
+    /// that is missing for the words, which break before their last letter. So the style names one that is a
+    /// whole number of them already: `cell_padding`.
+    pub fn markdown(self, text: Hsla, window: &Window) -> TextViewStyle {
         let corners = StyleRefinement::default().rounded_md();
         TextViewStyle::default()
             .with_foreground(text)
@@ -804,7 +806,9 @@ impl Theme {
             .with_code_block(corners.clone())
             .with_table(corners)
             .with_table_head(StyleRefinement::default().bg(self.raised).text_color(self.text))
-            .with_table_cell(StyleRefinement::default().px_3())
+            .with_table_cell(
+                StyleRefinement::default().px(cell_padding(window.rem_size(), window.scale_factor())),
+            )
             // GPUI Kit draws the background of code between words too low, so it has none.
             .with_inline_code_style(
                 StyleRefinement::default().bg(gpui::transparent_black()).text_color(self.code),
@@ -988,6 +992,12 @@ fn with_luminance(color: Hsla, target: f32) -> Hsla {
     Rgba { r: part(r), g: part(g), b: part(b), a }.into()
 }
 
+/// The padding at each side of a table cell: that of `px_3`, to the nearest device pixel. See `Theme::markdown`.
+fn cell_padding(rem_size: Pixels, scale_factor: f32) -> Pixels {
+    let exact = rems(0.75).to_pixels(rem_size);
+    px((f32::from(exact) * scale_factor).round() / scale_factor)
+}
+
 /// The same hue for a profile each time, from an FNV-1a hash of its name.
 pub fn profile_hue(name: &str) -> f32 {
     let hash =
@@ -1077,6 +1087,21 @@ mod tests {
     /// Rows that are under the pointer or chosen.
     fn rows(theme: Theme) -> [Hsla; 2] {
         [theme.hover, theme.panel.blend(theme.accent.opacity(0.14))]
+    }
+
+    #[test]
+    fn rounding_leaves_the_padding_of_a_table_cell() {
+        for size in TEXT_SIZES {
+            // As `install_text` sets it.
+            let rem_size = kit::Theme::default().font_size * (f32::from(size) / f32::from(TEXT_SIZE));
+            for scale in [1., 1.25, 1.5, 1.75, 2.] {
+                let padding = cell_padding(rem_size, scale);
+                let device = f32::from(padding) * scale;
+                assert!((device - device.round()).abs() < 0.001, "text {size} at {scale} has {device}");
+                let change = padding - rems(0.75).to_pixels(rem_size);
+                assert!(f32::from(change).abs() < 1., "text {size} at {scale} moves by {change:?}");
+            }
+        }
     }
 
     #[test]

@@ -587,9 +587,9 @@ impl ChatView {
 /// An answer, as a reply is drawn.
 fn answer(reply: &Reply, theme: Theme) -> LazyColumn {
     let parts = Rc::clone(&reply.parts);
-    LazyColumn::new(reply.heights.clone(), move |index, _, cx| {
+    LazyColumn::new(reply.heights.clone(), move |index, window, cx| {
         let ReplyPart::Text { state, colors, .. } = &parts[index] else { return div().into_any_element() };
-        let text = reply_text(state, colors, theme, cx);
+        let text = reply_text(state, colors, theme, window, cx);
         // As much as between the paragraphs of one text.
         div().w_full().when(index > 0, |it| it.pt(rems(0.75))).child(text).into_any_element()
     })

@@ -1324,8 +1324,8 @@ impl Render for Messages {
         let theme = Theme::of(cx);
         let Some(chat) = self.chat.upgrade() else { return div() };
         let scroller = chat.read(cx).scroller.clone();
-        let scroller = MessageScroller::new("messages", scroller, move |index, _, cx| {
-            chat.update(cx, |chat, cx| chat.entry(index, theme, cx))
+        let scroller = MessageScroller::new("messages", scroller, move |index, window, cx| {
+            chat.update(cx, |chat, cx| chat.entry(index, theme, window, cx))
         })
         .with_row_style(StyleRefinement::default().px_5().pb_0())
         .with_bottom_fade(theme.background);
