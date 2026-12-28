@@ -389,6 +389,7 @@ fn items_of(row: &Value) -> Vec<Item> {
 /// What a stored message of the user has. If Hermes has joined it, each part is on its own. If nobody can tell the
 /// parts apart, all of it is shown, but it isn't only what the user wrote.
 fn words_of(row: &Value, text: String) -> Vec<Item> {
+    let text = joined::unmarked(row, &text).into_owned();
     let Some(parts) = joined::split(row, &text) else {
         if let Some(typed) = prompted::as_typed(&text) {
             return vec![Item::Said(typed)];
@@ -614,6 +615,26 @@ mod tests {
         chat.replace(&[refused]);
         let reason = Item::Notice("The model refused this message".into());
         assert_eq!(items(&chat), [news(&wake), said("two"), said("three"), reason]);
+    }
+
+    #[test]
+    fn a_joined_message_with_pictures_is_only_the_words_of_the_user() {
+        let text = "Look\n[Attached to this message: image 1]\n\nAnd\n[Attached to this message: image 2]\n\
+            @image:/a.png\n@image:/b.png";
+        let words = "Look\n\nAnd\n@image:/a.png\n@image:/b.png";
+        let row =
+            |known: Value| json!({"role": "user", "row_id": 3, "text": text, "display_metadata": known});
+        let joined = row(json!({"submission_id": "one", "submission_ids": ["one", "two"]}));
+        let mut chat = Transcript::default();
+        chat.replace(std::slice::from_ref(&joined));
+        // Without news, it can be changed and sent again, as before. Then it goes out without the lines.
+        assert_eq!(items(&chat), [Item::User(words.into())]);
+        assert_eq!(questions(&joined), [words]);
+        assert_eq!(last_question(std::slice::from_ref(&joined)), Some((3, words.into())));
+        // One message, and an older Hermes that names none.
+        for known in [json!({"submission_id": "one"}), Value::Null] {
+            assert_eq!(questions(&row(known)), [text]);
+        }
     }
 
     #[test]
