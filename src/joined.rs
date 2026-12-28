@@ -1,12 +1,14 @@
 //! Takes a message apart that Hermes joined. If results of what ran in the background wait together with messages
 //! of the user, Hermes answers all of them in one turn, and stores them as one message of the user. Only a label
-//! before each part says who wrote it.
+//! before each part says who wrote it. Hermes 1.1.2 also joins several messages of the user alone, and adds a line to
+//! each one that has pictures.
 //!
 //! What a person wrote is never hidden. So a text that isn't exactly what Hermes makes stays as it is, with all
 //! that Hermes added.
 
 use crate::refs;
 use serde_json::Value;
+use std::{borrow::Cow, collections::HashSet};
 
 const USER: &str = "[User message]";
 const HERMES: &str = "[Internal notification, not user input]";
@@ -26,6 +28,9 @@ const NOTES: [&str; 7] = [
     "The chat was reset before the card for the jobs you proposed could be shown",
     "The user removed \"",
 ];
+
+/// How the line begins that says which of the pictures belong to a joined message.
+const ATTACHED: &str = "[Attached to this message: ";
 
 /// How all begins that Hermes joins with a message.
 const NEWS: [&str; 2] = ["[IMPORTANT: ", "[ASYNC DELEGATION "];
@@ -48,6 +53,60 @@ pub fn split(row: &Value, text: &str) -> Option<Vec<Part>> {
     };
     parts.push(Part::Hermes(notes.to_owned()));
     Some(parts)
+}
+
+/// A stored message of the user without the lines that say which pictures belong to which of the joined messages.
+/// `text` is that of `row`. A person can write such a line, so all of them stay unless Hermes says that it joined
+/// messages, each one ends its part, and they number all the pictures from 1 without a gap.
+pub fn unmarked<'a>(row: &Value, text: &'a str) -> Cow<'a, str> {
+    let count = row["display_metadata"]["submission_ids"].as_array().map_or(0, Vec::len);
+    if count < 2 {
+        return text.into();
+    }
+    let own = split_notes(text).map_or(text, |(own, _)| own);
+    let (parts, files) = split_files(own, is_file);
+    let mut marks = Vec::new();
+    let mut next = 1;
+    let mut lines = lines(parts).peekable();
+    while let Some((start, line)) = lines.next() {
+        let is_at_end = lines.peek().is_none_or(|(_, after)| after.is_empty());
+        let names = line.strip_prefix(ATTACHED).and_then(|line| line.strip_suffix(']'));
+        let Some(names) = names.filter(|_| is_at_end) else { continue };
+        for name in names.split(", ") {
+            if name != format!("image {next}") {
+                return text.into();
+            }
+            next += 1;
+        }
+        marks.push(start..start + line.len());
+    }
+    if marks.is_empty() || marks.len() > count || pictures(files) != next - 1 {
+        return text.into();
+    }
+    let mut kept = String::new();
+    let mut done = 0;
+    for mark in marks {
+        kept.push_str(&text[done..mark.start]);
+        if kept.ends_with('\n') {
+            kept.pop();
+        }
+        // A message with only pictures leaves no empty part.
+        if kept.ends_with("\n\n") {
+            kept.truncate(kept.len() - 2);
+        }
+        done = mark.end;
+    }
+    kept.push_str(&text[done..]);
+    kept.trim().to_owned().into()
+}
+
+/// How many pictures the lines at the end of a message name, or else only say to be there.
+fn pictures(files: &str) -> usize {
+    let seen = refs::split_kept(files).0.into_iter().filter(|it| it.is_seen);
+    match seen.map(|it| it.path).collect::<HashSet<_>>().len() {
+        0 => files.lines().filter(|line| refs::PLACEHOLDERS.contains(&line.trim())).count(),
+        count => count,
+    }
 }
 
 /// Splits what has a label before each part.
@@ -478,6 +537,111 @@ mod tests {
         }
     }
 
+    fn attached(names: &str) -> String {
+        format!("{ATTACHED}{names}]")
+    }
+
+    fn one() -> String {
+        attached("image 1")
+    }
+
+    #[test]
+    fn a_joined_message_has_no_line_about_its_pictures() {
+        let two = attached("image 2, image 3");
+        let pictures = "@image:/a.png\n@image:`/b c.png`\n@image:/d.png";
+        // Text mode puts the pictures right after the last part, and the model that sees them after an empty line.
+        let native = "[Image attached at: /a.png]\n[Image attached at: /b.png]\n[Image attached at: /d.png]";
+        for files in
+            [format!("\n{pictures}"), format!("\n\n{native}\n[screenshot]\n[screenshot]\n[screenshot]")]
+        {
+            let text = format!("Look\n{}\n\nAnd\n\nthis\n{two}{files}", one());
+            assert_eq!(unmarked(&row(2), &text), format!("Look\n\nAnd\n\nthis{files}"));
+            // A message without a picture between, and after.
+            let text = format!("Look\n{}\n\nPlain\n\nThese\n{two}\n\nLast{files}", one());
+            assert_eq!(unmarked(&row(4), &text), format!("Look\n\nPlain\n\nThese\n\nLast{files}"));
+        }
+        let placeholders = format!("Look\n{}\n\nAlso\n[image]", one());
+        assert_eq!(unmarked(&row(2), &placeholders), "Look\n\nAlso\n[image]");
+    }
+
+    #[test]
+    fn a_joined_message_can_have_only_pictures() {
+        let pictures = "@image:/a.png\n@image:/b.png";
+        let two = attached("image 2");
+        // The first one is trimmed, and each other one has an empty line where its words would be.
+        let text = format!("{}\n\nWords\n{two}\n{pictures}", one());
+        assert_eq!(unmarked(&row(2), &text), format!("Words\n{pictures}"));
+        let text = format!("Words\n{}\n\n\n{two}\n{pictures}", one());
+        assert_eq!(unmarked(&row(2), &text), format!("Words\n{pictures}"));
+        let text = format!("{}\n\n\n{two}\n{pictures}", one());
+        assert_eq!(unmarked(&row(2), &text), pictures);
+    }
+
+    #[test]
+    fn a_joined_message_with_news_has_no_line_about_its_pictures() {
+        let news = command("make", "ok");
+        let pictures = "\n@image:/a.png\n@image:/b.png";
+        let text =
+            [own(&format!("one\n{}", one())), added(&news), own(&format!("two\n{}", attached("image 2")))]
+                .join("\n\n");
+        let text = format!("{text}{pictures}");
+        let parts = [user("one"), hermes(&news), user(&format!("two{pictures}"))];
+        assert_eq!(split(&row(2), &unmarked(&row(2), &text)).as_deref(), Some(&parts[..]));
+        // The first one has only its picture.
+        let text =
+            [own(&format!("\n{}", one())), added(&news), own(&format!("two\n{}", attached("image 2")))];
+        let text = format!("{}{pictures}", text.join("\n\n"));
+        // The chat shows nothing for a part without words.
+        let parts = [user(""), hermes(&news), user(&format!("two{pictures}"))];
+        assert_eq!(split(&row(2), &unmarked(&row(2), &text)).as_deref(), Some(&parts[..]));
+    }
+
+    #[test]
+    fn notes_of_routines_can_follow_the_pictures() {
+        let removed = "[Schedule] The user removed \"A\" with Undo; it is no longer scheduled.";
+        for between in ["", "\n"] {
+            let text = format!("one\n{}\n\ntwo\n\n[image]{between}{removed}", one());
+            assert_eq!(unmarked(&row(2), &text), format!("one\n\ntwo\n\n[image]{between}{removed}"));
+        }
+    }
+
+    #[test]
+    fn a_line_about_pictures_that_a_person_can_have_written_stays() {
+        let (first, second) = (one(), attached("image 2"));
+        let both = "@image:/a.png\n@image:/b.png";
+        let joined = format!("a\n{first}\n\nb\n{second}\n{both}");
+        // One message, an older Hermes that names none, and a Hermes that names one.
+        let sent = json!({"display_metadata": {"submission_id": "s0"}});
+        for row in [json!({}), sent, row(1)] {
+            assert_eq!(unmarked(&row, &joined), joined);
+        }
+        for text in [
+            // Numbers that don't begin at 1, leave a gap, come twice or come in the wrong order.
+            format!("a\n{second}\n\nb\n{}\n{both}", attached("image 3")),
+            format!("a\n{first}\n\nb\n{}\n{both}", attached("image 3")),
+            format!("a\n{first}\n\nb\n{first}\n{both}"),
+            format!("a\n{second}\n\nb\n{first}\n{both}"),
+            // Not as Hermes writes it.
+            format!("a\n{}\n\nb\n{second}\n{both}", attached("image 01")),
+            format!("a {first}\n\nb {second}\n{both}"),
+            format!("a\n{first} \n\nb\n{second} \n{both}"),
+            format!("a\n{}\n{both}", attached("image 1,image 2")),
+            // Not at the end of a part.
+            format!("a\n{first}\nmore\n\nb\n{second}\nmore\n{both}"),
+            // Not as many pictures as numbers, or none.
+            format!("a\n{first}\n\nb\n{both}"),
+            format!("a\n{first}\n\nb\n{second}\n@image:/a.png"),
+            format!("a\n{first}\n\nb"),
+            // More lines than messages.
+            format!("a\n{first}\n\nb\n{second}\n\nc\n{}\n{both}\n@image:/c.png", attached("image 3")),
+        ] {
+            assert_eq!(unmarked(&row(2), &text), text);
+        }
+        // Somebody wrote it in the middle of a message, and Hermes added the others.
+        let text = format!("See {first}\n{first}\nhere\n{first}\n\nb\n{second}\n{both}");
+        assert_eq!(unmarked(&row(2), &text), format!("See {first}\n{first}\nhere\n\nb\n{both}"));
+    }
+
     #[test]
     fn a_title_has_no_label() {
         assert_eq!(preview("[Internal notification, not user input] [IMPORTANT: 2 backgr..."), "");
@@ -506,6 +670,9 @@ mod tests {
         "[ASYNC DELEGATION ",
         "\n[image]",
         "[Schedule] The user removed \"",
+        "\n[Attached to this message: image 1]",
+        "\n[Attached to this message: image 2, image 3]\n",
+        "\n@image:/a.png",
         "\n@file:a.txt",
         ">>>",
         "<<<",
@@ -537,6 +704,33 @@ mod tests {
                 letters
             };
             prop_assert_eq!(sorted(&words.collect::<Vec<_>>().join("\n")), sorted(&text));
+        }
+
+        #[test]
+        fn only_lines_about_pictures_are_taken_off(text in random::text(MARKS), count in 0..4_usize) {
+            let others = |text: &str| {
+                let is_other = |line: &&str| !line.is_empty() && !line.starts_with(ATTACHED);
+                text.split('\n').filter(is_other).map(str::trim).collect::<String>()
+            };
+            prop_assert_eq!(others(&unmarked(&row(count), &text)), others(&text));
+        }
+
+        /// What Hermes makes of any words and pictures comes back without its lines.
+        #[test]
+        fn joined_messages_with_pictures_keep_their_words(
+            messages in proptest::collection::vec((random::text(&["é", "\n\n", "[image]", " "]), 0..3_usize), 2..4),
+        ) {
+            let mut next = 0;
+            let (mut parts, mut words) = (Vec::new(), Vec::new());
+            for (text, pictures) in &messages {
+                let text = format!("a{}b", text);
+                let names: Vec<_> = (0..*pictures).map(|_| { next += 1; format!("image {next}") }).collect();
+                words.push(text.clone());
+                parts.push(if names.is_empty() { text } else { format!("{text}\n{}", attached(&names.join(", "))) });
+            }
+            let files: String = (0..next).map(|it| format!("\n@image:/{it}.png")).collect();
+            let text = format!("{}{files}", parts.join("\n\n"));
+            prop_assert_eq!(unmarked(&row(messages.len()), &text), format!("{}{files}", words.join("\n\n")));
         }
 
         #[test]
