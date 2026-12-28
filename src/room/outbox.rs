@@ -192,6 +192,10 @@ impl Outbox {
         self.0.values().filter(|message| message.is_undecided())
     }
 
+    pub fn is_sending(&self) -> bool {
+        self.0.values().any(Message::is_on_its_way)
+    }
+
     /// Takes a new message. There is no space for it while another one is here.
     pub fn start(
         &mut self,

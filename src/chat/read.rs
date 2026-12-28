@@ -120,14 +120,23 @@ impl ChatView {
     fn show(&mut self, opened: Opened, cx: &mut Context<Self>) {
         let Opened { snapshot, subscription, page, events, missed, last_seq, has_gap } = opened;
         self.loading = Loading::Done;
+        let goes_on = std::mem::take(&mut self.goes_on)
+            && !has_gap
+            && snapshot["session_id"] == *self.session_id
+            && !self.transcript.entries().is_empty();
         if let Some(id) = snapshot["session_id"].as_str() {
             self.session_id = ChatId::new(id);
             self.files.update(cx, |files, _| files.set_chat(&self.session_id));
         }
         self.model.open(&snapshot);
-        self.context_read(&snapshot, &page.rows, cx);
+        if !goes_on {
+            self.context_read(&snapshot, &page.rows, cx);
+        }
         self.subscription = subscription.map(Arc::new);
         self.look_after(&snapshot, cx);
+        if goes_on {
+            return self.take_new(&snapshot, if missed.is_empty() { events } else { missed }, cx);
+        }
         self.answering = None;
         self.is_stopping = false;
         self.queue_error = None;
@@ -191,6 +200,21 @@ impl ChatView {
         }
         // The turn may have ended meanwhile, and nothing else would ask for its rows.
         self.repair(cx);
+    }
+
+    /// Takes `events` as if they came now, of which the chat can know the first ones. All else stays as it is.
+    fn take_new(&mut self, snapshot: &Value, mut events: Vec<Event>, cx: &mut Context<Self>) {
+        let early = std::mem::take(&mut self.early);
+        events.retain(|event| is_new(event, &self.heard));
+        self.receive(&events, cx);
+        self.transcript.take_prompts(snapshot);
+        // The end of `events` can have come live too.
+        let is_new = |event: &&Event| event.is_uncounted() || is_new(event, &self.heard);
+        let early: Vec<_> = early.iter().filter(is_new).cloned().collect();
+        self.receive(&early, cx);
+        self.changed(Vec::new(), cx);
+        self.read_work(cx);
+        self.read_goals(cx);
     }
 
     fn replace_rows(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -394,6 +418,11 @@ fn keep_known(events: &mut Vec<Event>, last_seq: u64) -> u64 {
     let last = later.map(|event| event.seq).fold(last_seq, u64::max);
     events.retain(|event| event.seq <= last);
     last
+}
+
+/// Whether the chat hasn't seen an event yet.
+fn is_new(event: &Event, heard: &Heard) -> bool {
+    heard.as_ref().is_none_or(|(_, seq)| event.seq > *seq)
 }
 
 /// Whether Hermes gave up on sending the events of a chat after the snapshot that knows all up to `last_seq`.
@@ -607,6 +636,27 @@ mod tests {
             }
             chat.join(last, &[], None);
             assert_eq!((chat.phase, chat.queued.len()), (Phase::Idle, 0));
+        }
+    }
+
+    /// The connection is changed at any moment, and Hermes says the rest over the new one.
+    #[test]
+    fn a_chat_with_another_connection_shows_the_same_as_before() {
+        let hermes = hermes();
+        let shown = |chat: &Transcript| {
+            let entries = chat.entries().iter().map(|entry| format!("{:?}", entry.item)).collect::<Vec<_>>();
+            (entries, chat.phase, chat.queued.len(), chat.is_stale)
+        };
+        let mut all = Transcript::default();
+        hermes.events.iter().for_each(|event| _ = all.apply(event));
+        for at in 1..hermes.events.len() {
+            let mut chat = Transcript::default();
+            hermes.events[..at].iter().for_each(|event| _ = chat.apply(event));
+            let heard = Some(("epoch".to_owned(), at as u64));
+            // Hermes repeats all of a running turn, also what was seen.
+            let new = hermes.events.iter().filter(|event| is_new(event, &heard));
+            new.for_each(|event| _ = chat.apply(event));
+            assert_eq!(shown(&chat), shown(&all), "{at}");
         }
     }
 

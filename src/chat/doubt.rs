@@ -78,25 +78,49 @@ fn works(chat: &Transcript) -> bool {
 impl ChatView {
     /// Compares the chat with what Hermes says about those of its profile: `resting` has the ones in which nothing runs
     /// or waits, if Hermes answered. If the chat has missed the end of a turn, it is read again. That never ends a turn,
-    /// and sends nothing.
-    pub fn compare(&mut self, resting: Option<&HashSet<ChatId>>, cx: &mut Context<Self>) {
+    /// and sends nothing. Returns whether it missed one, since Hermes may send nothing more of the chat over this
+    /// connection then.
+    pub fn compare(&mut self, resting: Option<&HashSet<ChatId>>, cx: &mut Context<Self>) -> bool {
         if self.gateway.is_none() || self.key.is_new() {
-            return;
+            return false;
         }
         let now = Instant::now();
         let is_busy = self.loading == Loading::Busy;
         if self.doubt.is_stuck(is_busy, now) {
-            return self.open(cx);
+            self.open(cx);
+            return false;
         }
         // What is on its way isn't known to Hermes yet, or its answer says what became of it.
         if self.loading != Loading::Done || self.sending > 0 || self.is_preparing {
-            return;
+            return false;
         }
         let is_idle = resting.is_some_and(|chats| chats.contains(&self.session_id));
-        if self.doubt.is_wrong(works(&self.transcript), is_idle, now) {
+        let is_wrong = self.doubt.is_wrong(works(&self.transcript), is_idle, now);
+        if is_wrong {
             self.doubt.keeps_place = true;
             self.open(cx);
         }
+        is_wrong
+    }
+
+    /// Whether something would be lost or fail if the chat got another connection now.
+    pub fn needs_connection(&self) -> bool {
+        let is_reading = self.is_connected() && self.loading == Loading::Busy;
+        // Its next command can come at any time.
+        let may_use_computer = self.has_computer() && self.transcript.phase != Phase::Idle;
+        is_reading
+            || may_use_computer
+            || self.is_sending()
+            || self.is_preparing
+            || self.attaching > 0
+            || self.context.is_compressing()
+            || self.goals.is_acting()
+    }
+
+    /// The chat gets another connection, while nothing is wrong with this one that the user could see. So all that the
+    /// chat shows stays, and only what Hermes said in between is added.
+    pub fn goes_on(&mut self) {
+        self.goes_on = true;
     }
 }
 

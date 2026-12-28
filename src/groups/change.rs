@@ -87,6 +87,10 @@ impl Changes {
         self.going.contains_key(room)
     }
 
+    pub fn is_any_going(&self) -> bool {
+        !self.going.is_empty()
+    }
+
     /// Why no message can be sent to a room now: nobody would read it any more, or others than those that the user saw
     /// would be asked. New notes hold from the next message on, so they hold back none.
     fn blocker(&self, room: &RoomId) -> Option<&'static str> {

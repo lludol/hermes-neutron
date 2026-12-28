@@ -838,6 +838,14 @@ impl Groups {
         }
     }
 
+    /// Whether a group is being made or changed, or a message for one is on its way.
+    pub fn is_busy(&self) -> bool {
+        !self.active.is_empty()
+            || self.changes.is_any_going()
+            || self.renewals.values().any(Option::is_none)
+            || self.outbox.is_sending()
+    }
+
     /// When the permission to ask an agent couldn't be renewed. The outer one is missing if that wasn't tried
     /// since, and the inner one while it is.
     pub fn renewal(&self, room: &RoomId, member: &MemberId) -> Option<Option<f64>> {

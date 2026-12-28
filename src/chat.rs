@@ -290,6 +290,8 @@ pub struct ChatView {
     loading: Loading,
     /// Whether Hermes says something else about it.
     doubt: doubt::Doubt,
+    /// The next time that the chat is read, only what is new is added: `ChatView::goes_on`.
+    goes_on: bool,
     /// The stored rows that are shown, as long as nothing else is.
     shown: Option<Page>,
     /// Events that came while the chat was being read.
@@ -497,6 +499,7 @@ impl ChatView {
             last_phase: (Phase::Idle, false),
             loading: Loading::Busy,
             doubt: doubt::Doubt::default(),
+            goes_on: false,
             shown: None,
             early: Vec::new(),
             heard: None,
@@ -618,15 +621,18 @@ impl ChatView {
 
     pub fn connected(&mut self, gateway: Arc<Gateway>, session: Session, cx: &mut Context<Self>) {
         self.resume_access(&gateway, cx);
-        self.files_at.reset();
-        self.commands.reset();
+        if !self.goes_on {
+            // It can be another Hermes now, which can do other things.
+            self.files_at.reset();
+            self.commands.reset();
+            self.side.reset();
+        }
         self.gateway = Some(gateway);
         self.session = Some(session.clone());
         self.files.update(cx, |files, cx| files.connected(session, cx));
         self.problem = None;
         self.saves.reconnected();
         self.has_asked_names = false;
-        self.side.reset();
         self.load_history(cx);
         self.ask_offer(cx);
         self.open(cx);
@@ -669,7 +675,9 @@ impl ChatView {
         self.pause_access(cx);
         self.gateway = None;
         self.subscription = None;
-        self.background.clear();
+        if !self.goes_on {
+            self.background.clear();
+        }
         self.context.stop_asking();
         self.goals.disconnected();
         self.problem = problem;
