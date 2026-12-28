@@ -20,7 +20,7 @@ use crate::{
 };
 use edited::Edited;
 pub use edited::Fate;
-pub use prompt::{Prompt, PromptKind, Secret};
+pub use prompt::{FileChange, Prompt, PromptKind, Secret};
 use queue::is_pushed;
 pub use queue::{Lost, Queued};
 use serde_json::Value;

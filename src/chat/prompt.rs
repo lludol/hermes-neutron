@@ -5,18 +5,24 @@ use super::{
     ChatView,
     answer::Receipt,
     cards::{Asking, card_button, card_buttons, card_id, card_parts, card_title},
-    code, visible,
+    code,
+    pieces::marked_code,
+    visible,
 };
 use crate::{
     effect,
     gateway::Refusal,
     secret::{self, Fields, SecretEvent},
     theme::{Theme, selectable},
-    transcript::{Lost, Prompt, PromptKind, Secret},
+    transcript::{FileChange, Lost, Prompt, PromptKind, Secret},
 };
-use gpui::{AnyElement, Context, Focusable, SharedString, Window, div, prelude::*, rems};
+use gpui::{
+    AnyElement, App, Context, Div, Focusable, HighlightStyle, Hsla, SharedString, Window, div, prelude::*,
+    rems,
+};
 use gpui_kit::component::{Disableable, button::ButtonVariants};
 use serde_json::{Value, json};
+use std::ops::Range;
 
 impl ChatView {
     /// Tells Hermes that the user has seen the lost turn, so that it goes on with what waits.
@@ -174,7 +180,7 @@ impl ChatView {
                 (card_title(secret::title(secret)), content, div().child(fields))
             }
             PromptKind::Command { .. } => return self.command_card(prompt, theme, window, cx),
-            PromptKind::Approval { command, description, facts } => {
+            PromptKind::Approval { command, description, facts, change } => {
                 // To refuse comes last, and not between two ways to agree.
                 let mut choices = prompt.choices.iter().collect::<Vec<_>>();
                 choices.sort_by_key(|choice| *choice == "deny");
@@ -202,12 +208,15 @@ impl ChatView {
                         this.answer(&prompt, "approval.respond", json!({"choice": choice}), cx);
                     })));
                 }
+                let command = match change {
+                    Some(change) => Some(file_change(change, theme, cx)),
+                    None => (!command.is_empty())
+                        .then(|| div().child(code("command", visible(command), theme, cx))),
+                };
                 let content = div()
                     .when(!description.is_empty(), |content| content.child(visible(description)))
                     .children(effect::rows(facts, theme))
-                    .when(!command.is_empty(), |content| {
-                        content.child(code("command", visible(command), theme, cx))
-                    });
+                    .children(command);
                 (card_title("Hermes asks for permission"), Some(content), buttons)
             }
             PromptKind::Schedule { .. } => return self.schedule_card(prompt, theme, window, cx),
@@ -295,5 +304,89 @@ impl ChatView {
             .children(error.map(|error| div().text_xs().text_color(theme.error).child(error)));
         let (content, answers) = (Some(content), Some(card_buttons().child(button)));
         Some(Asking { id, color, title, content, most, answers }.draw(window, cx))
+    }
+}
+
+/// The whole change of a file, so that nobody agrees to what they can't see.
+fn file_change(change: &FileChange, theme: Theme, cx: &App) -> Div {
+    let diff = visible(&change.diff);
+    let marks =
+        line_colors(&diff, theme).into_iter().map(|(line, color)| (line, HighlightStyle::color(color)));
+    let marks = marks.collect();
+    // A path on two lines would look like more than the path.
+    let path = visible(&change.path).replace('\n', "\\u{a}");
+    let partial = "This change is too long to show whole. Its middle is missing.";
+    card_parts()
+        .child(selectable("path", path))
+        .when(change.is_partial, |it| it.child(div().text_color(theme.warning).child(partial)))
+        .child(marked_code("command", diff, marks, theme, cx))
+}
+
+/// The lines of a change that have a color, by the sign they begin with. `diff` is the text as it is shown.
+fn line_colors(diff: &str, theme: Theme) -> Vec<(Range<usize>, Hsla)> {
+    let mut end = 0;
+    let lines = diff.split_inclusive('\n').filter_map(|line| {
+        let start = end;
+        end += line.len();
+        let color = match line {
+            _ if line.starts_with("@@") => theme.muted,
+            _ if line.starts_with('+') => theme.success,
+            _ if line.starts_with('-') => theme.error,
+            _ => return None,
+        };
+        Some((start..start + line.trim_end_matches('\n').len(), color))
+    });
+    lines.collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{random, theme::Palette};
+    use proptest::prelude::*;
+
+    fn theme() -> Theme {
+        Palette::ALL[0].theme(false)
+    }
+
+    /// Each line that has a color, with the color.
+    fn colored(diff: &str) -> Vec<(&str, Hsla)> {
+        line_colors(diff, theme()).into_iter().map(|(range, color)| (&diff[range], color)).collect()
+    }
+
+    #[test]
+    fn lines_have_the_color_of_their_sign() {
+        let Theme { success, error, muted, .. } = theme();
+        let diff = "@@ -1,3 +1,3 @@\n é\n-té\n\n+tea é\n+\n *** Update File: a.md\n \u{22ef}\n+\u{22ef}é";
+        let expected = [
+            ("@@ -1,3 +1,3 @@", muted),
+            ("-té", error),
+            ("+tea é", success),
+            ("+", success),
+            ("+\u{22ef}é", success),
+        ];
+        assert_eq!(colored(diff), expected);
+        assert_eq!(colored(&visible("-a\r\n\u{200b}+b\r+c")), [("-a\\u{d}", error)]);
+        assert_eq!(colored(""), []);
+    }
+
+    proptest! {
+        #[test]
+        fn any_change_can_be_colored(text in random::text(&["\n+", "\n-", "\n@@", "\n ", "+é", "-", "\r", "\u{202e}"])) {
+            let diff = visible(&text);
+            let ranges = line_colors(&diff, theme());
+            let mut end = 0;
+            for (range, _) in &ranges {
+                prop_assert!(end <= range.start && range.start < range.end);
+                // It is a whole line, without its end.
+                let line = diff.get(range.clone());
+                prop_assert!(line.is_some_and(|line| line.starts_with(['+', '-', '@']) && !line.contains('\n')));
+                prop_assert!(range.start == 0 || diff[..range.start].ends_with('\n'));
+                prop_assert!(range.end == diff.len() || diff[range.end..].starts_with('\n'));
+                end = range.end;
+            }
+            let signed = diff.split('\n').filter(|it| ["+", "-", "@@"].iter().any(|sign| it.starts_with(sign)));
+            prop_assert_eq!(ranges.len(), signed.count());
+        }
     }
 }

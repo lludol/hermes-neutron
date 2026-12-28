@@ -582,7 +582,7 @@ impl Palette {
                 error: color(0x9c0a30),
                 warning: color(0x7a4300),
                 highlight: color(0xdf8e1d),
-                success: color(0x007048),
+                success: color(0x006e46),
                 raised: color(0xd6dbe6),
                 code: color(0x6a28cc),
                 is_dark,
@@ -1269,6 +1269,12 @@ mod tests {
             let mut code = SyntaxColors::default();
             theme.color_code(&mut code);
             assert!(contrast(theme.text, theme.raised) >= 9., "{set}");
+            // The lines of a change that Hermes asks about.
+            for (name, color) in [("success", theme.success), ("error", theme.error), ("muted", theme.muted)]
+            {
+                let contrast = contrast(color, theme.raised);
+                assert!(contrast >= 4.5, "{name} on code of {set} has only {contrast:.2}");
+            }
             for name in ["comment", "keyword", "type", "function", "string", "number", "constant", "variable"]
             {
                 let color = code.style(name).and_then(|style| style.color).expect(name);
