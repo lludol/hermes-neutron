@@ -20,7 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | |
 |---|---|
-| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud. Answer questions and permissions. Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
+| **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
 | **Groups** | Talk with agents of several machines, `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud |
@@ -162,7 +162,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `session.mutate` | Editing your last message, or sending it again |
 | `session.context_breakdown`, event `session.usage` | How full the context of a chat is, and what fills it. The first one is asked while its popup is open, and once in the background if the number isn't known |
 | `session.mutate` | Compressing a chat, only after a click on “Compress now”. This has a connection of its own, since Hermes answers nothing else on it meanwhile |
-| `approval.respond`, `clarify.respond` | Permissions, new routines that Hermes suggests, and questions |
+| `approval.respond`, `clarify.respond` | Permissions, with the change of a file (`file_diff`), new routines that Hermes suggests, and questions |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `/api/host-terminal` | A terminal: what you type, what the shell writes, and its size. A socket of its own for each one, which also ends the shell when you close the tab or the app |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |

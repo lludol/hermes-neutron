@@ -25,6 +25,8 @@ pub enum PromptKind {
         description: String,
         /// What it does, as far as Hermes says so.
         facts: Vec<Fact>,
+        /// What it changes in a file. Only Hermes 1.1.2 says so, and `command` is a short form of it then.
+        change: Option<FileChange>,
     },
     /// Hermes wants to save new routines, or to change one. It calls them jobs.
     Schedule {
@@ -46,6 +48,26 @@ pub enum PromptKind {
         /// It is to see the screen, and to use the mouse and the keyboard.
         is_screen: bool,
     },
+}
+
+/// What Hermes wants to change in a file, or in several.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileChange {
+    /// The full path, or all of them with commas between them.
+    pub path: String,
+    /// The changed lines, each with its sign, and without the names of the files above them.
+    pub diff: String,
+    /// Hermes left out the middle, since it was too long.
+    pub is_partial: bool,
+}
+
+impl FileChange {
+    fn parse(value: &Value) -> Option<Self> {
+        let text = |key| Some(string(value, key).to_owned()).filter(|text| !text.trim().is_empty());
+        // If it isn't clear that all is there, the card doesn't look as if it were.
+        let is_partial = !matches!(value["partial"], Value::Null | Value::Bool(false));
+        Some(Self { path: text("path")?, diff: text("diff")?, is_partial })
+    }
 }
 
 /// One of several routines that Hermes wants to save.
@@ -150,6 +172,7 @@ impl Prompt {
                 command: string(value, "command").to_owned(),
                 description: string(value, "description").to_owned(),
                 facts: effect::facts(value),
+                change: FileChange::parse(&value["file_diff"]),
             },
             "clarify" => PromptKind::Question {
                 text: string(value, "question").to_owned(),
@@ -195,6 +218,7 @@ mod tests {
             command: "rm x".into(),
             description: "Why: tea".into(),
             facts: Vec::new(),
+            change: None,
         };
         for extra in
             [json!({}), json!({"approval_kind": "network"}), json!({"approval_kind": "new", "jobs": []})]
@@ -221,6 +245,40 @@ mod tests {
         ];
         for jobs in broken {
             assert_eq!(schedule(jobs.clone()).kind, kind(false, None), "{jobs}");
+        }
+    }
+
+    #[test]
+    fn reads_what_changes_in_a_file() {
+        let change = |file_diff: Value| match approval(json!({"file_diff": file_diff})).kind {
+            PromptKind::Approval { command, change, .. } => {
+                assert_eq!(command, "rm x");
+                change
+            }
+            other => panic!("{other:?}"),
+        };
+        let (path, diff) = ("/srv/app/AGENTS.md", "@@ -1 +1 @@\n-tea\n+té\n");
+        let whole = FileChange { path: path.into(), diff: diff.into(), is_partial: false };
+        let partial = FileChange { is_partial: true, ..whole.clone() };
+        for (value, expected) in [
+            (json!({"path": path, "diff": diff}), Some(&whole)),
+            (json!({"path": path, "diff": diff, "partial": null}), Some(&whole)),
+            (json!({"path": path, "diff": diff, "partial": false}), Some(&whole)),
+            (json!({"path": path, "diff": diff, "partial": true}), Some(&partial)),
+            (json!({"path": path, "diff": diff, "partial": "yes"}), Some(&partial)),
+            (Value::Null, None),
+            (json!(diff), None),
+            (json!([path, diff]), None),
+            (json!({}), None),
+            (json!({"path": path}), None),
+            (json!({"diff": diff}), None),
+            (json!({"path": " \n", "diff": diff}), None),
+            (json!({"path": path, "diff": ""}), None),
+            (json!({"path": path, "diff": " \n"}), None),
+            (json!({"path": [path], "diff": diff}), None),
+            (json!({"path": path, "diff": 1}), None),
+        ] {
+            assert_eq!(change(value.clone()).as_ref(), expected, "{value}");
         }
     }
 

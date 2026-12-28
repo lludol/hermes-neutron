@@ -2,7 +2,9 @@
 
 use super::cards::{Asking, card_buttons, card_title};
 use crate::theme::{Theme, selectable};
-use gpui::{AnyElement, App, Div, Hsla, SharedString, Stateful, Window, div, prelude::*, rems};
+use gpui::{
+    AnyElement, App, Div, HighlightStyle, Hsla, SharedString, Stateful, Window, div, prelude::*, rems,
+};
 use gpui_kit::{
     base::SelectableText,
     component::{
@@ -10,6 +12,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
     },
 };
+use std::ops::Range;
 
 /// A file that goes with the next message.
 pub fn chip(icon: impl IntoElement, name: SharedString, size: Option<SharedString>, theme: Theme) -> Div {
@@ -90,8 +93,20 @@ pub fn code_box(theme: Theme, cx: &gpui::App) -> Div {
 
 /// Text as it is, in a box.
 pub fn code(id: impl Into<gpui::ElementId>, text: String, theme: Theme, cx: &gpui::App) -> Stateful<Div> {
+    marked_code(id, text, Vec::new(), theme, cx)
+}
+
+/// Text as it is, in a box, with colors for parts of it.
+pub fn marked_code(
+    id: impl Into<gpui::ElementId>,
+    text: String,
+    marks: Vec<(Range<usize>, HighlightStyle)>,
+    theme: Theme,
+    cx: &gpui::App,
+) -> Stateful<Div> {
     let id = id.into();
-    code_box(theme, cx).id((id.clone(), "box")).overflow_y_scroll().child(selectable(id, text))
+    let text = selectable(id.clone(), text).highlights(marks);
+    code_box(theme, cx).id((id, "box")).overflow_y_scroll().child(text)
 }
 
 pub fn user_message(
