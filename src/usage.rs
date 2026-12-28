@@ -11,6 +11,8 @@ mod sums;
 mod table;
 pub mod words;
 
+pub use spent::document;
+
 use self::{
     calls::Models,
     chart::Measure,

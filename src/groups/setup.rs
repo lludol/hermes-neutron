@@ -2,7 +2,8 @@
 //!
 //! The machine with the group has to be allowed to ask each agent that is on another one. That one gives a
 //! grant for exactly this group and this agent, and the app carries it over. A grant is a secret: it is only
-//! ever in the memory of the app, for as long as the two calls take.
+//! ever in the memory of the app, for as long as the two calls take. If the machine with the group has saved the other one,
+//! it gets the grant there by itself, and the app never has it.
 //!
 //! Before anything is made, a plan of it is saved, without any grant. If that fails, nothing is made. Whatever ends the work in between, such
 //! as a lost connection or the end of the app, the plan says what may be left, and `clean` removes it. To take
@@ -12,7 +13,7 @@
 use super::rooms::Room;
 use crate::{
     gateway::{Gateway, Refusal},
-    ids::{MemberId, ProfileId, RoomId},
+    ids::{ConnectionId, MemberId, ProfileId, RoomId},
 };
 use anyhow::{Error, Result, anyhow};
 use gpui::SharedString;
@@ -38,7 +39,11 @@ pub trait Calls {
 
 impl Calls for Arc<Gateway> {
     async fn call(&self, method: &str, params: Value) -> Result<Value> {
-        Gateway::call(self, method, params).await
+        match method {
+            // Hermes has to reach other machines for them first.
+            "groups.peer.reachable" | "groups.peer.seat" => Gateway::reach(self, method, params).await,
+            _ => Gateway::call(self, method, params).await,
+        }
     }
 }
 
@@ -77,6 +82,9 @@ pub struct Guest {
     pub member: MemberId,
     pub installation: String,
     pub digest: String,
+    /// The machine that is saved at home, if it joins over that. Otherwise it joins over its public address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<ConnectionId>,
 }
 
 impl Plan {
@@ -145,8 +153,19 @@ pub async fn make<C: Calls>(
         return Err(undo(plan, machines, save, error, None).await);
     };
     for guest in plan.guests.clone() {
-        let result = match machines.get(&guest.place.machine) {
-            Some(lender) => {
+        let result = match (&guest.saved, machines.get(&guest.place.machine)) {
+            (Some(connection), _) => {
+                plan.invited.push(guest.member.clone());
+                match save(plan).await {
+                    // Hermes can fail after it got a grant, so whatever it answers, there may be one.
+                    Ok(()) => seat_saved(home, &room, &guest.member, connection, true).await,
+                    Err(error) => {
+                        plan.invited.retain(|member| *member != guest.member);
+                        Err(error.into())
+                    }
+                }
+            }
+            (None, Some(lender)) => {
                 plan.invited.push(guest.member.clone());
                 let invitation = match save(plan).await {
                     Ok(()) => invite(lender, &guest, &room.key.id, &room.authority, room.epoch).await,
@@ -163,7 +182,7 @@ pub async fn make<C: Calls>(
                     }
                 }
             }
-            None => Err(lost()),
+            (None, None) => Err(lost()),
         };
         if let Err(error) = result {
             return Err(undo(plan, machines, save, error, Some(guest.place)).await);
@@ -191,6 +210,29 @@ async fn undo<C: Calls>(
 pub async fn seat<C: Calls>(home: &C, lender: &C, room: &Room, guest: &Guest, is_first: bool) -> Result<()> {
     let invitation = invite(lender, guest, &room.key.id, &room.authority, room.epoch).await?;
     register(home, room, guest, &invitation, is_first).await
+}
+
+/// The same over a machine that is saved at home. Hermes does all of it, and renews the grant by itself later.
+pub async fn seat_saved<C: Calls>(
+    home: &C,
+    room: &Room,
+    member: &MemberId,
+    connection: &ConnectionId,
+    is_first: bool,
+) -> Result<()> {
+    let params = json!({
+        "profile": room.key.profile, "room_id": room.key.id, "member_id": member, "connection_id": connection,
+    });
+    match home.call("groups.peer.seat", params).await {
+        Ok(answer) if answer["registered"] == true => Ok(()),
+        Ok(_) => Err(anyhow!("Hermes didn't add the agent.")),
+        Err(error) if !error.is::<Refusal>() && is_first => {
+            // The machine may have gone away since, but only an agent that was added has a route over it.
+            let is_it = |route: &Value| route["connection_id"] == **connection;
+            if has_route(home, room, member, is_it).await { Ok(()) } else { Err(error) }
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Carries a grant to the machine with the room.
@@ -266,10 +308,20 @@ async fn invite<C: Calls>(
 }
 
 async fn is_seated<C: Calls>(home: &C, room: &Room, member: &MemberId) -> bool {
+    has_route(home, room, member, |route| route["status"] == "ready").await
+}
+
+/// Whether the room can ask an agent in a way that `is_it`.
+async fn has_route<C: Calls>(
+    home: &C,
+    room: &Room,
+    member: &MemberId,
+    is_it: impl Fn(&Value) -> bool,
+) -> bool {
     let params = json!({"profile": room.key.profile, "room_id": room.key.id});
     let Ok(state) = home.call("groups.state", params).await else { return false };
     let mut routes = state["driver_status"]["peer_routes"].as_array().into_iter().flatten();
-    routes.any(|route| route["member_id"] == **member && route["status"] == "ready")
+    routes.any(|route| route["member_id"] == **member && is_it(route))
 }
 
 /// Takes everything back that there may be of a group. Returns whether nothing is left.
@@ -378,14 +430,18 @@ mod tests {
         calls: Vec<String>,
         /// Calls that fail: their name, and whether the machine did them and only the answer is lost.
         failing: Vec<(&'static str, Fail)>,
+        /// The saved machine over which the agent joined.
+        link: Option<Value>,
         /// The login on the server may never lend its agents.
         refuses_all: bool,
         digest: &'static str,
     }
 
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum Fail {
         Refuse(&'static str),
+        /// Hermes has got a grant by then.
+        RefuseLate(&'static str),
         /// The call doesn't arrive, or its answer doesn't.
         Lose {
             is_done: bool,
@@ -410,6 +466,12 @@ mod tests {
                 );
             }
             let lost = || Err(anyhow!("The connection to Hermes was lost."));
+            if let Some(Fail::RefuseLate(message)) = fail {
+                world.count += 1;
+                let count = world.count;
+                world.grants.push(count);
+                return Err(Refusal { code: 4001, message: message.into(), data: Value::Null }.into());
+            }
             if fail == Some(Fail::Lose { is_done: false }) {
                 return lost();
             }
@@ -445,12 +507,26 @@ mod tests {
                     world.registered = false;
                     json!({"revoked": true})
                 }
+                "groups.peer.seat" => {
+                    let names: Vec<_> = params.as_object().unwrap().keys().map(String::as_str).collect();
+                    assert_eq!(names, ["profile", "room_id", "member_id", "connection_id"]);
+                    world.count += 1;
+                    let count = world.count;
+                    world.grants.push(count);
+                    (world.registered, world.link) = (true, Some(params["connection_id"].clone()));
+                    json!({"registered": true, "mode": "relay"})
+                }
                 "groups.peer.register" => {
                     world.registered = true;
                     json!({"registered": true})
                 }
                 "groups.state" => {
-                    let routes = [json!({"member_id": "hermes-server", "status": "ready"})];
+                    let mut routes = [json!({"member_id": "hermes-server", "status": "ready"})];
+                    if let Some(link) = &world.link {
+                        // Its machine went away right after it joined.
+                        routes[0]["status"] = "offline".into();
+                        routes[0]["connection_id"] = link.clone();
+                    }
                     let routes = if world.registered { &routes[..] } else { &[] };
                     json!({"driver_status": {"peer_routes": routes}})
                 }
@@ -471,6 +547,7 @@ mod tests {
             member: "hermes-server".into(),
             installation: "install:server".into(),
             digest: "d1".into(),
+            saved: None,
         };
         Plan {
             room: "room-1".into(),
@@ -483,6 +560,13 @@ mod tests {
             invited: vec![],
             is_given_up: false,
         }
+    }
+
+    /// The same if the agent joins over a machine that is saved at home.
+    fn saved_plan() -> Plan {
+        let mut plan = plan(true);
+        plan.guests[0].saved = Some("nas".into());
+        plan
     }
 
     /// Makes the group, and returns the plan as it is on the disk then.
@@ -514,6 +598,89 @@ mod tests {
         let world = world.borrow();
         assert_eq!(world.calls, ["groups.create", "groups.peer.invite", "groups.peer.register"]);
         assert!(world.registered && world.grants == [1]);
+    }
+
+    #[test]
+    fn makes_a_group_over_a_saved_machine() {
+        let (world, machines) = world(&[]);
+        let (room, saved) = try_to_make(&saved_plan(), &machines);
+        assert_eq!(&*room.unwrap().key.id, "room-1");
+        assert_eq!(
+            world.borrow().calls,
+            ["groups.create", "groups.peer.seat"],
+            "no grant passes through the app"
+        );
+        assert!(world.borrow().registered && saved.invited == ["hermes-server".into()]);
+    }
+
+    #[test]
+    fn a_failed_seat_over_a_saved_machine_leaves_nothing() {
+        let ways = [
+            vec![("groups.peer.seat", Fail::Refuse("sign_in_required"))],
+            vec![("groups.peer.seat", Fail::RefuseLate("peer_unreachable"))],
+            vec![("groups.peer.seat", LOST)],
+            // It worked, but nobody can say so.
+            vec![("groups.peer.seat", UNHEARD), ("groups.state", LOST)],
+        ];
+        for failing in ways {
+            let (world, machines) = world(&failing);
+            let (result, saved) = try_to_make(&saved_plan(), &machines);
+            assert!(matches!(result, Err(Failure::Undone { is_left: false, .. })), "{failing:?}: {result:?}");
+            assert!(!format!("{result:?}").contains("secret-"));
+            assert!(saved.is_given_up && saved.invited == ["hermes-server".into()], "{failing:?}");
+            let world = world.borrow();
+            assert!(world.rooms.is_empty() && world.grants.is_empty(), "{failing:?}");
+        }
+
+        // What can't be taken back now is on the disk for later.
+        let failing = [("groups.peer.seat", Fail::RefuseLate("unreachable")), ("groups.peer.revoke", LOST)];
+        let (world, machines) = world(&failing);
+        let (result, saved) = try_to_make(&saved_plan(), &machines);
+        assert!(matches!(result, Err(Failure::Undone { is_left: true, .. })), "{result:?}");
+        assert!(!world.borrow().grants.is_empty());
+        assert!(block_on(clean(&saved, &machines)) && world.borrow().grants.is_empty());
+    }
+
+    #[test]
+    fn only_the_answer_of_a_seat_was_lost() {
+        let (fake, machines) = world(&[("groups.peer.seat", UNHEARD)]);
+        assert!(try_to_make(&saved_plan(), &machines).0.is_ok());
+        assert_eq!(fake.borrow().rooms, ["room-1"]);
+
+        // That proves nothing if the agent was there before, or joined in another way.
+        let room = Room { authority: "install:home".into(), epoch: 1, ..crate::groups::rooms::tests::room() };
+        for (link, is_first) in [(json!("nas"), false), (json!("other"), true), (Value::Null, true)] {
+            let (fake, machines) = world(&[("groups.peer.seat", LOST)]);
+            (fake.borrow_mut().registered, fake.borrow_mut().link) = (true, Some(link.clone()));
+            let (member, connection) = ("hermes-server".into(), "nas".into());
+            let seat = seat_saved(&machines["home"], &room, &member, &connection, is_first);
+            assert!(block_on(seat).is_err(), "{link} {is_first}");
+        }
+    }
+
+    #[test]
+    fn asks_for_no_seat_that_it_could_not_save() {
+        let (world, machines) = world(&[]);
+        let count = RefCell::new(0);
+        let save = async |_: &Plan| match count.replace_with(|it| *it + 1) {
+            1 => Err(Unsaved("the disk is full".into())),
+            _ => Ok(()),
+        };
+        let mut plan = saved_plan();
+        let result = block_on(make(&mut plan, &machines, save));
+        assert!(matches!(result, Err(Failure::Undone { is_left: false, .. })), "{result:?}");
+        assert!(plan.invited.is_empty() && world.borrow().rooms.is_empty() && world.borrow().count == 0);
+    }
+
+    #[test]
+    fn an_older_plan_can_still_be_read() {
+        let mut old = serde_json::to_value(saved_plan()).unwrap();
+        old["guests"][0].as_object_mut().unwrap().remove("saved");
+        assert_eq!(serde_json::from_value::<Plan>(old.clone()).unwrap(), plan(true));
+        // An older version of the app reads a plan without saved machines too.
+        assert_eq!(serde_json::to_value(plan(true)).unwrap(), old);
+        let new = saved_plan();
+        assert_eq!(serde_json::from_value::<Plan>(serde_json::to_value(&new).unwrap()).unwrap(), new);
     }
 
     #[test]

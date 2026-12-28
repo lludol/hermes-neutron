@@ -171,7 +171,7 @@ pub(super) struct Home {
 }
 
 /// The short name of a refusal. Some have a sentence as their message.
-fn code(refusal: &Refusal) -> &str {
+pub(super) fn code(refusal: &Refusal) -> &str {
     refusal.data["reason"].as_str().unwrap_or(&refusal.message)
 }
 

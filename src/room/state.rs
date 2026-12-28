@@ -3,8 +3,11 @@
 use crate::{
     chat::Status,
     effect::{self, Fact},
-    groups::rooms::{self, Member},
-    ids::MemberId,
+    groups::{
+        rooms::{self, Member},
+        saved,
+    },
+    ids::{ConnectionId, MemberId},
 };
 use serde_json::Value;
 use std::{collections::HashMap, ops::Range};
@@ -22,6 +25,7 @@ pub struct State {
     /// Hermes says when something changes, so it is hardly ever asked.
     pub has_events: bool,
     routes: HashMap<MemberId, Route>,
+    links: HashMap<MemberId, Link>,
     routing: Routing,
     /// Why the last try to start the agents failed.
     pub error: Option<String>,
@@ -135,6 +139,35 @@ pub enum Route {
     Unreachable,
 }
 
+/// How Hermes reaches a member over a machine that it has saved. It keeps the permission for that itself.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    pub connection: ConnectionId,
+    /// What Hermes calls the reason, if the member can't be asked now.
+    pub reason: String,
+    /// How many questions wait for its machine.
+    pub queued: u64,
+}
+
+impl Link {
+    /// Why the member can't be asked now, and what helps. `home` is the name of the machine with the room.
+    pub fn text(&self, name: &str, route: Route, home: &str) -> String {
+        if route == Route::Expired {
+            return format!("{name} can't answer. {}.", saved::problem(&self.reason, home));
+        }
+        let waiting = match self.queued {
+            0 => "What you ask it waits until then".to_owned(),
+            1 => "One question waits for it".to_owned(),
+            count => format!("{count} questions wait for it"),
+        };
+        match saved::is_away(&self.reason) {
+            true => format!("{name} answers when its machine is back. {waiting}."),
+            // The machine is there, but somebody has to change something on it.
+            false => format!("{name} can't answer. {}. {waiting}.", saved::problem(&self.reason, home)),
+        }
+    }
+}
+
 /// Who answers a message that names nobody.
 #[derive(Clone, Debug, Default, PartialEq)]
 enum Routing {
@@ -160,11 +193,22 @@ impl State {
         });
         let routes = array(&driver["peer_routes"]).into_iter().filter_map(|route| {
             let status = match route["status"].as_str()? {
-                "ready" => Route::Ready,
-                "needs_reauthorization" => Route::Expired,
+                // Hermes connects before each question, which is no problem yet.
+                "ready" | "connecting" => Route::Ready,
+                "needs_reauthorization" | "needs_attention" => Route::Expired,
                 _ => Route::Unreachable,
             };
             Some((MemberId::new(route["member_id"].as_str()?), status))
+        });
+        let links = array(&driver["peer_routes"]).into_iter().filter_map(|route| {
+            let link = Link {
+                connection: ConnectionId::new(
+                    route["connection_id"].as_str().filter(|it| !it.is_empty())?.to_owned(),
+                ),
+                reason: route["reason"].as_str().unwrap_or_default().to_owned(),
+                queued: route["queued"].as_u64().unwrap_or(0),
+            };
+            Some((MemberId::new(route["member_id"].as_str()?), link))
         });
         let routing = match (context["routing"].as_str(), context["lead_member_id"].as_str()) {
             (Some("lead"), Some(lead)) => Routing::Lead(lead.to_owned()),
@@ -180,6 +224,7 @@ impl State {
             most_continues: driver["max_continues"].as_u64().unwrap_or(0),
             has_events: answer["change_events"] == true,
             routes: routes.collect(),
+            links: links.collect(),
             routing,
             error: driver["last_error"].as_str().and_then(rooms::clean),
         }
@@ -190,6 +235,11 @@ impl State {
             None => Route::Ready,
             Some(_) => self.routes.get(&member.id).copied().unwrap_or(Route::Missing),
         }
+    }
+
+    /// The saved machine over which a member joined.
+    pub fn link(&self, member: &MemberId) -> Option<&Link> {
+        self.links.get(member)
     }
 
     /// Who will answer a message, in a few words. Each answer costs money. Whom a message names can ask others
@@ -349,6 +399,35 @@ mod tests {
         let state = State::parse(&json!({"room": {"latest_seq": 1}}));
         assert!(state.status.is_none() && state.most_continues == 0 && !state.has_events);
         assert_eq!(state.route(&members[1]), Route::Missing);
+    }
+
+    #[test]
+    fn reads_how_a_saved_machine_is() {
+        let members = room().members;
+        let state = |route: Value| State::parse(&json!({"driver_status": {"peer_routes": [route]}}));
+        let read = |status: &str, reason: &str, queued: u64| {
+            let route = json!({"member_id": "hermes-server", "status": status, "reason": reason,
+                "connection_id": "nas", "queued": queued});
+            let state = state(route);
+            let (route, link) = (state.route(&members[1]), state.link(&members[1].id).cloned().unwrap());
+            assert_eq!(link.connection, "nas".into());
+            (route, link.text("Ana", route, "Home"))
+        };
+        for status in ["ready", "connecting"] {
+            assert_eq!(read(status, "", 0).0, Route::Ready, "{status}");
+        }
+        let away =
+            (Route::Unreachable, "Ana answers when its machine is back. 2 questions wait for it.".into());
+        assert_eq!(read("offline", "unreachable", 2), away);
+        let (route, text) = read("offline", "execution_policy_unsupported", 0);
+        assert_eq!(route, Route::Unreachable);
+        assert!(text.starts_with("Ana can't answer. Its approvals are off"), "{text}");
+        let text = "Ana can't answer. Sign in to its machine again in Hermes on Home.";
+        assert_eq!(read("needs_attention", "sign_in_required", 0), (Route::Expired, text.into()));
+
+        // One that joined over an address has none.
+        let old = state(json!({"member_id": "hermes-server", "status": "unavailable"}));
+        assert!(old.link(&members[1].id).is_none() && old.route(&members[1]) == Route::Unreachable);
     }
 
     #[test]

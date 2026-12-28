@@ -1,7 +1,8 @@
 //! Where the user chooses who takes part in a new group.
 
 use super::{
-    agents::{Abilities, Agent, Draft, LEAST, MOST, Problem, draft, shorten},
+    agents::{Abilities, Agent, Draft, LEAST, MOST, Problem, draft, shorten, to_ask},
+    saved::{self, Reach, Reaches},
     setup::{Place, Plan},
 };
 use crate::{
@@ -11,7 +12,8 @@ use crate::{
     theme::{Theme, beside_text, icon_slot, loader, profile_dot, profile_hue, title_tooltip},
 };
 use gpui::{
-    Context, Div, Entity, EventEmitter, FontWeight, SharedString, Stateful, Window, div, prelude::*, px, rems,
+    Context, Div, Entity, EventEmitter, FontWeight, SharedString, Stateful, Task, Window, div, prelude::*,
+    px, rems,
 };
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
@@ -41,6 +43,10 @@ pub struct Source {
 pub struct NewGroup {
     agents: Vec<Agent>,
     has_machines: bool,
+    /// The connected machines, which are asked once about those that are saved there. The questions end with the dialog.
+    machines: Vec<(SharedString, Arc<Gateway>)>,
+    reaches: Reaches,
+    asking: Vec<Task<()>>,
     /// The indices of the chosen agents, in the order of the choice.
     picks: Vec<usize>,
     name: Entity<InputState>,
@@ -49,6 +55,8 @@ pub struct NewGroup {
     /// The room of the group that is being made, or that was tried last.
     room: RoomId,
     is_busy: bool,
+    /// What the hint said about the group that is being made. What the machines answer later doesn't change it.
+    made_hint: String,
     error: Option<SharedString>,
     /// The same plan again, since the first try may have made the group.
     again: Option<Plan>,
@@ -119,6 +127,8 @@ impl NewGroup {
         })
         .detach();
         let has_machines = sources.len() > 1;
+        let connected = |source: &Source| Some((source.id.clone(), source.gateway.clone()?));
+        let machines = sources.iter().filter_map(connected).collect();
         let mut agents = Vec::new();
         for source in sources {
             for profile in &source.all {
@@ -142,11 +152,15 @@ impl NewGroup {
         Self {
             agents,
             has_machines,
+            machines,
+            reaches: Reaches::new(),
+            asking: Vec::new(),
             picks: Vec::new(),
             name,
             usual_name: String::new(),
             room: RoomId::default(),
             is_busy: false,
+            made_hint: String::new(),
             error: None,
             again: None,
             tried: HashSet::new(),
@@ -169,11 +183,37 @@ impl NewGroup {
                 if let Some(agent) = this.agents.iter_mut().find(|agent| agent.place == place) {
                     agent.abilities = Some(abilities);
                 }
+                this.ask_about_saved(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Asks the machines that could keep the group which agents they reach over those that are saved there. This waits
+    /// until all agents are known, since only then it's clear who has to be asked about whom.
+    fn ask_about_saved(&mut self, cx: &mut Context<Self>) {
+        if self.agents.iter().any(|agent| agent.abilities.is_none()) {
+            return;
+        }
+        for (machine, gateway) in &self.machines {
+            let Some((installation, profile, others)) = to_ask(&self.agents, machine) else { continue };
+            // Two connections can lead to the same Hermes.
+            if self.reaches.contains_key(&installation) {
+                continue;
+            }
+            self.reaches.insert(installation.clone(), Reach::Asking);
+            let gateway = gateway.clone();
+            self.asking.push(cx.spawn(async move |this, cx| {
+                let reach = saved::ask(&gateway, &profile, &others).await.map_or(Reach::Failed, Reach::Known);
+                this.update(cx, |this, cx| {
+                    this.reaches.insert(installation, reach);
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
     }
 
     /// Whether the user can only wait, or try the same again.
@@ -194,13 +234,14 @@ impl NewGroup {
     }
 
     fn draft(&self) -> Result<Draft, Problem> {
-        draft(&self.agents, &self.picks, &self.tried)
+        draft(&self.agents, &self.picks, &self.tried, &self.reaches)
     }
 
     fn make(&mut self, cx: &mut Context<Self>) {
         if self.is_busy {
             return;
         }
+        self.made_hint = self.hint();
         let plan = match (self.again.take(), self.draft()) {
             (Some(plan), _) => plan,
             (None, Ok(draft)) => {
@@ -257,7 +298,8 @@ impl NewGroup {
             return Some(None);
         }
         let picks: Vec<_> = self.picks.iter().copied().chain([index]).collect();
-        Some(match draft(&self.agents, &picks, &self.tried) {
+        Some(match draft(&self.agents, &picks, &self.tried, &self.reaches) {
+            Err(Problem::Unknown) => return None,
             Ok(_) | Err(Problem::TooFew) => None,
             Err(Problem::TooMany) => Some(format!("A group has at most {MOST} agents")),
             Err(Problem::Never(reason)) => Some(reason),
@@ -271,9 +313,13 @@ impl NewGroup {
         let is_loading = problem.is_none();
         let problem = problem.flatten().map(SharedString::from);
         let can_click = !self.is_fixed() && !is_loading && (problem.is_none() || is_picked);
+        let is_asking = is_loading && agent.abilities.is_some();
         agent_row(index, &agent.place.profile, is_picked, is_loading, problem.clone(), can_click, theme)
             .when(can_click, |row| row.on_click(cx.listener(move |this, _, _, cx| this.toggle(index, cx))))
             .when_some(problem, |row, problem| row.tooltip(title_tooltip(problem)))
+            .when(is_asking, |row| {
+                row.tooltip(title_tooltip("Finding out which machine can reach it".into()))
+            })
     }
 
     /// The agents that can be chosen, by their machines.
@@ -306,6 +352,9 @@ impl NewGroup {
 
     /// Says what is missing, or where the group will be.
     fn hint(&self) -> String {
+        if self.is_fixed() {
+            return self.made_hint.clone();
+        }
         match self.draft() {
             // There is always a line, so that the buttons stay where they are.
             Ok(draft) if draft.guests.is_empty() => "Each of them sees what the others say.".into(),
@@ -315,6 +364,7 @@ impl NewGroup {
             }
             Err(Problem::TooFew) => format!("Choose at least {LEAST} agents."),
             Err(Problem::TooMany) => format!("Choose at most {MOST} agents."),
+            Err(Problem::Unknown) => "Finding out which machine can reach them…".into(),
             Err(Problem::Never(reason)) => format!("{reason}."),
         }
     }

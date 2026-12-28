@@ -79,6 +79,8 @@ ids! {
     RoomId,
     /// An agent in a group. It isn't its profile, since two can have the same one on two machines.
     MemberId,
+    /// A machine that a Hermes has saved, by the name that only this Hermes knows.
+    ConnectionId,
     /// A message in a group. The app makes it, and Hermes takes a message with the same one only once.
     EventId,
     /// The same for a message in a chat.

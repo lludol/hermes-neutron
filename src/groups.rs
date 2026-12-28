@@ -6,6 +6,7 @@ mod members;
 mod new;
 mod notes;
 pub mod rooms;
+pub mod saved;
 pub mod setup;
 
 pub use change::{add_group_menu, ask_to_delete};
@@ -13,7 +14,7 @@ pub use members::what_changed;
 
 use self::{
     agents::{LEAST, MOST},
-    change::Changes,
+    change::{Changes, code},
     new::{NewGroup, NewGroupEvent},
     notes::Notes,
     rooms::{Room, RoomKey, RoomRef},
@@ -24,7 +25,10 @@ use crate::{
     chat::Status,
     gateway::{self, Gateway, Refusal},
     ids::{MemberId, ProfileId, RoomId},
-    room::outbox::{Message, Outbox, Stage, Unsent},
+    room::{
+        outbox::{Message, Outbox, Stage, Unsent},
+        state::Link,
+    },
     seen::{Reading, Seen},
     sidebar::{Sidebar, notice_box},
     store,
@@ -162,6 +166,8 @@ struct Machine {
     can_change_agents: bool,
     /// Whether its groups have a purpose and notes.
     has_notes: bool,
+    /// Whether it can ask agents of the machines that it has saved.
+    asks_saved: bool,
     installation: String,
     rooms: Vec<Room>,
     /// Why the last question failed. The rooms are older then.
@@ -298,6 +304,7 @@ impl Groups {
                 can_change: false,
                 can_change_agents: false,
                 has_notes: false,
+                asks_saved: false,
                 installation: String::new(),
                 rooms: Vec::new(),
                 error: None,
@@ -337,6 +344,11 @@ impl Groups {
         let mut machines = self.machines.iter().filter(|it| !installation.is_empty() && it.gateway.is_some());
         let machine = machines.find(|machine| machine.installation == installation)?;
         Some((machine.id.clone(), machine.gateway.clone()?))
+    }
+
+    /// Whether the machine with a room can look for an agent among the machines that it has saved.
+    pub fn asks_saved(&self, room: &RoomKey) -> bool {
+        self.machines.iter().any(|machine| machine.id == room.machine && machine.asks_saved)
     }
 
     fn gateways(&self) -> Machines<Arc<Gateway>> {
@@ -713,14 +725,19 @@ impl Groups {
         let name = |id: &SharedString| self.name_of(id).unwrap_or_else(|| "the other machine".into());
         let home = name(&plan.home.machine);
         let guest = |guest: &Option<Place>| guest.as_ref().map_or(home.clone(), |it| name(&it.machine));
+        let is_saved = |place: &Option<Place>| {
+            plan.guests.iter().any(|it| it.saved.is_some() && Some(&it.place) == place.as_ref())
+        };
         let text = match &failure {
             Failure::Unknown(error) => {
                 format!("{} The group may be there already. To try again makes no second one.", reason(error))
             }
             Failure::Refused(error) => format!("There is no group. {}", reason(error)),
             Failure::Undone { error, guest: at, is_left, is_noted } => {
-                let why = match error.downcast_ref::<Refusal>().map(|it| it.message.as_str()) {
+                let refused = error.downcast_ref::<Refusal>().map(code);
+                let why = match refused {
                     Some("peer_unreachable") => format!("{home} can't reach {}.", guest(at)),
+                    Some(why) if is_saved(at) => format!("{}: {}.", guest(at), saved::problem(why, &home)),
                     // That was this computer, and none of the machines.
                     _ if error.is::<Unsaved>() => reason(error),
                     _ => format!("{}: {}", guest(at), reason(error)),
@@ -738,8 +755,8 @@ impl Groups {
                 format!("{why} {left}")
             }
         };
-        let is_unreachable = matches!(&failure, Failure::Undone { error, .. }
-            if error.downcast_ref::<Refusal>().is_some_and(|it| it.message == "peer_unreachable"));
+        let is_unreachable = matches!(&failure, Failure::Undone { error, guest, .. }
+            if error.downcast_ref::<Refusal>().is_some_and(|it| is_saved(guest) || code(it) == "peer_unreachable"));
         match (&self.new, self.is_making(&plan, cx)) {
             (Some(new), true) => new.update(cx, |new, cx| {
                 let again = matches!(failure, Failure::Unknown(_)).then(|| plan.clone());
@@ -816,7 +833,7 @@ impl Groups {
     ) -> oneshot::Receiver<()> {
         let key = format!("{}/{member}", room.key.id);
         self.renewals.insert(key.clone(), None);
-        let seat = self.seat(room, member, false, cx);
+        let seat = self.seat(room, member, false, None, cx);
         let this = cx.weak_entity();
         let mut app = cx.to_async();
         let renew = async move {
@@ -832,16 +849,29 @@ impl Groups {
     }
 
     /// Lets a room ask an agent of another machine, because the user wants that, or once more. If it
-    /// `is_first`, the agent isn't in the room yet.
+    /// `is_first`, the agent isn't in the room yet. If it joined over a machine that is saved at the one with the room,
+    /// `link` says over which and why it can't be asked now.
     pub fn seat(
         &self,
         room: Room,
         member: &MemberId,
         is_first: bool,
+        link: Option<Link>,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         let gateways = self.gateways();
         let home = gateways.get(&room.key.machine).cloned();
+        let home_name = self.name_of(&room.key.machine).unwrap_or_else(|| "the machine of the group".into());
+        let plan = self.unfinished.plans.iter().find(|plan| plan.room == room.key.id);
+        let planned = plan.and_then(|plan| plan.guests.iter().find(|guest| guest.member == *member));
+        let is_planned = planned.is_some();
+        let planned = planned.and_then(|guest| guest.saved.clone());
+        // One that was removed there may be saved again, with another id.
+        let known = match &link {
+            Some(link) => (link.reason != "machine_removed").then(|| link.connection.clone()),
+            None => planned.filter(|_| is_first),
+        };
+        let pinned = room.member(member).cloned();
         let guest = room.member(member).and_then(|member| {
             let peer = member.peer.as_ref()?;
             let (machine, _) = self.lender(&peer.installation)?;
@@ -850,14 +880,44 @@ impl Groups {
                 member: member.id.clone(),
                 installation: peer.installation.clone(),
                 digest: peer.digest.clone(),
+                saved: None,
             })
         });
+        // One that was to join over an address still does, if its machine is there.
+        let has_way = known.is_some() || is_planned && link.is_none() && guest.is_some();
+        let looks = !has_way && (is_first || link.is_some()) && self.asks_saved(&room.key);
         cx.spawn(async move |this, cx| {
             let lost = || anyhow::anyhow!("Its machine isn't connected in this app.");
-            let (Some(home), Some(guest)) = (home, guest) else { return Err(lost()) };
+            let (Some(home), Some(pinned)) = (home, pinned) else { return Err(lost()) };
+            let mut connection = known;
+            let mut problem = None;
+            if let (true, Some(peer)) = (looks, &pinned.peer) {
+                let profile = std::slice::from_ref(&pinned.profile);
+                if let Ok(saved) = saved::ask(&home, &room.key.profile, profile).await {
+                    connection =
+                        saved.way(&peer.installation, &pinned.profile).map(|(connection, _)| connection);
+                    problem = Some(saved.problem(&peer.installation, &home_name));
+                }
+            }
+            if let Some(connection) = connection {
+                let seat = setup::seat_saved(&home, &room, &pinned.id, &connection, is_first).await;
+                return seat.map_err(|error| match error.downcast_ref::<Refusal>() {
+                    Some(refusal) => anyhow::anyhow!("{}.", saved::problem(code(refusal), &home_name)),
+                    None => error,
+                });
+            }
+            let problem = problem.map(|problem| anyhow::anyhow!("{problem}."));
+            // One that joined over a saved machine may have no public address.
+            let Some(guest) = guest.filter(|_| link.is_none()) else {
+                return Err(problem.unwrap_or_else(lost));
+            };
             let lender = gateways.get(&guest.place.machine).ok_or_else(lost)?;
             // A failure takes nothing back: the room may still have an older grant that works.
-            setup::seat(&home, lender, &room, &guest, is_first).await?;
+            let seat = setup::seat(&home, lender, &room, &guest, is_first).await;
+            seat.map_err(|error| match error.is::<setup::Changed>() {
+                true => problem.unwrap_or(error),
+                false => error,
+            })?;
             this.update(cx, |this, _| {
                 this.renewals.remove(&format!("{}/{}", room.key.id, guest.member));
                 this.set_seated(&room.key.id, &guest.member);
@@ -1171,6 +1231,7 @@ async fn follow(
                             machine.can_change = change::can_change(&capabilities);
                             machine.can_change_agents = members::can_change(&capabilities);
                             machine.has_notes = notes::has_notes(&capabilities);
+                            machine.asks_saved = agents::asks_saved(&capabilities);
                             // The page is there while the groups are still being read.
                             machine.has_groups.get_or_insert(true);
                             this.clean_up(&id, cx);

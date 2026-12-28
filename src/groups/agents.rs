@@ -1,11 +1,13 @@
 //! Which agents can take part in a new group, and what the group is made of then.
 
 use super::{
+    change::has_method,
     rooms::clean,
+    saved::{Reach, Reaches},
     setup::{Guest, Place},
 };
 use crate::{
-    ids::{MemberId, ProfileId},
+    ids::{ConnectionId, MemberId, ProfileId},
     words,
 };
 use gpui::SharedString;
@@ -83,8 +85,15 @@ pub struct Abilities {
     hosts_guests: bool,
     /// The profiles that can take part in its groups. An older Hermes doesn't say it.
     seats: Option<Vec<String>>,
-    /// What names its abilities if it can take part in a group of another machine, or why it can't.
+    /// What names its abilities if it can take part in a group of another machine over its public address, or why it
+    /// can't.
     guest: Result<String, &'static str>,
+    /// All that it lacks for that is what a saved machine doesn't need.
+    lacks_address: bool,
+    /// Its Hermes knows the link over a saved machine.
+    has_link: bool,
+    /// It can also find out which saved machines it reaches, and add agents of theirs to a group.
+    pub asks_saved: bool,
 }
 
 const UPDATE: &str = "Hermes is too old there";
@@ -96,8 +105,7 @@ pub fn not_seated(profile: &ProfileId) -> String {
 
 impl Abilities {
     pub fn parse(profile: &ProfileId, answer: &Value) -> Self {
-        let knows =
-            |method: &str| answer["methods"].as_array().is_some_and(|it| it.iter().any(|it| it == method));
+        let knows = |method: &str| has_method(answer, method);
         let is_running = answer["driver"] == true;
         let host = match () {
             _ if !knows("groups.create") => Err(UPDATE),
@@ -106,6 +114,13 @@ impl Abilities {
         };
         let seats = answer["seatable_profiles"].as_array();
         let seats = seats.map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+        let has_link = has_link(answer);
+        let guest = guest(profile, answer, knows("groups.peer.invite") && knows("groups.peer.revoke"));
+        // A Hermes with the link has a server of its own for this, so there it means something else.
+        let is_mended = |problem: &str| {
+            let needs_server = !has_link && problem == link_problem("api_server_required");
+            needs_server || problem == link_problem("endpoint_required")
+        };
         Self {
             installation: answer["authority_gateway_id"].as_str().unwrap_or_default().to_owned(),
             host,
@@ -113,9 +128,42 @@ impl Abilities {
                 && knows("groups.peer.register")
                 && knows("groups.disband"),
             seats,
-            guest: guest(profile, answer, knows("groups.peer.invite") && knows("groups.peer.revoke")),
+            lacks_address: guest.as_ref().is_err_and(|problem| is_mended(problem)),
+            guest,
+            has_link,
+            asks_saved: asks_saved(answer),
         }
     }
+
+    /// Whether it can keep a group and ask agents of saved machines for it.
+    fn hosts_saved(&self) -> bool {
+        self.host.is_ok() && self.hosts_guests && self.asks_saved
+    }
+}
+
+fn has_link(answer: &Value) -> bool {
+    answer["features"].as_array().is_some_and(|it| it.iter().any(|it| it == "saved_machine_link"))
+}
+
+/// Whether a Hermes can add agents of the machines that it has saved to a group, from the answer of
+/// `groups.capabilities`. Nothing about that goes to one that doesn't say so.
+pub fn asks_saved(answer: &Value) -> bool {
+    has_link(answer) && has_method(answer, "groups.peer.reachable") && has_method(answer, "groups.peer.seat")
+}
+
+/// What the Hermes of a machine has to be asked about its saved machines: its installation, one of its profiles, and the
+/// profiles of the agents that it may reach there. There is nothing if it can't answer, or if nobody needs it.
+pub fn to_ask(agents: &[Agent], machine: &SharedString) -> Option<(String, ProfileId, Vec<ProfileId>)> {
+    let home = agents.iter().filter(|it| it.place.machine == *machine);
+    let (home, own) = home.filter_map(|it| Some((it, it.abilities()?))).find(|(_, own)| own.hosts_saved())?;
+    let is_other = |it: &&Agent| {
+        let is_other = |it: &Abilities| it.has_link && it.installation != own.installation;
+        !it.is_hidden && it.abilities().is_some_and(is_other)
+    };
+    let mut others: Vec<_> = agents.iter().filter(is_other).map(|it| it.place.profile.clone()).collect();
+    others.sort();
+    others.dedup();
+    (!others.is_empty()).then(|| (own.installation.clone(), home.place.profile.clone(), others))
 }
 
 /// Whether a profile can work for a group of another machine.
@@ -167,6 +215,8 @@ pub fn link_problem(reason: &str) -> &'static str {
 pub enum Problem {
     TooFew,
     TooMany,
+    /// A machine is still being asked whether it can reach them.
+    Unknown,
     /// These agents can't be together.
     Never(String),
 }
@@ -185,7 +235,12 @@ pub struct Draft {
 
 /// Finds out how the picked agents can be in one group. One machine keeps it. Some may have been tried, and
 /// couldn't reach the others.
-pub fn draft(agents: &[Agent], picks: &[usize], tried: &HashSet<SharedString>) -> Result<Draft, Problem> {
+pub fn draft(
+    agents: &[Agent],
+    picks: &[usize],
+    tried: &HashSet<SharedString>,
+    reaches: &Reaches,
+) -> Result<Draft, Problem> {
     let picked: Vec<&Agent> = picks.iter().filter_map(|index| agents.get(*index)).collect();
     let mut machines: Vec<&SharedString> = Vec::new();
     for agent in &picked {
@@ -197,31 +252,74 @@ pub fn draft(agents: &[Agent], picks: &[usize], tried: &HashSet<SharedString>) -
     let count = |machine: &SharedString| picked.iter().filter(|it| it.place.machine == *machine).count();
     machines.sort_by_key(|machine| (tried.contains(*machine), std::cmp::Reverse(count(machine))));
     let mut problem = None;
+    let mut is_unknown = false;
     for machine in machines {
-        match at_home(agents, &picked, machine) {
+        match at_home(agents, &picked, machine, reaches) {
             Ok(_) if picked.len() < LEAST => return Err(Problem::TooFew),
             Ok(_) if picked.len() > MOST => return Err(Problem::TooMany),
             Ok(draft) => return Ok(draft),
+            Err(Problem::Unknown) => is_unknown = true,
             Err(error) => _ = problem.get_or_insert(error),
         }
     }
     // An agent whose own machine can't have it in a group can be a guest, if there is another machine.
-    let is_other = |own: &Abilities| {
-        agents
-            .iter()
-            .filter_map(Agent::abilities)
-            .any(|it| it.installation != own.installation && it.hosts_guests)
-    };
-    let is_guest = |agent: &Agent| agent.abilities().is_some_and(|it| it.guest.is_ok() && is_other(it));
-    match (&picked[..], problem) {
-        ([], _) | (_, None) => Err(Problem::TooFew),
-        ([one], Some(_)) if is_guest(one) => Err(Problem::TooFew),
-        (_, Some(problem)) => Err(Problem::Never(problem)),
+    if let ([one], Some(_)) = (&picked[..], &problem) {
+        let own = one.abilities();
+        let others = agents.iter().filter(|it| {
+            let is_other = |(it, own): (&Abilities, &Abilities)| it.installation != own.installation;
+            it.abilities().is_some_and(|it| it.hosts_guests) && it.abilities().zip(own).is_some_and(is_other)
+        });
+        for home in others {
+            match way(home, one, reaches) {
+                Ok(_) => return Err(Problem::TooFew),
+                Err(error) => is_unknown |= error == Problem::Unknown,
+            }
+        }
     }
+    Err(match problem {
+        _ if is_unknown => Problem::Unknown,
+        Some(problem) => problem,
+        None => Problem::TooFew,
+    })
+}
+
+/// How a machine that keeps a group can ask an agent of another one, and what names the abilities of this agent: over a
+/// machine that is saved there, or else over a public address.
+fn way(home: &Agent, agent: &Agent, reaches: &Reaches) -> Result<(String, Option<ConnectionId>), Problem> {
+    let (Some(keeper), Some(own)) = (home.abilities(), agent.abilities()) else {
+        return Err(Problem::Unknown);
+    };
+    let reach = reaches.get(&keeper.installation).filter(|_| keeper.asks_saved && own.has_link);
+    if let Some(Reach::Known(saved)) = reach
+        && let Some((connection, digest)) = saved.way(&own.installation, &agent.place.profile)
+    {
+        return Ok((digest, Some(connection)));
+    }
+    let problem = match &own.guest {
+        Ok(digest) => return Ok((digest.clone(), None)),
+        Err(problem) => *problem,
+    };
+    let name = &home.machine_name;
+    Err(Problem::Never(match (keeper.asks_saved, own.has_link) {
+        _ if !own.lacks_address => problem.into(),
+        (false, false) => problem.into(),
+        (true, false) => "Its Hermes is too old. Update it there".into(),
+        (false, true) => format!("Hermes on {name} is too old to ask it. Update it there"),
+        (true, true) => match reach {
+            None | Some(Reach::Asking) => return Err(Problem::Unknown),
+            Some(Reach::Failed) => format!("Hermes on {name} didn't say which machines it reaches"),
+            Some(Reach::Known(saved)) => saved.problem(&own.installation, name),
+        },
+    }))
 }
 
 /// The group if this machine keeps it.
-fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Result<Draft, String> {
+fn at_home(
+    agents: &[Agent],
+    picked: &[&Agent],
+    machine: &SharedString,
+    reaches: &Reaches,
+) -> Result<Draft, Problem> {
     // Two connections can lead to the same Hermes.
     let installation = |agent: &Agent| agent.abilities().map(|it| it.installation.clone());
     let own = agents.iter().filter(|it| it.place.machine == *machine).find_map(installation);
@@ -230,13 +328,13 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
     let (local, away): (Vec<&Agent>, Vec<&Agent>) = picked.iter().copied().partition(|agent| is_here(agent));
     for agent in picked {
         if let Some(Err(error)) = &agent.abilities {
-            return Err(error.clone());
+            return Err(Problem::Never(error.clone()));
         }
     }
     // Any profile of the machine can keep it, but one of the agents is what the user expects.
     let others =
         agents.iter().filter(|it| it.place.machine == *machine && !local.iter().any(|l| l.place == it.place));
-    let mut problem = "It isn't known yet whether that works".to_owned();
+    let mut problem = None;
     let mut home = None;
     for agent in local.iter().copied().chain(others) {
         let Some(abilities) = agent.abilities() else { continue };
@@ -255,11 +353,9 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
             }
         };
         // What the first one says is about what the user picked.
-        if problem.starts_with("It isn't known") {
-            problem = error;
-        }
+        problem.get_or_insert(error);
     }
-    let (home, abilities) = home.ok_or(problem)?;
+    let (home, abilities) = home.ok_or_else(|| problem.map_or(Problem::Unknown, Problem::Never))?;
     let mut members = Vec::new();
     let mut guests = Vec::new();
     let mut names = Names::default();
@@ -275,8 +371,8 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
         members.push(member);
     }
     for agent in &away {
-        let Some(own) = agent.abilities() else { return Err("It isn't known yet whether that works".into()) };
-        let digest = own.guest.clone().map_err(str::to_owned)?;
+        let Some(own) = agent.abilities() else { return Err(Problem::Unknown) };
+        let (digest, saved) = way(home, agent, reaches)?;
         let handle = names.add(&agent.place.profile, &slug(&agent.machine_name));
         members.push(json!({
             "member_id": handle, "profile": agent.place.profile, "handle": handle, "display_name": agent.label(),
@@ -291,6 +387,7 @@ fn at_home(agents: &[Agent], picked: &[&Agent], machine: &SharedString) -> Resul
             member: MemberId::new(handle),
             installation: own.installation.clone(),
             digest,
+            saved,
         });
     }
     let labels = picked.iter().map(|agent| match has_guests {
@@ -348,6 +445,7 @@ pub fn shorten(name: &str) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::groups::saved;
 
     /// What a new Hermes says about a profile.
     pub fn answer(installation: &str, profile: &str, seats: &[&str]) -> Value {
@@ -387,7 +485,7 @@ pub mod tests {
     }
 
     fn pick(agents: &[Agent], picks: &[usize]) -> Result<Draft, Problem> {
-        draft(agents, picks, &HashSet::new())
+        draft(agents, picks, &HashSet::new(), &Reaches::new())
     }
 
     fn handles(draft: &Draft) -> Vec<(&str, &str)> {
@@ -424,7 +522,161 @@ pub mod tests {
         assert_eq!((&*most.home.machine, most.guests.len()), ("My Server", 1));
         // The server couldn't reach the other one before.
         let tried = HashSet::from(["My Server".into()]);
-        assert_eq!(super::draft(&all, &[0, 2, 3], &tried).unwrap().home.machine, "Home");
+        assert_eq!(super::draft(&all, &[0, 2, 3], &tried, &Reaches::new()).unwrap().home.machine, "Home");
+    }
+
+    /// What a Hermes says that knows saved machines, and has no public address.
+    fn linked(answer: &mut Value) {
+        answer["features"] = json!(["saved_machine_link"]);
+        let methods = answer["methods"].as_array_mut().unwrap();
+        methods.extend(["groups.peer.reachable".into(), "groups.peer.seat".into()]);
+        answer["room_link"]["catalog"]["link_modes"] = json!(["relay"]);
+        answer["room_link"]["catalog"]["endpoint"] = json!({"available": false, "url": null});
+    }
+
+    fn all_linked() -> Vec<Agent> {
+        agents(|_, _, answer| linked(answer))
+    }
+
+    /// The answer of a home that has saved a machine as `nas`, which lends these profiles.
+    fn reach(home: &str, installation: &str, profiles: &[&str], reason: Option<&str>) -> (String, Reach) {
+        let catalogs: serde_json::Map<_, _> = profiles
+            .iter()
+            .map(|it| (it.to_string(), json!({"catalog_digest": format!("s-{it}")})))
+            .collect();
+        let installation = (!catalogs.is_empty()).then_some(installation);
+        let row = json!({"ready": reason.is_none(), "reason": reason, "installation_id": installation,
+            "catalogs": catalogs});
+        (format!("install:{home}"), Reach::Known(saved::tests::saved(&[("nas", row)], false)))
+    }
+
+    fn pick_with(
+        agents: &[Agent],
+        picks: &[usize],
+        reaches: impl IntoIterator<Item = (String, Reach)>,
+    ) -> Result<Draft, Problem> {
+        draft(agents, picks, &HashSet::new(), &reaches.into_iter().collect())
+    }
+
+    #[test]
+    fn an_agent_can_join_over_a_saved_machine() {
+        let all = all_linked();
+        let reaches = [reach("Home", "install:My Server", &["default"], None)];
+        let draft = pick_with(&all, &[0, 2], reaches.clone()).unwrap();
+        assert_eq!((&*draft.home.machine, draft.guests[0].saved.clone()), ("Home", Some("nas".into())));
+        // It is pinned as the home saw it.
+        assert_eq!(draft.guests[0].digest, "s-default");
+        assert_eq!(draft.members[1]["target"]["capability_digest"], "s-default");
+        assert_eq!(draft.members[1]["target"]["installation_id"], "install:My Server");
+        // Most of them are on the server, but only the other one can reach all of them.
+        let both = [reach("Home", "install:My Server", &["default", "work"], None)];
+        let draft = pick_with(&all, &[2, 3, 0], both).unwrap();
+        assert_eq!((&*draft.home.machine, draft.guests.len()), ("Home", 2));
+
+        // One profile fails there, which says nothing about the other one.
+        let partly = [reach("Home", "install:My Server", &["default"], Some("profile_mismatch"))];
+        assert!(pick_with(&all, &[0, 2], partly.clone()).is_ok());
+        assert!(matches!(pick_with(&all, &[0, 3], partly), Err(Problem::Unknown)), "the server may reach it");
+
+        // The saved machine comes first, also if the agent has an address.
+        let open = agents(|_, _, answer| {
+            let endpoint = answer["room_link"].clone();
+            linked(answer);
+            answer["room_link"] = endpoint;
+        });
+        assert_eq!(pick_with(&open, &[0, 2], reaches).unwrap().guests[0].saved, Some("nas".into()));
+        let draft = pick_with(&open, &[0, 2], []).unwrap();
+        assert_eq!((draft.guests[0].saved.clone(), &*draft.guests[0].digest), (None, "d-default"));
+    }
+
+    #[test]
+    fn a_saved_machine_is_known_by_its_installation_only() {
+        let all = all_linked();
+        // Its id is the name of the machine in this app, but another one answers there.
+        let catalogs = json!({"default": {"catalog_digest": "d"}});
+        let row =
+            json!({"ready": true, "reason": null, "installation_id": "install:other", "catalogs": catalogs});
+        let named = Reach::Known(saved::tests::saved(&[("My Server", row)], false));
+        let none = Reach::Known(saved::tests::saved(&[], false));
+        let reaches = [("install:Home".to_owned(), named), ("install:My Server".to_owned(), none)];
+        let expected = "Its machine isn't saved in Hermes on Home. Save it there";
+        assert_eq!(pick_with(&all, &[0, 2], reaches), Err(Problem::Never(expected.into())));
+    }
+
+    #[test]
+    fn says_what_helps_to_reach_an_agent() {
+        let none = |name: &str| (format!("install:{name}"), Reach::Known(saved::tests::saved(&[], false)));
+        let reason =
+            |agents: &[Agent], reaches: Vec<(String, Reach)>| match pick_with(agents, &[0, 2], reaches) {
+                Err(Problem::Never(reason)) => reason,
+                other => panic!("{other:?}"),
+            };
+        let all = all_linked();
+        let silent = |why| vec![reach("Home", "", &[], Some(why)), none("My Server")];
+        assert_eq!(
+            reason(&all, silent("unreachable")),
+            "Hermes on Home can't reach it now. Is it saved there?"
+        );
+        assert_eq!(
+            reason(&all, silent("sign_in_required")),
+            "Maybe its sign-in ended. Sign in again in Hermes on Home"
+        );
+        // This one is another machine, since the Hermes of the agent is new enough.
+        let other = "Its machine isn't saved in Hermes on Home. Save it there";
+        assert_eq!(reason(&all, silent("member_update_required")), other);
+        let failed = vec![("install:Home".to_owned(), Reach::Failed), none("My Server")];
+        assert_eq!(reason(&all, failed), "Hermes on Home didn't say which machines it reaches");
+
+        // While one is being asked, nothing is said.
+        let asking = vec![none("Home"), ("install:My Server".to_owned(), Reach::Asking)];
+        assert_eq!(pick_with(&all, &[0, 2], asking), Err(Problem::Unknown));
+        assert_eq!(pick_with(&all, &[0, 2], []), Err(Problem::Unknown));
+
+        // One of the two has an older Hermes, without an address.
+        let old = |name: &'static str| {
+            agents(move |machine, _, answer| match machine == name {
+                true => answer["room_link"] = json!({"enabled": false, "reason": "api_server_required"}),
+                false => linked(answer),
+            })
+        };
+        assert_eq!(reason(&old("My Server"), vec![none("Home")]), "Its Hermes is too old. Update it there");
+        assert_eq!(reason(&old("Home"), vec![]), "Hermes on Home is too old to ask it. Update it there");
+        // What else is wrong on its machine isn't mended by that.
+        let off = agents(|machine, _, answer| {
+            linked(answer);
+            if machine == "My Server" {
+                answer["room_link"] = json!({"enabled": false, "reason": "execution_policy_unsupported"});
+            }
+        });
+        assert_eq!(reason(&off, vec![none("My Server")]), link_problem("execution_policy_unsupported"));
+    }
+
+    #[test]
+    fn asks_only_who_can_answer_about_whom_it_helps() {
+        let home = |agents: &[Agent]| to_ask(agents, &"Home".into());
+        let wanted = ("install:Home".to_owned(), "default".into(), vec!["default".into(), "work".into()]);
+        assert_eq!(home(&all_linked()), Some(wanted));
+        // An older one on either side, one without its methods, or nobody else.
+        assert_eq!(home(&agents(|_, _, _| {})), None);
+        for old in ["Home", "My Server"] {
+            let mixed = agents(|machine, _, answer| {
+                if machine != old {
+                    linked(answer)
+                }
+            });
+            assert_eq!(home(&mixed), None, "{old}");
+        }
+        let methods = agents(|_, _, answer| answer["features"] = json!(["saved_machine_link"]));
+        assert_eq!(home(&methods), None);
+        assert_eq!(home(&all_linked()[..2]), None);
+        // Two connections to the same Hermes.
+        let mut same = all_linked();
+        for agent in &mut same[2..] {
+            if let Some(Ok(abilities)) = &mut agent.abilities {
+                abilities.installation = "install:Home".into();
+            }
+        }
+        assert_eq!(home(&same), None);
     }
 
     #[test]
