@@ -228,7 +228,7 @@ impl SettingsView {
         let page = div().flex_1().min_w_0().flex().flex_col();
         match self.page() {
             Page::Machines => page.gap_4().children(self.machines_page(theme, cx)),
-            Page::Chats => page.gap_8().child(chats::steps(theme, cx)).child(self.defaults.clone()),
+            Page::Chats => page.gap_8().child(chats::shown(theme, cx)).child(self.defaults.clone()),
             Page::Appearance => page.children(self.appearance.clone()),
             Page::Computer => page
                 .gap_8()
