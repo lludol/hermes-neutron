@@ -186,7 +186,7 @@ impl ChatView {
     }
 
     /// Whether Hermes still waits for an answer. The click may come from a frame that is out of date.
-    fn is_asked(&self, id: &RequestId) -> bool {
+    pub fn is_asked(&self, id: &RequestId) -> bool {
         self.transcript.prompts.iter().any(|prompt| prompt.id == *id)
     }
 

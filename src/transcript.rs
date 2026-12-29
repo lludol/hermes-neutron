@@ -846,6 +846,11 @@ impl Transcript {
         self.prompts.retain(|it| it.id != *prompt);
     }
 
+    /// The questions for this computer that wait.
+    pub fn commands(&self) -> Vec<RequestId> {
+        self.prompts.iter().filter(|it| it.is_command()).map(|it| it.id.clone()).collect()
+    }
+
     /// Hermes doesn't wait for the answers about this computer any more. Says whether it did for any.
     pub fn forget_commands(&mut self) -> bool {
         self.prompts.extract_if(.., |it| it.is_command()).count() > 0

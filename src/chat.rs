@@ -160,6 +160,8 @@ pub enum ChatEvent {
     Failed,
     /// Hermes waits for the user.
     Asks,
+    /// Hermes asks for this computer, with the question of this id.
+    AsksForComputer(RequestId),
     /// The user wrote something.
     Sent,
     /// A message may not have reached Hermes, and is where the user writes again.
@@ -746,7 +748,7 @@ impl ChatView {
         let mut changes = Vec::new();
         let mut is_ours = false;
         let mut has_work_changed = false;
-        let before = self.turn_status();
+        let before = (self.turn_status(), self.transcript.commands());
         let phase = self.transcript.phase;
         let was_idle = phase == Phase::Idle;
         let was_stopping = self.is_stopping;
@@ -806,8 +808,11 @@ impl ChatView {
         } else if self.model.current.as_ref().map(|it| &it.provider) != provider.as_ref() {
             self.ask_limits(Why::Chosen, cx);
         }
-        match (before, self.turn_status()) {
-            (Status::Idle | Status::Working, Status::Waiting) => cx.emit(ChatEvent::Asks),
+        let after = (self.turn_status(), self.transcript.commands());
+        if let Some(event) = asks(&before, &after) {
+            cx.emit(event);
+        }
+        match (before.0, after.0) {
             (Status::Working | Status::Waiting, Status::Idle) if has_failed => cx.emit(ChatEvent::Failed),
             // The user knows about a stop, and a message that waits starts the next turn at once.
             (Status::Working | Status::Waiting, Status::Idle)
@@ -1566,6 +1571,15 @@ fn with_references(references: &[String], text: &str) -> String {
     format!("{}\n\n{text}", references.join("\n")).trim_end().to_owned()
 }
 
+/// What the user is told if Hermes asks something new. `before` and `after` are the status and the questions for this
+/// computer. Such a question is told also while another one waits, which doesn't change the status.
+fn asks(before: &(Status, Vec<RequestId>), after: &(Status, Vec<RequestId>)) -> Option<ChatEvent> {
+    match after.1.iter().find(|id| !before.1.contains(id)) {
+        Some(id) => Some(ChatEvent::AsksForComputer(id.clone())),
+        None => (before.0 != Status::Waiting && after.0 == Status::Waiting).then_some(ChatEvent::Asks),
+    }
+}
+
 /// What happens to the rows of the list.
 #[derive(Debug, PartialEq)]
 enum Edit {
@@ -1606,8 +1620,8 @@ fn edits(changes: Vec<Change>) -> (Vec<Edit>, BTreeSet<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Attachment, Change, Edit, Quote, Returned, edits};
-    use crate::transcript::{Event, Transcript};
+    use super::{Attachment, Change, ChatEvent, Edit, Quote, Returned, Status, asks, edits};
+    use crate::transcript::{Event, REQUEST, Transcript};
     use serde_json::json;
 
     /// Does with the keys of the entries what the list does with its rows.
@@ -1621,6 +1635,37 @@ mod tests {
             }
         }
         assert_eq!(rows.len(), chat.entries().len());
+    }
+
+    /// Each question for this computer is told by itself, and any other only if nothing waited before.
+    #[test]
+    fn new_questions_are_told_once() {
+        let mut chat = Transcript::default();
+        let mut told = |kind: &str, id: &str, method: &str| {
+            let state = |chat: &Transcript| {
+                let status = if chat.prompts.is_empty() { Status::Working } else { Status::Waiting };
+                (status, chat.commands())
+            };
+            let before = state(&chat);
+            let payload = json!({"id": id, "method": method, "params": {"tool": "terminal", "detail": "ls"}});
+            chat.apply(&Event { kind: kind.into(), payload, ..Event::default() });
+            match asks(&before, &state(&chat)) {
+                Some(ChatEvent::AsksForComputer(id)) => id.to_string(),
+                Some(ChatEvent::Asks) => "something".into(),
+                _ => String::new(),
+            }
+        };
+        let (cancel, computer) = ("request.cancel", "device.authorize");
+        assert_eq!(told(REQUEST, "a", computer), "a");
+        assert_eq!(told(REQUEST, "a", computer), "", "it came twice");
+        assert_eq!(told(REQUEST, "b", computer), "b", "the first one still waits");
+        assert_eq!(told(REQUEST, "c", "sudo"), "");
+        for id in ["b", "a", "c"] {
+            assert_eq!(told(cancel, id, ""), "");
+        }
+        assert_eq!(told(REQUEST, "d", "sudo"), "something");
+        assert_eq!(told(REQUEST, "e", "secret"), "");
+        assert_eq!(told(REQUEST, "f", computer), "f", "a password is asked for already");
     }
 
     /// Hermes gives a pushed message back that this app took for read, and all of it comes at once.
