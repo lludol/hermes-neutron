@@ -147,6 +147,11 @@ const BUSY_WORK_PAUSE: Duration = Duration::from_secs(10);
 /// Many changes of the list at nearly the same time ask once.
 const ASK_DELAY: Duration = Duration::from_millis(300);
 
+/// How long a question for this computer waits until the user is told once more. Hermes gives up after seven minutes.
+const REMINDER: Duration = Duration::from_secs(120);
+
+const ASKS_FOR_COMPUTER: &str = "Hermes asks to use this computer.";
+
 /// How many chats that aren't shown any more are kept, so that the user can come back to them at once.
 const MAX_KEPT: usize = 12;
 
@@ -1306,17 +1311,40 @@ impl Workspace {
                 ChatEvent::Failed if chat.read(cx).stopped() == Some("Limit") => "Hermes reached a limit.",
                 ChatEvent::Failed => "Hermes ran into an error.",
                 ChatEvent::Asks => "Hermes needs your answer.",
+                ChatEvent::AsksForComputer(id) => {
+                    Self::remind(chat, id.clone(), window, cx);
+                    ASKS_FOR_COMPUTER
+                }
                 ChatEvent::AnsweredAside => "Hermes is done with your question on the side.",
             };
-            // Nothing in the list or the tab says it.
-            let is_behind = matches!(event, ChatEvent::AnsweredAside) && !this.is_in_view(chat, cx);
-            if !window.is_window_active() || is_behind {
-                let (tag, title) = (tag(chat.read(cx).key.parts()), chat.read(cx).title().clone());
-                this.notify(tag, title, text, cx);
+            if is_told(event, window.is_window_active(), this.is_in_view(chat, cx)) {
+                this.notify_of(chat, text, cx);
             }
         })
         .detach();
         chat
+    }
+
+    /// Tells the user once more about a question for this computer, if it still waits then and nobody sees it.
+    fn remind(chat: &Entity<ChatView>, id: RequestId, window: &mut Window, cx: &mut Context<Self>) {
+        let chat = chat.downgrade();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(REMINDER).await;
+            this.update_in(cx, |this, window, cx| {
+                let Some(chat) = chat.upgrade().filter(|chat| chat.read(cx).is_asked(&id)) else { return };
+                let event = ChatEvent::AsksForComputer(id);
+                if is_told(&event, window.is_window_active(), this.is_in_view(&chat, cx)) {
+                    this.notify_of(&chat, ASKS_FOR_COMPUTER, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn notify_of(&mut self, chat: &Entity<ChatView>, text: &str, cx: &mut Context<Self>) {
+        let (tag, title) = (tag(chat.read(cx).key.parts()), chat.read(cx).title().clone());
+        self.notify(tag, title, text, cx);
     }
 
     fn is_in_view(&self, chat: &Entity<ChatView>, cx: &App) -> bool {
@@ -1484,6 +1512,14 @@ impl Workspace {
             host.requests.retain(|request| request.payload["id"] != event.payload["id"]);
         }
     }
+}
+
+/// Whether the user gets a notification of what happened in a chat.
+fn is_told(event: &ChatEvent, is_window_active: bool, is_in_view: bool) -> bool {
+    // Somebody waits for these, and the list says it too quietly or not at all.
+    let is_urgent =
+        matches!(event, ChatEvent::Asks | ChatEvent::AsksForComputer(_) | ChatEvent::AnsweredAside);
+    !is_window_active || is_urgent && !is_in_view
 }
 
 /// What Hermes does in its chats, from the answer of `session.active_list`.
@@ -1723,6 +1759,20 @@ mod tests {
         let all = ["idle", "working", "waiting", "starting"].map(|status| chat(status, status));
         assert_eq!(resting(&json!({"sessions": all})), HashSet::from([ChatId::new("idle")]));
         assert!(resting(&json!({"sessions": []})).is_empty() && resting(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn a_question_is_told_unless_its_chat_is_seen() {
+        let urgent = [ChatEvent::Asks, ChatEvent::AsksForComputer("srq-1".into()), ChatEvent::AnsweredAside];
+        for event in urgent {
+            assert!(is_told(&event, true, false), "another chat is in view");
+            assert!(!is_told(&event, true, true));
+            assert!(is_told(&event, false, true) && is_told(&event, false, false));
+        }
+        for event in [ChatEvent::Finished, ChatEvent::Failed, ChatEvent::NotSent] {
+            assert!(!is_told(&event, true, false) && !is_told(&event, true, true));
+            assert!(is_told(&event, false, true) && is_told(&event, false, false));
+        }
     }
 
     #[test]
