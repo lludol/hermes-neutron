@@ -1,8 +1,9 @@
-//! What Hermes says of a task on its kanban board: the notice in the chat that handed it out, and all of it once the
-//! user asks. It knows nothing of the UI or of the connection.
+//! What Hermes says of a task on its kanban board: the call in the chat that hands it out, the notice there when it ends,
+//! and all of it once Hermes is asked. It knows nothing of the UI or of the connection.
 
 use crate::{
     ids::{ChatId, KanbanId, ProfileId},
+    routines::saved::{object, told},
     transcript::{list, one_line, string},
 };
 use serde_json::Value;
@@ -89,6 +90,64 @@ impl State {
     }
 }
 
+/// What a row in a chat says of a task by itself. How the task is now, only Hermes knows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Row<'a> {
+    /// It is missing as long as only the call is known.
+    pub task: Option<&'a KanbanId>,
+    pub board: &'a str,
+    pub title: &'a str,
+    pub assignee: Option<&'a ProfileId>,
+    pub state: Option<State>,
+    pub result: Option<&'a str>,
+}
+
+/// A task that a chat has handed out, from the call of the tool.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Handed {
+    /// Only the answer of the tool has it.
+    pub task: Option<KanbanId>,
+    /// It is mostly empty, and then Hermes takes the board that is in use.
+    board: String,
+    title: String,
+    assignee: Option<ProfileId>,
+}
+
+impl Handed {
+    /// Reads the call, without its answer. A model can call the tool through another one.
+    pub fn parse(name: &str, args: &Value) -> Option<Self> {
+        let args = told(name, args, |name| name == "kanban_create")?;
+        let title = one_line(string(&args, "title"));
+        let some = |key: &str| Some(string(&args, key).trim().to_owned()).filter(|it| !it.is_empty());
+        (!title.is_empty()).then(|| Self {
+            task: None,
+            board: some("board").unwrap_or_default(),
+            title,
+            assignee: some("assignee").map(ProfileId::new),
+        })
+    }
+
+    /// Takes over the answer of `_handle_create` in `tools/kanban_tools.py` of Hermes. Nothing comes of a call that
+    /// failed. The state in it is the one of then, so it isn't kept.
+    pub fn answered(self, answer: &Value) -> Option<Self> {
+        let answer = object(answer);
+        let id = string(&answer, "task_id");
+        let is_done = answer["ok"] == true && !id.is_empty();
+        is_done.then(|| Self { task: Some(KanbanId::new(id.to_owned())), ..self })
+    }
+
+    pub fn row(&self) -> Row<'_> {
+        Row {
+            task: self.task.as_ref(),
+            board: &self.board,
+            title: &self.title,
+            assignee: self.assignee.as_ref(),
+            state: None,
+            result: None,
+        }
+    }
+}
+
 /// What a chat is told when a task that it handed out has ended in some way.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notice {
@@ -105,6 +164,17 @@ pub struct Notice {
 }
 
 impl Notice {
+    pub fn row(&self) -> Row<'_> {
+        Row {
+            task: Some(&self.task),
+            board: &self.board,
+            title: &self.title,
+            assignee: self.assignee.as_ref(),
+            state: Some(self.state),
+            result: self.result.as_deref(),
+        }
+    }
+
     /// Reads the message of Hermes, only if it has exactly this form. Its language can be another one, and then the
     /// message stays as it is.
     pub fn parse(text: &str) -> Option<Self> {
@@ -355,6 +425,80 @@ pub mod tests {
         }
     }
 
+    pub fn call(title: &str) -> Value {
+        json!({"title": title, "assignee": "work", "body": "All of it.", "priority": 2, "parents": ["t_0"]})
+    }
+
+    /// The answer to that call.
+    pub fn created(id: &str) -> Value {
+        json!({"ok": true, "task_id": id, "status": "ready", "workspace_kind": "scratch", "workspace_path": null,
+            "project_id": null, "gated": false, "subscribed": true})
+    }
+
+    fn handed(name: &str, args: &Value, answer: &Value) -> Option<Handed> {
+        Handed::parse(name, args)?.answered(answer)
+    }
+
+    #[test]
+    fn a_call_hands_out_a_task() {
+        let args = call("Paint  the\nfence");
+        let only = Handed::parse("kanban_create", &args).unwrap();
+        let work = ProfileId::from("work");
+        let row = Row {
+            task: None,
+            board: "",
+            title: "Paint the fence",
+            assignee: Some(&work),
+            state: None,
+            result: None,
+        };
+        assert_eq!(only.row(), row);
+        // The state in the answer is the one of then, so the row doesn't have it.
+        let id = KanbanId::from("t_1a2b3c4d");
+        let known = handed("kanban_create", &args, &created("t_1a2b3c4d")).unwrap();
+        assert_eq!(known.row(), Row { task: Some(&id), ..row });
+        let mut gated = created("t_1a2b3c4d");
+        (gated["gated"], gated["gated_by"], gated["status"]) = (json!(true), json!("t_0"), json!("todo"));
+        // Stored answers are text.
+        assert_eq!(handed("kanban_create", &args, &json!(gated.to_string())), Some(known));
+        let mut named = args.clone();
+        (named["board"], named["assignee"]) = (json!(" garden "), Value::Null);
+        let named = Handed::parse("kanban_create", &named).unwrap();
+        assert_eq!((named.row().board, named.row().assignee), ("garden", None));
+    }
+
+    #[test]
+    fn a_call_that_failed_hands_out_nothing() {
+        let args = call("Paint the fence");
+        let wrong = [
+            json!({"error": "assignee is required"}),
+            json!({"error": "assignee is required"}).to_string().into(),
+            json!({"ok": false, "task_id": "t_1"}),
+            json!({"ok": true}),
+            json!({"ok": true, "task_id": 7}),
+            json!("{\"ok\": true, \"task_id\": \"t_1"),
+            json!([]),
+        ];
+        for answer in wrong {
+            assert_eq!(handed("kanban_create", &args, &answer), None, "{answer}");
+        }
+        assert_eq!(Handed::parse("kanban_show", &args), None);
+        assert_eq!(Handed::parse("kanban_create", &json!({"assignee": "work"})), None);
+        assert_eq!(Handed::parse("kanban_create", &Value::Null), None);
+    }
+
+    #[test]
+    fn a_task_can_be_handed_out_through_another_tool() {
+        let call = json!([{"name": "kanban_create", "arguments": call("Paint the fence")}]);
+        let own = json!({"name": "kanban_create", "arguments": call[0]["arguments"].to_string()});
+        for args in [json!({"calls": call}), json!({"calls": call.to_string()}), own] {
+            assert!(handed("tool_call", &args, &created("t_1")).is_some());
+        }
+        // It can't tell which of them the answer is about.
+        assert_eq!(Handed::parse("tool_call", &json!({"calls": [call[0], call[0]]})), None);
+        assert_eq!(Handed::parse("tool_call", &json!({"name": "cronjob", "arguments": call[0]})), None);
+    }
+
     const MARKS: &[&str] = &[
         "[kanban] Task ",
         "t_1a2b3c4d",
@@ -377,6 +521,26 @@ pub mod tests {
         fn random_text_never_panics(text in random::text(MARKS)) {
             Notice::parse(&text);
             State::of_ends(&text);
+        }
+
+        /// The title and the profile are there whole, whatever a model writes.
+        #[test]
+        fn nothing_of_a_call_is_lost(title in random::text(MARKS), assignee in random::text(MARKS)) {
+            let mut args = call(&title);
+            args["assignee"] = json!(assignee);
+            let through = json!({"calls": json!([{"name": "kanban_create", "arguments": args}]).to_string()});
+            let task = Handed::parse("kanban_create", &args);
+            prop_assert_eq!(&task, &Handed::parse("tool_call", &through));
+            match task {
+                Some(task) => {
+                    prop_assert_eq!(task.row().title, one_line(&title));
+                    prop_assert_eq!(task.row().assignee.map_or("", |it| it), assignee.trim());
+                }
+                None => prop_assert!(title.trim().is_empty()),
+            }
+            // As an answer, or as all of the call, such a text is nothing.
+            prop_assert_eq!(handed("kanban_create", &args, &json!(title)), None);
+            prop_assert_eq!(Handed::parse("tool_call", &json!({"calls": title})), None);
         }
 
         /// What is read is all that was written, or the message stays as it is.

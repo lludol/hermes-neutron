@@ -41,7 +41,7 @@ const MAX_HITS: usize = 30;
 const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
 
 /// Hermes has no such task any more, or its kanban plugin is off.
-const NO_TASK: &str =
+pub const NO_TASK: &str =
     "Hermes has no more about this task. It was deleted, or the kanban board is turned off.";
 
 /// Files can be large, and connections slow.

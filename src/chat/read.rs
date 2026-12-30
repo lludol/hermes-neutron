@@ -250,7 +250,8 @@ impl ChatView {
             self.format_first(cx);
         }
         self.expanded.clear();
-        self.expanded.extend(self.tasks.restore(tasks, self.transcript.entries()));
+        self.tasks.restore(tasks, self.transcript.entries());
+        self.tasks.outdate();
         let count = self.transcript.entries().len();
         self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         self.search_again(cx);
@@ -283,10 +284,13 @@ impl ChatView {
                         this.older = page.older;
                         this.shown = None;
                         let count = this.transcript.prepend(&page.rows);
+                        let below = count.checked_sub(1).and_then(|last| this.below(last, cx));
                         this.scroller.update(cx, |scroller, cx| {
                             scroller.prepend(count, cx);
                             // The space above it depends on the entry before.
-                            scroller.remeasure_items(count..count + 1, cx);
+                            for index in [Some(count), below].into_iter().flatten() {
+                                scroller.remeasure_items(index..index + 1, cx);
+                            }
                         });
                         this.find_origin(cx);
                         // The user may have asked for them again, long after the search ended.

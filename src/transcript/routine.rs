@@ -1,9 +1,10 @@
-//! What a chat knows of the routines that Hermes changed in it. Hermes sends the answers of its tools, but its stored
-//! messages have the calls only.
+//! What a chat knows of the routines that Hermes changed in it, and of the tasks that it handed out. Hermes sends the
+//! answers of its tools, but its stored messages have the calls only.
 
 use super::{Item, Transcript, list, string};
 use crate::{
     ids::RoutineId,
+    kanban::{Handed, Row},
     routines::saved::{Call, Saved},
 };
 use serde_json::Value;
@@ -29,10 +30,10 @@ impl Calls {
 
     pub fn place(&mut self, mut item: Item) -> Item {
         if let Item::Tool(tool) = &mut item
-            && tool.routine.is_some()
+            && tool.call.is_some()
             && let Some(known) = self.known.remove(&tool.id)
         {
-            tool.routine = Some(known);
+            tool.call = Some(known);
         }
         self.ask(&mut item);
         item
@@ -41,7 +42,7 @@ impl Calls {
     /// Says which message to ask with, if that isn't known yet.
     pub fn ask(&self, item: &mut Item) {
         if let Item::Tool(tool) = item
-            && let Some(Call::Unanswered { question: question @ None, .. }) = tool.routine.as_deref_mut()
+            && let Some(Call::Unanswered { question: question @ None, .. }) = tool.call.as_deref_mut()
         {
             *question = self.question;
         }
@@ -54,8 +55,8 @@ impl Transcript {
             Item::Tool(tool) => Some(tool),
             _ => None,
         });
-        let calls = tools.filter_map(|tool| Some((tool.id.clone(), tool.routine.clone()?)));
-        calls.filter(|(id, call)| !id.is_empty() && matches!(**call, Call::Known(_))).collect()
+        let calls = tools.filter_map(|tool| Some((tool.id.clone(), tool.call.clone()?)));
+        calls.filter(|(id, call)| !id.is_empty() && !matches!(**call, Call::Unanswered { .. })).collect()
     }
 
     /// The routines that Hermes changed here, each with the key of its entry.
@@ -75,10 +76,10 @@ impl Transcript {
         let mut changed = Vec::new();
         for entry in &mut self.entries {
             if let Item::Tool(tool) = &mut entry.item
-                && let Some(Call::Unanswered { name, args, .. }) = tool.routine.as_deref()
+                && let Some(Call::Unanswered { name, args, .. }) = tool.call.as_deref()
                 && let Some(answer) = answers.get(&*tool.id).filter(|it| !it.is_null())
             {
-                tool.routine = Call::parse(name, args, answer).map(Box::new);
+                tool.call = Call::parse(name, args, answer).map(Box::new);
                 changed.push(entry.key);
             }
         }
@@ -90,11 +91,31 @@ impl Item {
     /// What Hermes did to a routine here, once that is known.
     pub fn saved(&self) -> Option<&Saved> {
         match self {
-            Self::Tool(tool) => match tool.routine.as_deref()? {
+            Self::Tool(tool) => match tool.call.as_deref()? {
                 Call::Known(saved) => Some(saved),
-                Call::Unanswered { .. } => None,
+                Call::Handed(_) | Call::Unanswered { .. } => None,
             },
             _ => None,
+        }
+    }
+
+    /// The task that Hermes handed out here. As long as the answer isn't known, it can still turn out to have failed.
+    pub fn handed(&self) -> Option<&Handed> {
+        match self {
+            Self::Tool(tool) => match tool.call.as_deref()? {
+                Call::Handed(task) => Some(task),
+                Call::Unanswered { task, .. } => task.as_ref(),
+                Call::Known(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// What this says of a task on the kanban board, if it is a row about one.
+    pub fn task(&self) -> Option<Row<'_>> {
+        match self {
+            Self::Task(notice) => Some(notice.row()),
+            _ => self.handed().map(Handed::row),
         }
     }
 }
@@ -103,6 +124,7 @@ impl Item {
 mod tests {
     use super::*;
     use crate::{
+        kanban::tests as kanban,
         routines::saved::tests::{answer, args},
         transcript::tests::event,
     };
@@ -124,12 +146,12 @@ mod tests {
 
     fn questions(chat: &Transcript) -> Vec<Option<i64>> {
         let calls = chat.entries.iter().filter_map(|entry| match &entry.item {
-            Item::Tool(tool) => tool.routine.as_deref(),
+            Item::Tool(tool) => tool.call.as_deref(),
             _ => None,
         });
         let questions = calls.filter_map(|call| match call {
             Call::Unanswered { question, .. } => Some(*question),
-            Call::Known(_) => None,
+            Call::Known(_) | Call::Handed(_) => None,
         });
         questions.collect()
     }
@@ -147,6 +169,53 @@ mod tests {
         // It stays when the chat is read again.
         chat.replace(&[user(7), call("t1"), call("t2")]);
         assert_eq!((chat.saved_routines().count(), questions(&chat)), (1, vec![Some(7)]));
+    }
+
+    /// The titles of the tasks, and whether Hermes said what it calls them.
+    fn tasks(chat: &Transcript) -> Vec<(&str, bool)> {
+        let tasks = chat.entries.iter().filter_map(|entry| entry.item.handed());
+        tasks.map(|task| (task.row().title, task.row().task.is_some())).collect()
+    }
+
+    fn task_call(id: &str, title: &str) -> Value {
+        json!({"role": "tool", "name": "kanban_create", "tool_call_id": id, "args": kanban::call(title)})
+    }
+
+    #[test]
+    fn a_stored_task_is_there_before_its_answer() {
+        let mut chat = Transcript::default();
+        let rows = [user(7), task_call("t1", "One"), task_call("t2", "Two"), call("t3")];
+        chat.replace(&rows);
+        assert_eq!(tasks(&chat), [("One", false), ("Two", false)]);
+        // One question answers all of them.
+        assert_eq!(questions(&chat), [Some(7); 3]);
+        let answer = |id: &str, content: Value| json!({"role": "tool", "tool_call_id": id, "content": content.to_string()});
+        let failed = json!({"error": "assignee is required"});
+        let answers = json!([answer("t1", kanban::created("t_1")), answer("t2", failed)]);
+        assert_eq!(chat.answer_calls(&answers).len(), 2);
+        assert_eq!((tasks(&chat), questions(&chat)), (vec![("One", true)], vec![Some(7)]));
+        assert_eq!(chat.saved_routines().count(), 0);
+        // What is known stays when the chat is read again.
+        chat.replace(&rows);
+        assert_eq!(tasks(&chat), [("One", true), ("Two", false)]);
+        // The rest of the app takes it for the step that it was.
+        assert!(chat.count_questions() == 1 && !chat.has_failed());
+        assert!(chat.entries.iter().skip(1).all(|entry| crate::quote::Quote::of(entry).is_none()));
+    }
+
+    #[test]
+    fn a_live_task_is_there_once_it_is_handed_out() {
+        let mut chat = Transcript::default();
+        let mut payload = json!({"tool_id": "t1", "name": "kanban_create", "args": kanban::call("One")});
+        chat.apply(&event("tool.start", payload.clone()));
+        assert!(tasks(&chat).is_empty());
+        payload["result"] = kanban::created("t_1");
+        chat.apply(&event("tool.complete", payload.clone()));
+        assert_eq!(tasks(&chat), [("One", true)]);
+        (payload["tool_id"], payload["is_error"]) = (json!("t2"), json!(true));
+        payload["result"] = json!({"error": "no such board"});
+        chat.apply(&event("tool.complete", payload));
+        assert_eq!(tasks(&chat), [("One", true)]);
     }
 
     #[test]

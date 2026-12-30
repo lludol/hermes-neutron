@@ -124,8 +124,8 @@ pub struct Tool {
     /// The arguments and the result.
     pub detail: String,
     pub state: ToolState,
-    /// What it did to a routine.
-    pub routine: Option<Box<Call>>,
+    /// What it did to a routine, or which task it handed out.
+    pub call: Option<Box<Call>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1264,7 +1264,7 @@ impl Tool {
             detail.push_str(&format!("\n{result}"));
         }
         let answer = [&value["result"], &value["content"]].into_iter().find(|it| !it.is_null());
-        let routine = Call::parse(string(value, "name"), &value["args"], answer.unwrap_or(&Value::Null));
+        let call = Call::parse(string(value, "name"), &value["args"], answer.unwrap_or(&Value::Null));
         if detail.len() > MAX_DETAIL {
             detail.truncate(detail.floor_char_boundary(MAX_DETAIL));
             detail.push('…');
@@ -1275,7 +1275,7 @@ impl Tool {
             summary: one_line(string(value, "context")),
             detail: detail.trim().to_owned(),
             state,
-            routine: routine.filter(|_| state != ToolState::Running).map(Box::new),
+            call: call.filter(|_| state != ToolState::Running).map(Box::new),
         }
     }
 }

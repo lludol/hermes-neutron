@@ -44,7 +44,7 @@ const ROW_SPACE: Rems = rems(1.25);
 pub(super) const MAX_FORMATTING: Duration = Duration::from_millis(200);
 
 /// A reply as it is drawn.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Reply {
     /// Long text is split, so that only what is in view has to be laid out.
     pub parts: Rc<[ReplyPart]>,
@@ -65,6 +65,13 @@ pub(super) struct Question {
 }
 
 impl ChatView {
+    /// The next entry below this one that is drawn. Its space depends on what is above it.
+    pub(super) fn below(&self, index: usize, cx: &gpui::App) -> Option<usize> {
+        let shows_steps = Preferences::of(cx).shows_steps;
+        let mut entries = self.transcript.entries().iter().enumerate().skip(index + 1);
+        entries.find(|(_, entry)| is_shown(&entry.item, shows_steps)).map(|(index, _)| index)
+    }
+
     /// Starts to format the replies that are seen first. Long ones are formatted in the background, and
     /// would make the messages jump if they were drawn before.
     pub(super) fn format_first(&mut self, cx: &mut Context<Self>) {
@@ -157,7 +164,6 @@ impl ChatView {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
-        self.follow_task(key, cx);
         self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(index..index + 1, cx));
         cx.notify();
     }
@@ -173,12 +179,12 @@ impl ChatView {
             self.load_older(cx);
         }
         self.format_above(index, cx);
-        self.ask_about_routine(index, cx);
+        self.ask_about_call(index, window.is_window_active(), cx);
         let Some(entry) = self.transcript.entries().get(index) else { return div().into_any_element() };
         let key = entry.key;
         let shows_steps = Preferences::of(cx).shows_steps;
         let saved = entry.item.saved();
-        if !shows_steps && is_step(&entry.item) && saved.is_none() {
+        if !is_shown(&entry.item, shows_steps) {
             let older = if index == 0 { self.older_failure(theme, cx) } else { None };
             return column().children(older).into_any_element();
         }
@@ -245,7 +251,12 @@ impl ChatView {
             Item::Tool(tool) => {
                 let row = shows_steps.then(|| self.tool(index, key, tool, theme, cx));
                 let saved = saved.map(|saved| self.saved_routine(key, saved, theme, cx));
-                div().flex().flex_col().gap_2().children(row).children(saved).into_any_element()
+                let handed = entry.item.handed().map(|task| self.handed(key, task, theme, cx));
+                let content = div().flex().flex_col();
+                // The row of a task is one more line of the list, unless something larger is above it.
+                let has_box = saved.is_some() || self.expanded.contains(&key);
+                let content = content.when(has_box, |it| it.gap_2());
+                content.children(row).children(saved).children(handed).into_any_element()
             }
             Item::Notice(line) | Item::News { line, .. } => {
                 let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
@@ -253,7 +264,7 @@ impl ChatView {
                 let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
                 div().flex().justify_center().child(line).into_any_element()
             }
-            Item::Task(notice) => self.task(index, key, notice, theme, cx),
+            Item::Task(notice) => self.task(key, notice.row(), theme, cx),
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
             Item::Error(text) | Item::Refused { text, .. } => card(theme.error)
                 .flex()
@@ -265,12 +276,13 @@ impl ChatView {
                 .into_any_element(),
         };
         let older = if index == 0 { self.older_failure(theme, cx) } else { None };
-        // Tools and thoughts that follow each other are lines of one list. The space depends on what is
+        // Tools, thoughts and tasks that follow each other are lines of one list. The space depends on what is
         // above and not below, so that a new entry doesn't move the one before it.
         let entries = self.transcript.entries();
         let is_line = |item: &Item| is_step(item) && item.saved().is_none();
         let is_line_here = is_line(&entries[index].item);
-        let is_after_line = shows_steps && index > 0 && is_line(&entries[index - 1].item);
+        let above = entries[..index].iter().rev().find(|entry| is_shown(&entry.item, shows_steps));
+        let is_after_line = above.is_some_and(|entry| is_line(&entry.item));
         let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
         let is_answer = matches!(entries[index].item, Item::Assistant(_));
         let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
@@ -279,9 +291,13 @@ impl ChatView {
             .when(!is_line_here && aloud.is_none(), |it| it.pb_3())
             // Each question starts a new part of the chat.
             .when(is_question && !is_after_line, |it| it.pt_3())
-            // A row with a box below it is still one of the list.
-            .when(!is_step(&entries[index].item) && is_after_line, |it| it.pt_3())
-            .when(is_line_here && self.expanded.contains(&key), |it| it.pb_2())
+            // A row with a box below it is still one of the list, but not a box without its row.
+            .when((!is_step(&entries[index].item) || !shows_steps && !is_line_here) && is_after_line, |it| {
+                it.pt_3()
+            })
+            .when(is_line_here && (self.expanded.contains(&key) || self.tasks.is_unfolded(key)), |it| {
+                it.pb_2()
+            })
             .children(older)
             .map(|it| match self.is_marked(key) {
                 // Around the text, so that nothing moves.
@@ -392,18 +408,19 @@ pub(super) fn step_line(
 ) -> Stateful<Div> {
     let name = div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name);
     let summary = div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary);
-    step_row(id, icon, [name, summary], is_open, theme)
+    step_row(id, icon, [name, summary], Some(is_open), theme)
 }
 
-/// The same with other texts in it.
+/// The same with other texts in it. Without `is_open`, there is nothing to unfold.
 pub(super) fn step_row(
     id: impl Into<ElementId>,
     icon: AnyElement,
     texts: impl IntoIterator<Item = Div>,
-    is_open: bool,
+    is_open: Option<bool>,
     theme: Theme,
 ) -> Stateful<Div> {
-    let chevron = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
+    let chevron = if is_open == Some(true) { IconName::ChevronDown } else { IconName::ChevronRight };
+    let chevron = beside_text().child(Icon::new(chevron).xsmall().text_color(theme.muted));
     div()
         .id(id)
         .flex()
@@ -413,11 +430,11 @@ pub(super) fn step_row(
         .py_0p5()
         .rounded_md()
         .text_xs()
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.hover))
+        .when(is_open.is_some(), |row| row.cursor_pointer().hover(|style| style.bg(theme.hover)))
         .child(icon_slot().child(icon))
         .children(texts)
-        .child(beside_text().child(Icon::new(chevron).xsmall().text_color(theme.muted)))
+        // Its place stays, so that nothing moves once there is something.
+        .child(if is_open.is_some() { chevron } else { chevron.invisible() })
 }
 
 /// Draws a text without files as a reply is drawn.
@@ -502,4 +519,39 @@ impl Reply {
 /// Whether an entry is a thought or a tool call. They are drawn as lines that can be unfolded, or not at all.
 fn is_step(item: &Item) -> bool {
     matches!(item, Item::Tool(_) | Item::Thinking(_))
+}
+
+/// Whether there is something of an entry. A step that changed a routine or handed out a task always shows that.
+fn is_shown(item: &Item, shows_steps: bool) -> bool {
+    shows_steps || !is_step(item) || item.saved().is_some() || item.handed().is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        kanban::tests::{call, created},
+        transcript::Transcript,
+    };
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_task_is_shown_also_without_the_steps() {
+        let tool = |name: &str, args: Value, answer: Value| {
+            let row =
+                json!({"role": "tool", "name": name, "args": args, "tool_call_id": "a", "content": answer});
+            let mut chat = Transcript::default();
+            chat.replace(&[row]);
+            chat.entries()[0].item.clone()
+        };
+        let shown = |item: Item| [false, true].map(|shows_steps| is_shown(&item, shows_steps));
+        let args = || call("Paint the fence");
+        assert_eq!(shown(tool("kanban_create", args(), created("t_1"))), [true, true]);
+        // Its answer isn't known yet.
+        assert_eq!(shown(tool("kanban_create", args(), Value::Null)), [true, true]);
+        assert_eq!(shown(tool("kanban_create", args(), json!({"error": "No"}))), [false, true]);
+        assert_eq!(shown(tool("kanban_show", json!({"task_id": "t_1"}), json!({"ok": true}))), [false, true]);
+        assert_eq!(shown(Item::Thinking("Hm".into())), [false, true]);
+        assert_eq!(shown(Item::Assistant("Yes".into())), [true, true]);
+    }
 }

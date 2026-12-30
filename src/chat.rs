@@ -641,6 +641,7 @@ impl ChatView {
         self.files.update(cx, |files, cx| files.connected(session, cx));
         self.problem = None;
         self.saves.reconnected();
+        self.tasks.outdate();
         self.has_asked_names = false;
         self.load_history(cx);
         self.ask_offer(cx);
@@ -794,6 +795,11 @@ impl ChatView {
             is_ours = true;
             has_failed |= event.kind == "error" || event.payload["status"] == "error";
             changes.extend(self.transcript.apply(event));
+            if event.kind == "message.start"
+                && let Some(Item::Task(notice)) = self.transcript.entries().last().map(|entry| &entry.item)
+            {
+                self.tasks.heard(notice);
+            }
             self.model.follow(event);
             self.follow_context(event);
             self.follow_goals(event, cx);
@@ -874,6 +880,8 @@ impl ChatView {
                 reply.update(text, open_reply == Some(entry.key), cx);
             }
         }
+        let below = updated.iter().filter_map(|index| self.below(*index, cx)).collect::<Vec<_>>();
+        updated.extend(below);
         self.scroller.update(cx, |scroller, cx| {
             for index in updated {
                 scroller.remeasure_items(index..index + 1, cx);
