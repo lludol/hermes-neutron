@@ -1291,6 +1291,7 @@ impl Workspace {
                     return this.sidebar.update(cx, |sidebar, cx| sidebar.opened(&key, cx));
                 }
                 ChatEvent::OpenRoutine(routine) => return this.open_routine(routine, window, cx),
+                ChatEvent::OpenChat(chat) => return this.open(chat, window, cx),
                 ChatEvent::RoutinesChanged => {
                     let machine = chat.read(cx).key.machine.clone();
                     return this.routines.update(cx, |routines, cx| routines.routines_changed(&machine, cx));

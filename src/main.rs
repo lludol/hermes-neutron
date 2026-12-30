@@ -21,6 +21,7 @@ mod history;
 mod ids;
 mod inbox;
 mod joined;
+mod kanban;
 mod layout;
 mod lazy;
 mod limits;

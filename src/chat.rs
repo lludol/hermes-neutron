@@ -14,6 +14,7 @@ mod follow;
 mod goal;
 mod goal_form;
 pub mod guard;
+mod kanban;
 mod limits;
 mod model;
 mod pieces;
@@ -171,6 +172,8 @@ pub enum ChatEvent {
     /// The chat was read, or its access to this computer changed.
     Changed,
     OpenRoutine(RoutineRef),
+    /// The user wants to see the chat that worked on a task.
+    OpenChat(ChatRef),
     /// The user undid a routine here, which Hermes doesn't announce for each profile.
     RoutinesChanged,
     /// The user typed a command for something outside of the chat.
@@ -282,6 +285,8 @@ pub struct ChatView {
     picker: Option<Entity<ModelPicker>>,
     /// Entries whose details are shown.
     expanded: HashSet<u64>,
+    /// What is known of the tasks among them.
+    tasks: kanban::Tasks,
     scroller: Entity<MessageScrollerState>,
     messages: Entity<Messages>,
     /// Since when the first messages wait until their text is formatted.
@@ -419,6 +424,7 @@ impl ChatView {
             // The steps take space or not, and the text may have another size.
             this.replies.values().for_each(|reply| reply.heights.borrow_mut().forget_all());
             this.plan.forget_heights();
+            this.tasks.forget_heights();
             this.side.forget_heights();
             this.scroller.update(cx, |scroller, cx| scroller.remeasure(cx));
             cx.notify();
@@ -494,6 +500,7 @@ impl ChatView {
             catalog: None,
             picker: None,
             expanded: HashSet::new(),
+            tasks: kanban::Tasks::default(),
             scroller,
             messages,
             formatting: None,

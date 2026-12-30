@@ -4,7 +4,7 @@ use crate::{
     aside::{About, Aside},
     config::{Config, is_local},
     files::Transfer,
-    ids::{ChatId, ProfileId},
+    ids::{ChatId, KanbanId, ProfileId},
     joined,
     projects::Location,
     refs,
@@ -39,6 +39,10 @@ const MAX_HITS: usize = 30;
 /// Runs that nobody chats in: editors, scheduled and scripted runs, and workers. The official app leaves
 /// them out of its list too.
 const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
+
+/// Hermes has no such task any more, or its kanban plugin is off.
+const NO_TASK: &str =
+    "Hermes has no more about this task. It was deleted, or the kanban board is turned off.";
 
 /// Files can be large, and connections slow.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
@@ -393,6 +397,19 @@ impl Client {
         };
         let tags = answer.tags.into_iter().filter_map(|(id, name)| Some((id, Tag::parse(&name)?)));
         Ok(Some(tags.collect()))
+    }
+
+    /// All that Hermes has about a task on its kanban board, or why it doesn't say it. The boards belong to all
+    /// profiles, so none is named.
+    pub fn task(&self, id: &KanbanId, board: &str) -> Result<Result<Value, String>, ureq::Error> {
+        let request = self.agent.get(format!("{}/api/plugins/kanban/tasks/{}", self.url, escape(id)));
+        match request.query("board", board).call() {
+            Err(ureq::Error::StatusCode(403 | 404)) => Ok(Err(NO_TASK.into())),
+            Err(ureq::Error::StatusCode(code)) if code != 401 => {
+                Ok(Err(format!("Hermes couldn't read this task. It failed with the error {code}.")))
+            }
+            answer => answer?.body_mut().read_json().map(Ok),
+        }
     }
 
     fn page(&self, is_archived: bool, limit: usize, offset: usize) -> Result<Page, ureq::Error> {
@@ -996,6 +1013,28 @@ mod tests {
             assert!(requests[0].starts_with("GET /api/sessions/a/mutation-snapshot"));
             assert!(requests[1].starts_with("GET /api/sessions/a?"));
         }
+    }
+
+    #[test]
+    fn a_task_is_read_or_hermes_says_why_not() {
+        let id = "t_1/a".into();
+        let task = json!({"task": {"id": "t_1/a"}});
+        let (client, server) = gateway(vec![(200, task.clone())]);
+        assert_eq!(client.task(&id, "my board").unwrap(), Ok(task));
+        let requests = server.join().unwrap();
+        assert!(requests[0].starts_with("GET /api/plugins/kanban/tasks/t_1%2Fa?board=my%20board "));
+        let read = |status| {
+            let (client, server) = gateway(vec![(status, json!({"detail": "No"}))]);
+            let answer = client.task(&id, "default");
+            server.join().unwrap();
+            answer
+        };
+        // It is gone, or this Hermes has no board, or that is turned off.
+        assert_eq!(read(404).unwrap(), Err(NO_TASK.into()));
+        assert_eq!(read(403).unwrap(), Err(NO_TASK.into()));
+        assert!(read(500).unwrap().unwrap_err().contains("500"));
+        // The app has to sign in again.
+        assert!(matches!(read(401), Err(ureq::Error::StatusCode(401))));
     }
 
     #[test]

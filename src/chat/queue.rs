@@ -279,7 +279,8 @@ impl ChatView {
         let is_open = is_long && self.open_queued.contains(&message.submission);
         let text = if is_open { refs::readable(message.text()) } else { text };
         // What Hermes says is one line, as it is between the messages.
-        let lines = if matches!(message.item, Item::Notice(_) | Item::News { .. }) { 1 } else { 2 };
+        let lines =
+            if matches!(message.item, Item::Notice(_) | Item::News { .. } | Item::Task(_)) { 1 } else { 2 };
         let submission = message.submission.clone();
         let id = message.id.clone();
         // The gateway can't be asked about a message that it doesn't have yet.
