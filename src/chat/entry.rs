@@ -1,6 +1,6 @@
 //! Draws the entries of the chat, and formats the replies before they are drawn, so that the messages don't jump.
 
-use super::{ChatView, card, code, column, user_message};
+use super::{Buttons, ChatView, card, code, column, user_message};
 use crate::{
     find::Searched,
     highlight::{self, Colors},
@@ -39,6 +39,12 @@ const FORMATTED_FIRST: usize = 12_000;
 
 /// The space at both sides of the messages, `px_5`.
 const ROW_SPACE: Rems = rems(1.25);
+
+/// How far the area of an answer that shows its buttons reaches above and below it.
+const BEYOND: Rems = rems(0.625);
+
+/// A tile that is narrower has no space for the buttons of the last message beside its words.
+const NARROW: Rems = rems(18.);
 
 /// How long a chat waits for that at most.
 pub(super) const MAX_FORMATTING: Duration = Duration::from_millis(200);
@@ -210,7 +216,15 @@ impl ChatView {
                 let quote = self.quoted_line(index, theme, cx).map(IntoElement::into_any_element);
                 let reply = self.reply_button(index, cx).filter(|_| text.is_some());
                 let buttons = self.rewrite_buttons(index, cx).into_iter().flatten();
-                let buttons = div().flex().flex_none().children(buttons).children(reply);
+                let copy = self.copy_button(index);
+                let buttons = div().flex().flex_none().children(buttons).children(reply).children(copy);
+                let is_last = self.transcript.last_question().is_some_and(|it| it.0 == index);
+                let is_narrow = self.sizes.width.is_some_and(|it| it < NARROW.to_pixels(window.rem_size()));
+                let buttons = match (is_last, is_narrow) {
+                    (false, _) => Buttons::Beside(buttons),
+                    (true, false) => Buttons::Last(buttons),
+                    (true, true) => Buttons::Below(buttons),
+                };
                 user_message(files, quote, text, Some(buttons), theme).into_any_element()
             }
             Item::Assistant(text) => {
@@ -311,17 +325,37 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// A reply with its button in the space at its left, at its end, where it covers nothing and moves nothing.
+    /// A reply with its buttons in the space at its left, at its end, where they cover nothing and move nothing. That
+    /// space has room for one in width, so they are one above the other.
     fn with_reply_button(&self, index: usize, reply: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let Some(button) = self.reply_button(index, cx) else { return reply };
-        let button = div().absolute().left_0().bottom_0().invisible().child(button);
+        let (copy, button) = (self.copy_button(index), self.reply_button(index, cx));
+        if copy.is_none() && button.is_none() {
+            return reply;
+        }
+        // Two buttons are higher than an answer of one line. So the area that shows them reaches a bit above and below
+        // it, which moves nothing. Nothing is above the first entry, where all of that is below.
+        let shows_steps = Preferences::of(cx).shows_steps;
+        let is_first =
+            !self.transcript.entries().iter().take(index).any(|it| is_shown(&it.item, shows_steps));
+        let (above, below) = match is_first {
+            true => (rems(0.), rems(BEYOND.0 * 2.)),
+            false => (BEYOND, BEYOND),
+        };
+        let buttons = div().flex_none().flex().flex_col().children(copy).children(button);
+        // The space under the buttons gives way to them in a short answer.
+        let column = div().absolute().left_0().top_0().bottom_0().flex().flex_col().justify_end().invisible();
+        let column = column.child(buttons).child(div().h(below).min_h_0());
         div()
             .relative()
             .group("reply")
             .ml(-ROW_SPACE)
             .pl(ROW_SPACE)
+            .mt(-above)
+            .pt(above)
+            .mb(-below)
+            .pb(below)
             .child(reply)
-            .child(button.group_hover("reply", |style| style.visible()))
+            .child(column.group_hover("reply", |style| style.visible()))
             .into_any_element()
     }
 

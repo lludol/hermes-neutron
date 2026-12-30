@@ -46,6 +46,7 @@ Read this before you change what the chat shows for a message or a notice, also 
 - A click on what a message answers goes there only if that message is loaded and it is surely the right one, by its row, or by its words if only one message has them. Otherwise the line takes no click.
 - A question on the side and a command are never a reply: [side.md](side.md), [commands.md](commands.md).
 - Escape ends the change of a message first, and only then takes away what the next one answers. It never touches the words.
+- “Copy” is beside “Reply”, and also where that isn't offered. It copies only what was written: an answer as its Markdown, a message of the user without the lines of its files, and never a name, a time or a quote.
 
 ## The to-do list
 
