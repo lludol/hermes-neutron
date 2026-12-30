@@ -9,6 +9,7 @@ use crate::{
     goal,
     ids::SubmissionId,
     joined::{self, Part},
+    kanban::Notice,
     quote::Quote,
     refs,
 };
@@ -352,6 +353,9 @@ fn items_of(row: &Value) -> Vec<Item> {
         "internal_notification" if !text.is_empty() && row["display_metadata"]["presentation"] == "user" => {
             return vec![Item::Said(text)];
         }
+        "internal_notification" if let Some(notice) = Notice::parse(&text) => {
+            return vec![Item::Task(Box::new(notice))];
+        }
         "content_refused" if !text.is_empty() => {
             let reason = string(&row["display_metadata"]["content_refused"], "notice");
             let reason = if reason.is_empty() { "The model refused this message" } else { reason };
@@ -414,6 +418,14 @@ pub(super) fn said(item: Item) -> Item {
 /// One line of a sensible length, whatever Hermes sends.
 pub(super) fn notice(text: &str) -> Item {
     Item::Notice(limited(text))
+}
+
+/// What a turn is about that starts with the news of a task on the kanban board. Hermes sends its first line as the
+/// words to show, and all of it besides.
+pub(super) fn task(payload: &Value) -> Option<Item> {
+    let is_notice = string(payload, "display_kind") == "internal_notification";
+    let notice = Notice::parse(string(payload, "text").trim()).filter(|_| is_notice)?;
+    Some(Item::Task(Box::new(notice)))
 }
 
 /// What Hermes wrote for its model, as a line about it.

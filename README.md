@@ -21,7 +21,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | | |
 |---|---|
 | **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
-| **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
+| **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. See how a task on the kanban board ended that the chat handed out, with its result, files and comments one click away. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
 | **Groups** | Talk with agents of several machines, also of those without a public address that Hermes has saved (needs Hermes 1.1.2), `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
@@ -61,6 +61,7 @@ Everything that was planned works. What is left waits for something else, or is 
 - When GPUI doesn't need `zbus` 5 any more, or that has a fix for [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724), delete the exception for it in `deny.toml`.
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
 - After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
+- Rows for the tasks on the kanban board that a chat hands out, and for the first message in the chat of a worker, which look like the notice about the end of a task.
 
 #### Not planned
 
@@ -126,6 +127,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `POST /api/webapp/socket-ticket?socket=host-terminal` | A ticket for one connection of a terminal, only after you opened one |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
+| `GET /api/plugins/kanban/tasks/{id}` | All about a task on the kanban board, only when you unfold the notice about it. Without that plugin, the app shows what the notice says |
 
 | WebSocket | For |
 |---|---|

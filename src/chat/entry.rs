@@ -41,7 +41,7 @@ const FORMATTED_FIRST: usize = 12_000;
 const ROW_SPACE: Rems = rems(1.25);
 
 /// How long a chat waits for that at most.
-const MAX_FORMATTING: Duration = Duration::from_millis(200);
+pub(super) const MAX_FORMATTING: Duration = Duration::from_millis(200);
 
 /// A reply as it is drawn.
 #[derive(Default)]
@@ -146,11 +146,7 @@ impl ChatView {
 
     pub(super) fn is_formatting(&mut self, cx: &gpui::App) -> bool {
         let Some(since) = self.formatting else { return false };
-        let is_parsing =
-            |part: &ReplyPart| matches!(part, ReplyPart::Text { state, .. } if state.read(cx).is_parsing());
-        if since.elapsed() < MAX_FORMATTING
-            && self.replies.values().flat_map(|reply| reply.parts.iter()).any(is_parsing)
-        {
+        if since.elapsed() < MAX_FORMATTING && self.replies.values().any(|reply| reply.is_parsing(cx)) {
             return true;
         }
         self.formatting = None;
@@ -161,6 +157,7 @@ impl ChatView {
         if !self.expanded.remove(&key) {
             self.expanded.insert(key);
         }
+        self.follow_task(key, cx);
         self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(index..index + 1, cx));
         cx.notify();
     }
@@ -256,6 +253,7 @@ impl ChatView {
                 let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
                 div().flex().justify_center().child(line).into_any_element()
             }
+            Item::Task(notice) => self.task(index, key, notice, theme, cx),
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
             Item::Error(text) | Item::Refused { text, .. } => card(theme.error)
                 .flex()
@@ -392,6 +390,19 @@ pub(super) fn step_line(
     is_open: bool,
     theme: Theme,
 ) -> Stateful<Div> {
+    let name = div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name);
+    let summary = div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary);
+    step_row(id, icon, [name, summary], is_open, theme)
+}
+
+/// The same with other texts in it.
+pub(super) fn step_row(
+    id: impl Into<ElementId>,
+    icon: AnyElement,
+    texts: impl IntoIterator<Item = Div>,
+    is_open: bool,
+    theme: Theme,
+) -> Stateful<Div> {
     let chevron = if is_open { IconName::ChevronDown } else { IconName::ChevronRight };
     div()
         .id(id)
@@ -405,9 +416,19 @@ pub(super) fn step_line(
         .cursor_pointer()
         .hover(|style| style.bg(theme.hover))
         .child(icon_slot().child(icon))
-        .child(div().flex_none().max_w(rems(16.25)).truncate().font_weight(FontWeight::MEDIUM).child(name))
-        .child(div().flex_1().min_w_0().truncate().text_color(theme.muted).child(summary))
+        .children(texts)
         .child(beside_text().child(Icon::new(chevron).xsmall().text_color(theme.muted)))
+}
+
+/// Draws a text without files as a reply is drawn.
+pub(super) fn text_column(reply: &Reply, theme: Theme) -> LazyColumn {
+    let parts = Rc::clone(&reply.parts);
+    LazyColumn::new(reply.heights.clone(), move |index, window, cx| {
+        let ReplyPart::Text { state, colors, .. } = &parts[index] else { return div().into_any_element() };
+        let text = reply_text(state, colors, theme, window, cx);
+        // As much as between the paragraphs of one text.
+        div().w_full().when(index > 0, |it| it.pt(rems(0.75))).child(text).into_any_element()
+    })
 }
 
 /// Draws a part of a reply.
@@ -425,6 +446,13 @@ pub fn reply_text(
 }
 
 impl Reply {
+    /// Whether some of it is still formatted in the background.
+    pub(super) fn is_parsing(&self, cx: &gpui::App) -> bool {
+        let is_parsing =
+            |part: &ReplyPart| matches!(part, ReplyPart::Text { state, .. } if state.read(cx).is_parsing());
+        self.parts.iter().any(is_parsing)
+    }
+
     /// Shows another text, with the files that it names.
     pub(super) fn update(&mut self, text: &str, is_open: bool, cx: &mut Context<ChatView>) {
         self.set(refs::split_reply(text, is_open), cx);

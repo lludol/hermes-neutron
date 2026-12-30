@@ -232,6 +232,7 @@ impl ChatView {
                 page.rows.iter().any(|row| transcript::is_submission(row, &returned.submission));
         }
         let is_first = self.transcript.entries().is_empty();
+        let tasks = self.tasks.keep(self.transcript.entries());
         self.transcript.replace(&page.rows);
         self.older = page.older.clone();
         self.shown = Some(page);
@@ -249,6 +250,7 @@ impl ChatView {
             self.format_first(cx);
         }
         self.expanded.clear();
+        self.expanded.extend(self.tasks.restore(tasks, self.transcript.entries()));
         let count = self.transcript.entries().len();
         self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         self.search_again(cx);

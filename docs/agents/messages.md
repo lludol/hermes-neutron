@@ -1,6 +1,6 @@
 # Messages, the queue and the to-do list
 
-Read this before you change what the chat shows for a message or a notice, the queue, a reply to one message, or the to-do list.
+Read this before you change what the chat shows for a message or a notice, also about a task on the kanban board, the queue, a reply to one message, or the to-do list.
 
 ## Messages and the queue
 
@@ -13,6 +13,15 @@ Read this before you change what the chat shows for a message or a notice, the q
 - Only the top message of the queue has the arrow that pushes it, so that none is read before an earlier one: the first that wasn't pushed yet (`Transcript::top`). Only the last one has the pencil, since a changed message goes to the end (`Transcript::last`), and one that is still on its way to Hermes counts as behind. If that one can't be pushed or changed, the button is disabled and its tooltip says why, by the rules of `queued_controls` in Hermes. The next message can come under the pointer, so the arrow and each button that cancels one have the `guard` of the cards, with a look for each message, and take no second click of a double click. A change that was begun stays open if others come behind its message, also after a start, and the pencil stays there.
 - A message of the queue that the user changes is cancelled by Hermes, and a new one comes at the end of the queue. The queue, the end of the old one, the start of the new one and the answer can come in any order, and `src/transcript/edited.rs` shows exactly one of the two. What the user wrote is in the message box or in the copy of `src/chat/resend.rs`, which is on the disk before Hermes is asked. If it isn't sure what became of it, the app asks again with the same ids: `src/chat/waiting.rs`. Until Hermes says that it doesn't have the new one, or its queue and the rows of the chat show it, that can't be dismissed, however long it takes, since Enter would send the words once more. If the old one has started, Enter does nothing, and only “Send as new” sends the text.
 - The cells of a table in Markdown have a padding of whole device pixels, `cell_padding` in `src/theme.rs`. GPUI rounds every padding to one, and GPUI Kit sizes the columns with the one that the style names, so any other can break a word before its last letter.
+
+## The notice about a task on the kanban board
+
+- When a task ends that a chat handed out, Hermes writes a text for its model into the chat. `Notice::parse` in `src/kanban.rs` takes it only if it has exactly the form of `build_wake_text` in Hermes, and only where Hermes says that the message is its own. Anything else, such as another language, stays the one line that it was. If Hermes changes the form, change it there and in its tests, and don't make it less strict.
+- For the rest of the app, `Item::Task` is a notice: the search, a reply, Edit and Retry don't know it, and in the queue it is one line.
+- The row says what happened then. The box below it says how the task is now, which can differ, and has only what is known.
+- Hermes is asked each time that a row is unfolded, and never for a closed one: `src/chat/kanban.rs`. Each question has a number, and an answer goes only to the row that still waits for this one. The row stays unfolded when the chat is read again, and isn't asked about again.
+- The board belongs to all profiles, so the request names none.
+- When the height of the box changes, the chat stays where it is, and doesn't follow its end.
 
 ## Reading a chat while Hermes works
 

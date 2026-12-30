@@ -9,6 +9,7 @@ use super::{
 use crate::{
     goal,
     ids::{AdmissionId, SubmissionId},
+    kanban::Notice,
     refs,
 };
 use serde_json::Value;
@@ -64,7 +65,7 @@ impl Queued {
         let item = if string(row, "display_kind") == "hidden" {
             Item::Notice("Setup note".into())
         } else if row["automation"] == Value::Bool(true) {
-            news(&text)
+            Notice::parse(text.trim()).map_or_else(|| news(&text), |notice| Item::Task(Box::new(notice)))
         } else if let Some(typed) = prompted::as_typed(&text).or_else(|| prompted::skill_as_typed(&text)) {
             Item::Said(typed)
         } else {
@@ -95,6 +96,7 @@ impl Queued {
     pub fn text(&self) -> &str {
         match &self.item {
             Item::User(text) | Item::Said(text) | Item::Notice(text) | Item::News { line: text, .. } => text,
+            Item::Task(notice) => &notice.line,
             _ => "",
         }
     }

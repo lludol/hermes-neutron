@@ -14,6 +14,7 @@ use crate::{
     failure::{self, Failure, Turn},
     goal,
     ids::{AdmissionId, ChatId, RequestId, SubmissionId},
+    kanban::Notice,
     quote::Quote,
     refs,
     routines::saved::Call,
@@ -28,7 +29,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub use stored::{
     has_news, has_only_failed, is_submission, last_question, last_row, last_user_message, questions, quote,
 };
-use stored::{live_message, notice, said, with_files};
+use stored::{live_message, notice, said, task, with_files};
 
 /// The most text that a tool call shows when it is open, in bytes.
 const MAX_DETAIL: usize = 16 * 1024;
@@ -102,6 +103,8 @@ pub enum Item {
         /// The start of all that Hermes says about it.
         whole: String,
     },
+    /// A task on the kanban board has ended that this chat handed out.
+    Task(Box<Notice>),
     Error(String),
     /// A provider refused the sign-in that Hermes has for it.
     Refused {
@@ -716,7 +719,7 @@ impl Transcript {
     /// isn't part of it.
     fn end(&self) -> Option<(usize, &Item)> {
         let mut entries = self.entries.iter().enumerate().rev().filter(|_| self.phase == Phase::Idle);
-        let is_notice = |item: &Item| matches!(item, Item::Notice(_) | Item::News { .. });
+        let is_notice = |item: &Item| matches!(item, Item::Notice(_) | Item::News { .. } | Item::Task(_));
         let is_part = |entry: &Entry| !is_notice(&entry.item) && !self.is_result(entry);
         entries.find(|(_, entry)| is_part(entry)).map(|(index, entry)| (index, &entry.item))
     }
@@ -977,6 +980,10 @@ impl Transcript {
                 self.is_stale = true;
                 vec![if is_user { item } else { notice(card) }]
             }
+            Some(Queued { item: item @ Item::Task(_), .. }) => {
+                self.is_stale = true;
+                vec![item]
+            }
             // The queue has only the words of what another app sent.
             Some(Queued { item: Item::User(text), raw, is_listed: true, .. })
                 if live.is_some() && text == raw =>
@@ -989,7 +996,7 @@ impl Transcript {
                 self.is_stale = true;
                 let live = live.filter(|_| is_foreign).unwrap_or_default();
                 self.misses_question = is_user && live.is_empty();
-                if is_user { live } else { vec![notice(card)] }
+                if is_user { live } else { vec![task(payload).unwrap_or_else(|| notice(card))] }
             }
         };
         let is_shown = is_there || !items.is_empty();
@@ -1362,6 +1369,7 @@ pub fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{stored::news, *};
+    use crate::kanban::tests as kanban;
     use serde_json::json;
 
     pub fn event(kind: &str, payload: Value) -> Event {
@@ -1837,6 +1845,62 @@ mod tests {
         chat.prepend(&[json!({"role": "user", "text": "older"})]);
         chat.apply(&info());
         is_right(&chat, &[Item::User("older".into()), said("one"), wake_line(), assistant(words)]);
+    }
+
+    /// The news of a task on the kanban board, as Hermes stores and sends them.
+    #[test]
+    fn a_task_of_the_board_is_a_notice_with_more_in_it() {
+        let text = kanban::message("completed", "Paint the fence", "work", "\nResult: It is green.");
+        let task = || Item::Task(Box::new(Notice::parse(&text).unwrap()));
+        let row = |kind: &str, text: &str, presentation: &str| {
+            let known = json!({"presentation": presentation});
+            json!({"role": "user", "row_id": 3, "text": text, "display_kind": kind, "display_metadata": known})
+        };
+        let read = |row: Value| {
+            let mut chat = Transcript::default();
+            chat.replace(&[json!({"role": "user", "text": "Go on"}), row]);
+            chat
+        };
+        let kind = "internal_notification";
+        let chat = read(row(kind, &text, "notice"));
+        assert_eq!(items(&chat)[1], task());
+        // The rest of the app takes it for the notice that it was.
+        assert_eq!((chat.last_question(), chat.count_questions()), (Some((0, "Go on")), 1));
+        assert!(Quote::of(&chat.entries()[1]).is_none() && !chat.has_failed());
+        // A user can write the same, here or in another chat, and Hermes something else.
+        assert_eq!(items(&read(row("", &text, "")))[1], Item::User(text.clone()));
+        assert_eq!(items(&read(row(kind, &text, "user")))[1], Item::Said(text.clone()));
+        let other = text.replace("Title:", "Titel:");
+        assert_eq!(items(&read(row(kind, &other, "notice")))[1], notice(&other));
+
+        let start = |text: &str| {
+            let words = "[kanban] Task t_1a2b3c4d completed.";
+            let payload = json!({"display_kind": kind, "display_text": words, "text": text});
+            Event { message: Some("id-wake".into()), ..event("message.start", payload) }
+        };
+        let mut chat = Transcript::default();
+        chat.apply(&start(&text));
+        assert_eq!((items(&chat), chat.is_stale), (vec![task()], true));
+        let mut chat = Transcript::default();
+        chat.apply(&start(&other));
+        assert_eq!(items(&chat), [notice("[kanban] Task t_1a2b3c4d completed.")]);
+
+        // It waits until the turn before it ends.
+        let mut waits = wake();
+        waits["text"] = text.as_str().into();
+        let mut chat = working();
+        chat.apply(&running(json!([waits])));
+        assert_eq!(queue(&chat), [("Done: Paint the fence", Some("id-wake"))]);
+        assert!(chat.queued[0].why_not_pushed().is_some());
+        chat.apply(&event("message.complete", json!({"text": "1", "status": "complete"})));
+        chat.apply(&start(&text));
+        assert_eq!((items(&chat).pop(), queue(&chat).len()), (Some(task()), 0));
+        // What the user queued stays theirs.
+        let mut own = waiting("two", "queued");
+        own["text"] = text.as_str().into();
+        let mut chat = working();
+        chat.apply(&running(json!([own])));
+        assert_eq!(chat.queued[0].item, Item::User(text.clone()));
     }
 
     /// Hermes joins messages without news too, and stores them as one.

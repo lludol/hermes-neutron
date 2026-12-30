@@ -4,9 +4,10 @@
 //! What was asked is only here, and never goes into the messages. Closing the card only hides it.
 
 use super::{
-    ChatEvent, ChatView, Loading, Reply, ReplyPart,
+    ChatEvent, ChatView, Loading, Reply,
     cards::{Asking, card_button, card_buttons, card_title},
-    elapsed, reply_text,
+    elapsed,
+    entry::text_column,
 };
 use crate::{
     ago::now,
@@ -14,7 +15,6 @@ use crate::{
     gateway::Refusal,
     highlight,
     ids::TaskId,
-    lazy::LazyColumn,
     refs::{self, Part},
     side::{self, Question, Questions, Receipt, State},
     theme::{Theme, icon_slot, loader, message_box, selectable, side_icon},
@@ -32,7 +32,7 @@ use gpui_kit::component::{
     input::{Escape, InputEvent, TextareaState},
 };
 use serde_json::json;
-use std::{collections::HashMap, rc::Rc};
+use std::collections::HashMap;
 
 /// The id of the card, and of what scrolls in it.
 const CARD: &str = "side";
@@ -552,7 +552,9 @@ impl ChatView {
             State::Failed(why) => {
                 div().text_color(theme.error).child(selectable(("aside-error", key), why.clone()))
             }
-            State::Answered(_) => div().children(self.side.answers.get(&key).map(|it| answer(it, theme))),
+            State::Answered(_) => {
+                div().children(self.side.answers.get(&key).map(|it| text_column(it, theme)))
+            }
         };
         let has_words_only = matches!(question.state, State::Unsure | State::Missed | State::Failed(_));
         let reuse = has_words_only.then(|| {
@@ -582,17 +584,6 @@ impl ChatView {
         self.side_field(window, cx).update(cx, |field, cx| field.set_value(text, window, cx));
         self.open_side(window, cx);
     }
-}
-
-/// An answer, as a reply is drawn.
-fn answer(reply: &Reply, theme: Theme) -> LazyColumn {
-    let parts = Rc::clone(&reply.parts);
-    LazyColumn::new(reply.heights.clone(), move |index, window, cx| {
-        let ReplyPart::Text { state, colors, .. } = &parts[index] else { return div().into_any_element() };
-        let text = reply_text(state, colors, theme, window, cx);
-        // As much as between the paragraphs of one text.
-        div().w_full().when(index > 0, |it| it.pt(rems(0.75))).child(text).into_any_element()
-    })
 }
 
 #[cfg(test)]
