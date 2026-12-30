@@ -1,10 +1,11 @@
 //! Turns the stored rows of a chat into its entries, and finds out what they say about a turn that failed.
 
 use super::{
-    Entry, Item, Tool, ToolState, Transcript, has_failed, list, one_line, plain, prompted, routine::Calls,
-    string,
+    Entry, Item, Tool, ToolState, Transcript, dm::of_hermes, has_failed, list, one_line, plain, prompted,
+    routine::Calls, string,
 };
 use crate::{
+    dm::Letter,
     failure::{Failure, Turn},
     goal,
     ids::SubmissionId,
@@ -29,7 +30,7 @@ impl Transcript {
             _ => None,
         });
         self.read_stored(rows);
-        let mut calls = Calls { known: self.known_calls(), question: None };
+        let mut calls = Calls { known: self.known_calls(), refused: self.refused.clone(), question: None };
         let failed = self.entries.drain(..).rev().find_map(|entry| match entry.item {
             Item::Failure(failure) => Some(failure),
             _ => None,
@@ -75,6 +76,7 @@ impl Transcript {
         }
         waiting.for_each(|result| self.push_result(result));
         self.results = results;
+        self.match_answers();
     }
 
     /// Hermes stores less about the failure of a turn than it said, and sometimes nothing. The failure stays
@@ -128,6 +130,7 @@ impl Transcript {
         {
             *index += count;
         }
+        self.match_answers();
         count
     }
 }
@@ -142,9 +145,12 @@ pub fn last_user_message(rows: &[Value]) -> Option<f64> {
     rows.iter().rev().find(|row| string(row, "role") == "user")?["timestamp"].as_f64()
 }
 
-/// The last message of the user among stored rows, with the gateway's number for it.
+/// The last message of the user among stored rows, with the gateway's number for it. There is none if another agent
+/// wrote one after it.
 pub fn last_question(rows: &[Value]) -> Option<(i64, String)> {
-    rows.iter().rev().find_map(|row| Some((row["row_id"].as_i64()?, questions(row).into_iter().next()?)))
+    let is_letter = |row: &&Value| items_of(row).iter().any(|item| matches!(item, Item::Letter(_)));
+    let newer = rows.iter().rev().take_while(|row| !is_letter(row));
+    newer.into_iter().find_map(|row| Some((row["row_id"].as_i64()?, questions(row).into_iter().next()?)))
 }
 
 /// The messages of the user in a stored row. Hermes can have joined several.
@@ -351,7 +357,7 @@ fn items_of(row: &Value) -> Vec<Item> {
         }
         // A person wrote it somewhere else, such as in the chat of another agent. Only Hermes 1.1.0 says so.
         "internal_notification" if !text.is_empty() && row["display_metadata"]["presentation"] == "user" => {
-            return vec![Item::Said(text)];
+            return vec![of_hermes(Item::Said(text.clone()), &text)];
         }
         "internal_notification" if let Some(notice) = Notice::parse(&text) => {
             return vec![Item::Task(Box::new(notice))];
@@ -365,7 +371,8 @@ fn items_of(row: &Value) -> Vec<Item> {
         }
         _ => {
             let shown = string(&row["display_metadata"], "display_text");
-            return vec![if shown.is_empty() { notice(&brief(&text)) } else { notice(shown) }];
+            let line = if shown.is_empty() { notice(&brief(&text)) } else { notice(shown) };
+            return vec![of_hermes(line, &text)];
         }
     }
     let mut items = Vec::new();
@@ -395,6 +402,9 @@ fn items_of(row: &Value) -> Vec<Item> {
 fn words_of(row: &Value, text: String) -> Vec<Item> {
     let text = joined::unmarked(row, &text).into_owned();
     let Some(parts) = joined::split(row, &text) else {
+        if let Some(letter) = Letter::parse(&text) {
+            return vec![Item::Letter(Box::new(letter))];
+        }
         if let Some(typed) = prompted::as_typed(&text) {
             return vec![Item::Said(typed)];
         }
@@ -402,7 +412,7 @@ fn words_of(row: &Value, text: String) -> Vec<Item> {
     };
     let item = |part| match part {
         Part::User(words) => (!words.is_empty()).then_some(Item::Said(words)),
-        Part::Hermes(text) => Some(news(&text)),
+        Part::Hermes(text) => Some(of_hermes(news(&text), &text)),
     };
     parts.into_iter().filter_map(item).collect()
 }

@@ -76,10 +76,8 @@ impl ChatView {
     /// would make the messages jump if they were drawn before.
     pub(super) fn format_first(&mut self, cx: &mut Context<Self>) {
         let mut length = 0;
-        let replies = self.transcript.entries().iter().rev().filter_map(|entry| match &entry.item {
-            Item::Assistant(text) => Some((entry.key, text.clone())),
-            _ => None,
-        });
+        let replies = self.transcript.entries().iter().rev();
+        let replies = replies.filter_map(|entry| Some((entry.key, entry.item.formatted()?.to_owned())));
         let replies = replies.take_while(|(_, text)| {
             let is_needed = length < FORMATTED_FIRST;
             length += text.len();
@@ -138,12 +136,8 @@ impl ChatView {
         let entries = self.transcript.entries();
         // The steps may be hidden, and then don't fill any space.
         let above = entries[..self.drawn.min(entries.len())].iter().rev().filter(|it| !is_step(&it.item));
-        above.take(FORMATTED_ABOVE).find_map(|entry| match &entry.item {
-            Item::Assistant(text) if !self.replies.contains_key(&entry.key) => {
-                Some((entry.key, text.clone()))
-            }
-            _ => None,
-        })
+        let mut above = above.take(FORMATTED_ABOVE).filter(|entry| !self.replies.contains_key(&entry.key));
+        above.find_map(|entry| Some((entry.key, entry.item.formatted()?.to_owned())))
     }
 
     pub(super) fn format(&mut self, key: u64, text: &str, cx: &mut Context<Self>) {
@@ -252,17 +246,28 @@ impl ChatView {
                 let row = shows_steps.then(|| self.tool(index, key, tool, theme, cx));
                 let saved = saved.map(|saved| self.saved_routine(key, saved, theme, cx));
                 let handed = entry.item.handed().map(|task| self.handed(key, task, theme, cx));
+                let asked = entry.item.asked();
+                let asked = asked.map(|asked| self.asked(key, tool.id(), asked, theme, window, cx));
                 let content = div().flex().flex_col();
                 // The row of a task is one more line of the list, unless something larger is above it.
                 let has_box = saved.is_some() || self.expanded.contains(&key);
                 let content = content.when(has_box, |it| it.gap_2());
-                content.children(row).children(saved).children(handed).into_any_element()
+                content.children(row).children(saved).children(handed).children(asked).into_any_element()
             }
-            Item::Notice(line) | Item::News { line, .. } => {
-                let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
+            Item::Notice(_) | Item::News { .. } | Item::Ended(_) => {
+                let (line, whole) = match &entry.item {
+                    Item::News { line, whole } => (line, whole),
+                    Item::Ended(ended) => (&ended.line, &ended.whole),
+                    Item::Notice(line) => (line, line),
+                    _ => return div().into_any_element(),
+                };
                 let row = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
                 let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
                 div().flex().justify_center().child(line).into_any_element()
+            }
+            Item::Letter(letter) => {
+                let letter = letter.clone();
+                self.letter(key, &letter, theme, cx).into_any_element()
             }
             Item::Task(notice) => self.task(key, notice.row(), theme, cx),
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
@@ -283,8 +288,13 @@ impl ChatView {
         let is_line_here = is_line(&entries[index].item);
         let above = entries[..index].iter().rev().find(|entry| is_shown(&entry.item, shows_steps));
         let is_after_line = above.is_some_and(|entry| is_line(&entry.item));
-        let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
+        let is_question = entries[index].item.is_message();
         let is_answer = matches!(entries[index].item, Item::Assistant(_));
+        let is_asked_open = match &entries[index].item {
+            Item::Tool(tool) => self.open_asked.contains(tool.id()),
+            _ => false,
+        };
+        let is_unfolded = self.expanded.contains(&key) || self.tasks.is_unfolded(key) || is_asked_open;
         let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
         column()
             .group("answer")
@@ -295,9 +305,7 @@ impl ChatView {
             .when((!is_step(&entries[index].item) || !shows_steps && !is_line_here) && is_after_line, |it| {
                 it.pt_3()
             })
-            .when(is_line_here && (self.expanded.contains(&key) || self.tasks.is_unfolded(key)), |it| {
-                it.pb_2()
-            })
+            .when(is_line_here && is_unfolded, |it| it.pb_2())
             .children(older)
             .map(|it| match self.is_marked(key) {
                 // Around the text, so that nothing moves.
@@ -437,6 +445,23 @@ pub(super) fn step_row(
         .child(if is_open.is_some() { chevron } else { chevron.invisible() })
 }
 
+/// The texts of a row that is about something else: what it is, whose, and how it is with that. In a narrow tile, the last
+/// one goes below the others, where nothing is seen of it.
+pub(super) fn texts_with_state(title: Stateful<Div>, name: Option<Div>, state: Option<Div>) -> Div {
+    let height = rems(1.375);
+    div()
+        .flex()
+        .flex_wrap()
+        .flex_1()
+        .min_w_0()
+        .h(height)
+        .line_height(height)
+        .overflow_hidden()
+        .gap_x_2()
+        .child(div().flex().flex_1().flex_basis(rems(14.)).min_w_0().gap_2().child(title).children(name))
+        .children(state)
+}
+
 /// Draws a text without files as a reply is drawn.
 pub(super) fn text_column(reply: &Reply, theme: Theme) -> LazyColumn {
     let parts = Rc::clone(&reply.parts);
@@ -521,9 +546,17 @@ fn is_step(item: &Item) -> bool {
     matches!(item, Item::Tool(_) | Item::Thinking(_))
 }
 
-/// Whether there is something of an entry. A step that changed a routine or handed out a task always shows that.
+/// Whether there is something of an entry. A step that changed a routine, handed out a task or wrote to another agent
+/// always shows that. What stands with that message already isn't shown twice.
 fn is_shown(item: &Item, shows_steps: bool) -> bool {
-    shows_steps || !is_step(item) || item.saved().is_some() || item.handed().is_some()
+    if let Item::Ended(ended) = item {
+        return !ended.is_matched;
+    }
+    shows_steps
+        || !is_step(item)
+        || item.saved().is_some()
+        || item.handed().is_some()
+        || item.asked().is_some()
 }
 
 #[cfg(test)]

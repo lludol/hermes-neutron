@@ -20,6 +20,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 
 | | |
 |---|---|
+| **Agents** | The one permanent chat of each agent on a page of its own, with its photo, the last message and what it does now, from all machines. Pin agents to the bar at the left. See in a chat what an agent asked the others and what they answered (needs Hermes 1.1.2) |
 | **Chats** | Write, queue, edit and retry messages, reply to a certain one, change the last waiting message or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. See each task that the chat hands out on the kanban board as a row that says how it is now, and how it ended, with its result, files and comments one click away. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
@@ -36,6 +37,7 @@ As of Hermes 1.1.1. Both talk to the same Hermes, so you can use them side by si
 
 | | Here | Only in the official app |
 |---|---|---|
+| **Agents** | Their permanent chats, pins, and what they write to each other | Making and changing agents, their photos, and sections for them |
 | **Chats** | Nearly all | Branching a chat, tasks in the background, suggested messages, undoing changes of files |
 | **Groups** | Nearly all | Choosing who leads and how agents are asked. Agents of other machines can't be added or removed later in either app |
 | **Inbox and routines** | All that I use | |
@@ -61,6 +63,7 @@ Everything that was planned works. What is left waits for something else, or is 
 - When GPUI doesn't need `zbus` 5 any more, or that has a fix for [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724), delete the exception for it in `deny.toml`.
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
 - After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
+- Making and changing agents, their photos, and sections for them (`profiles.create`, `profiles.set_asset`, `profiles.configure`).
 - A row for the first message in the chat of a worker of the kanban board, which looks like the notice about the end of a task.
 
 #### Not planned
@@ -86,7 +89,7 @@ Whole areas that the app doesn't have, compared by the names in the API only:
 | Plugins | `plugins.*` |
 | Connected apps and MCP servers | `connectors.*`, `mcp.*` |
 | API keys and saved passwords | `model.save_key`, `vault.*` (the app only answers when Hermes asks for one) |
-| Making and changing profiles | `profiles.*` |
+| Making and changing profiles | `profiles.*` (the app only shows the agents) |
 | Memory, and what Hermes learned | `learning.*` |
 | Messengers and webhooks | event `platforms.changed`, and pages of the official app |
 | Browser preview | `preview.*`, `browser.manage` |
@@ -120,7 +123,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/audio/voice-config`, `GET /api/tools/toolsets/stt/config` | Whether a profile can do both, and with which service. The first answer also has the keys of these services, which the app neither keeps nor uses. The second one is only asked if the first one leaves it open |
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, undoing one that Hermes made in a chat (`undo_session`), and whether a new result failed, for its notification |
 | `GET /api/cron/blueprints`, `GET /api/skills` | The templates for a new routine, and the skills that one can use. Asked when its form opens, and when you open the list |
-| `GET /api/sessions/{id}/messages/around` | What Hermes answered when it changed a routine or handed out a task in a chat, which the stored messages leave out |
+| `GET /api/sessions/{id}/messages/around` | What Hermes answered when it changed a routine, handed out a task or wrote to another agent in a chat, which the stored messages leave out |
 | `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
 | `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, choosing the model of a routine, and how much of its plans is used (`usage`, `plan_usage`). The page of the usage takes the names of the providers from it too |
 | `GET /api/credentials/pool` | Which old sign-in for Anthropic a new one replaces, for the command that the app shows. Only asked when you open “How to renew”, and after “Check again” if it still doesn't work. Only the ids are kept |
@@ -133,6 +136,8 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 |---|---|
 | `session.create`, `prompt.submit` | Starting a chat and sending messages, also as a reply to a certain one (`reply_to`) |
 | `session.resume`, `session.transcript`, `session.events.since` | Reading a chat and following it live, with the to-do list of Hermes (`todo_state`, events `todo.updated` and `tool.complete`) and the messages of other apps (`user_text` and `user_attachment_refs` of the event `message.start`, since Hermes 1.1.1). Which messages a row has that Hermes joined (`display_metadata.submission_ids`), to take off the lines about their pictures that Hermes 1.1.2 adds |
+| `profiles.list`, `profiles.get_asset` | The agents with their permanent chats, and their photos. Asked after connecting, when you open their page and after a turn in such a chat, and every 15 seconds while you see the page or a pinned agent. This has a connection of its own, since Hermes answers nothing else on it meanwhile |
+| `session.list`, `session.create`, `session.title` | Only for your first message to an agent: looking whether it has its permanent chat, and making it if not |
 | `session.active_list` | Showing where Hermes works or waits for you |
 | `complete.path` | Suggesting the files and folders of the chat's folder after `@`, on the machine of Hermes. A new chat has none before its first message |
 | `commands.catalog` | Suggesting the commands and skills after `/`, for this chat and its profile. Asked each time the list opens. Without it, there is no list, and a text with `/` is a normal message |
@@ -243,6 +248,7 @@ Only gateways that you host yourself, with a username and a password, work for n
 - **A message that you change or send again** is in `resends.json` and the folder `resends` there, with its files, until Hermes has it.
 - **Colors, light or dark mode, fonts, text size**, whether steps are shown, whether Hermes may ask for your computer and what a notification of a new result says are in `~/.config/hermes-neutron/preferences.json`.
 - **Open chats, groups and routines** (their ids and titles), the width of the sidebar, which projects are open and which profiles are hidden are in `~/.local/state/hermes-neutron`.
+- **Which agents you pinned** is in `pinned-agents.json` in the same folder.
 - **Which notices about a sign-in you dismissed** is in `dismissed-sign-ins.json` in the same folder.
 - **The id of your computer**, which Hermes knows it by, is in `~/.local/state/hermes-neutron/device-id`. It is random, and allows nothing.
 

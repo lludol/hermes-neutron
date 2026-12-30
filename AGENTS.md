@@ -39,6 +39,7 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/chat/cards.rs`, `src/chat/prompt.rs`, `src/chat/answer.rs`, `src/chat/guard.rs`, `src/chat/space.rs`, `src/transcript/prompt.rs`, `src/effect.rs` | [cards.md](docs/agents/cards.md) | a card above the message box, an answer to Hermes, or who gets how much of a low tile |
 | `src/failure.rs`, `src/chat/send.rs`, `src/chat/retry.rs`, `src/chat/rewrite.rs`, `src/chat/resend.rs`, `src/chat/run.rs`, `src/transcript/stored.rs`, `src/sidebar/unsent.rs`, `src/workspace/closing.rs` | [failed-turns.md](docs/agents/failed-turns.md) | the card of a failed turn, how a message is sent, changed or sent again, or what becomes of one that Hermes may not have |
 | `src/sidebar.rs`, `src/sidebar/`, `src/seen.rs`, `src/projects.rs` | [list.md](docs/agents/list.md) | the list of chats, its menus, projects, or what counts as read |
+| `src/agents.rs`, `src/agents/`, `src/dm.rs`, `src/chat/dm.rs`, `src/transcript/dm.rs`, `src/sidebar/permanent.rs`, `src/workspace/agents.rs` | [agents.md](docs/agents/agents.md) | the page of the agents, their one permanent chat, the pinned photos, or what agents write to each other |
 | `src/inbox.rs`, `src/inbox/`, `src/workspace/rail.rs`, `src/workspace/announce.rs` | [inbox.md](docs/agents/inbox.md) | the rail, the inbox, notifications, or what deletes results |
 | `src/routine.rs`, `src/routine/`, `src/routines.rs`, `src/routines/`, `src/chat/run.rs`, `src/chat/saved.rs`, `src/chat/schedule.rs`, `src/transcript/routine.rs`, `src/workspace/routines.rs` | [routines.md](docs/agents/routines.md) | routines, their runs, their form or their schedules |
 | `src/usage.rs`, `src/usage/`, `src/workspace/usage.rs` | [usage.md](docs/agents/usage.md) | the page of the usage |
@@ -83,7 +84,7 @@ Before you draw something new, find the thing in the app that is most like it, a
 - `rounded_sm`: what is inside of something else, such as badges and code in a box.
 - `rounded_md`: everything else, such as boxes, rows, messages and pictures.
 - Menus and dialogs float, and keep the corners of GPUI Kit.
-- Dots, and the ends of a small bar (`bar` in `src/theme.rs`), are round.
+- Dots, the photo of an agent (`face` in `src/theme.rs`), and the ends of a small bar (`bar`), are round.
 
 ### Text
 

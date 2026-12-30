@@ -494,9 +494,14 @@ impl Line {
     pub async fn reach(&mut self, method: &str, params: Value) -> Result<Value> {
         drive(&mut self.driver, self.gateway.reach(method, params)).await
     }
+
+    /// Waits for something else, while the connection stays alive.
+    pub async fn wait<T>(&mut self, until: impl Future<Output = T>) -> T {
+        drive(&mut self.driver, until).await
+    }
 }
 
-async fn drive(driver: &mut Driver, answer: impl Future<Output = Result<Value>>) -> Result<Value> {
+async fn drive<T>(driver: &mut Driver, answer: impl Future<Output = T>) -> T {
     let answer = answer.fuse();
     futures::pin_mut!(answer);
     loop {

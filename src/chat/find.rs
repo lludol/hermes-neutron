@@ -37,8 +37,7 @@ impl Searched for ChatView {
     fn written(&self, index: usize) -> Option<Written<'_>> {
         match &self.transcript.entries()[index].item {
             Item::User(text) | Item::Said(text) => Some(Written::User(text)),
-            Item::Assistant(text) => Some(Written::Reply(text)),
-            _ => None,
+            item => item.formatted().map(Written::Reply),
         }
     }
 

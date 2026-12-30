@@ -227,6 +227,16 @@ impl Resends {
         cx.global::<Self>().0.iter().find(|it| it.chat == *chat)
     }
 
+    /// Hermes compressed a chat, which has another id now.
+    pub fn moved(old: &ChatKey, new: &ChatKey, cx: &mut App) {
+        if old.is_new() || Self::of(old, cx).is_none() || Self::of(new, cx).is_some() {
+            return;
+        }
+        let all = &mut cx.global_mut::<Self>().0;
+        all.iter_mut().filter(|it| it.chat == *old).for_each(|it| it.chat = new.clone());
+        drop(store::save_resends(all.clone(), Bytes::new()));
+    }
+
     pub fn all(cx: &App) -> &[Resend] {
         &cx.global::<Self>().0
     }

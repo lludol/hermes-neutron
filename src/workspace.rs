@@ -1,6 +1,7 @@
 //! The window's content: the rail, the list of chats or of something else, what is open or the settings, and a live
 //! connection to each machine. The page of the usage has all beside the rail.
 
+mod agents;
 mod announce;
 mod closing;
 mod rail;
@@ -12,12 +13,14 @@ mod terminals;
 mod usage;
 
 use self::{
+    agents::{draft_of, is_same},
     announce::Announcer,
     closing::Question,
     rail::{Section, Unread},
     renew::{Line, Renewal},
 };
 use crate::{
+    agents::{AgentKey, Agents, Faces, Pinned},
     api::{Refusal, Session},
     chat::{
         ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, Wish, resend::Resends,
@@ -43,7 +46,7 @@ use crate::{
     sign_ins::{SignIns, notices as sign_in_notices},
     store, terminal,
     theme::{self, Theme},
-    tiles::{Tab, TabRef, Tiles, TilesEvent},
+    tiles::{AgentTab, Tab, TabRef, Tiles, TilesEvent},
     transcript::{Event, REQUEST},
     usage::Usage,
     voice::Dictates,
@@ -165,6 +168,11 @@ pub struct Workspace {
     window: AnyWindowHandle,
     hosts: Vec<Host>,
     sidebar: Entity<Sidebar>,
+    agents: Entity<Agents>,
+    /// What the rail shows of the pinned agents.
+    pinned: Vec<Pinned>,
+    /// The agent whose chat is shown, and the one whose menu is open.
+    pin_state: (Option<AgentKey>, Option<AgentKey>),
     inbox: Entity<Inbox>,
     groups: Entity<Groups>,
     routines: Entity<Routines>,
@@ -246,6 +254,15 @@ impl Workspace {
 
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
         cx.subscribe_in(&sidebar, window, Self::sidebar_event).detach();
+        let agents = cx.new(|cx| Agents::new(sidebar.clone(), cx));
+        cx.subscribe_in(&agents, window, Self::agents_event).detach();
+        cx.observe(&agents, |this, _, cx| this.agents_changed(cx)).detach();
+        cx.observe_global::<Faces>(|this, cx| {
+            // The tabs show them too.
+            this.tiles.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        })
+        .detach();
         let inbox = cx.new(|cx| Inbox::new(sidebar.clone(), cx));
         cx.subscribe_in(&inbox, window, Self::inbox_event).detach();
         let groups = cx.new(|cx| Groups::new(sidebar.clone(), cx));
@@ -312,6 +329,9 @@ impl Workspace {
             hosts: Vec::new(),
             tiles: cx.new(|_| Tiles::new(Layout::default(), sidebar.downgrade())),
             sidebar,
+            agents,
+            pinned: Vec::new(),
+            pin_state: (None, None),
             inbox,
             groups,
             routines,
@@ -343,6 +363,7 @@ impl Workspace {
             }
         }
         this.restore_chats(window, cx);
+        this.update_pins(cx);
         cx.subscribe_in(&this.tiles, window, Self::tiles_event).detach();
         if this.hosts.is_empty() {
             this.open_settings(window, cx);
@@ -462,7 +483,11 @@ impl Workspace {
         let layout = layout.filter_map(|tab: TabRef| {
             self.host(tab.key().0)?;
             Some(match tab {
-                TabRef::Chat(chat) => Tab::Chat(self.new_chat(chat, window, cx)),
+                TabRef::Chat(chat) => Tab::Chat(self.new_chat(chat, None, window, cx)),
+                TabRef::Agent(AgentTab { chat, .. }) => {
+                    let (machine, profile) = (chat.key.machine.clone(), chat.key.profile.clone());
+                    Tab::Chat(self.new_chat(chat, Some(AgentKey { machine, profile }), window, cx))
+                }
                 TabRef::Room(room) => Tab::Room(self.new_room(room, window, cx)),
                 TabRef::Routine(routine) => Tab::Routine(self.routine(&routine, window, cx)),
             })
@@ -523,6 +548,9 @@ impl Workspace {
             SidebarEvent::Listed => {
                 // A chat gets its title after its first turn.
                 for chat in self.tiles.read(cx).chats() {
+                    if chat.read(cx).is_permanent() {
+                        continue;
+                    }
                     if let Some(title) = self.sidebar.read(cx).title(&chat.read(cx).key) {
                         chat.update(cx, |chat, cx| chat.set_title(title, cx));
                     }
@@ -582,12 +610,23 @@ impl Workspace {
 
     /// Shows a chat, in a new tab if it isn't open.
     fn open(&mut self, chat: &ChatRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_chat(chat, None, window, cx);
+    }
+
+    /// The same for the one chat of `agent`, if there is one.
+    fn show_chat(
+        &mut self,
+        chat: &ChatRef,
+        agent: Option<AgentKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.wake_all();
         self.close_settings(cx);
-        if let Some(open) = self.find(&chat.key, cx) {
+        if let Some(open) = self.find_chat(&chat.key, agent.as_ref(), cx) {
             return self.tiles.update(cx, |tiles, cx| tiles.show(&open.into(), window, cx));
         }
-        let chat = self.new_chat(chat.clone(), window, cx);
+        let chat = self.new_chat(chat.clone(), agent, window, cx);
         self.tiles.update(cx, |tiles, cx| tiles.open(chat.into(), window, cx));
     }
 
@@ -662,20 +701,21 @@ impl Workspace {
                 let routine = self.routine(routine, window, cx);
                 self.tiles.update(cx, |tiles, cx| tiles.place(routine.into(), *tile, *place, window, cx));
             }
-            TilesEvent::Dropped(TabRef::Chat(chat), tile, place) => {
+            TilesEvent::Dropped(TabRef::Agent(AgentTab { chat, .. }) | TabRef::Chat(chat), tile, place) => {
                 self.inbox.update(cx, |inbox, _| inbox.read_item(&chat.key));
                 let open = self.find(&chat.key, cx);
-                let chat = open.unwrap_or_else(|| self.new_chat(chat.clone(), window, cx));
+                let chat = open.unwrap_or_else(|| self.new_chat(chat.clone(), None, window, cx));
                 self.tiles.update(cx, |tiles, cx| tiles.place(chat.into(), *tile, *place, window, cx));
             }
         }
     }
 
     fn leave(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
+        let draft_key = draft_of(chat.read(cx));
         let (key, draft) = chat.update(cx, |chat, cx| chat.leave(cx));
         self.chats_changed(&key.machine, cx);
         if !draft.is_empty() {
-            self.drafts.insert(key, draft);
+            self.drafts.insert(draft_key, draft);
         }
     }
 
@@ -725,6 +765,7 @@ impl Workspace {
                 self.drafts.retain(|key, _| key.machine != *id);
                 Resends::retain(cx, |copy| copy.chat.machine != *id);
                 self.sidebar.update(cx, |sidebar, cx| sidebar.remove_machine(id, cx));
+                self.agents.update(cx, |agents, cx| agents.remove_machine(id, cx));
                 self.inbox.update(cx, |inbox, cx| inbox.remove_machine(id, cx));
                 self.groups.update(cx, |groups, cx| groups.remove_machine(id, cx));
                 self.routines.update(cx, |routines, cx| routines.remove_machine(id, cx));
@@ -859,7 +900,10 @@ impl Workspace {
                     Tab::Chat(chat) => {
                         let chat = chat.read(cx);
                         let saved = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
-                        (!saved.key.is_new()).then_some(TabRef::Chat(saved))
+                        (!saved.key.is_new()).then(|| match chat.is_permanent() {
+                            true => TabRef::Agent(AgentTab::new(saved)),
+                            false => TabRef::Chat(saved),
+                        })
                     }
                     // A shell opens only with a click, and never with the app.
                     Tab::Terminal(_) => None,
@@ -880,6 +924,8 @@ impl Workspace {
     /// Takes over what the user sees. This comes with each frame, since many things can hide a chat: the settings, a
     /// dialog, another window, a lost connection, or that it isn't loaded yet.
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_active = window.is_window_active();
+        self.agents.update(cx, |agents, _| agents.set_active(is_active));
         let mut drawn = Vec::new();
         if window.is_window_active() && !self.is_covered() && !window.has_active_dialog(cx) {
             drawn = self.tiles.read(cx).in_view();
@@ -913,6 +959,8 @@ impl Workspace {
     }
 
     fn mark_active(&self, cx: &mut Context<Self>) {
+        let agent = self.tiles.read(cx).active().and_then(Tab::chat).and_then(|chat| chat.read(cx).agent());
+        self.agents.update(cx, |agents, cx| agents.select(agent, cx));
         let tiles = self.tiles.read(cx);
         let (chat, room) = match tiles.active() {
             Some(Tab::Chat(chat)) => (Some(chat.read(cx).key.clone()), None),
@@ -1124,7 +1172,17 @@ impl Workspace {
     }
 
     fn find(&self, key: &ChatKey, cx: &Context<Self>) -> Option<Entity<ChatView>> {
-        self.tiles.read(cx).chats().into_iter().find(|chat| chat.read(cx).key == *key)
+        let agent = self.agent_of(key, cx).map(|(agent, _)| agent);
+        self.find_chat(key, agent.as_ref(), cx)
+    }
+
+    fn find_chat(
+        &self,
+        key: &ChatKey,
+        agent: Option<&AgentKey>,
+        cx: &Context<Self>,
+    ) -> Option<Entity<ChatView>> {
+        self.tiles.read(cx).chats().into_iter().find(|chat| is_same(chat.read(cx), key, agent))
     }
 
     fn open_chats_of(&self, machine: &SharedString, cx: &Context<Self>) -> Vec<Entity<ChatView>> {
@@ -1149,8 +1207,13 @@ impl Workspace {
     }
 
     /// Takes a kept chat back, to show it again.
-    fn take_kept(&mut self, chat: &ChatRef, cx: &mut Context<Self>) -> Option<Entity<ChatView>> {
-        let index = self.kept.iter().position(|it| it.read(cx).key == chat.key)?;
+    fn take_kept(
+        &mut self,
+        chat: &ChatRef,
+        agent: Option<&AgentKey>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<ChatView>> {
+        let index = self.kept.iter().position(|it| is_same(it.read(cx), &chat.key, agent))?;
         let kept = self.kept.remove(index);
         let connection = self.host(&chat.key.machine).and_then(|host| host.connection.clone());
         kept.update(cx, |kept, cx| {
@@ -1173,7 +1236,8 @@ impl Workspace {
         let closed = ChatRef { key: chat.read(cx).key.clone(), title: chat.read(cx).title().clone() };
         let text =
             format!("Your message in “{}” may not have been sent. Its tab is open again.", closed.title);
-        let Some(chat) = self.take_kept(&closed, cx) else { return false };
+        let agent = chat.read(cx).agent();
+        let Some(chat) = self.take_kept(&closed, agent.as_ref(), cx) else { return false };
         self.tiles.update(cx, |tiles, cx| tiles.open_behind(chat.into(), cx));
         self.sidebar.update(cx, |sidebar, cx| sidebar.tell_user(text, cx));
         true
@@ -1249,12 +1313,24 @@ impl Workspace {
         }
     }
 
-    fn new_chat(&mut self, chat: ChatRef, window: &mut Window, cx: &mut Context<Self>) -> Entity<ChatView> {
+    /// If it is the one chat of an agent, that is `agent`, unless only the id of the chat says so.
+    fn new_chat(
+        &mut self,
+        mut chat: ChatRef,
+        mut agent: Option<AgentKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ChatView> {
         files::look(cx);
-        if let Some(kept) = self.take_kept(&chat, cx) {
+        if let Some((known, name)) = self.agent_of(&chat.key, cx) {
+            (agent, chat.title) = (Some(known), name);
+        }
+        if let Some(kept) = self.take_kept(&chat, agent.as_ref(), cx) {
             return kept;
         }
-        let draft = self.drafts.remove(&chat.key);
+        let talk = agent.as_ref().map(|agent| self.talk_of(agent, cx));
+        let draft_key = agent.as_ref().map_or_else(|| chat.key.clone(), agents::draft_key);
+        let draft = self.drafts.remove(&draft_key);
         let ahead = self.ahead.iter().position(|ahead| ahead.key == chat.key && ahead.chat.is_some());
         let host = self.hosts.iter().find(|host| host.machine.id == chat.key.machine);
         let connection = host.and_then(|host| host.connection.clone());
@@ -1265,7 +1341,10 @@ impl Workspace {
             None => self.make_chat(chat, window, cx),
         };
         chat.update(cx, |chat, cx| {
-            chat.set_title(title, cx);
+            match talk {
+                Some(talk) => chat.set_permanent(title, &talk, cx),
+                None => chat.set_title(title, cx),
+            }
             if let Some(draft) = draft {
                 chat.set_unsent(draft, window, cx);
             }
@@ -1283,6 +1362,9 @@ impl Workspace {
             let text = match event {
                 ChatEvent::Wants(wish) => return this.grant(wish, chat, window, cx),
                 ChatEvent::Created => {
+                    if chat.read(cx).is_permanent() {
+                        this.agents.read(cx).outdate(&chat.read(cx).key.machine);
+                    }
                     this.mark_active(cx);
                     return this.save_chats(cx);
                 }
@@ -1374,9 +1456,9 @@ impl Workspace {
         if let Some(tab) = open {
             self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
         } else if let Some(chat) = self.kept.iter().find(is_notified) {
-            let chat = chat.read(cx);
+            let (chat, agent) = (chat.read(cx), chat.read(cx).agent());
             let chat = ChatRef { key: chat.key.clone(), title: chat.title().clone() };
-            let Some(chat) = self.take_kept(&chat, cx) else { return };
+            let Some(chat) = self.take_kept(&chat, agent.as_ref(), cx) else { return };
             self.tiles.update(cx, |tiles, cx| tiles.open(chat.into(), window, cx));
         } else {
             return;
@@ -1418,6 +1500,7 @@ impl Workspace {
             terminal.update(cx, |terminal, cx| terminal.connected(session.clone(), cx));
         }
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_gateway(id, Some(gateway.clone()), cx));
+        self.agents.update(cx, |agents, cx| agents.set_connection(id, Some(session.clone()), cx));
         self.inbox
             .update(cx, |inbox, cx| inbox.set_connection(id, Some((gateway.clone(), session.clone())), cx));
         self.groups
@@ -1446,6 +1529,7 @@ impl Workspace {
             sidebar.clear_statuses(id, cx);
             sidebar.set_gateway(id, None, cx);
         });
+        self.agents.update(cx, |agents, cx| agents.set_connection(id, None, cx));
         self.inbox.update(cx, |inbox, cx| inbox.set_connection(id, None, cx));
         self.groups.update(cx, |groups, cx| groups.set_connection(id, None, cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, None, cx));
@@ -1471,6 +1555,7 @@ impl Workspace {
             }
         }
         self.sidebar.update(cx, |sidebar, _| sidebar.heard(id, &events));
+        self.agents_heard(id, &events, cx);
         for event in events.iter().filter(|event| event.kind == "sessions.changed") {
             self.sidebar.update(cx, |sidebar, _| sidebar.changed(id, &event.payload));
             self.inbox.update(cx, |inbox, cx| inbox.update_soon(id, &event.payload, cx));
@@ -1690,6 +1775,7 @@ impl Workspace {
         let list_style = StyleRefinement::default().flex_none().h_full().w(width);
         let edge = self.sidebar.update(cx, |sidebar, cx| sidebar.edge(theme, cx));
         let page = match section {
+            Section::Agents => self.agents.clone().cached(list_style).into_any_element(),
             Section::Chats => self.sidebar.clone().cached(list_style).into_any_element(),
             Section::Groups => self.groups.clone().cached(list_style).into_any_element(),
             Section::Routines => self.routines.clone().cached(list_style).into_any_element(),

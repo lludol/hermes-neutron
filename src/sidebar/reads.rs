@@ -160,6 +160,13 @@ impl Reads {
         self.left.retain(|key, _| key.machine != *id);
     }
 
+    /// A chat has another id now, and the user saw what was in it before.
+    pub fn moved(&mut self, old: &ChatKey, new: &ChatKey) {
+        if let Some(time) = self.seen.seen_at(old) {
+            self.has_changed |= self.seen.mark(new, time);
+        }
+    }
+
     pub fn connected(&mut self, machine: &SharedString, now: Instant) {
         self.connected.insert(machine.clone(), Some(now));
     }

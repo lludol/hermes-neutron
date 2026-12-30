@@ -5,14 +5,14 @@
 //!
 //! Corners: `rounded_sm` for what is inside of something else, such as badges, `rounded_md` for everything
 //! else, and GPUI Kit's larger ones for what floats above the window. A round dot is a status, and a square
-//! one is a profile.
+//! one is a profile. The photo of an agent is round too.
 
 use crate::preferences::Preferences;
 use gpui::{
     AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, Font, FontFeatures, FontStyle,
-    FontWeight, Global, Hsla, Pixels, Rems, Rgba, ShapedLine, SharedString, Stateful, StyleRefinement, Svg,
-    TextAlign, TextRun, TextStyle, TimedTransformation, Transformation, Window, WindowAppearance, canvas,
-    div, font, hsla, point, prelude::*, px, relative, rems, rgb, svg,
+    FontWeight, Global, Hsla, ObjectFit, Pixels, Rems, RenderImage, Rgba, ShapedLine, SharedString, Stateful,
+    StyleRefinement, Svg, TextAlign, TextRun, TextStyle, TimedTransformation, Transformation, Window,
+    WindowAppearance, canvas, div, font, hsla, img, point, prelude::*, px, relative, rems, rgb, svg,
 };
 use gpui_kit::{
     base::{SelectableText, TextViewStyle},
@@ -292,9 +292,31 @@ pub fn status_dot(color: Hsla) -> Div {
     div().flex_none().size(rems(0.5)).rounded_full().bg(color)
 }
 
+/// Keeps a dot apart from the picture that it is on.
+pub fn around_dot(dot: Div, background: Hsla) -> Div {
+    div().p(rems(0.125)).rounded_full().bg(background).child(dot)
+}
+
 /// A square dot for a profile.
 pub fn profile_dot(color: Hsla) -> Div {
     div().flex_none().size(rems(0.5)).rounded(px(2.)).bg(color)
+}
+
+/// The photo of an agent, or without one the first letter of its name on the color of its profile. It is the only thing
+/// besides dots that is round.
+pub fn face(photo: Option<Arc<RenderImage>>, name: &str, side: Rems, color: Hsla, theme: Theme) -> Div {
+    let face = div().flex().flex_none().items_center().justify_center().size(side).rounded_full();
+    let first = name.chars().next().map(|first| first.to_uppercase().to_string());
+    match photo {
+        Some(photo) => face.child(img(photo).size_full().rounded_full().object_fit(ObjectFit::Cover)),
+        None => face
+            .bg(color)
+            .text_color(theme.background)
+            .text_size(rems(side.0 * 0.45))
+            .line_height(side)
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(first.unwrap_or_default()),
+    }
 }
 
 /// The one number that a page is about. No other text is as large.

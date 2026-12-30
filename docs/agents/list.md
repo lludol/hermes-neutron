@@ -4,6 +4,7 @@ Read this before you change the list of chats, its menus, projects, or what coun
 
 - Above the line are the pinned chats and the projects, and below it all other chats, the most recent first. A chat of a project is in both places, so that nothing that happens hides in a closed project.
 - What opens and closes is a line like `pins_line`. It takes one line when it is closed, and buttons in it only show under the pointer.
+- The permanent chat of an agent is never in the list, but is read and unread by the rules here: [agents.md](agents.md).
 - What a profile has is hidden with it everywhere: ask `is_shown` before you list something new. Only a message that wasn't sent is always listed.
 - A chat has one menu, `add_chat_menu`, for its row, its tab and the button beside the tabs. Only a right-click also has `add_read_item`, which marks it as read or unread. A group has `add_group_menu` in the same places, with the same words.
 - Moving a chat to a project doesn't change the folder that Hermes works in.

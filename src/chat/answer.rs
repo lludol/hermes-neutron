@@ -260,6 +260,7 @@ impl ChatView {
         match self.answer_box.is_open() {
             true => ("Type your answer…".into(), "Answer…".into()),
             false if self.is_changing_queued() => ("Change the waiting message…".into(), "Change…".into()),
+            false if self.is_permanent => (format!("Message {}", self.title).into(), "Message".into()),
             false => (format!("Message {}", self.key.profile).into(), "Message".into()),
         }
     }

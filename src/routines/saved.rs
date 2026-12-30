@@ -4,6 +4,7 @@
 
 use super::{RoutineKey, job::Routine};
 use crate::{
+    dm::Asked,
     ids::RoutineId,
     kanban::Handed,
     transcript::{list, one_line, string},
@@ -46,11 +47,14 @@ impl Act {
     }
 }
 
-/// A call of the tool that changes a routine, or of the one that hands out a task on the kanban board.
+/// A call of the tool that changes a routine, of the one that hands out a task on the kanban board, or of the one that
+/// writes to another agent.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     Known(Saved),
     Handed(Handed),
+    /// A message to another agent.
+    Asked(Asked),
     /// The stored messages have the call and not its answer, which has to be asked for with the message that the turn
     /// answers.
     Unanswered {
@@ -59,6 +63,8 @@ pub enum Call {
         args: Value,
         /// What the call alone says of a task.
         task: Option<Handed>,
+        /// What it alone says of a message to another agent.
+        asked: Option<Asked>,
     },
 }
 
@@ -119,16 +125,18 @@ impl Call {
     /// Reads a call and its answer, which stored messages don't have.
     pub fn parse(name: &str, args: &Value, answer: &Value) -> Option<Self> {
         let task = Handed::parse(name, args);
+        let asked = Asked::parse(name, args);
         if !answer.is_null() {
-            return match task {
-                Some(task) => task.answered(answer).map(Self::Handed),
-                None => Saved::parse(name, args, answer).map(Self::Known),
+            return match (task, asked) {
+                (Some(task), _) => task.answered(answer).map(Self::Handed),
+                (_, Some(asked)) => asked.answered(answer).map(Self::Asked),
+                _ => Saved::parse(name, args, answer).map(Self::Known),
             };
         }
-        if task.is_none() {
+        if task.is_none() && asked.is_none() {
             Act::of(string(&told(name, args, is_for_routines)?, "action"))?;
         }
-        Some(Self::Unanswered { question: None, name: name.to_owned(), args: args.clone(), task })
+        Some(Self::Unanswered { question: None, name: name.to_owned(), args: args.clone(), task, asked })
     }
 }
 
@@ -314,7 +322,7 @@ pub mod tests {
     fn known(name: &str, args: &Value, answer: &Value) -> Option<Saved> {
         match Call::parse(name, args, answer)? {
             Call::Known(saved) => Some(saved),
-            Call::Handed(_) | Call::Unanswered { .. } => None,
+            Call::Handed(_) | Call::Asked(_) | Call::Unanswered { .. } => None,
         }
     }
 

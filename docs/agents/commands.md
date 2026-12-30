@@ -6,6 +6,7 @@ Read this before you change the list after `/`, what a command does, or how its 
 
 - What Hermes has comes from `commands.catalog`, asked each time the list opens, since a skill can be new. Which of its built-in commands work here, and how, is only in `KNOWN` in `src/commands.rs`. A new command of Hermes is left out until somebody puts it there. The user's own commands, those of plugins and the skills are taken as they come.
 - What the app can do itself is done by the app, also for a command: a new chat, stop, the model, the title, compressing, the context, the usage, a question on the side and a goal or a loop. Never run two ways for one thing.
+- In the one chat of an agent, `/new`, `/reset` and `/clear` compress it, and `/title` isn't there: [agents.md](agents.md).
 - `/btw` asks on the side with its text, or opens the card without one: `ask_words_aside` in `src/chat/side.rs`. `/goal` and `/loop` only fill the form, and never start anything: `fill_goal_form` in `src/chat/goal_form.rs`. They are suggested only if Hermes can do it in this chat.
 - Left out is what changes a profile, the approvals or the machine, what is only for a terminal or a messenger, and what goes on by itself and costs money. Whoever types one gets a sentence, and it is never sent, neither as a command nor as a message.
 - An older Hermes has no `commands.catalog`. Then there is no list, and every text is a message, as it is without an answer.
