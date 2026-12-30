@@ -5,6 +5,7 @@
 use super::{RoutineKey, job::Routine};
 use crate::{
     ids::RoutineId,
+    kanban::Handed,
     transcript::{list, one_line, string},
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -45,16 +46,19 @@ impl Act {
     }
 }
 
-/// A call of the tool that changes a routine.
+/// A call of the tool that changes a routine, or of the one that hands out a task on the kanban board.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Call {
     Known(Saved),
+    Handed(Handed),
     /// The stored messages have the call and not its answer, which has to be asked for with the message that the turn
     /// answers.
     Unanswered {
         question: Option<i64>,
         name: String,
         args: Value,
+        /// What the call alone says of a task.
+        task: Option<Handed>,
     },
 }
 
@@ -85,9 +89,13 @@ pub enum Undo {
     Finished,
 }
 
-/// What the tool for routines was told, if the call is one of it. A model can call it through another one.
-fn told(name: &str, args: &Value) -> Option<Value> {
-    let is_ours = |name: &str| matches!(name, "cronjob_manage" | "cronjob");
+/// The tool for routines, by all names that it had.
+fn is_for_routines(name: &str) -> bool {
+    matches!(name, "cronjob_manage" | "cronjob")
+}
+
+/// What a tool was told, if the call is one of it. A model can call it through another one.
+pub fn told(name: &str, args: &Value, is_ours: fn(&str) -> bool) -> Option<Value> {
     if name != "tool_call" {
         return is_ours(name).then(|| args.clone());
     }
@@ -100,7 +108,7 @@ fn told(name: &str, args: &Value) -> Option<Value> {
 }
 
 /// Hermes writes some objects and lists as JSON text.
-fn object(value: &Value) -> Value {
+pub fn object(value: &Value) -> Value {
     match value {
         Value::String(text) => serde_json::from_str(text).unwrap_or_default(),
         value => value.clone(),
@@ -110,18 +118,24 @@ fn object(value: &Value) -> Value {
 impl Call {
     /// Reads a call and its answer, which stored messages don't have.
     pub fn parse(name: &str, args: &Value, answer: &Value) -> Option<Self> {
+        let task = Handed::parse(name, args);
         if !answer.is_null() {
-            return Saved::parse(name, args, answer).map(Self::Known);
+            return match task {
+                Some(task) => task.answered(answer).map(Self::Handed),
+                None => Saved::parse(name, args, answer).map(Self::Known),
+            };
         }
-        Act::of(string(&told(name, args)?, "action"))?;
-        Some(Self::Unanswered { question: None, name: name.to_owned(), args: args.clone() })
+        if task.is_none() {
+            Act::of(string(&told(name, args, is_for_routines)?, "action"))?;
+        }
+        Some(Self::Unanswered { question: None, name: name.to_owned(), args: args.clone(), task })
     }
 }
 
 impl Saved {
     /// Nothing comes of what failed, of what waits for the user, and of a change that changed nothing.
     fn parse(name: &str, args: &Value, answer: &Value) -> Option<Self> {
-        let args = told(name, args)?;
+        let args = told(name, args, is_for_routines)?;
         let act = Act::of(string(&args, "action"))?;
         let answer = object(answer);
         let has_changed = act != Act::Changed || !string(&answer, "message").contains("nothing changed");
@@ -300,7 +314,7 @@ pub mod tests {
     fn known(name: &str, args: &Value, answer: &Value) -> Option<Saved> {
         match Call::parse(name, args, answer)? {
             Call::Known(saved) => Some(saved),
-            Call::Unanswered { .. } => None,
+            Call::Handed(_) | Call::Unanswered { .. } => None,
         }
     }
 

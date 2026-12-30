@@ -198,17 +198,24 @@ impl ChatView {
         RoutineKey { machine: self.key.machine.clone(), profile: self.key.profile.clone(), id: id.clone() }
     }
 
-    /// Asks for what the box of an entry needs, once the entry is drawn.
-    pub(super) fn ask_about_routine(&mut self, index: usize, cx: &mut Context<Self>) {
+    /// Asks for what the box or the row of an entry needs, once the entry is drawn.
+    pub(super) fn ask_about_call(&mut self, index: usize, is_in_use: bool, cx: &mut Context<Self>) {
         let Some(Item::Tool(tool)) = self.transcript.entries().get(index).map(|entry| &entry.item) else {
             return;
         };
-        match tool.routine.as_deref() {
+        match tool.call.as_deref() {
             Some(Call::Unanswered { question: Some(row), .. }) => {
                 let row = *row;
                 self.read_answers(row, cx);
             }
             Some(Call::Known(saved)) if saved.act != Act::Deleted => self.read_routines(cx),
+            Some(Call::Handed(task)) => {
+                let task = task.row();
+                if let Some(id) = task.task {
+                    let (id, board) = (id.clone(), task.board.to_owned());
+                    self.look_at_task(id, board, is_in_use, cx);
+                }
+            }
             _ => {}
         }
     }

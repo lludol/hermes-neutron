@@ -1,5 +1,6 @@
-//! The notice about a task on the kanban board of Hermes, as a row that unfolds. The notice stays what happened then.
-//! How the task is now is asked for each time that the row is unfolded, and at no other time.
+//! The tasks on the kanban board of Hermes, as rows that unfold: one where the chat hands out a task, and one for the
+//! notice about its end. The notice stays what happened then, and Hermes is asked about it only when it is unfolded. The
+//! other row says how the task is now, and asks for that while it is drawn.
 
 use super::{
     ChatEvent, ChatKey, ChatRef, ChatView, Reply, elapsed,
@@ -7,35 +8,90 @@ use super::{
 };
 use crate::{
     ago::{user_zone, when},
+    api::{NO_TASK, Session},
     attachment::readable_size,
     highlight,
-    ids::ProfileId,
-    kanban::{Comment, Details, Notice, State},
+    ids::{KanbanId, ProfileId},
+    kanban::{Comment, Details, Handed, Notice, Row, State},
     refs::{self, Part},
     theme::{
-        Theme, clock_icon, icon_slot, loader, pencil_icon, profile_hue, retry_icon, selectable, title_tooltip,
+        Theme, clock_icon, icon_slot, loader, pencil_icon, profile_hue, retry_icon, selectable,
+        title_tooltip, todo_icon,
     },
     transcript::{Entry, Item},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, SharedString, Stateful, div, prelude::*, relative, rems,
+    AnyElement, Context, Div, FontWeight, Hsla, SharedString, Stateful, Task, div, prelude::*, relative, rems,
 };
 use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
 use jiff::Timestamp;
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 
 /// Only a longer wait shows a loader.
 const SLOW: Duration = Duration::from_millis(500);
 
+/// Hermes doesn't say when a task starts, so it is asked again after this, as long as the task goes on.
+const PAUSE: Duration = Duration::from_secs(30);
+
 const OFFLINE: &str = "There is no connection to Hermes, so there is no more about this task now.";
 const NOT_READABLE: &str = "Hermes said something about this task that this app can't read.";
 
-/// The rows that are unfolded, by their entry's key.
+/// What is known of the tasks that have a row.
 #[derive(Default)]
 pub(super) struct Tasks {
+    /// The rows that are unfolded, by their entry's key.
     unfolded: HashMap<u64, Unfolded>,
-    /// How many times one was unfolded, which names the question about it.
+    /// How many times Hermes was asked, which names the question.
     asked: u64,
+    /// How those are now that the chat has handed out.
+    known: HashMap<KanbanId, Known>,
+    /// The question that no click asked. There is one at a time.
+    asking: Option<u64>,
+    /// Draws the rows again when it is time to ask, and when that is.
+    timer: Option<(Instant, Task<()>)>,
+}
+
+#[derive(Default)]
+struct Known {
+    state: Option<State>,
+    /// When Hermes was asked last. It is missing if it has to be asked, also after news.
+    asked_at: Option<Instant>,
+    /// The newest question that was answered. The answer to an older one says nothing any more.
+    request: u64,
+    /// The last answer said nothing about the state.
+    is_unsure: bool,
+    /// Hermes doesn't have the task, or has no board.
+    is_gone: bool,
+}
+
+/// When Hermes is asked about a task by itself.
+#[derive(Debug, PartialEq)]
+enum Due {
+    /// With this question.
+    Now(u64),
+    At(Instant),
+    /// Not before something else happens.
+    No,
+}
+
+impl Known {
+    fn is_over(&self) -> bool {
+        matches!(self.state, Some(State::Archived | State::Done))
+    }
+
+    /// How long nobody has to ask, if anybody has to at all. `is_in_use` says whether the user looks at the window.
+    fn pause(&self, is_in_use: bool, now: Instant) -> Option<Duration> {
+        let waits_for_user = self.state == Some(State::NeedsUser) && !self.is_unsure;
+        match self.asked_at {
+            _ if self.is_gone => None,
+            None => Some(Duration::ZERO),
+            Some(_) if !is_in_use || self.is_over() || waits_for_user => None,
+            Some(at) => Some(PAUSE.saturating_sub(now.saturating_duration_since(at))),
+        }
+    }
 }
 
 type Answer = Result<Box<Details>, SharedString>;
@@ -47,6 +103,8 @@ struct Unfolded {
     /// It is missing while Hermes is asked.
     answer: Option<Answer>,
     result: Reply,
+    /// The task, if the row says how that is now. Then the box does too.
+    follows: Option<KanbanId>,
     /// What the task is, once the user wants to see it.
     body: Option<Reply>,
     comments: Option<Vec<Reply>>,
@@ -62,7 +120,7 @@ enum Fold {
 /// An unfolded row while the chat is read again, which gives it another key.
 pub(super) struct Kept {
     row: Option<i64>,
-    notice: Notice,
+    item: Item,
     unfolded: Unfolded,
 }
 
@@ -93,30 +151,87 @@ impl Tasks {
 
     pub(super) fn keep(&mut self, entries: &[Entry]) -> Vec<Kept> {
         let kept = entries.iter().rev().filter_map(|entry| {
-            let Item::Task(notice) = &entry.item else { return None };
             let unfolded = self.unfolded.remove(&entry.key)?;
-            Some(Kept { row: entry.row, notice: (**notice).clone(), unfolded })
+            Some(Kept { row: entry.row, item: entry.item.clone(), unfolded })
         });
         let kept = kept.collect();
         self.unfolded.clear();
         kept
     }
 
-    /// Finds the rows again, and returns their new keys. What came live gets the number of its row only now.
-    pub(super) fn restore(&mut self, kept: Vec<Kept>, entries: &[Entry]) -> Vec<u64> {
-        let mut keys = Vec::new();
-        for Kept { row, notice, unfolded } in kept {
+    /// Finds the rows again. What came live gets the number of its row only now.
+    pub(super) fn restore(&mut self, kept: Vec<Kept>, entries: &[Entry]) {
+        for Kept { row, item, unfolded } in kept {
             let is_same = |entry: &&Entry| {
                 let is_row = row.is_none() || entry.row.is_none() || row == entry.row;
-                is_row && matches!(&entry.item, Item::Task(it) if **it == notice)
+                is_row && entry.item.task() == item.task()
             };
             let mut same = entries.iter().rev().filter(is_same).map(|entry| entry.key);
-            if let Some(key) = same.find(|key| !keys.contains(key)) {
+            if let Some(key) = same.find(|key| !self.unfolded.contains_key(key)) {
                 self.unfolded.insert(key, unfolded);
-                keys.push(key);
             }
         }
-        keys
+    }
+
+    pub(super) fn is_unfolded(&self, key: u64) -> bool {
+        self.unfolded.contains_key(&key)
+    }
+
+    /// The chat is read again, or has a new connection, so anything can have happened. What is over stays so.
+    pub(super) fn outdate(&mut self) {
+        self.known.values_mut().filter(|it| !it.is_over()).for_each(|it| it.asked_at = None);
+    }
+
+    /// Hermes says that something happened to a task. For one that is known to be done, the news can be just that.
+    pub(super) fn heard(&mut self, notice: &Notice) {
+        let known = self.known.get_mut(&notice.task);
+        if let Some(known) = known.filter(|it| !it.is_over() || notice.state != State::Done) {
+            known.asked_at = None;
+        }
+    }
+
+    /// Whether Hermes is asked about the task of a row that is drawn.
+    fn look(&mut self, id: &KanbanId, is_in_use: bool, now: Instant) -> Due {
+        let known = self.known.entry(id.clone()).or_default();
+        match known.pause(is_in_use, now) {
+            None => Due::No,
+            Some(pause) if !pause.is_zero() => Due::At(now + pause),
+            // The answer draws the rows again.
+            Some(_) if self.asking.is_some() => Due::No,
+            Some(_) => {
+                known.asked_at = Some(now);
+                self.asked += 1;
+                self.asking = Some(self.asked);
+                Due::Now(self.asked)
+            }
+        }
+    }
+
+    /// Takes over how a task is now, if the chat has handed it out. What isn't clear changes nothing. Returns whether
+    /// this is the newest answer about it.
+    fn learn(&mut self, id: &KanbanId, request: u64, answer: &Answer, now: Instant) -> bool {
+        self.asking.take_if(|it| *it == request);
+        let Some(known) = self.known.get_mut(id).filter(|it| it.request < request) else { return false };
+        known.request = request;
+        // Unless there was news since.
+        known.asked_at = known.asked_at.map(|_| now);
+        let state = answer.as_ref().ok().and_then(|task| task.state);
+        known.is_gone = has_no_task(answer);
+        known.is_unsure = state.is_none();
+        if state.is_some() || known.is_gone {
+            known.state = state;
+        }
+        true
+    }
+
+    /// The unfolded rows that show something else than this answer, although they say how the task is now.
+    fn outdated(&self, id: &KanbanId, answer: &Answer) -> Vec<u64> {
+        let is_clear = answer.is_ok() || has_no_task(answer);
+        let is_old = |row: &Unfolded| {
+            row.follows.as_ref() == Some(id) && row.answer.as_ref().is_some_and(|old| old != answer)
+        };
+        let old = self.unfolded.iter().filter(|(_, row)| is_clear && is_old(row));
+        old.map(|(key, _)| *key).collect()
     }
 
     /// The text may have another size.
@@ -129,49 +244,58 @@ impl Tasks {
 }
 
 impl ChatView {
-    /// Asks about the task of a row that was just unfolded, or forgets what is known of a closed one.
-    pub(super) fn follow_task(&mut self, key: u64, cx: &mut Context<Self>) {
-        let entry = self.transcript.entries().iter().find(|entry| entry.key == key);
-        let Some(Item::Task(notice)) = entry.map(|entry| &entry.item) else { return };
-        if !self.expanded.contains(&key) {
-            self.tasks.unfolded.remove(&key);
+    /// Asks about the task of a row that is drawn, if it is time to, and sees to it that somebody does later.
+    pub(super) fn look_at_task(
+        &mut self,
+        id: KanbanId,
+        board: String,
+        is_in_use: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.session.clone().filter(|_| self.is_live()) else { return };
+        let now = Instant::now();
+        match self.tasks.look(&id, is_in_use, now) {
+            Due::Now(request) => self.ask_about_task(session, id, board, request, cx),
+            Due::At(at) if self.tasks.timer.as_ref().is_none_or(|(before, _)| at < *before) => {
+                let timer = cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(at - now).await;
+                    this.update(cx, |this, cx| {
+                        this.tasks.timer = None;
+                        this.redraw(cx);
+                    })
+                    .ok();
+                });
+                self.tasks.timer = Some((at, timer));
+            }
+            Due::At(_) | Due::No => {}
+        }
+    }
+
+    /// Unfolds a row and asks about its task, or closes it and forgets what it showed.
+    fn toggle_task(&mut self, key: u64, cx: &mut Context<Self>) {
+        if self.tasks.unfolded.remove(&key).is_some() {
             return self.task_changed(key, cx);
         }
-        let (id, board) = (notice.task.clone(), notice.board.clone());
-        let result = formatted(&notice.result.clone().unwrap_or_default(), cx);
+        let item = self.transcript.entries().iter().find(|entry| entry.key == key).map(|entry| &entry.item);
+        let Some(row) = item.and_then(Item::task) else { return };
+        let Some(id) = row.task.cloned() else { return };
+        let follows = matches!(item, Some(Item::Tool(_))).then(|| id.clone());
+        let board = row.board.to_owned();
+        let result = formatted(row.result.unwrap_or_default(), cx);
         let request = self.tasks.open(key, result);
+        if let Some(row) = self.tasks.unfolded.get_mut(&key) {
+            row.follows = follows;
+        }
         self.task_changed(key, cx);
         let Some(session) = self.session.clone() else {
             self.tasks.answered(request, Err(OFFLINE.into()), None);
             return;
         };
-        let asking = cx.background_spawn(async move {
-            match session.run(|client| client.task(&id, &board)) {
-                Ok(Ok(answer)) => Details::parse(&answer, &id).map(Box::new).ok_or(NOT_READABLE.into()),
-                Ok(Err(why)) => Err(SharedString::from(why)),
-                Err(error) => Err(error.to_string().into()),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let answer = asking.await;
-            let result = this.update(cx, |_, cx| Some(formatted(&answer.as_ref().ok()?.result, cx)));
-            let Ok(result) = result else { return };
-            // A long one is formatted in the background, and would change its height once it is shown.
-            let step = Duration::from_millis(10);
-            for _ in 0..MAX_FORMATTING.as_millis() / step.as_millis() {
-                if !result.as_ref().is_some_and(|it| cx.update(|cx| it.is_parsing(cx))) {
-                    break;
-                }
-                cx.background_executor().timer(step).await;
-            }
-            this.update(cx, |this, cx| {
-                if let Some(key) = this.tasks.answered(request, answer, result) {
-                    this.task_changed(key, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
+        if let Some(known) = self.tasks.known.get_mut(&id) {
+            // This asks for the row too.
+            known.asked_at = Some(Instant::now());
+        }
+        self.ask_about_task(session, id, board, request, cx);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SLOW).await;
             this.update(cx, |this, cx| {
@@ -183,6 +307,66 @@ impl ChatView {
             .ok();
         })
         .detach();
+    }
+
+    fn ask_about_task(
+        &mut self,
+        session: Session,
+        id: KanbanId,
+        board: String,
+        request: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let asked = id.clone();
+        let asking = cx.background_spawn(async move {
+            match session.run(|client| client.task(&asked, &board)) {
+                Ok(Ok(answer)) => Details::parse(&answer, &asked).map(Box::new).ok_or(NOT_READABLE.into()),
+                Ok(Err(why)) => Err(SharedString::from(why)),
+                Err(error) => Err(error.to_string().into()),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let answer = asking.await;
+            let result = this.update(cx, |this, cx| {
+                let is_shown =
+                    this.tasks.waiting(request).is_some() || !this.tasks.outdated(&id, &answer).is_empty();
+                Some(formatted(&answer.as_ref().ok().filter(|_| is_shown)?.result, cx))
+            });
+            let Ok(result) = result else { return };
+            // A long one is formatted in the background, and would change its height once it is shown.
+            let step = Duration::from_millis(10);
+            for _ in 0..MAX_FORMATTING.as_millis() / step.as_millis() {
+                if !result.as_ref().is_some_and(|it| cx.update(|cx| it.is_parsing(cx))) {
+                    break;
+                }
+                cx.background_executor().timer(step).await;
+            }
+            this.update(cx, |this, cx| {
+                if this.tasks.learn(&id, request, &answer, Instant::now()) {
+                    for key in this.tasks.outdated(&id, &answer) {
+                        this.renew_task(key, answer.clone(), result.clone(), cx);
+                    }
+                }
+                if let Some(key) = this.tasks.answered(request, answer, result) {
+                    this.task_changed(key, cx);
+                }
+                // The rows have the height that they had, and the next one can be asked about.
+                this.redraw(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The box of a row shows a newer answer, with the same parts open.
+    fn renew_task(&mut self, key: u64, answer: Answer, result: Option<Reply>, cx: &mut Context<Self>) {
+        let Some(row) = self.tasks.unfolded.get_mut(&key) else { return };
+        let task = answer.as_ref().ok();
+        row.result = result.unwrap_or_default();
+        row.body = row.body.take().and(task).map(|task| formatted(&task.body, cx));
+        row.comments = row.comments.take().and(task).map(|task| comments(task, cx));
+        row.answer = Some(answer);
+        self.task_changed(key, cx);
     }
 
     /// The box of a row has another height now. What the user looks at stays where it is, also at the end of the chat,
@@ -203,27 +387,30 @@ impl ChatView {
         let Some(Ok(task)) = &row.answer else { return };
         match fold {
             Fold::Task => row.body = row.body.is_none().then(|| formatted(&task.body, cx)),
-            Fold::Comments => {
-                let texts = || task.comments.iter().map(|it| formatted(&it.text, cx)).collect();
-                row.comments = row.comments.is_none().then(texts);
-            }
+            Fold::Comments => row.comments = row.comments.is_none().then(|| comments(task, cx)),
         }
         self.task_changed(key, cx);
     }
 
-    /// Draws the notice, and the box below it if it is unfolded.
-    pub(super) fn task(
+    /// Draws the row of a task that the chat has handed out, with how that is now.
+    pub(super) fn handed(
         &self,
-        index: usize,
         key: u64,
-        notice: &Notice,
+        handed: &Handed,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let unfolded = self.tasks.unfolded.get(&key).filter(|_| self.expanded.contains(&key));
-        let color = color(notice.state, theme);
-        let toggle = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.toggle(index, key, cx));
-        let title = SharedString::from(&notice.title);
+        let row = handed.row();
+        let state = row.task.and_then(|id| self.tasks.known.get(id)?.state);
+        self.task(key, Row { state, ..row }, theme, cx)
+    }
+
+    /// Draws the row of a task, and the box below it if it is unfolded.
+    pub(super) fn task(&self, key: u64, task: Row, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let unfolded = self.tasks.unfolded.get(&key);
+        let color = task.state.map_or(theme.muted, |state| color(state, theme));
+        let toggle = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.toggle_task(key, cx));
+        let title = SharedString::from(task.title.to_owned());
         let title = div()
             .id("title")
             .flex_1()
@@ -231,7 +418,8 @@ impl ChatView {
             .truncate()
             .child(title.clone())
             .tooltip(title_tooltip(title));
-        let name = notice.assignee.as_ref().map(|it| profile(it, theme).text_xs().max_w(relative(0.33)));
+        let name = task.assignee.map(|it| profile(it, theme).text_xs().max_w(relative(0.33)));
+        let state = task.state.map(|it| div().flex_none().text_xs().text_color(color).child(it.name()));
         let height = rems(1.375);
         // In a narrow tile, the word goes below the title, where nothing is seen of it.
         let texts = div()
@@ -244,12 +432,18 @@ impl ChatView {
             .overflow_hidden()
             .gap_x_2()
             .child(div().flex().flex_1().flex_basis(rems(14.)).min_w_0().gap_2().child(title).children(name))
-            .child(div().flex_none().text_xs().text_color(color).child(notice.state.name()));
-        let sign = sign(notice.state).xsmall().text_color(color).into_any_element();
-        let row =
-            step_row(("task", key), sign, [texts], unfolded.is_some(), theme).text_sm().on_click(toggle);
-        let result = notice.result.clone().filter(|_| unfolded.is_none()).map(|result| {
-            let result = SharedString::from(result);
+            .children(state);
+        let sign = match task.state {
+            Some(State::Working) => loader(12., color).into_any_element(),
+            state => state.map_or_else(todo_icon, sign).xsmall().text_color(color).into_any_element(),
+        };
+        // There is nothing to unfold before Hermes said what it calls the task.
+        let is_open = task.task.map(|_| unfolded.is_some());
+        let row = step_row(("task", key), sign, [texts], is_open, theme)
+            .text_sm()
+            .when(is_open.is_some(), |row| row.on_click(toggle));
+        let result = task.result.filter(|_| unfolded.is_none()).map(|result| {
+            let result = SharedString::from(result.to_owned());
             div()
                 .id(("task-result", key))
                 // It starts below the title.
@@ -261,27 +455,20 @@ impl ChatView {
                 .cursor_pointer()
                 .child(result.clone())
                 .tooltip(title_tooltip(result))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(index, key, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle_task(key, cx)))
         });
-        let details = unfolded.map(|it| self.task_box(key, notice, it, theme, cx));
+        let details = unfolded.map(|it| self.task_box(key, task, it, theme, cx));
         div().child(row).children(result).children(details).into_any_element()
     }
 
-    /// All about the task as it is now, or as the notice has it as long as Hermes says no more.
-    fn task_box(
-        &self,
-        key: u64,
-        notice: &Notice,
-        unfolded: &Unfolded,
-        theme: Theme,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// All about the task as it is now, or as the row has it as long as Hermes says no more.
+    fn task_box(&self, key: u64, row: Row, unfolded: &Unfolded, theme: Theme, cx: &mut Context<Self>) -> Div {
         let task = unfolded.answer.as_ref().and_then(|answer| answer.as_deref().ok());
-        let state = task.map_or(Some(notice.state), |task| task.state);
-        let title = task.map_or(&notice.title, |task| &task.title);
+        let state = task.map_or(row.state, |task| task.state);
+        let title = task.map_or(row.title, |task| &task.title).to_owned();
         let has_result = !unfolded.result.parts.is_empty();
         let result = has_result.then(|| {
-            let label = state.unwrap_or(notice.state).heading();
+            let label = state.or(row.state).map_or("Result", State::heading);
             section(label, theme).child(text_column(&unfolded.result, theme))
         });
         let note = match &unfolded.answer {
@@ -305,10 +492,8 @@ impl ChatView {
             .border_1()
             .border_color(theme.border)
             .bg(theme.panel)
-            .child(
-                div().font_weight(FontWeight::SEMIBOLD).child(selectable(("task-title", key), title.clone())),
-            )
-            .child(facts(key, notice, state, task, theme))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable(("task-title", key), title)))
+            .child(facts(key, row, state, task, theme))
             .children(result)
             .children(task.map(|task| self.task_rest(key, task, unfolded, theme, cx)).into_iter().flatten())
             .children(note)
@@ -387,6 +572,15 @@ fn formatted(text: &str, cx: &mut Context<ChatView>) -> Reply {
     reply
 }
 
+fn comments(task: &Details, cx: &mut Context<ChatView>) -> Vec<Reply> {
+    task.comments.iter().map(|it| formatted(&it.text, cx)).collect()
+}
+
+/// Hermes doesn't have the task, or has no board, and won't say anything else later.
+fn has_no_task(answer: &Answer) -> bool {
+    matches!(answer, Err(why) if why == NO_TASK)
+}
+
 fn color(state: State, theme: Theme) -> Hsla {
     match state {
         State::Done => theme.success,
@@ -412,12 +606,12 @@ fn profile(name: &ProfileId, theme: Theme) -> Div {
 }
 
 /// The line below the title. What isn't known isn't there.
-fn facts(key: u64, notice: &Notice, state: Option<State>, task: Option<&Details>, theme: Theme) -> Div {
+fn facts(key: u64, row: Row, state: Option<State>, task: Option<&Details>, theme: Theme) -> Div {
     let state = state.map(|state| {
         let took = task.and_then(|task| task.took).map(|took| format!(" after {}", elapsed(took)));
         div().text_color(color(state, theme)).child(state.name().to_owned() + &took.unwrap_or_default())
     });
-    let assignee = task.map_or(&notice.assignee, |task| &task.assignee).as_ref();
+    let assignee = task.map_or(row.assignee, |task| task.assignee.as_ref());
     let from = task.map(|task| &task.from).filter(|from| !from.is_empty());
     let priority = task.map(|task| task.priority).filter(|it| *it != 0);
     div()
@@ -431,7 +625,7 @@ fn facts(key: u64, notice: &Notice, state: Option<State>, task: Option<&Details>
         .children(assignee.map(|it| profile(it, theme)))
         .children(from.map(|from| div().min_w_0().truncate().child(format!("from {from}"))))
         .children(priority.map(|priority| div().child(format!("Priority {priority}"))))
-        .child(selectable(("task-id", key), notice.task.to_string()))
+        .children(row.task.map(|id| selectable(("task-id", key), id.to_string())))
 }
 
 fn section(label: &'static str, theme: Theme) -> Div {
@@ -474,7 +668,11 @@ fn author(comment: &Comment, theme: Theme) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kanban::tests::{answer, message};
+    use crate::{
+        kanban::tests::{answer, call, created, message},
+        transcript::Transcript,
+    };
+    use serde_json::json;
 
     fn entry(key: u64, row: Option<i64>, title: &str) -> Entry {
         let notice = Notice::parse(&message("completed", title, "work", "")).unwrap();
@@ -510,24 +708,184 @@ mod tests {
     #[test]
     fn a_row_stays_unfolded_when_the_chat_is_read_again() {
         let mut tasks = Tasks::default();
+        let keys = |tasks: &Tasks| {
+            let mut keys = tasks.unfolded.keys().copied().collect::<Vec<_>>();
+            keys.sort();
+            keys
+        };
         // One is stored, and one came live, so that its row isn't known yet.
-        let before = [entry(1, Some(4), "One"), entry(2, Some(6), "Two"), entry(3, None, "One")];
+        let before = [
+            entry(1, Some(4), "One"),
+            entry(2, Some(6), "Two"),
+            entry(3, None, "One"),
+            handed(4, None, "t_1a2b3c4d"),
+            handed(5, None, "t_2"),
+        ];
         let first = tasks.open(1, Reply::default());
         tasks.answered(first, details("done"), None);
         let live = tasks.open(3, Reply::default());
+        tasks.open(4, Reply::default());
         let kept = tasks.keep(&before);
         assert!(tasks.unfolded.is_empty());
-        let after = [entry(11, Some(4), "One"), entry(12, Some(6), "Two"), entry(13, Some(8), "One")];
-        let mut keys = tasks.restore(kept, &after);
-        keys.sort();
-        assert_eq!(keys, [11, 13]);
+        let after = [
+            entry(11, Some(4), "One"),
+            entry(12, Some(6), "Two"),
+            entry(13, Some(8), "One"),
+            handed(14, None, "t_1a2b3c4d"),
+            handed(15, None, "t_2"),
+        ];
+        tasks.restore(kept, &after);
+        assert_eq!(keys(&tasks), [11, 13, 14]);
         assert_eq!(state(&tasks, 11), Some(State::Done));
         // The answer still finds its row.
         assert_eq!(tasks.answered(live, details("blocked"), None), Some(13));
         assert_eq!(state(&tasks, 13), Some(State::NeedsUser));
         // What isn't there any more is forgotten.
         let kept = tasks.keep(&after);
-        assert_eq!(tasks.restore(kept, &after[1..2]), [0_u64; 0]);
+        tasks.restore(kept, &after[1..2]);
         assert!(tasks.unfolded.is_empty());
+    }
+
+    /// The row of a task that the chat handed out.
+    fn handed(key: u64, row: Option<i64>, id: &str) -> Entry {
+        let (args, answer) = (call("One"), created(id));
+        let stored = json!({"role": "tool", "name": "kanban_create", "args": args, "tool_call_id": id, "content": answer});
+        let mut chat = Transcript::default();
+        chat.replace(&[stored]);
+        Entry { key, item: chat.entries()[0].item.clone(), row, quote: None }
+    }
+
+    /// Asks as a row does that is drawn at this second, and takes the answer over.
+    fn ask(tasks: &mut Tasks, id: &KanbanId, start: Instant, second: u64, answer: Answer) {
+        let now = start + Duration::from_secs(second);
+        let Due::Now(request) = tasks.look(id, true, now) else { panic!("nobody asks at {second}") };
+        assert!(tasks.learn(id, request, &answer, now));
+    }
+
+    #[test]
+    fn a_task_is_asked_about_as_long_as_it_goes_on() {
+        let (id, start) = (KanbanId::from("t_1a2b3c4d"), Instant::now());
+        let at = |second| start + Duration::from_secs(second);
+        for (column, state) in
+            [("todo", State::Waiting), ("ready", State::Waiting), ("scheduled", State::Waiting)]
+                .into_iter()
+                .chain([("running", State::Working), ("review", State::InReview)])
+        {
+            let mut tasks = Tasks::default();
+            ask(&mut tasks, &id, start, 0, details(column));
+            assert_eq!(tasks.known[&id].state, Some(state));
+            assert_eq!(tasks.look(&id, true, at(1)), Due::At(at(30)));
+            assert_eq!(tasks.look(&id, true, at(29)), Due::At(at(30)));
+            // Nobody looks at the window.
+            assert_eq!(tasks.look(&id, false, at(500)), Due::No);
+            ask(&mut tasks, &id, start, 500, details(column));
+            // An answer that isn't clear changes nothing, and is asked for again.
+            ask(&mut tasks, &id, start, 530, Err("Lost".into()));
+            assert_eq!(tasks.known[&id].state, Some(state));
+            ask(&mut tasks, &id, start, 560, details("something new"));
+            assert_eq!(tasks.known[&id].state, Some(state));
+            assert_eq!(tasks.look(&id, true, at(561)), Due::At(at(590)));
+        }
+    }
+
+    #[test]
+    fn what_is_over_is_never_asked_about_again() {
+        let (id, start) = (KanbanId::from("t_1a2b3c4d"), Instant::now());
+        let late = start + Duration::from_secs(90_000);
+        let mut told = Notice::parse(&message("completed", "One", "work", "")).unwrap();
+        for column in ["done", "archived"] {
+            let mut tasks = Tasks::default();
+            // The first time, nobody has to look at the window.
+            assert_eq!(tasks.look(&id, false, start), Due::Now(1));
+            assert!(tasks.learn(&id, 1, &details(column), start));
+            tasks.outdate();
+            told.state = State::Done;
+            tasks.heard(&told);
+            assert_eq!(tasks.look(&id, true, late), Due::No);
+            // Somebody took it up again.
+            told.state = State::NeedsUser;
+            tasks.heard(&told);
+            ask(&mut tasks, &id, start, 90_000, details("blocked"));
+        }
+    }
+
+    #[test]
+    fn a_notice_makes_the_row_ask_again() {
+        let (id, start) = (KanbanId::from("t_1a2b3c4d"), Instant::now());
+        let at = |second| start + Duration::from_secs(second);
+        let told = Notice::parse(&message("completed", "One", "work", "")).unwrap();
+        let mut tasks = Tasks::default();
+        // It is no row of this chat.
+        tasks.heard(&told);
+        assert!(tasks.known.is_empty());
+        ask(&mut tasks, &id, start, 0, details("blocked"));
+        assert_eq!(tasks.look(&id, true, at(900)), Due::No);
+        tasks.heard(&told);
+        // The news come while Hermes is asked, so its answer can be from before.
+        let Due::Now(request) = tasks.look(&id, true, at(900)) else { panic!() };
+        tasks.heard(&told);
+        assert_eq!(tasks.look(&id, true, at(900)), Due::No);
+        assert!(tasks.learn(&id, request, &details("running"), at(901)));
+        ask(&mut tasks, &id, start, 901, details("done"));
+        assert_eq!(tasks.look(&id, true, at(999)), Due::No);
+        // So does a new connection, if the task isn't over.
+        ask(&mut tasks, &"t_2".into(), start, 0, details("blocked"));
+        tasks.outdate();
+        assert_eq!(tasks.look(&id, true, at(2)), Due::No);
+        assert!(matches!(tasks.look(&"t_2".into(), true, at(2)), Due::Now(_)));
+    }
+
+    #[test]
+    fn one_task_is_asked_about_after_another() {
+        let (first, second, start) = (KanbanId::from("t_1"), KanbanId::from("t_2"), Instant::now());
+        let mut tasks = Tasks::default();
+        let Due::Now(one) = tasks.look(&first, true, start) else { panic!() };
+        assert_eq!(tasks.look(&second, true, start), Due::No);
+        // A click asks at once, and what was asked before comes too late.
+        let click = tasks.open(1, Reply::default());
+        assert!(tasks.learn(&first, click, &details("done"), start));
+        assert!(!tasks.learn(&first, one, &details("running"), start));
+        assert_eq!(tasks.known[&first].state, Some(State::Done));
+        // It is no answer about the other row either.
+        let Due::Now(two) = tasks.look(&second, true, start) else { panic!() };
+        assert_eq!((tasks.known[&second].state, two > click), (None, true));
+    }
+
+    #[test]
+    fn a_hermes_without_the_task_is_asked_once() {
+        let (id, start) = (KanbanId::from("t_1a2b3c4d"), Instant::now());
+        let mut tasks = Tasks::default();
+        ask(&mut tasks, &id, start, 0, details("running"));
+        ask(&mut tasks, &id, start, 30, Err(NO_TASK.into()));
+        assert_eq!(tasks.known[&id].state, None);
+        tasks.outdate();
+        tasks.heard(&Notice::parse(&message("completed", "One", "work", "")).unwrap());
+        assert_eq!(tasks.look(&id, true, start + Duration::from_secs(9000)), Due::No);
+        // Only a click asks once more, and it can be there again.
+        let click = tasks.open(1, Reply::default());
+        assert!(tasks.learn(&id, click, &details("running"), start));
+        assert_eq!(tasks.known[&id].state, Some(State::Working));
+    }
+
+    #[test]
+    fn an_unfolded_row_says_the_same_as_its_box() {
+        let id = KanbanId::from("t_1a2b3c4d");
+        let mut tasks = Tasks::default();
+        for (key, follows) in
+            [(1, Some(id.clone())), (2, None), (3, Some("t_2".into())), (4, Some(id.clone()))]
+        {
+            let request = tasks.open(key, Reply::default());
+            tasks.unfolded.get_mut(&key).unwrap().follows = follows;
+            // The last one still waits for its own answer.
+            if key < 4 {
+                tasks.answered(request, details("running"), None);
+            }
+        }
+        // The one of a notice stays as it was when it was unfolded.
+        assert_eq!(tasks.outdated(&id, &details("done")), [1]);
+        assert_eq!(tasks.outdated(&id, &Err(NO_TASK.into())), [1]);
+        for nothing in [details("running"), Err("Lost".into())] {
+            assert_eq!(tasks.outdated(&id, &nothing), [0_u64; 0]);
+        }
     }
 }
