@@ -85,7 +85,9 @@ use gpui_kit::component::{
     message_scroller::{MessageScroller, MessageScrollerState},
 };
 use guard::Look;
-pub use pieces::{UnsentCard, card, chip, code, code_box, column, elapsed, failure, remove, user_message};
+pub use pieces::{
+    Buttons, UnsentCard, card, chip, code, code_box, column, elapsed, failure, remove, user_message,
+};
 pub use read::Page;
 use resend::Resends;
 use rewrite::Editing;

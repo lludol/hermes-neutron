@@ -1,18 +1,21 @@
-//! Replies to one message of the chat: the button at a message, the line above the message box, and the line in the
-//! message that was sent. What Hermes gets is in `quote`. The quote is a part of what the user writes, so it goes where
+//! Replies to one message of the chat: the button at a message, with the one that copies it, the line above the message
+//! box, and the line in the message that was sent. What Hermes gets is in `quote`. The quote is a part of what the user writes, so it goes where
 //! the text and the files go: behind an answer or an edit, on the disk, and back if the message wasn't sent.
 
 use super::{ChatView, remove};
 use crate::{
     gateway::{Gateway, Refusal},
     quote::{Author, Quote},
+    refs::{self, Part},
     theme::{Theme, icon_slot, reply_icon, title_tooltip},
+    transcript::Item,
 };
 use anyhow::Result;
 use gpui::{Context, Div, ListOffset, SharedString, Stateful, Task, Window, div, prelude::*, px, rems};
 use gpui_kit::component::{
     Sizable,
     button::{Button, ButtonVariants},
+    clipboard::Clipboard,
 };
 use serde_json::Value;
 use std::time::Duration;
@@ -73,6 +76,13 @@ impl ChatView {
         }
         let button = Button::new(("reply", key)).icon(reply_icon()).tooltip("Reply").ghost().xsmall();
         Some(button.on_click(cx.listener(move |this, _, window, cx| this.reply_to(key, window, cx))))
+    }
+
+    /// The button that copies a message, which shows up with the one for a reply.
+    pub(super) fn copy_button(&self, index: usize) -> Option<Clipboard> {
+        let entry = self.transcript.entries().get(index)?;
+        let text = copy_text(&entry.item, self.open_reply == Some(entry.key))?;
+        Some(Clipboard::new(("copy-message", entry.key)).tooltip("Copy").value(text))
     }
 
     fn reply_to(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,6 +177,20 @@ impl ChatView {
     }
 }
 
+/// What “Copy” puts into the clipboard: an answer as the Markdown that Hermes wrote, and a message of the user without
+/// the lines that name its files. A message without words has nothing, and neither has an answer that is still written.
+fn copy_text(item: &Item, is_open: bool) -> Option<String> {
+    match item {
+        Item::User(text) | Item::Said(text) => Some(refs::split_message(text).1).filter(|it| !it.is_empty()),
+        Item::Letter(letter) => Some(letter.text.clone()).filter(|it| !it.is_empty()),
+        Item::Assistant(text) if !is_open => {
+            let is_words = |part: &Part| matches!(part, Part::Text(text) if !text.trim().is_empty());
+            refs::split_reply(text, false).iter().any(is_words).then(|| text.clone())
+        }
+        _ => None,
+    }
+}
+
 /// One line about what a message answers.
 pub(super) fn quote_line(id: impl Into<gpui::ElementId>, quote: &Quote, theme: Theme) -> Stateful<Div> {
     let text = SharedString::from(quote.line());
@@ -178,7 +202,49 @@ pub(super) fn quote_line(id: impl Into<gpui::ElementId>, quote: &Quote, theme: T
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcript::Transcript;
     use anyhow::anyhow;
+    use serde_json::json;
+
+    #[test]
+    fn copies_the_whole_message() {
+        let answer = "## Plan\n\n- **one**\n\n```sh\nls\n```\n\nMEDIA:/a/plan.pdf";
+        assert_eq!(copy_text(&Item::Assistant(answer.into()), false).as_deref(), Some(answer));
+        let files = "@file:/srv/a.txt\n@image:/srv/b.png\n\nRead **both**.\nThen say so.";
+        for item in [Item::User(files.into()), Item::Said(files.into())] {
+            assert_eq!(copy_text(&item, false).as_deref(), Some("Read **both**.\nThen say so."));
+        }
+    }
+
+    #[test]
+    fn copies_what_another_agent_wrote_without_its_name() {
+        let letter = crate::dm::Letter::parse("Message from 🤖 Moss (@moss): Is it **dry**?").unwrap();
+        assert_eq!(copy_text(&Item::Letter(letter.into()), false).as_deref(), Some("Is it **dry**?"));
+    }
+
+    #[test]
+    fn copies_no_quote() {
+        let mut chat = Transcript::default();
+        let quote = json!({"author": "assistant", "excerpt": "Two fit.", "row_id": 1});
+        chat.replace(&[
+            json!({"role": "user", "text": "Which one?", "display_metadata": {"reply_to": quote}}),
+        ]);
+        let entry = &chat.entries()[0];
+        assert!(entry.quote.is_some());
+        assert_eq!(copy_text(&entry.item, false).as_deref(), Some("Which one?"));
+    }
+
+    #[test]
+    fn some_entries_have_no_copy() {
+        let none = |item, is_open| assert_eq!(copy_text(&item, is_open), None, "{item:?}");
+        none(Item::Assistant("Half of it".into()), true);
+        none(Item::Assistant(" \n".into()), false);
+        none(Item::Assistant("MEDIA:/a/plan.pdf".into()), false);
+        none(Item::User("@file:/srv/a.txt".into()), false);
+        none(Item::Thinking("Hm".into()), false);
+        none(Item::Notice("Stopped".into()), false);
+        none(Item::Error("No".into()), false);
+    }
 
     #[test]
     fn knows_an_old_hermes() {
