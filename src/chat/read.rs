@@ -6,7 +6,7 @@ use crate::{
     gateway::{Gateway, Refusal, Subscription},
     ids::{ChatId, ProfileId},
     limits::Why,
-    transcript::{self, Event, GAP, Item, Phase, Prompt, PromptKind},
+    transcript::{self, Event, GAP, Phase, Prompt, PromptKind},
 };
 use anyhow::Result;
 use futures::channel::oneshot;
@@ -221,10 +221,10 @@ impl ChatView {
         // Replies that stay keep their formatted text, so that they don't flicker.
         let mut formatted = HashMap::new();
         for entry in self.transcript.entries().iter().filter(|entry| Some(entry.key) != self.open_reply) {
-            if let Item::Assistant(text) = &entry.item
+            if let Some(text) = entry.item.formatted()
                 && let Some(reply) = self.replies.remove(&entry.key)
             {
-                formatted.insert(text.clone(), reply);
+                formatted.insert(text.to_owned(), reply);
             }
         }
         if let Some(returned) = &mut self.returned {
@@ -240,7 +240,7 @@ impl ChatView {
         self.replies.clear();
         self.questions.clear();
         for entry in self.transcript.entries() {
-            if let Item::Assistant(text) = &entry.item
+            if let Some(text) = entry.item.formatted()
                 && let Some(reply) = formatted.remove(text)
             {
                 self.replies.insert(entry.key, reply);

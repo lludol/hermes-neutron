@@ -25,6 +25,10 @@ impl Sidebar {
         self.hidden.is_empty() || !self.hidden.contains(&(key.machine.clone(), key.profile.clone()))
     }
 
+    pub fn shows_profile(&self, machine: &SharedString, profile: &ProfileId) -> bool {
+        !self.hidden.contains(&(machine.clone(), profile.clone()))
+    }
+
     /// All profiles of all machines.
     fn all_origins(&self) -> Vec<Origin> {
         let of_source = |source: &Source| {

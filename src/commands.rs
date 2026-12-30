@@ -130,6 +130,8 @@ pub struct Catalog {
 pub struct Now {
     /// Hermes doesn't have the chat yet.
     pub is_new: bool,
+    /// It is the one chat of an agent.
+    pub is_permanent: bool,
     pub is_working: bool,
     /// Hermes answers questions on the side here.
     pub has_side: bool,
@@ -387,6 +389,8 @@ impl Catalog {
         }
         let is_skill = |it: &&Command| matches!(it.way, Way::Message { while_working: true });
         let works = |it: &&Command| match it.way {
+            Way::App(Own::Title) if now.is_permanent => false,
+            Way::App(Own::NewChat) if now.is_permanent => !now.is_new,
             Way::App(Own::Aside) => !now.is_new && now.has_side,
             Way::App(Own::Goal | Own::Loop) => !now.is_new && now.has_goals,
             Way::App(own) => !now.is_new || works_in_new(own),
@@ -402,7 +406,10 @@ impl Catalog {
         found.sort_by_key(|(rank, _)| *rank);
         let choice = |it: &Command| Choice {
             text: format!("/{}", it.name),
-            about: it.about.clone(),
+            about: match it.way {
+                Way::App(Own::NewChat) if now.is_permanent => "Sum up this chat, which goes on".into(),
+                _ => it.about.clone(),
+            },
             takes_more: it.words == Words::Any,
         };
         found.into_iter().map(|(_, it)| choice(it)).collect()
@@ -543,6 +550,24 @@ mod tests {
             "/@ana hello",
         ] {
             assert_eq!(verdict(text), Verdict::Message, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_new_chat_is_not_offered_to_an_agent() {
+        let about = |is_permanent, is_new| {
+            let now = Now { is_permanent, is_new, ..Now::default() };
+            let typed = typed("/new", 4).unwrap();
+            catalog().choices(&typed, now).first().map(|it| it.about.clone())
+        };
+        assert_eq!(about(false, false).as_deref(), Some("Start a new chat"));
+        assert_eq!(about(true, false).as_deref(), Some("Sum up this chat, which goes on"));
+        assert_eq!(about(true, true), None, "there is nothing to sum up");
+        for text in ["/new", "/reset", "/clear"] {
+            for is_permanent in [false, true] {
+                let verdict = catalog().verdict(text, Now { is_permanent, ..Now::default() });
+                assert_eq!(verdict, Verdict::App(Own::NewChat, String::new()), "{text}");
+            }
         }
     }
 

@@ -3,7 +3,7 @@
 use super::Workspace;
 use crate::{
     sidebar::ROW_HEIGHT,
-    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon, usage_icon},
+    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon, subagent_icon, usage_icon},
 };
 use gpui::{Context, Div, SharedString, Stateful, Window, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, WindowExt, tooltip::Tooltip};
@@ -12,6 +12,7 @@ use gpui_kit::component::{Icon, IconName, WindowExt, tooltip::Tooltip};
 /// place in `Workspace::sections`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Section {
+    Agents,
     Chats,
     Groups,
     Inbox,
@@ -21,6 +22,7 @@ pub(super) enum Section {
 impl Section {
     fn label(self) -> &'static str {
         match self {
+            Self::Agents => "Agents",
             Self::Chats => "Chats",
             Self::Groups => "Groups",
             Self::Inbox => "Inbox",
@@ -30,6 +32,7 @@ impl Section {
 
     fn icon(self) -> Icon {
         match self {
+            Self::Agents => subagent_icon(),
             Self::Chats => chats_icon(),
             Self::Groups => groups_icon(),
             Self::Inbox => Icon::new(IconName::Inbox),
@@ -46,6 +49,8 @@ fn listed(section: Section, is_covered: bool) -> Option<Section> {
 /// How much is unread in each section.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Unread {
+    /// There is none if no Hermes knows permanent chats of agents.
+    agents: Option<usize>,
     chats: usize,
     /// There is none if no Hermes knows groups.
     groups: Option<usize>,
@@ -60,19 +65,27 @@ pub(super) struct Unread {
 impl Workspace {
     /// The sections that there are now, with what is unread in them.
     fn sections(&self) -> Vec<(Section, usize)> {
+        let agents = self.unread.agents.map(|count| (Section::Agents, count));
         let groups = self.unread.groups.map(|count| (Section::Groups, count));
         let inbox = self.unread.inbox.map(|count| (Section::Inbox, count));
         let routines = self.unread.has_routines.then_some((Section::Routines, 0));
-        [Some((Section::Chats, self.unread.chats)), groups, inbox, routines].into_iter().flatten().collect()
+        [agents, Some((Section::Chats, self.unread.chats)), groups, inbox, routines]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Takes over what is unread.
     pub(super) fn count(&mut self, cx: &mut Context<Self>) {
+        self.update_pins(cx);
+        let agents = self.agents.read(cx);
+        let has_agents = agents.is_available(self.section == Section::Agents);
         let inbox = self.inbox.read(cx);
         let has_inbox = inbox.is_available(self.section == Section::Inbox);
         let groups = self.groups.read(cx);
         let has_groups = groups.is_available(self.section == Section::Groups);
         let unread = Unread {
+            agents: has_agents.then(|| agents.unread()),
             chats: self.sidebar.read(cx).missed(),
             groups: has_groups.then(|| groups.unread()),
             inbox: has_inbox.then(|| inbox.unread()),
@@ -135,10 +148,12 @@ impl Workspace {
         listed(self.section, self.is_covered())
     }
 
-    /// Tells the routines whether their list is there, since they only ask for what the user can see.
+    /// Tells the routines and the agents whether their list is there, since they only ask for what the user can see.
     pub(super) fn update_list(&self, cx: &mut Context<Self>) {
         let is_in_view = self.listed() == Some(Section::Routines);
         self.routines.update(cx, |routines, cx| routines.set_in_view(is_in_view, cx));
+        let is_listed = self.is_listing_agents();
+        self.agents.update(cx, |agents, _| agents.set_listed(is_listed));
     }
 
     pub(super) fn rail(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
@@ -181,6 +196,7 @@ impl Workspace {
             .border_r_1()
             .border_color(theme.border)
             .bg(theme.panel)
+            .children(self.pinned_agents(theme, cx))
             .children(sections)
             .children(usage)
             .child(div().flex_1())

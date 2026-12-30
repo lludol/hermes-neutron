@@ -5,6 +5,7 @@ Read this before you change what the chat shows for a message or a notice, also 
 ## Messages and the queue
 
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript/stored.rs`. What a person wrote is never a notice, and can always be read whole.
+- What agents write to each other is in [agents.md](agents.md).
 - Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip. After a picture, Hermes can add notes about routines without any label. They are news too, if nothing else is there. If in doubt, all of it is shown as it is, and counts as joined.
 - Since 1.1.2, if Hermes joins two or more messages and all of their files are images, each one with pictures ends with `[Attached to this message: image 1, image 2]`, also without news. The numbers run over all of them. `joined::unmarked` takes these lines off before anything else reads the row, and only if `submission_ids` names two or more, each line ends its part, and the numbers go from 1 without a gap to the number of pictures. Otherwise all stays, since a person can write such a line. Whether a message can be sent again doesn't change. The preview of the list and the snippet of a search are cut and name no messages, so they can still show such a line. So can a saved chat, which Hermes writes.
 - Hermes says after the start of a turn what it answers, and events can overtake that. So a message of the user stays in the queue or in the chat until then, and is always there exactly once: `join_others` in `src/transcript.rs`. Messages without news that one turn answers are one bubble from its start, since Hermes stores them as one and doesn't say where the next one begins.
@@ -46,6 +47,7 @@ Read this before you change what the chat shows for a message or a notice, also 
 - A click on what a message answers goes there only if that message is loaded and it is surely the right one, by its row, or by its words if only one message has them. Otherwise the line takes no click.
 - A question on the side and a command are never a reply: [side.md](side.md), [commands.md](commands.md).
 - Escape ends the change of a message first, and only then takes away what the next one answers. It never touches the words.
+- “Copy” is beside “Reply”, and also where that isn't offered. It copies only what was written: an answer as its Markdown, a message of the user without the lines of its files, and never a name, a time or a quote.
 
 ## The to-do list
 

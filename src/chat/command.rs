@@ -30,6 +30,9 @@ use std::{
 /// A command that is done sooner doesn't say that it runs.
 const SOON: Duration = Duration::from_millis(400);
 
+/// What `/new` says in the one chat of an agent.
+const GOES_ON: &str = "An agent has one chat, so this one goes on. Hermes sums up what was said so far.";
+
 const NO_REPLY: &str = "A command can't be a reply. Take the reply away first.";
 
 /// An output with more lines may not fit in the view.
@@ -259,6 +262,7 @@ impl ChatView {
     fn command_state(&self) -> Now {
         Now {
             is_new: self.key.is_new(),
+            is_permanent: self.is_permanent,
             is_working: self.transcript.phase != Phase::Idle,
             has_side: self.can_ask_aside(),
             has_goals: self.can_offer_goal(),
@@ -385,8 +389,17 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Result<(), &'static str> {
         match own {
+            // An agent has only this chat, so it starts afresh in it, as in the official app.
+            Own::NewChat if self.is_permanent => {
+                self.try_compress(cx)?;
+                let changes = self.transcript.add_output("/new".into(), GOES_ON.into());
+                self.changed(changes, cx);
+            }
             Own::NewChat => cx.emit(ChatEvent::Wants(Wish::NewChat)),
             Own::Usage => cx.emit(ChatEvent::Wants(Wish::Usage)),
+            Own::Title if self.is_permanent => {
+                return Err("This is the one chat of the agent, so it is called like it.");
+            }
             Own::Title => cx.emit(ChatEvent::Wants(Wish::Rename(words))),
             Own::Model => self.open_picker(window, cx),
             Own::Stop if self.transcript.phase == Phase::Working => self.stop(cx),

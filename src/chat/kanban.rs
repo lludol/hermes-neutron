@@ -4,7 +4,7 @@
 
 use super::{
     ChatEvent, ChatKey, ChatRef, ChatView, Reply, elapsed,
-    entry::{MAX_FORMATTING, step_row, text_column},
+    entry::{MAX_FORMATTING, step_row, text_column, texts_with_state},
 };
 use crate::{
     ago::{user_zone, when},
@@ -21,7 +21,7 @@ use crate::{
     transcript::{Entry, Item},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, SharedString, Stateful, Task, div, prelude::*, relative, rems,
+    AnyElement, Context, Div, FontWeight, Hsla, SharedString, Stateful, Task, div, prelude::*, relative,
 };
 use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
 use jiff::Timestamp;
@@ -274,7 +274,7 @@ impl ChatView {
     /// Unfolds a row and asks about its task, or closes it and forgets what it showed.
     fn toggle_task(&mut self, key: u64, cx: &mut Context<Self>) {
         if self.tasks.unfolded.remove(&key).is_some() {
-            return self.task_changed(key, cx);
+            return self.box_changed(key, cx);
         }
         let item = self.transcript.entries().iter().find(|entry| entry.key == key).map(|entry| &entry.item);
         let Some(row) = item.and_then(Item::task) else { return };
@@ -286,7 +286,7 @@ impl ChatView {
         if let Some(row) = self.tasks.unfolded.get_mut(&key) {
             row.follows = follows;
         }
-        self.task_changed(key, cx);
+        self.box_changed(key, cx);
         let Some(session) = self.session.clone() else {
             self.tasks.answered(request, Err(OFFLINE.into()), None);
             return;
@@ -301,7 +301,7 @@ impl ChatView {
             this.update(cx, |this, cx| {
                 if let Some((key, row)) = this.tasks.waiting(request) {
                     row.is_slow = true;
-                    this.task_changed(key, cx);
+                    this.box_changed(key, cx);
                 }
             })
             .ok();
@@ -348,7 +348,7 @@ impl ChatView {
                     }
                 }
                 if let Some(key) = this.tasks.answered(request, answer, result) {
-                    this.task_changed(key, cx);
+                    this.box_changed(key, cx);
                 }
                 // The rows have the height that they had, and the next one can be asked about.
                 this.redraw(cx);
@@ -366,12 +366,12 @@ impl ChatView {
         row.body = row.body.take().and(task).map(|task| formatted(&task.body, cx));
         row.comments = row.comments.take().and(task).map(|task| comments(task, cx));
         row.answer = Some(answer);
-        self.task_changed(key, cx);
+        self.box_changed(key, cx);
     }
 
     /// The box of a row has another height now. What the user looks at stays where it is, also at the end of the chat,
     /// where the list would follow its end and take the row away.
-    fn task_changed(&mut self, key: u64, cx: &mut Context<Self>) {
+    pub(super) fn box_changed(&mut self, key: u64, cx: &mut Context<Self>) {
         if let Some(index) = self.transcript.entries().iter().position(|entry| entry.key == key) {
             self.scroller.update(cx, |scroller, cx| {
                 let top = scroller.logical_scroll_top();
@@ -389,7 +389,7 @@ impl ChatView {
             Fold::Task => row.body = row.body.is_none().then(|| formatted(&task.body, cx)),
             Fold::Comments => row.comments = row.comments.is_none().then(|| comments(task, cx)),
         }
-        self.task_changed(key, cx);
+        self.box_changed(key, cx);
     }
 
     /// Draws the row of a task that the chat has handed out, with how that is now.
@@ -420,19 +420,7 @@ impl ChatView {
             .tooltip(title_tooltip(title));
         let name = task.assignee.map(|it| profile(it, theme).text_xs().max_w(relative(0.33)));
         let state = task.state.map(|it| div().flex_none().text_xs().text_color(color).child(it.name()));
-        let height = rems(1.375);
-        // In a narrow tile, the word goes below the title, where nothing is seen of it.
-        let texts = div()
-            .flex()
-            .flex_wrap()
-            .flex_1()
-            .min_w_0()
-            .h(height)
-            .line_height(height)
-            .overflow_hidden()
-            .gap_x_2()
-            .child(div().flex().flex_1().flex_basis(rems(14.)).min_w_0().gap_2().child(title).children(name))
-            .children(state);
+        let texts = texts_with_state(title, name, state);
         let sign = match task.state {
             Some(State::Working) => loader(12., color).into_any_element(),
             state => state.map_or_else(todo_icon, sign).xsmall().text_color(color).into_any_element(),
@@ -482,16 +470,7 @@ impl ChatView {
             }
             _ => None,
         };
-        div()
-            .mt_1()
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .rounded_md()
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.panel)
+        box_below(theme)
             .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable(("task-title", key), title)))
             .child(facts(key, row, state, task, theme))
             .children(result)
@@ -637,8 +616,14 @@ fn note(theme: Theme) -> Div {
     div().flex().items_center().gap_2().text_xs().text_color(theme.muted)
 }
 
+/// The box below a row that is unfolded.
+pub(super) fn box_below(theme: Theme) -> Div {
+    let content = div().mt_1().p_3().flex().flex_col().gap_3();
+    content.rounded_md().border_1().border_color(theme.border).bg(theme.panel)
+}
+
 /// A part of the box with a line above it.
-fn below(theme: Theme) -> Div {
+pub(super) fn below(theme: Theme) -> Div {
     div().flex().flex_col().gap_3().pt_3().border_t_1().border_color(theme.border)
 }
 

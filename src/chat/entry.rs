@@ -1,6 +1,6 @@
 //! Draws the entries of the chat, and formats the replies before they are drawn, so that the messages don't jump.
 
-use super::{ChatView, card, code, column, user_message};
+use super::{Buttons, ChatView, card, code, column, user_message};
 use crate::{
     find::Searched,
     highlight::{self, Colors},
@@ -40,6 +40,12 @@ const FORMATTED_FIRST: usize = 12_000;
 /// The space at both sides of the messages, `px_5`.
 const ROW_SPACE: Rems = rems(1.25);
 
+/// How far the area of an answer that shows its buttons reaches above and below it.
+const BEYOND: Rems = rems(0.625);
+
+/// A tile that is narrower has no space for the buttons of the last message beside its words.
+const NARROW: Rems = rems(18.);
+
 /// How long a chat waits for that at most.
 pub(super) const MAX_FORMATTING: Duration = Duration::from_millis(200);
 
@@ -76,10 +82,8 @@ impl ChatView {
     /// would make the messages jump if they were drawn before.
     pub(super) fn format_first(&mut self, cx: &mut Context<Self>) {
         let mut length = 0;
-        let replies = self.transcript.entries().iter().rev().filter_map(|entry| match &entry.item {
-            Item::Assistant(text) => Some((entry.key, text.clone())),
-            _ => None,
-        });
+        let replies = self.transcript.entries().iter().rev();
+        let replies = replies.filter_map(|entry| Some((entry.key, entry.item.formatted()?.to_owned())));
         let replies = replies.take_while(|(_, text)| {
             let is_needed = length < FORMATTED_FIRST;
             length += text.len();
@@ -138,12 +142,8 @@ impl ChatView {
         let entries = self.transcript.entries();
         // The steps may be hidden, and then don't fill any space.
         let above = entries[..self.drawn.min(entries.len())].iter().rev().filter(|it| !is_step(&it.item));
-        above.take(FORMATTED_ABOVE).find_map(|entry| match &entry.item {
-            Item::Assistant(text) if !self.replies.contains_key(&entry.key) => {
-                Some((entry.key, text.clone()))
-            }
-            _ => None,
-        })
+        let mut above = above.take(FORMATTED_ABOVE).filter(|entry| !self.replies.contains_key(&entry.key));
+        above.find_map(|entry| Some((entry.key, entry.item.formatted()?.to_owned())))
     }
 
     pub(super) fn format(&mut self, key: u64, text: &str, cx: &mut Context<Self>) {
@@ -210,7 +210,15 @@ impl ChatView {
                 let quote = self.quoted_line(index, theme, cx).map(IntoElement::into_any_element);
                 let reply = self.reply_button(index, cx).filter(|_| text.is_some());
                 let buttons = self.rewrite_buttons(index, cx).into_iter().flatten();
-                let buttons = div().flex().flex_none().children(buttons).children(reply);
+                let copy = self.copy_button(index);
+                let buttons = div().flex().flex_none().children(buttons).children(reply).children(copy);
+                let is_last = self.transcript.last_question().is_some_and(|it| it.0 == index);
+                let is_narrow = self.sizes.width.is_some_and(|it| it < NARROW.to_pixels(window.rem_size()));
+                let buttons = match (is_last, is_narrow) {
+                    (false, _) => Buttons::Beside(buttons),
+                    (true, false) => Buttons::Last(buttons),
+                    (true, true) => Buttons::Below(buttons),
+                };
                 user_message(files, quote, text, Some(buttons), theme).into_any_element()
             }
             Item::Assistant(text) => {
@@ -252,17 +260,29 @@ impl ChatView {
                 let row = shows_steps.then(|| self.tool(index, key, tool, theme, cx));
                 let saved = saved.map(|saved| self.saved_routine(key, saved, theme, cx));
                 let handed = entry.item.handed().map(|task| self.handed(key, task, theme, cx));
+                let asked = entry.item.asked();
+                let asked = asked.map(|asked| self.asked(key, tool.id(), asked, theme, window, cx));
                 let content = div().flex().flex_col();
                 // The row of a task is one more line of the list, unless something larger is above it.
                 let has_box = saved.is_some() || self.expanded.contains(&key);
                 let content = content.when(has_box, |it| it.gap_2());
-                content.children(row).children(saved).children(handed).into_any_element()
+                content.children(row).children(saved).children(handed).children(asked).into_any_element()
             }
-            Item::Notice(line) | Item::News { line, .. } => {
-                let whole = if let Item::News { whole, .. } = &entry.item { whole } else { line };
+            Item::Notice(_) | Item::News { .. } | Item::Ended(_) => {
+                let (line, whole) = match &entry.item {
+                    Item::News { line, whole } => (line, whole),
+                    Item::Ended(ended) => (&ended.line, &ended.whole),
+                    Item::Notice(line) => (line, line),
+                    _ => return div().into_any_element(),
+                };
                 let row = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
                 let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
                 div().flex().justify_center().child(line).into_any_element()
+            }
+            Item::Letter(letter) => {
+                let letter = letter.clone();
+                let letter = self.letter(key, &letter, theme, cx).into_any_element();
+                self.with_reply_button(index, letter, cx)
             }
             Item::Task(notice) => self.task(key, notice.row(), theme, cx),
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
@@ -283,8 +303,13 @@ impl ChatView {
         let is_line_here = is_line(&entries[index].item);
         let above = entries[..index].iter().rev().find(|entry| is_shown(&entry.item, shows_steps));
         let is_after_line = above.is_some_and(|entry| is_line(&entry.item));
-        let is_question = matches!(entries[index].item, Item::User(_) | Item::Said(_));
+        let is_question = entries[index].item.is_message();
         let is_answer = matches!(entries[index].item, Item::Assistant(_));
+        let is_asked_open = match &entries[index].item {
+            Item::Tool(tool) => self.open_asked.contains(tool.id()),
+            _ => false,
+        };
+        let is_unfolded = self.expanded.contains(&key) || self.tasks.is_unfolded(key) || is_asked_open;
         let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
         column()
             .group("answer")
@@ -295,9 +320,7 @@ impl ChatView {
             .when((!is_step(&entries[index].item) || !shows_steps && !is_line_here) && is_after_line, |it| {
                 it.pt_3()
             })
-            .when(is_line_here && (self.expanded.contains(&key) || self.tasks.is_unfolded(key)), |it| {
-                it.pb_2()
-            })
+            .when(is_line_here && is_unfolded, |it| it.pb_2())
             .children(older)
             .map(|it| match self.is_marked(key) {
                 // Around the text, so that nothing moves.
@@ -311,17 +334,37 @@ impl ChatView {
             .into_any_element()
     }
 
-    /// A reply with its button in the space at its left, at its end, where it covers nothing and moves nothing.
+    /// A reply with its buttons in the space at its left, at its end, where they cover nothing and move nothing. That
+    /// space has room for one in width, so they are one above the other.
     fn with_reply_button(&self, index: usize, reply: AnyElement, cx: &mut Context<Self>) -> AnyElement {
-        let Some(button) = self.reply_button(index, cx) else { return reply };
-        let button = div().absolute().left_0().bottom_0().invisible().child(button);
+        let (copy, button) = (self.copy_button(index), self.reply_button(index, cx));
+        if copy.is_none() && button.is_none() {
+            return reply;
+        }
+        // Two buttons are higher than an answer of one line. So the area that shows them reaches a bit above and below
+        // it, which moves nothing. Nothing is above the first entry, where all of that is below.
+        let shows_steps = Preferences::of(cx).shows_steps;
+        let is_first =
+            !self.transcript.entries().iter().take(index).any(|it| is_shown(&it.item, shows_steps));
+        let (above, below) = match is_first {
+            true => (rems(0.), rems(BEYOND.0 * 2.)),
+            false => (BEYOND, BEYOND),
+        };
+        let buttons = div().flex_none().flex().flex_col().children(copy).children(button);
+        // The space under the buttons gives way to them in a short answer.
+        let column = div().absolute().left_0().top_0().bottom_0().flex().flex_col().justify_end().invisible();
+        let column = column.child(buttons).child(div().h(below).min_h_0());
         div()
             .relative()
             .group("reply")
             .ml(-ROW_SPACE)
             .pl(ROW_SPACE)
+            .mt(-above)
+            .pt(above)
+            .mb(-below)
+            .pb(below)
             .child(reply)
-            .child(button.group_hover("reply", |style| style.visible()))
+            .child(column.group_hover("reply", |style| style.visible()))
             .into_any_element()
     }
 
@@ -437,6 +480,23 @@ pub(super) fn step_row(
         .child(if is_open.is_some() { chevron } else { chevron.invisible() })
 }
 
+/// The texts of a row that is about something else: what it is, whose, and how it is with that. In a narrow tile, the last
+/// one goes below the others, where nothing is seen of it.
+pub(super) fn texts_with_state(title: Stateful<Div>, name: Option<Div>, state: Option<Div>) -> Div {
+    let height = rems(1.375);
+    div()
+        .flex()
+        .flex_wrap()
+        .flex_1()
+        .min_w_0()
+        .h(height)
+        .line_height(height)
+        .overflow_hidden()
+        .gap_x_2()
+        .child(div().flex().flex_1().flex_basis(rems(14.)).min_w_0().gap_2().child(title).children(name))
+        .children(state)
+}
+
 /// Draws a text without files as a reply is drawn.
 pub(super) fn text_column(reply: &Reply, theme: Theme) -> LazyColumn {
     let parts = Rc::clone(&reply.parts);
@@ -521,9 +581,17 @@ fn is_step(item: &Item) -> bool {
     matches!(item, Item::Tool(_) | Item::Thinking(_))
 }
 
-/// Whether there is something of an entry. A step that changed a routine or handed out a task always shows that.
+/// Whether there is something of an entry. A step that changed a routine, handed out a task or wrote to another agent
+/// always shows that. What stands with that message already isn't shown twice.
 fn is_shown(item: &Item, shows_steps: bool) -> bool {
-    shows_steps || !is_step(item) || item.saved().is_some() || item.handed().is_some()
+    if let Item::Ended(ended) = item {
+        return !ended.is_matched;
+    }
+    shows_steps
+        || !is_step(item)
+        || item.saved().is_some()
+        || item.handed().is_some()
+        || item.asked().is_some()
 }
 
 #[cfg(test)]

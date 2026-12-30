@@ -1,6 +1,7 @@
 //! The open chats, groups and routines, as tabs in tiles that can be dragged, split and resized.
 
 use crate::{
+    agents::Faces,
     ask,
     chat::{ChatRef, ChatView, Parts, Status},
     groups::{add_group_menu, rooms::RoomRef},
@@ -8,7 +9,7 @@ use crate::{
     room::RoomView,
     routine::RoutineView,
     routines::RoutineRef,
-    sidebar::{Sidebar, add_chat_menu, add_read_item},
+    sidebar::{Sidebar, add_chat_menu, add_copies, add_read_item},
     terminal::TerminalView,
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
@@ -186,20 +187,36 @@ fn unselect_input(window: &mut Window, cx: &mut App) {
 pub enum TabRef {
     Room(RoomRef),
     Routine(RoutineRef),
+    Agent(AgentTab),
     Chat(ChatRef),
+}
+
+/// The one chat of an agent. To a version that doesn't know agents, it is a chat like any other.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentTab {
+    /// It is always set, and tells it apart from another chat.
+    is_permanent: bool,
+    #[serde(flatten)]
+    pub chat: ChatRef,
+}
+
+impl AgentTab {
+    pub fn new(chat: ChatRef) -> Self {
+        Self { is_permanent: true, chat }
+    }
 }
 
 impl TabRef {
     pub fn key(&self) -> Parts<'_> {
         match self {
-            Self::Chat(chat) => chat.key.parts(),
+            Self::Agent(AgentTab { chat, .. }) | Self::Chat(chat) => chat.key.parts(),
             Self::Room(room) => room.room.parts(),
             Self::Routine(routine) => routine.routine.parts(),
         }
     }
 
     pub fn is_chat(&self) -> bool {
-        matches!(self, Self::Chat(_))
+        matches!(self, Self::Agent(_) | Self::Chat(_))
     }
 
     pub fn is_routine(&self) -> bool {
@@ -208,7 +225,7 @@ impl TabRef {
 
     pub fn into_chat(self) -> Option<ChatRef> {
         match self {
-            Self::Chat(chat) => Some(chat),
+            Self::Agent(AgentTab { chat, .. }) | Self::Chat(chat) => Some(chat),
             Self::Room(_) | Self::Routine(_) => None,
         }
     }
@@ -653,7 +670,11 @@ impl Tiles {
     fn menu_button(&self, tab: &Tab, theme: Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let menu = tab_menu(tab, &self.sidebar, false)?;
         let is_new = tab.key(cx).2.is_empty();
-        let tooltip = if tab.room().is_some() { "Rename and delete" } else { "Archive, rename and more" };
+        let tooltip = match tab {
+            Tab::Room(_) => "Rename and delete",
+            Tab::Chat(chat) if chat.read(cx).is_permanent() => "Save and more",
+            _ => "Archive, rename and more",
+        };
         // An open menu stays with its id, and must go when something else is shown.
         let button = Button::new(("chat-menu", tab.id())).ghost().small().icon(IconName::Ellipsis);
         let button = button.tooltip(tooltip).disabled(is_new);
@@ -701,7 +722,10 @@ impl Tiles {
             Status::Idle if tab.terminal().is_some() => {
                 terminal_icon().xsmall().text_color(theme.muted).into_any_element()
             }
-            Status::Idle => profile_dot(color).into_any_element(),
+            Status::Idle => match tab.chat().and_then(|chat| chat.read(cx).agent()) {
+                Some(agent) => Faces::draw(&agent, &title, rems(1.125), theme, cx).into_any_element(),
+                None => profile_dot(color).into_any_element(),
+            },
         };
         let (is_listening, is_speaking) = match tab {
             Tab::Chat(chat) => (chat.read(cx).is_listening(), chat.read(cx).is_reading_aloud()),
@@ -836,9 +860,13 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
     Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
         let (named, status) = (ChatRef { key: view.key.clone(), title: view.title().clone() }, view.status());
-        let can_offer_goal = view.can_offer_goal();
+        let (can_offer_goal, view_is_permanent) = (view.can_offer_goal(), view.is_permanent());
         let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
-        let menu = add_chat_menu(menu, &sidebar, &named, status, window, cx);
+        // The chat of an agent stays as it is.
+        let menu = match view_is_permanent {
+            true => add_copies(menu, &sidebar, &named, cx),
+            false => add_chat_menu(menu, &sidebar, &named, status, window, cx),
+        };
         if !can_offer_goal {
             return menu;
         }
@@ -897,6 +925,10 @@ mod tests {
         serde_json::from_value(json!({"routine": key, "title": "A routine"})).unwrap()
     }
 
+    fn agent(id: &str) -> TabRef {
+        TabRef::Agent(AgentTab::new(chat(id).into_chat().unwrap()))
+    }
+
     fn layout(tabs: &[TabRef]) -> Layout<TabRef> {
         let mut layout = Layout::default();
         tabs.iter().for_each(|tab| layout.add(tab.clone()));
@@ -907,7 +939,7 @@ mod tests {
     fn tells_the_tabs_apart() {
         assert!(matches!(chat("1"), TabRef::Chat(_)) && matches!(room("1"), TabRef::Room(_)));
         assert!(matches!(routine("1"), TabRef::Routine(_)));
-        for tab in [chat("1"), room("1"), routine("1")] {
+        for tab in [chat("1"), room("1"), routine("1"), agent("1")] {
             let saved = serde_json::to_value(&tab).unwrap();
             assert_eq!(serde_json::from_value::<TabRef>(saved).unwrap(), tab);
         }
@@ -927,6 +959,24 @@ mod tests {
 
     fn without_routines(whole: Layout<TabRef>) -> Layout<TabRef> {
         whole.filter_map(|tab| (!tab.is_routine()).then_some(tab))
+    }
+
+    #[test]
+    fn to_an_earlier_version_an_agent_is_a_chat() {
+        let whole = layout(&[chat("1"), agent("2"), room("a")]);
+        let saved = serde_json::to_value(whole.clone()).unwrap();
+        let read: Layout<EarlierTab> = serde_json::from_value(saved.clone()).unwrap();
+        let is_chat = |tab: &&EarlierTab| matches!(tab, EarlierTab::Chat(_));
+        assert_eq!(read.tabs().filter(is_chat).count(), 2);
+        // The oldest one reads a file with chats alone, and nothing changed since then.
+        let chats = whole.clone().filter_map(TabRef::into_chat);
+        let chats: Layout<ChatRef> = serde_json::from_value(serde_json::to_value(chats).unwrap()).unwrap();
+        assert!(with_groups(chats, Some(whole.clone())) == whole);
+        assert!(serde_json::from_value::<Layout<TabRef>>(saved).unwrap() == whole);
+        // A file of an earlier version has only chats, and one of them can be that of an agent.
+        let earlier = serde_json::to_value(layout(&[chat("1"), chat("2")])).unwrap();
+        let read: Layout<TabRef> = serde_json::from_value(earlier).unwrap();
+        assert!(read.tabs().all(|tab| matches!(tab, TabRef::Chat(_))));
     }
 
     #[test]

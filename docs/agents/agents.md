@@ -1,0 +1,32 @@
+# Agents
+
+Read this before you change the page of the agents, their one chat, the pinned photos, or what agents write to each other.
+
+## The one chat of an agent
+
+- An agent is a profile, and has one permanent chat: the one with the exact title “Bot Chat” in that profile (`TITLE` in `src/agents/roster.rs`). The title is what it is known by, and never an id that was saved. Hermes hides it, so the lists of chats don't have it. The user never sees that title: the tab, the notifications and the errors say the name of the agent.
+- `profiles.list` gives `canonical_session` for each profile. `id` stays the same, and events and `session.active_list` use it. `resolved_id` is the one to open, and another one after a compression: `ChatView::set_permanent` takes it over. If the field is missing, nothing is known of the chat, such as for a profile that Hermes doesn't serve. `null` means that it found none, or couldn't read them. A Hermes that gives the field for no profile has no section “Agents”.
+- Only the first message makes the chat, in `find_or_make` of `src/agents/find.rs`. Right before, Hermes is asked for the title, and only an empty list proves that there is no such chat. Rows with other titles are from a Hermes that ignores the question, and prove nothing. If two make it at once, Hermes refuses the title to one of them, which takes the other chat. There is never a second one, and the words are back in the box after every failure.
+- An empty tab of an agent isn't kept for the next launch, but its draft is: `draft_key` in `src/workspace/agents.rs`.
+- It isn't renamed, archived, deleted or moved to a project, since the next message would make another one. `/new`, `/reset` and `/clear` compress it and say that it goes on. The button and the shortcut for a new chat make an ordinary one.
+- In the layout, its tab is a chat with `is_permanent`, which an earlier version reads as a chat like any other: `AgentTab` in `src/tiles.rs`.
+
+## The page and the pins
+
+- A row has the signs and the dot of the list of chats, by the same code: `Sidebar::sign` in `src/sidebar/permanent.rs`. So these chats are read and unread by the rules of [list.md](list.md), but they are never in that list or its number.
+- Profiles that are hidden in the list are hidden here too. An agent that was pinned stays pinned.
+- The pins are in `pinned-agents.json`, by machine and profile, with the last name for a machine that is offline. A click on a photo shows the chat and leaves the section as it is. In a low window only the photos scroll.
+- A photo is the only thing besides dots that is round: `face` in `src/theme.rs`. Hermes doesn't say when a photo changed. So it is asked for once, and again only if `ui_meta_revisions` has another number for the profile. One that is gone, by `has_avatar`, isn't shown any more.
+
+## Asking Hermes
+
+- `profiles.list` is asked when a machine connects, when the page opens, and after a turn in the chat of an agent. During a turn, `sessions.changed` comes every two seconds, and is no reason: `Agents::ask_after_turns`. It is also asked every 15 seconds, only while the window is in use and the page or a pin of that machine is shown. This is an exception to “Hermes is asked when it says that something changed”: what a messenger or another profile does isn't always told.
+- Hermes answers `profiles.list` and `profiles.get_asset` in turn with everything else on a connection (`tui_gateway/ws.py`), and reads the files of all profiles for it. So they have a connection of their own, `Line`, with one question at a time.
+
+## What agents write to each other
+
+- Only in its permanent chat has an agent the tool `message_agent`. A call is a row in its place, also if the steps aren't shown, like a task that was handed out: `Asked` in `src/dm.rs`, drawn in `src/chat/dm.rs`. Its answer says only that the message is on its way. What Hermes refused is no row.
+- The reply comes later, in the notice about the process that waited for it. `src/transcript/dm.rs` gives it to the row whose tool named that process, if there is exactly one, and only then hides the notice. If it isn't sure, the notice stays: another form, a start that was cut off, or a process that nobody knows. A notice looks for its message further up as soon as it is drawn.
+- What the process writes has three forms: JSON with `outcome`, the same with `replies` for several agents, and plain words if the other agent is on another machine.
+- “Waiting” is only there if Hermes will tell the chat about the reply. If the agent looked at the process itself, Hermes may say nothing any more, and the row has no state. For several agents it says how many answered.
+- `Message from 🤖 NAME (@handle): ` at the start of a message is how Hermes signs the message of an agent. `Letter::parse` takes only that form, and all else stays the message of the user that it was. A letter isn't what the user wrote, so it can't be edited, sent again or brought back with Up.

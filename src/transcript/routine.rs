@@ -8,13 +8,15 @@ use crate::{
     routines::saved::{Call, Saved},
 };
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Goes through stored rows, to know which message each call belongs to.
 #[derive(Default)]
 pub(super) struct Calls {
     /// The answers that are here already, by the id of the call.
     pub known: HashMap<String, Box<Call>>,
+    /// Those of which nothing came.
+    pub refused: HashSet<String>,
     pub question: Option<i64>,
 }
 
@@ -31,9 +33,12 @@ impl Calls {
     pub fn place(&mut self, mut item: Item) -> Item {
         if let Item::Tool(tool) = &mut item
             && tool.call.is_some()
-            && let Some(known) = self.known.remove(&tool.id)
         {
-            tool.call = Some(known);
+            if let Some(known) = self.known.remove(&tool.id) {
+                tool.call = Some(known);
+            } else if self.refused.contains(&tool.id) {
+                tool.call = None;
+            }
         }
         self.ask(&mut item);
         item
@@ -76,13 +81,19 @@ impl Transcript {
         let mut changed = Vec::new();
         for entry in &mut self.entries {
             if let Item::Tool(tool) = &mut entry.item
-                && let Some(Call::Unanswered { name, args, .. }) = tool.call.as_deref()
+                && let Some(Call::Unanswered { name, args, asked, .. }) = tool.call.as_deref()
                 && let Some(answer) = answers.get(&*tool.id).filter(|it| !it.is_null())
             {
-                tool.call = Call::parse(name, args, answer).map(Box::new);
+                let call = Call::parse(name, args, answer).map(Box::new);
+                if call.is_none() && asked.is_some() {
+                    self.refused.insert(tool.id.to_string());
+                }
+                tool.call = call;
                 changed.push(entry.key);
             }
         }
+        let matched = self.match_answers();
+        changed.extend(matched.into_iter().map(|index| self.entries[index].key));
         changed
     }
 }
@@ -93,7 +104,7 @@ impl Item {
         match self {
             Self::Tool(tool) => match tool.call.as_deref()? {
                 Call::Known(saved) => Some(saved),
-                Call::Handed(_) | Call::Unanswered { .. } => None,
+                Call::Handed(_) | Call::Asked(_) | Call::Unanswered { .. } => None,
             },
             _ => None,
         }
@@ -105,7 +116,7 @@ impl Item {
             Self::Tool(tool) => match tool.call.as_deref()? {
                 Call::Handed(task) => Some(task),
                 Call::Unanswered { task, .. } => task.as_ref(),
-                Call::Known(_) => None,
+                Call::Known(_) | Call::Asked(_) => None,
             },
             _ => None,
         }
@@ -151,7 +162,7 @@ mod tests {
         });
         let questions = calls.filter_map(|call| match call {
             Call::Unanswered { question, .. } => Some(*question),
-            Call::Known(_) | Call::Handed(_) => None,
+            Call::Known(_) | Call::Handed(_) | Call::Asked(_) => None,
         });
         questions.collect()
     }

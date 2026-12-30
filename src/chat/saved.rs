@@ -200,8 +200,15 @@ impl ChatView {
 
     /// Asks for what the box or the row of an entry needs, once the entry is drawn.
     pub(super) fn ask_about_call(&mut self, index: usize, is_in_use: bool, cx: &mut Context<Self>) {
-        let Some(Item::Tool(tool)) = self.transcript.entries().get(index).map(|entry| &entry.item) else {
-            return;
+        let tool = match self.transcript.entries().get(index).map(|entry| &entry.item) {
+            Some(Item::Tool(tool)) => tool,
+            // The message that it answers can be further up, where nobody has looked yet.
+            Some(Item::Ended(_)) => {
+                let asked = &self.saves.asked;
+                let next = self.transcript.maybe_answered(index).find(|row| !asked.contains(row));
+                return next.into_iter().for_each(|row| self.read_answers(row, cx));
+            }
+            _ => return,
         };
         match tool.call.as_deref() {
             Some(Call::Unanswered { question: Some(row), .. }) => {

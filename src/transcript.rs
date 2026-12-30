@@ -1,6 +1,7 @@
 //! What a chat shows, built from stored rows and then kept up to date by the gateway's live events.
 //! It knows nothing of the UI or of the connection.
 
+mod dm;
 mod edited;
 mod prompt;
 mod prompted;
@@ -11,6 +12,7 @@ mod stored;
 use crate::{
     ago::now,
     commands,
+    dm::Letter,
     failure::{self, Failure, Turn},
     goal,
     ids::{AdmissionId, ChatId, RequestId, SubmissionId},
@@ -19,6 +21,8 @@ use crate::{
     refs,
     routines::saved::Call,
 };
+pub use dm::Ended;
+use dm::of_hermes;
 use edited::Edited;
 pub use edited::Fate;
 pub use prompt::{FileChange, Prompt, PromptKind, Secret};
@@ -92,6 +96,8 @@ pub enum Item {
     User(String),
     /// What the user wrote too, but what isn't the same if it is sent again, such as the call of a skill.
     Said(String),
+    /// Another agent wrote it to this one, which answers it like a message of the user.
+    Letter(Box<Letter>),
     Assistant(String),
     Thinking(String),
     Tool(Tool),
@@ -105,6 +111,8 @@ pub enum Item {
     },
     /// A task on the kanban board has ended that this chat handed out.
     Task(Box<Notice>),
+    /// Processes in the background have ended, of which some can have brought the answers of other agents.
+    Ended(Box<Ended>),
     Error(String),
     /// A provider refused the sign-in that Hermes has for it.
     Refused {
@@ -124,7 +132,7 @@ pub struct Tool {
     /// The arguments and the result.
     pub detail: String,
     pub state: ToolState,
-    /// What it did to a routine, or which task it handed out.
+    /// What it did to a routine, which task it handed out, or whom it wrote to.
     pub call: Option<Box<Call>>,
 }
 
@@ -255,6 +263,8 @@ pub struct Transcript {
     thinking: Option<usize>,
     status: Option<Note>,
     results: Vec<BackgroundResult>,
+    /// The calls for a message to another agent that Hermes refused. The stored messages don't say it.
+    refused: HashSet<String>,
     /// What the messages answer that this app has sent, since the queue of Hermes doesn't say it.
     quotes: HashMap<SubmissionId, Quote>,
 }
@@ -665,8 +675,7 @@ impl Transcript {
 
     /// The last message of the user, with its place among the entries, unless it can't be sent again.
     pub fn last_question(&self) -> Option<(usize, &str)> {
-        let is_question = |entry: &Entry| matches!(entry.item, Item::User(_) | Item::Said(_));
-        let index = self.entries.iter().rposition(is_question)?;
+        let index = self.entries.iter().rposition(|entry| entry.item.is_message())?;
         match &self.entries[index].item {
             Item::User(text) => Some((index, text)),
             _ => None,
@@ -676,7 +685,7 @@ impl Transcript {
     /// Whether the last message is one that Hermes made of a command, or joined from several.
     pub fn ends_with_command(&self) -> bool {
         let mut entries = self.entries.iter().rev();
-        let last = entries.find(|entry| matches!(entry.item, Item::User(_) | Item::Said(_)));
+        let last = entries.find(|entry| entry.item.is_message());
         last.is_some_and(|entry| matches!(entry.item, Item::Said(_)))
     }
 
@@ -719,7 +728,7 @@ impl Transcript {
     /// isn't part of it.
     fn end(&self) -> Option<(usize, &Item)> {
         let mut entries = self.entries.iter().enumerate().rev().filter(|_| self.phase == Phase::Idle);
-        let is_notice = |item: &Item| matches!(item, Item::Notice(_) | Item::News { .. } | Item::Task(_));
+        let is_notice = |item: &Item| item.is_notice();
         let is_part = |entry: &Entry| !is_notice(&entry.item) && !self.is_result(entry);
         entries.find(|(_, entry)| is_part(entry)).map(|(index, entry)| (index, &entry.item))
     }
@@ -728,6 +737,9 @@ impl Transcript {
     pub fn apply(&mut self, event: &Event) -> Vec<Change> {
         let mut changes = self.follow(event);
         changes.extend(self.show_results());
+        if matches!(&*event.kind, "message.start" | "tool.complete") {
+            changes.extend(self.match_answers().into_iter().map(Change::Updated));
+        }
         changes
     }
 
@@ -975,10 +987,10 @@ impl Transcript {
                 self.is_stale = true;
                 Vec::new()
             }
-            Some(Queued { item: item @ (Item::Notice(_) | Item::News { .. }), .. }) => {
+            Some(Queued { item: item @ (Item::Notice(_) | Item::News { .. }), raw, .. }) => {
                 // The stored rows say how Hermes shows it.
                 self.is_stale = true;
-                vec![if is_user { item } else { notice(card) }]
+                vec![of_hermes(if is_user { item } else { notice(card) }, &raw)]
             }
             Some(Queued { item: item @ Item::Task(_), .. }) => {
                 self.is_stale = true;
@@ -996,7 +1008,15 @@ impl Transcript {
                 self.is_stale = true;
                 let live = live.filter(|_| is_foreign).unwrap_or_default();
                 self.misses_question = is_user && live.is_empty();
-                if is_user { live } else { vec![task(payload).unwrap_or_else(|| notice(card))] }
+                if is_user {
+                    live
+                } else {
+                    {
+                        vec![
+                            task(payload).unwrap_or_else(|| of_hermes(notice(card), string(payload, "text"))),
+                        ]
+                    }
+                }
             }
         };
         let is_shown = is_there || !items.is_empty();
@@ -1122,11 +1142,8 @@ impl Transcript {
         };
         // What the turn read on its way is no start.
         let is_taken = |entry: &Entry| self.taken.iter().any(|it| it.entry == Some(entry.key));
-        let mut since = self
-            .entries
-            .iter()
-            .rev()
-            .take_while(|entry| is_taken(entry) || !matches!(entry.item, Item::User(_) | Item::Said(_)));
+        let mut since =
+            self.entries.iter().rev().take_while(|entry| is_taken(entry) || !entry.item.is_message());
         let mut parts = since.clone().filter(|entry| !self.is_result(entry));
         let stored = &payload["persisted_turn"];
         let turn = Turn {
@@ -1249,6 +1266,11 @@ impl Transcript {
 }
 
 impl Tool {
+    /// What Hermes calls the call.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     fn parse(value: &Value, id: &str, state: ToolState) -> Self {
         let label = &value["labels"][0];
         let name = [string(label, "text"), string(value, "name"), "tool"];

@@ -42,6 +42,8 @@ fn unlisted(copies: &[Resend], is_listed: impl Fn(&ChatKey) -> bool) -> Vec<&Res
 impl Sidebar {
     pub(super) fn list_unsent(&mut self, cx: &Context<Self>) {
         let listed = self.pins.iter().chain(&self.shown).filter_map(|index| self.rows.get(*index));
+        // The row of an agent says it too.
+        let listed = listed.chain(&self.permanent.rows);
         let is_listed = |key: &ChatKey| listed.clone().any(|row| row.key == *key);
         self.unsent = unlisted(Resends::all(cx), is_listed).into_iter().map(Row::of_unsent).collect();
     }

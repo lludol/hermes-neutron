@@ -87,6 +87,16 @@ pub fn add_chat_menu(
     add_copy_id(menu, &chat.key).item(archive).item(delete)
 }
 
+/// Adds what the user can do with the one chat of an agent, which can't be renamed, moved, archived or deleted.
+pub fn add_copies(
+    menu: PopupMenu,
+    sidebar: &WeakEntity<Sidebar>,
+    chat: &ChatRef,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    add_copy_id(export::add_item(menu, sidebar, chat, false, cx), &chat.key)
+}
+
 /// Adds a way to copy the id that Hermes gives a chat. A new chat has none yet.
 pub fn add_copy_id(menu: PopupMenu, key: &ChatKey) -> PopupMenu {
     if key.is_new() {

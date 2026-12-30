@@ -1,6 +1,7 @@
 //! The files that the app keeps between launches.
 
 use crate::{
+    agents::Pins,
     chat::{
         ChatRef,
         resend::{Bytes, Resend},
@@ -339,6 +340,15 @@ pub fn open_projects() -> Vec<(SharedString, SharedString)> {
 
 pub fn save_open_projects(open: Vec<(SharedString, SharedString)>) {
     save(state_file("open-projects.json"), open);
+}
+
+/// The agents that the user pinned to the bar at the left.
+pub fn pinned_agents() -> Pins {
+    state_file("pinned-agents.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+}
+
+pub fn save_pinned_agents(pins: Pins) {
+    save(state_file("pinned-agents.json"), pins);
 }
 
 /// What Hermes calls this computer.

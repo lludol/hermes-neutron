@@ -30,8 +30,14 @@ impl Sidebar {
         }
     }
 
+    /// A chat of the list, or of an agent once it is known whether it was read.
+    fn readable(&self, key: &ChatKey) -> Option<&Row> {
+        let own = self.permanent.rows.iter().filter(|row| row.updated_at.is_some());
+        self.rows.iter().chain(own).find(|row| row.key == *key)
+    }
+
     fn facts(&self, key: &ChatKey) -> Option<Facts> {
-        let row = self.rows.iter().find(|row| row.key == *key)?;
+        let row = self.readable(key)?;
         let source = self.sources.iter().find(|source| source.id == key.machine)?;
         let is_busy = source.status(row) > Status::Running;
         Some(Facts { updated_at: row.updated_at.unwrap_or(0.), reading: row.reading, is_busy })
@@ -173,7 +179,7 @@ impl Sidebar {
 
     /// Whether the chat is unread, if Hermes can be told something else.
     pub fn can_mark(&self, key: &ChatKey) -> Option<bool> {
-        let row = self.rows.iter().find(|row| row.key == *key)?;
+        let row = self.readable(key)?;
         (row.reading != Reading::Unknown).then(|| self.is_missed(row))
     }
 
@@ -199,7 +205,7 @@ impl Sidebar {
     }
 
     fn set_reading(&mut self, key: &ChatKey, reading: Reading) {
-        let rows = self.rows.iter_mut().chain(&mut self.hits);
+        let rows = self.rows.iter_mut().chain(&mut self.hits).chain(&mut self.permanent.rows);
         rows.filter(|row| row.key == *key).for_each(|row| row.reading = reading);
     }
 
@@ -284,6 +290,16 @@ impl Sidebar {
         if changed.is_empty() {
             return;
         }
+        // Hermes can name each of the ids that a chat had.
+        let is_named = |row: &&Row| {
+            let is_it =
+                |(profile, chat): &(ProfileId, ChatId)| *profile == row.key.profile && row.has_id(chat);
+            row.key.machine == *id && changed.iter().any(is_it)
+        };
+        let own: Vec<_> = self.permanent.rows.iter().filter(is_named).map(|row| row.key.clone()).collect();
+        if !own.is_empty() {
+            self.read_these(id, session.clone(), own, cx);
+        }
         // Most others are subagents and runs of routines.
         let is_changed = |row: &&Row| {
             row.key.machine == *id && changed.contains(&(row.key.profile.clone(), row.key.id.clone()))
@@ -292,29 +308,48 @@ impl Sidebar {
         if keys.is_empty() {
             return;
         }
+        if keys.len() <= MAX_OLDER {
+            return self.read_these(id, session, keys, cx);
+        }
         let (id, asked_at) = (id.clone(), Instant::now());
         cx.spawn(async move |this, cx| {
-            if keys.len() > MAX_OLDER {
-                let chats = cx.background_spawn(async move { session.run(|client| client.chats()) }).await;
-                let Ok(list) = chats else { return };
-                this.update(cx, |this, cx| {
-                    if this.source(&id).is_some() {
-                        let rows = list.chats.iter().map(|chat| Row::new(&id, chat)).collect();
-                        this.merge(&id, rows, asked_at, cx);
-                    }
-                })
-                .ok();
-                return;
-            }
+            let chats = cx.background_spawn(async move { session.run(|client| client.chats()) }).await;
+            let Ok(list) = chats else { return };
+            this.update(cx, |this, cx| {
+                if this.source(&id).is_some() {
+                    let rows = list.chats.iter().map(|chat| Row::new(&id, chat)).collect();
+                    this.merge(&id, rows, asked_at, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads one by one when these chats changed and whether they were read.
+    pub(super) fn read_these(
+        &mut self,
+        id: &SharedString,
+        session: Session,
+        keys: Vec<ChatKey>,
+        cx: &mut Context<Self>,
+    ) {
+        let (id, asked_at) = (id.clone(), Instant::now());
+        cx.spawn(async move |this, cx| {
+            let asked = keys.clone();
             let reading = cx.background_spawn(async move {
                 let read = |key: ChatKey| {
                     let answer = session.run(|client| client.reading(&key.profile, &key.id)).ok()?;
                     Some((key, answer))
                 };
-                keys.into_iter().filter_map(read).collect::<Vec<_>>()
+                asked.into_iter().filter_map(read).collect::<Vec<_>>()
             });
             let readings = reading.await;
-            this.update(cx, |this, cx| this.take_readings(&id, readings, asked_at, cx)).ok();
+            this.update(cx, |this, cx| {
+                this.take_readings(&id, readings, asked_at, cx);
+                this.permanent.asked(&keys);
+            })
+            .ok();
         })
         .detach();
     }
@@ -330,7 +365,8 @@ impl Sidebar {
             // Without the time, it is an older Hermes, which says too little.
             let Some(updated_at) = updated_at else { continue };
             let reading = self.reads.correct(&key, reading, asked_at);
-            for row in self.rows.iter_mut().filter(|row| row.key == key) {
+            let rows = self.rows.iter_mut().chain(&mut self.permanent.rows);
+            for row in rows.filter(|row| row.key == key) {
                 row.updated_at = Some(updated_at);
                 // The new part of a compressed chat doesn't know what the list does, and nothing resets it.
                 if reading != Reading::Untracked {

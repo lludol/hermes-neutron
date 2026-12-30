@@ -1,3 +1,4 @@
+mod agents;
 mod ago;
 mod api;
 mod aside;
@@ -8,6 +9,7 @@ mod commands;
 mod config;
 mod context;
 mod device;
+mod dm;
 mod effect;
 mod failure;
 mod files;

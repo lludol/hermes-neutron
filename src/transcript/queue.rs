@@ -2,7 +2,9 @@
 //! and Hermes doesn't say when it reads that. A turn that Hermes lost holds them up.
 
 use super::{
-    Change, Entry, Event, Item, Phase, Taken, ToolState, Transcript, list, prompted,
+    Change, Entry, Event, Item, Phase, Taken, ToolState, Transcript,
+    dm::waiting_letter,
+    list, prompted,
     stored::{news, text_of},
     string,
 };
@@ -65,11 +67,14 @@ impl Queued {
         let item = if string(row, "display_kind") == "hidden" {
             Item::Notice("Setup note".into())
         } else if row["automation"] == Value::Bool(true) {
-            Notice::parse(text.trim()).map_or_else(|| news(&text), |notice| Item::Task(Box::new(notice)))
+            Notice::parse(text.trim())
+                .map(|notice| Item::Task(Box::new(notice)))
+                .or_else(|| waiting_letter(&text))
+                .unwrap_or_else(|| news(&text))
         } else if let Some(typed) = prompted::as_typed(&text).or_else(|| prompted::skill_as_typed(&text)) {
             Item::Said(typed)
         } else {
-            Item::User(text)
+            waiting_letter(&text).unwrap_or(Item::User(text))
         };
         let is_command = matches!(item, Item::Said(_));
         // Hermes hands over only the text, and reads the files that it names only at the start of a turn.

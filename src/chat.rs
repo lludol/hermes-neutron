@@ -6,6 +6,7 @@ mod background;
 pub mod cards;
 mod command;
 mod context;
+mod dm;
 mod doubt;
 mod entry;
 mod files_at;
@@ -38,6 +39,7 @@ mod voice;
 mod waiting;
 
 use crate::{
+    agents::{AgentKey, Faces, Talk},
     ago::now,
     api::Session,
     attachment::{self, Attachment, Read, from_paths, readable_size},
@@ -83,7 +85,9 @@ use gpui_kit::component::{
     message_scroller::{MessageScroller, MessageScrollerState},
 };
 use guard::Look;
-pub use pieces::{UnsentCard, card, chip, code, code_box, column, elapsed, failure, remove, user_message};
+pub use pieces::{
+    Buttons, UnsentCard, card, chip, code, code_box, column, elapsed, failure, remove, user_message,
+};
 pub use read::Page;
 use resend::Resends;
 use rewrite::Editing;
@@ -196,6 +200,10 @@ const IMAGE_QUESTION: &str = "What do you see in this image?";
 pub struct ChatView {
     pub key: ChatKey,
     title: SharedString,
+    /// It is the one chat of an agent, which is known by the profile and not by an id.
+    is_permanent: bool,
+    /// Hermes doesn't say whether the agent has one yet.
+    is_unsure: bool,
     gateway: Option<Arc<Gateway>>,
     /// Why there is no connection.
     problem: Option<SharedString>,
@@ -285,6 +293,8 @@ pub struct ChatView {
     picker: Option<Entity<ModelPicker>>,
     /// Entries whose details are shown.
     expanded: HashSet<u64>,
+    /// The messages to other agents that are unfolded, by the ids of their calls.
+    open_asked: HashSet<String>,
     /// What is known of the tasks among them.
     tasks: kanban::Tasks,
     scroller: Entity<MessageScrollerState>,
@@ -440,6 +450,7 @@ impl ChatView {
         let sign_ins = SignIns::of(cx);
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<Voice>(|this, cx| this.follow_offer(cx)).detach();
+        cx.observe_global::<Faces>(|this, cx| this.redraw(cx)).detach();
         // What the user made of a waiting message is only here until it is saved.
         cx.on_release(|this, cx| this.keep_edit(cx)).detach();
         cx.on_app_quit(|this, cx| {
@@ -451,6 +462,8 @@ impl ChatView {
             session_id: key.id.clone(),
             key,
             title,
+            is_permanent: false,
+            is_unsure: false,
             gateway: None,
             problem: None,
             subscription: None,
@@ -500,6 +513,7 @@ impl ChatView {
             catalog: None,
             picker: None,
             expanded: HashSet::new(),
+            open_asked: HashSet::new(),
             tasks: kanban::Tasks::default(),
             scroller,
             messages,
@@ -595,6 +609,46 @@ impl ChatView {
             self.title = title;
             cx.notify();
         }
+    }
+
+    /// The agent that this is the one chat of.
+    pub fn agent(&self) -> Option<AgentKey> {
+        let (machine, profile) = (self.key.machine.clone(), self.key.profile.clone());
+        self.is_permanent.then_some(AgentKey { machine, profile })
+    }
+
+    pub fn is_permanent(&self) -> bool {
+        self.is_permanent
+    }
+
+    /// It is the one chat of an agent, which is called `name`. `talk` is what Hermes says of that chat now. If that has
+    /// another id than here, Hermes compressed it, or somebody else made it.
+    pub fn set_permanent(&mut self, name: SharedString, talk: &Talk, cx: &mut Context<Self>) {
+        let is_unsure = *talk == Talk::Unknown;
+        if !self.is_permanent || self.is_unsure != is_unsure {
+            (self.is_permanent, self.is_unsure) = (true, is_unsure);
+            cx.notify();
+        }
+        self.set_title(name, cx);
+        let Talk::Chat(chat) = talk else { return };
+        // Hermes is making it, or a message is on its way to the one that is here.
+        if self.key.id == chat.id || self.is_preparing || self.sending > 0 {
+            return;
+        }
+        let is_here = !self.key.is_new() && [&chat.id, &chat.owner].contains(&&self.session_id);
+        let old = self.key.clone();
+        self.key.id = chat.id.clone();
+        self.files.update(cx, |files, _| files.set_owner(self.key.clone()));
+        Resends::moved(&old, &self.key, cx);
+        if !is_here {
+            self.session_id = chat.id.clone();
+            self.files.update(cx, |files, _| files.set_chat(&self.session_id));
+            self.subscription = None;
+            self.heard = None;
+            self.open(cx);
+        }
+        cx.emit(ChatEvent::Changed);
+        cx.notify();
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1396,7 +1450,11 @@ impl Render for ChatView {
                 center().child(loader(16., theme.muted)).into_any_element()
             }
             _ if !has_entries => {
-                let hint = if self.key.is_new() { "Write the first message" } else { "No messages yet" };
+                let hint = match self.key.is_new() {
+                    true if self.is_unsure => "Hermes doesn't say whether there are messages.",
+                    true if !self.is_permanent => "Write the first message",
+                    _ => "No messages yet",
+                };
                 let home = self.home.as_ref().filter(|_| self.key.is_new()).map(|home| {
                     let line = || div().max_w_full().truncate();
                     let folder = home.folder.clone().map(|folder| line().text_xs().child(folder));

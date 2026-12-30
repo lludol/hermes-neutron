@@ -109,22 +109,43 @@ pub fn marked_code(
     code_box(theme, cx).id((id, "box")).overflow_y_scroll().child(text)
 }
 
+/// Where the buttons of a message of the user are.
+pub enum Buttons {
+    Beside(Div),
+    /// Beside the last message, which can have four: Edit, Send again, Reply and Copy.
+    Last(Div),
+    /// Below it, in a tile that has no space for them beside its words.
+    Below(Div),
+}
+
 pub fn user_message(
     files: Vec<AnyElement>,
     quote: Option<AnyElement>,
     text: Option<SelectableText>,
-    buttons: Option<Div>,
+    buttons: Option<Buttons>,
     theme: Theme,
 ) -> impl IntoElement {
     let bubble = (quote.is_some() || text.is_some()).then(|| {
         let bubble = div().min_w_0().max_w(rems(45.)).px_3().py_2().rounded_md().bg(theme.raised);
         bubble.flex().flex_col().gap_1().children(quote).children(text)
     });
+    let (buttons, least, is_below) = match buttons {
+        None => (None, 4., false),
+        Some(Buttons::Beside(row)) => (Some(row), 4., false),
+        Some(Buttons::Last(row)) => (Some(row), 5.25, false),
+        Some(Buttons::Below(row)) => (Some(row), 0., true),
+    };
     let buttons = buttons.map(|it| it.invisible().group_hover("question", |style| style.visible()));
     // The buttons have their place even if they aren't there, or the text would move when they come. A row
     // of its own keeps the text from being cut off in a narrow tile.
-    let place = div().flex_1().min_w(rems(4.)).flex().justify_end().items_center().pr_1().children(buttons);
-    let bubble = bubble.map(|bubble| div().group("question").flex().w_full().child(place).child(bubble));
+    let place = div().flex().justify_end().items_center().pr_1().children(buttons);
+    let bubble = bubble.map(|bubble| {
+        let row = div().group("question").flex().w_full();
+        match is_below {
+            true => row.flex_col().items_end().child(bubble).child(place),
+            false => row.child(place.flex_1().min_w(rems(least))).child(bubble),
+        }
+    });
     div().flex().flex_col().items_end().gap_2().children(files).children(bubble)
 }
 

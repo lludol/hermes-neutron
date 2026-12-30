@@ -2,13 +2,15 @@
 
 mod export;
 mod menu;
+mod permanent;
 mod profiles;
 mod projects;
 mod reading;
 mod reads;
 mod unsent;
 
-pub use menu::{add_chat_menu, add_copy_id, add_read_item};
+pub use menu::{add_chat_menu, add_copies, add_copy_id, add_read_item};
+pub use permanent::Sign;
 
 use self::{
     profiles::Origin,
@@ -267,6 +269,8 @@ pub struct Sidebar {
     reading_archived: HashSet<SharedString>,
     search: Entity<InputState>,
     is_searching: bool,
+    /// The chats of the agents, which are never in this list.
+    permanent: permanent::Permanents,
     /// The indices of the chats in the list, which are those that the search finds, if there is one.
     shown: Vec<usize>,
     /// How many chats there are of the profiles that are shown.
@@ -349,6 +353,7 @@ impl Sidebar {
             reading_archived: HashSet::new(),
             search,
             is_searching: false,
+            permanent: Default::default(),
             shown: Vec::new(),
             total: 0,
             pins: Vec::new(),
@@ -412,6 +417,7 @@ impl Sidebar {
     pub fn remove_machine(&mut self, id: &SharedString, cx: &mut Context<Self>) {
         self.sources.retain(|source| source.id != *id);
         self.retain(|row| row.key.machine != *id);
+        self.permanent.remove_machine(id);
         self.reading_archived.remove(id);
         self.reads.remove_machine(id);
         self.save_seen();
@@ -916,6 +922,10 @@ impl Sidebar {
 
     pub fn has_machines(&self) -> bool {
         self.sources.len() > 1
+    }
+
+    pub fn machine_name(&self, id: &SharedString) -> Option<SharedString> {
+        self.sources.iter().find(|source| source.id == *id).map(|source| source.name.clone())
     }
 
     fn hover(&mut self, key: Option<ChatKey>, cx: &mut Context<Self>) {

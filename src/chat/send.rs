@@ -6,6 +6,7 @@ use super::{
     reply, run, with_references,
 };
 use crate::{
+    agents::find_or_make,
     ago::now,
     attachment::Attachment,
     gateway::{Gateway, Refusal, Subscription},
@@ -80,6 +81,7 @@ impl ChatView {
             creation
         });
         let home = self.home.clone();
+        let is_permanent = self.is_permanent;
         self.is_preparing = creation.is_some() || !attachments.is_empty() || is_command;
         self.sending += 1;
         self.returned = None;
@@ -99,14 +101,22 @@ impl ChatView {
         cx.spawn_in(window, async move |this, cx| {
             // The message is sent even if the user goes to another chat meanwhile.
             let mut remark = None;
+            // Without the chat of an agent, nothing can have been sent.
+            let mut has_chat = creation.is_none() || !is_permanent;
             let sending = async {
                 let mut unseen = None;
                 if let Some(creation) = creation {
-                    let snapshot = create(&gateway, creation, home).await?;
+                    let (snapshot, was_there) = if is_permanent {
+                        let call = async |method: &'static str, params| gateway.call(method, params).await;
+                        find_or_make(call, &profile.1, creation).await?
+                    } else {
+                        (create(&gateway, creation, home).await?, false)
+                    };
+                    has_chat = true;
                     params["session_id"] = snapshot["session_id"].clone();
                     // It stays here, until the message is sent, if the chat is closed already.
                     unseen = Subscription::new(&gateway, &snapshot, &profile.1);
-                    this.update(cx, |this, cx| this.created(&snapshot, unseen.take(), cx)).ok();
+                    this.update(cx, |this, cx| this.created(&snapshot, was_there, unseen.take(), cx)).ok();
                 }
                 let words = if let Source::Made(made) = &source { made } else { &text };
                 let upload =
@@ -141,8 +151,7 @@ impl ChatView {
                     Err(error) if error.is::<NotStarted>() => {
                         format!("{} didn't start. {error}", name(&text))
                     }
-                    Err(error) if reply::is_refused(&error) => format!("Your message wasn't sent. {error}"),
-                    Err(error) => format!("Your message may not have been sent. {error}"),
+                    Err(error) => not_sent(&error, has_chat),
                 };
                 let changes = this.transcript.send_failed(&submission, error);
                 this.changed(changes, cx);
@@ -203,8 +212,15 @@ impl ChatView {
         }
     }
 
-    /// Hermes has the chat now, and its events come from here on.
-    fn created(&mut self, snapshot: &Value, subscription: Option<Subscription>, cx: &mut Context<Self>) {
+    /// Hermes has the chat now, and its events come from here on. If it `was_there`, what is in it has to be read.
+    fn created(
+        &mut self,
+        snapshot: &Value,
+        was_there: bool,
+        subscription: Option<Subscription>,
+        cx: &mut Context<Self>,
+    ) {
+        self.transcript.is_stale |= was_there;
         self.session_id = ChatId::new(snapshot["session_id"].as_str().unwrap_or_default());
         self.files.update(cx, |files, _| files.set_chat(&self.session_id));
         self.model.open(snapshot);
@@ -216,6 +232,14 @@ impl ChatView {
         self.origin = run::Origin::Chat;
         cx.emit(ChatEvent::Created);
         cx.notify();
+    }
+}
+
+/// What the chat says about a message that didn't go out, or may not have.
+fn not_sent(error: &anyhow::Error, has_chat: bool) -> String {
+    match !has_chat || reply::is_refused(error) {
+        true => format!("Your message wasn't sent. {error}"),
+        false => format!("Your message may not have been sent. {error}"),
     }
 }
 
@@ -253,5 +277,18 @@ async fn create(gateway: &Gateway, mut params: Value, home: Option<Home>) -> Res
             }
             _ => return Err(error),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anyhow::anyhow;
+
+    #[test]
+    fn without_a_chat_nothing_was_sent() {
+        let error = anyhow!("The connection is lost.");
+        assert_eq!(not_sent(&error, false), "Your message wasn't sent. The connection is lost.");
+        assert_eq!(not_sent(&error, true), "Your message may not have been sent. The connection is lost.");
     }
 }
