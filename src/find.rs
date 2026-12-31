@@ -102,7 +102,7 @@ pub trait Searched: Sized + 'static {
     fn has_older(&self) -> bool;
     /// Reads some of these, unless that isn't possible now.
     fn read_older(&mut self, cx: &mut Context<Self>) -> bool;
-    fn scroll_to(&self, place: ListOffset, cx: &mut Context<Self>);
+    fn scroll_to(&mut self, place: ListOffset, cx: &mut Context<Self>);
     /// Draws the messages again.
     fn draw_again(&self, cx: &mut Context<Self>);
     fn focus_box(&self, window: &mut Window, cx: &mut Context<Self>);

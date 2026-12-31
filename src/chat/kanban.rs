@@ -21,7 +21,8 @@ use crate::{
     transcript::{Entry, Item},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, SharedString, Stateful, Task, div, prelude::*, relative,
+    AnyElement, Context, Div, FontWeight, Hsla, Rems, SharedString, Stateful, Task, div, prelude::*,
+    relative, rems,
 };
 use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
 use jiff::Timestamp;
@@ -402,11 +403,19 @@ impl ChatView {
     ) -> AnyElement {
         let row = handed.row();
         let state = row.task.and_then(|id| self.tasks.known.get(id)?.state);
-        self.task(key, Row { state, ..row }, theme, cx)
+        self.task(key, Row { state, ..row }, None, theme, cx)
     }
 
-    /// Draws the row of a task, and the box below it if it is unfolded.
-    pub(super) fn task(&self, key: u64, task: Row, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// Draws the row of a task, and all about it below if it is unfolded. In the box of a notice, it has a button at its end,
+    /// and the space that the box has at its edges.
+    pub(super) fn task(
+        &self,
+        key: u64,
+        task: Row,
+        boxed: Option<(Div, Rems)>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let unfolded = self.tasks.unfolded.get(&key);
         let color = task.state.map_or(theme.muted, |state| color(state, theme));
         let toggle = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.toggle_task(key, cx));
@@ -415,6 +424,8 @@ impl ChatView {
             .id("title")
             .flex_1()
             .min_w_0()
+            // Where it is too narrow for both, the name gives way.
+            .when(boxed.is_some(), |it| it.min_w(rems(2.5)))
             .truncate()
             .child(title.clone())
             .tooltip(title_tooltip(title));
@@ -430,27 +441,30 @@ impl ChatView {
         let row = step_row(("task", key), sign, [texts], is_open, theme)
             .text_sm()
             .when(is_open.is_some(), |row| row.on_click(toggle));
-        let result = task.result.filter(|_| unfolded.is_none()).map(|result| {
-            let result = SharedString::from(result.to_owned());
-            div()
-                .id(("task-result", key))
-                // It starts below the title.
-                .pl_8()
-                .pr_2()
-                .truncate()
-                .text_xs()
-                .text_color(theme.muted)
-                .cursor_pointer()
-                .child(result.clone())
-                .tooltip(title_tooltip(result))
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_task(key, cx)))
-        });
-        let details = unfolded.map(|it| self.task_box(key, task, it, theme, cx));
-        div().child(row).children(result).children(details).into_any_element()
+        let details = unfolded.map(|it| self.task_details(key, task, it, theme, cx));
+        let Some((button, space)) = boxed else {
+            return div()
+                .child(row)
+                .children(details.map(|it| box_below(theme).child(it)))
+                .into_any_element();
+        };
+        // The row has a space of its own around it.
+        let row = div().px(space - rems(0.5)).flex().items_center().gap_1().child(row.flex_1().min_w_0());
+        // It is in a box already, so it only has a line above it.
+        let details = details
+            .map(|it| div().mt_1().px(space).pt_3().pb_2().border_t_1().border_color(theme.border).child(it));
+        div().child(row.child(button)).children(details).into_any_element()
     }
 
     /// All about the task as it is now, or as the row has it as long as Hermes says no more.
-    fn task_box(&self, key: u64, row: Row, unfolded: &Unfolded, theme: Theme, cx: &mut Context<Self>) -> Div {
+    fn task_details(
+        &self,
+        key: u64,
+        row: Row,
+        unfolded: &Unfolded,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let task = unfolded.answer.as_ref().and_then(|answer| answer.as_deref().ok());
         let state = task.map_or(row.state, |task| task.state);
         let title = task.map_or(row.title, |task| &task.title).to_owned();
@@ -470,7 +484,10 @@ impl ChatView {
             }
             _ => None,
         };
-        box_below(theme)
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable(("task-title", key), title)))
             .child(facts(key, row, state, task, theme))
             .children(result)
@@ -661,7 +678,7 @@ mod tests {
 
     fn entry(key: u64, row: Option<i64>, title: &str) -> Entry {
         let notice = Notice::parse(&message("completed", title, "work", "")).unwrap();
-        Entry { key, item: Item::Task(Box::new(notice)), row, quote: None }
+        Entry { key, item: Item::Task(Box::new(notice)), row, quote: None, is_start: true }
     }
 
     fn details(status: &str) -> Answer {
@@ -737,7 +754,7 @@ mod tests {
         let stored = json!({"role": "tool", "name": "kanban_create", "args": args, "tool_call_id": id, "content": answer});
         let mut chat = Transcript::default();
         chat.replace(&[stored]);
-        Entry { key, item: chat.entries()[0].item.clone(), row, quote: None }
+        Entry { key, item: chat.entries()[0].item.clone(), row, quote: None, is_start: false }
     }
 
     /// Asks as a row does that is drawn at this second, and takes the answer over.

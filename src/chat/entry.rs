@@ -1,6 +1,6 @@
 //! Draws the entries of the chat, and formats the replies before they are drawn, so that the messages don't jump.
 
-use super::{Buttons, ChatView, card, code, column, user_message};
+use super::{Buttons, ChatView, boxed, card, code, column, user_message};
 use crate::{
     find::Searched,
     highlight::{self, Colors},
@@ -184,7 +184,10 @@ impl ChatView {
         let key = entry.key;
         let shows_steps = Preferences::of(cx).shows_steps;
         let saved = entry.item.saved();
-        if !is_shown(&entry.item, shows_steps) {
+        let place = self.boxed(index, cx);
+        let is_hidden = place.is_some_and(|(place, is_folded)| is_folded && index > place.head);
+        let is_narrow = self.sizes.width.is_some_and(|it| it < NARROW.to_pixels(window.rem_size()));
+        if is_hidden || !is_shown(&entry.item, shows_steps) {
             let older = if index == 0 { self.older_failure(theme, cx) } else { None };
             return column().children(older).into_any_element();
         }
@@ -213,7 +216,6 @@ impl ChatView {
                 let copy = self.copy_button(index);
                 let buttons = div().flex().flex_none().children(buttons).children(reply).children(copy);
                 let is_last = self.transcript.last_question().is_some_and(|it| it.0 == index);
-                let is_narrow = self.sizes.width.is_some_and(|it| it < NARROW.to_pixels(window.rem_size()));
                 let buttons = match (is_last, is_narrow) {
                     (false, _) => Buttons::Beside(buttons),
                     (true, false) => Buttons::Last(buttons),
@@ -253,7 +255,8 @@ impl ChatView {
                         .into_any_element()
                 };
                 let reply = LazyColumn::new(reply.heights.clone(), block).into_any_element();
-                self.with_reply_button(index, reply, cx)
+                let space = if place.is_some() { boxed::padding(is_narrow) } else { rems(0.) };
+                self.with_reply_button(index, reply, space, cx)
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, window, cx),
             Item::Tool(tool) => {
@@ -282,9 +285,12 @@ impl ChatView {
             Item::Letter(letter) => {
                 let letter = letter.clone();
                 let letter = self.letter(key, &letter, theme, cx).into_any_element();
-                self.with_reply_button(index, letter, cx)
+                self.with_reply_button(index, letter, rems(0.), cx)
             }
-            Item::Task(notice) => self.task(key, notice.row(), theme, cx),
+            Item::Task(notice) => {
+                let button = self.fold_button(index, theme, cx);
+                self.task(key, notice.row(), Some((button, boxed::padding(is_narrow))), theme, cx)
+            }
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
             Item::Error(text) | Item::Refused { text, .. } => card(theme.error)
                 .flex()
@@ -301,8 +307,10 @@ impl ChatView {
         let entries = self.transcript.entries();
         let is_line = |item: &Item| is_step(item) && item.saved().is_none();
         let is_line_here = is_line(&entries[index].item);
-        let above = entries[..index].iter().rev().find(|entry| is_shown(&entry.item, shows_steps));
-        let is_after_line = above.is_some_and(|entry| is_line(&entry.item));
+        let above = entries[..index].iter().rposition(|entry| is_shown(&entry.item, shows_steps));
+        let is_in_box = place.is_some_and(|(place, _)| index != place.first);
+        let is_after_box = !is_in_box && above.is_some_and(|above| self.boxed(above, cx).is_some());
+        let is_after_line = above.is_some_and(|above| is_line(&entries[above].item)) && !is_after_box;
         let is_question = entries[index].item.is_message();
         let is_answer = matches!(entries[index].item, Item::Assistant(_));
         let is_asked_open = match &entries[index].item {
@@ -311,32 +319,68 @@ impl ChatView {
         };
         let is_unfolded = self.expanded.contains(&key) || self.tasks.is_unfolded(key) || is_asked_open;
         let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
+        let content = match self.is_marked(key) {
+            // Around the text, so that nothing moves.
+            true => {
+                let mark = div().absolute().inset(rems(-0.5)).rounded_md().bg(theme.hit());
+                div().relative().child(mark).child(content).into_any_element()
+            }
+            false => content,
+        };
+        if let Some((place, is_folded)) = place {
+            let is_head = index <= place.head;
+            let is_last = index == if is_folded { place.head } else { place.last };
+            let space = boxed::padding(is_narrow);
+            let content = match is_head {
+                true => div().py_1().child(content),
+                false => div()
+                    .group("answer")
+                    .px(space)
+                    .when(!is_line_here && aloud.is_none(), |it| it.pb_3())
+                    .when(is_line_here && (is_unfolded || is_last), |it| it.pb_2())
+                    .when(aloud.is_some() && is_last, |it| it.pb_1())
+                    .when(!is_line_here && is_after_line, |it| it.pt_3())
+                    .when(place.answer == Some(index), |it| if is_line_here { it.pt_2() } else { it.pt_3() })
+                    .child(content)
+                    .children(aloud),
+            };
+            return column()
+                // A bit more than between messages.
+                .when(index == place.first && above.is_some(), |it| {
+                    if is_after_line { it.pt_5() } else { it.pt_2() }
+                })
+                .when(is_last, |it| it.pb_3())
+                .children(older)
+                .child(boxed::framed(content, index, (place, is_folded), theme))
+                .into_any_element();
+        }
         column()
             .group("answer")
             .when(!is_line_here && aloud.is_none(), |it| it.pb_3())
             // Each question starts a new part of the chat.
             .when(is_question && !is_after_line, |it| it.pt_3())
+            .when(!is_question && is_after_box, |it| it.pt_2())
             // A row with a box below it is still one of the list, but not a box without its row.
             .when((!is_step(&entries[index].item) || !shows_steps && !is_line_here) && is_after_line, |it| {
                 it.pt_3()
             })
             .when(is_line_here && is_unfolded, |it| it.pb_2())
             .children(older)
-            .map(|it| match self.is_marked(key) {
-                // Around the text, so that nothing moves.
-                true => {
-                    let mark = div().absolute().inset(rems(-0.5)).rounded_md().bg(theme.hit());
-                    it.child(div().relative().child(mark).child(content))
-                }
-                false => it.child(content),
-            })
+            .child(content)
             .children(aloud)
             .into_any_element()
     }
 
     /// A reply with its buttons in the space at its left, at its end, where they cover nothing and move nothing. That
-    /// space has room for one in width, so they are one above the other.
-    fn with_reply_button(&self, index: usize, reply: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    /// space has room for one in width, so they are one above the other. In a box they are left of it too, and `inside` is
+    /// how far the reply is from the edge.
+    fn with_reply_button(
+        &self,
+        index: usize,
+        reply: AnyElement,
+        inside: Rems,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (copy, button) = (self.copy_button(index), self.reply_button(index, cx));
         if copy.is_none() && button.is_none() {
             return reply;
@@ -357,8 +401,8 @@ impl ChatView {
         div()
             .relative()
             .group("reply")
-            .ml(-ROW_SPACE)
-            .pl(ROW_SPACE)
+            .ml(-ROW_SPACE - inside)
+            .pl(ROW_SPACE + inside)
             .mt(-above)
             .pt(above)
             .mb(-below)
@@ -583,7 +627,7 @@ fn is_step(item: &Item) -> bool {
 
 /// Whether there is something of an entry. A step that changed a routine, handed out a task or wrote to another agent
 /// always shows that. What stands with that message already isn't shown twice.
-fn is_shown(item: &Item, shows_steps: bool) -> bool {
+pub(super) fn is_shown(item: &Item, shows_steps: bool) -> bool {
     if let Item::Ended(ended) = item {
         return !ended.is_matched;
     }

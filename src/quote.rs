@@ -194,7 +194,7 @@ mod tests {
     use proptest::prelude::*;
 
     fn entry(key: u64, row: Option<i64>, item: Item) -> Entry {
-        Entry { key, item, row, quote: None }
+        Entry { key, item, row, quote: None, is_start: false }
     }
 
     fn hermes(text: &str) -> Item {

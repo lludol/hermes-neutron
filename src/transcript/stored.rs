@@ -37,6 +37,7 @@ impl Transcript {
         });
         self.segment = None;
         self.thinking = None;
+        self.begins = false;
         self.is_stale = false;
         let mut results = std::mem::take(&mut self.results);
         let mut waiting = results.iter_mut().peekable();
@@ -75,6 +76,7 @@ impl Transcript {
             }
         }
         waiting.for_each(|result| self.push_result(result));
+        self.begins = reader.begins;
         self.results = results;
         self.match_answers();
     }
@@ -111,7 +113,11 @@ impl Transcript {
             let quote = quote.take_if(|_| is_question);
             Entry { row: row["row_id"].as_i64(), quote, ..self.entry(calls.place(item)) }
         };
-        reader.read(row).into_iter().map(&mut entry).collect()
+        let mut entries: Vec<_> = reader.read(row).into_iter().map(&mut entry).collect();
+        if let Some(first) = entries.first_mut() {
+            first.is_start = std::mem::take(&mut reader.begins);
+        }
+        entries
     }
 
     /// Adds older rows at the start, and returns the number of new entries.
@@ -120,6 +126,9 @@ impl Transcript {
         let mut calls = Calls::default();
         let older = rows.iter().flat_map(|row| self.entries_of(row, &mut reader, &mut calls));
         let older: Vec<_> = older.collect();
+        if let Some(first) = self.entries.first_mut() {
+            first.is_start |= reader.begins;
+        }
         // Those that a page began with, whose question is only here now.
         self.entries.iter_mut().for_each(|entry| calls.ask(&mut entry.item));
         let count = older.len();
@@ -216,11 +225,19 @@ struct Reader {
     is_answered: bool,
     /// Nobody can tell whether it has.
     is_unsure: bool,
+    /// The next entry isn't part of the turn before it. What began its turn can be a row that isn't shown.
+    begins: bool,
 }
 
 impl Reader {
     fn read(&mut self, row: &Value) -> Vec<Item> {
         let (role, kind) = (string(row, "role"), string(row, "display_kind"));
+        self.begins |= match role {
+            _ if string(row, "row_kind") == "compaction" => true,
+            "user" => kind != "steer",
+            // Nothing of the same turn comes after its answer.
+            _ => self.has_text && role == "assistant" && kind.is_empty(),
+        };
         if kind == "failed_turn" {
             self.settle_text(row["row_id"].as_i64());
             let mut turn = self.failed_turn();
@@ -242,7 +259,8 @@ impl Reader {
                 let is_question = matches!(items[..], [Item::User(_)]);
                 let has_news = has_news(row);
                 let turn = Turn { row: row["row_id"].as_i64(), is_question, has_news, ..Turn::default() };
-                *self = Self { turn, known: std::mem::take(&mut self.known), ..Self::default() };
+                let known = std::mem::take(&mut self.known);
+                *self = Self { turn, known, begins: self.begins, ..Self::default() };
             }
             "tool" => {
                 (self.turn.has_worked, self.has_text) = (true, false);

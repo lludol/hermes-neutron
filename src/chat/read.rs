@@ -191,6 +191,7 @@ impl ChatView {
             self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         }
         self.last_phase = (self.transcript.phase, self.transcript.lost.is_some());
+        self.open_needed_box(cx);
         self.find_origin(cx);
         self.tick(cx);
         self.ask_limits(Why::Chosen, cx);
@@ -251,6 +252,8 @@ impl ChatView {
         }
         self.expanded.clear();
         self.tasks.restore(tasks, self.transcript.entries());
+        self.folds.forget_keys();
+        self.folds.find(self.transcript.entries());
         self.tasks.outdate();
         let count = self.transcript.entries().len();
         self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
@@ -284,6 +287,7 @@ impl ChatView {
                         this.older = page.older;
                         this.shown = None;
                         let count = this.transcript.prepend(&page.rows);
+                        this.folds.find(this.transcript.entries());
                         let below = count.checked_sub(1).and_then(|last| this.below(last, cx));
                         this.scroller.update(cx, |scroller, cx| {
                             scroller.prepend(count, cx);
@@ -292,6 +296,8 @@ impl ChatView {
                                 scroller.remeasure_items(index..index + 1, cx);
                             }
                         });
+                        // What was read before can be the rest of a box.
+                        this.remeasure_box(count, cx);
                         this.find_origin(cx);
                         // The user may have asked for them again, long after the search ended.
                         this.search_again(cx);
