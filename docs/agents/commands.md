@@ -16,7 +16,7 @@ Read this before you change the list after `/`, what a command does, or how its 
 - It is the one for `@`: `Suggests` in `src/suggest.rs`. A card that waits for the user closes it, and Enter is never for the card.
 - The Enter that chooses only writes. It runs nothing as long as it is held, and neither does the second press of a double one: `Taken` in `src/chat/command.rs`. A name that is typed whole runs at once.
 - A path is a message. Any other text that begins with a slash is never sent as one, since Hermes runs what comes with `prompt.submit` as a command too: `/usage reset` would use up a reset. A mistake, or words that the command doesn't take, say so and stay in the box: `Verdict` in `src/commands.rs`.
-- A text that takes the place of an earlier message never runs as a command, whatever the app knows of the commands: a change of the last or a waiting message, “Send as new”, “Retry” and “Send again”. It stays where it is, with the reason, and Hermes is asked to forget or change nothing before that is decided: `why_no_message` in `src/commands.rs`. It looks behind the lines that name files, as Hermes does. A path goes out.
+- A text that takes the place of an earlier message never runs as a command, whatever the app knows of the commands: a change of the last or a waiting message, “Send as new”, “Retry” and “Restore checkpoint”. It stays where it is, with the reason, and Hermes is asked to forget or change nothing before that is decided: `why_no_message` in `src/commands.rs`. It looks behind the lines that name files, as Hermes does. A path goes out.
 
 ## Running
 

@@ -114,7 +114,7 @@ pub fn marked_code(
 /// Where the buttons of a message of the user are.
 pub enum Buttons {
     Beside(Div),
-    /// Beside the last message, which has its time and can have three: Reply, Edit and Send again.
+    /// Beside the last message, which has its time and can have three: Reply, Edit and Restore.
     Last(Div),
     /// Below it, in a tile that has no space for them beside its words.
     Below(Div),
@@ -148,7 +148,7 @@ pub fn user_message(
     });
     let (buttons, least, is_below) = match buttons {
         None => (None, 4., false),
-        Some(Buttons::Beside(row)) => (Some(row), 4.25, false),
+        Some(Buttons::Beside(row)) => (Some(row), 5.5, false),
         Some(Buttons::Last(row)) => (Some(row), 6.75, false),
         Some(Buttons::Below(row)) => (Some(row), 0., true),
     };

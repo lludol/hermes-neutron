@@ -1,11 +1,11 @@
-//! Changes the last message of the user, or sends it again. Hermes first forgets it, with all that came
-//! after it, and then gets the message like any other. `resend` has what the user wrote meanwhile.
+//! Changes the last message of the user, or goes back to any of them and sends it again. Hermes first forgets it, with
+//! all that came after it, and then gets the message like any other. `resend` has what the user wrote meanwhile.
 
 use super::{
     ChatEvent, ChatKey, ChatView, IMAGE_QUESTION, UnsentCard, Upload,
     cards::card_button,
     model::mutate,
-    read::{newest_page, read_page},
+    read::{LARGE_PAGE, newest_page, read_page},
     reply,
     resend::{Bytes, File, Found, Resend, Resends, SETTLED, Stage},
     send::Source,
@@ -14,6 +14,7 @@ use super::{
 use crate::{
     ago::now,
     api::Session,
+    ask,
     attachment::Attachment,
     commands,
     gateway::{Gateway, Refusal, is_refused},
@@ -22,8 +23,8 @@ use crate::{
     quote::Quote,
     refs::{self, Kept},
     store,
-    theme::{Theme, pencil_icon, retry_icon},
-    transcript::{self, Phase},
+    theme::{Theme, pencil_icon, restore_icon},
+    transcript::{self, Entry, Item, Phase},
     voice::Meant,
 };
 use anyhow::{Result, anyhow, bail};
@@ -116,7 +117,7 @@ struct Edited {
     quote: Option<Quote>,
 }
 
-/// The last message of the user, as Hermes has it.
+/// A message of the user, as Hermes has it.
 struct Stored {
     row: i64,
     files: Vec<Kept>,
@@ -135,7 +136,7 @@ struct Ready {
     shown: String,
 }
 
-/// What became of the last message.
+/// What became of the message.
 enum Rewound {
     Forgotten(Box<Ready>),
     /// It is still there. If the user changed it, the new one comes with it.
@@ -157,27 +158,104 @@ enum Expected {
         rows: Vec<i64>,
         words: String,
     },
+    /// Any of them, as the chat shows it.
+    Shown {
+        row: Option<i64>,
+        /// Its words, and those of each message of the user after it.
+        words: Vec<String>,
+    },
+    /// The one that the user goes back to, with nothing after it that the question didn't count.
+    Checkpoint {
+        row: i64,
+        last: Option<i64>,
+        /// The key of its entry.
+        key: u64,
+    },
+}
+
+/// Where a message is among the newest rows of a chat.
+#[derive(Debug, PartialEq)]
+enum Spot {
+    At(usize),
+    /// In an older part, if there is one.
+    Older,
+    /// Hermes doesn't have it any more.
+    Gone,
+    /// The chat has other messages than the user has seen.
+    Changed,
 }
 
 impl Expected {
+    /// Whether the user goes back to a message, which can have others after it.
+    fn is_checkpoint(&self) -> bool {
+        matches!(self, Self::Shown { .. } | Self::Checkpoint { .. })
+    }
+
+    fn find(&self, rows: &[Value]) -> Spot {
+        // A message can have the summary of a compressed chat in its row, which is shown on its own.
+        let at = |row: i64| rows.iter().position(|it| it["row_id"] == row && !transcript::is_summary(it));
+        match self {
+            Self::Shown { row: Some(row), .. } | Self::Checkpoint { row, .. } => {
+                // The summary of a compressed chat is shown after messages with higher numbers.
+                let is_older = |it: &Value| {
+                    !transcript::is_summary(it) && it["row_id"].as_i64().is_some_and(|it| it < *row)
+                };
+                match at(*row) {
+                    Some(index) => Spot::At(index),
+                    None if rows.iter().any(is_older) => Spot::Gone,
+                    None => Spot::Older,
+                }
+            }
+            // Nobody has told the app its number yet. The same words can be in several messages, so all that came after
+            // it have to be the same too.
+            Self::Shown { row: None, words } => {
+                let texts = rows.iter().enumerate();
+                let texts = texts.flat_map(|(index, row)| {
+                    transcript::questions(row).into_iter().map(move |it| (index, it))
+                });
+                let texts = texts.collect::<Vec<_>>();
+                let Some(start) = texts.len().checked_sub(words.len()) else { return Spot::Older };
+                let is_same = |((_, text), shown): (&(usize, String), &String)| {
+                    typed(&refs::split_message(text).1) == typed(shown)
+                };
+                match texts.get(start) {
+                    Some((index, _)) if texts.iter().skip(start).zip(words).all(is_same) => Spot::At(*index),
+                    _ => Spot::Changed,
+                }
+            }
+            _ => match transcript::last_question(rows).and_then(|(row, _)| at(row)) {
+                Some(index) => Spot::At(index),
+                None => Spot::Older,
+            },
+        }
+    }
+
     fn fits(&self, stored: &Stored) -> bool {
-        // Hermes stores a question for images that came without words.
-        let words = |text: &str| if text == IMAGE_QUESTION { String::new() } else { text.to_owned() };
         match self {
             Self::Row { row, last } => {
                 *row == stored.row && (last.is_none() || *last == transcript::last_row(&stored.rows))
             }
-            Self::Words(text) => words(text) == words(&stored.words),
+            Self::Words(text) => typed(text) == typed(&stored.words),
             Self::Failed { row, rows, words: text } => {
-                row.map_or(words(text) == words(&stored.words), |row| row == stored.row)
+                row.map_or(typed(text) == typed(&stored.words), |row| row == stored.row)
                     && transcript::has_only_failed(&stored.rows, rows)
+            }
+            // `find` has compared it.
+            Self::Shown { .. } => true,
+            Self::Checkpoint { row, last, .. } => {
+                *row == stored.row && *last == transcript::last_row(&stored.rows)
             }
         }
     }
 }
 
+/// What the user typed. Hermes stores a question for images that came without words.
+fn typed(text: &str) -> &str {
+    if text == IMAGE_QUESTION { "" } else { text }
+}
+
 impl ChatView {
-    /// Whether Hermes can forget the last message now.
+    /// Whether Hermes can forget a message now.
     pub(super) fn can_rewrite(&self, cx: &gpui::App) -> bool {
         let chat = &self.transcript;
         let is_free = chat.phase == Phase::Idle && chat.queued.is_empty() && chat.lost.is_none();
@@ -187,20 +265,89 @@ impl ChatView {
         is_free && is_own && !has_other && self.is_ready() && self.editing.is_none() && !self.key.is_new()
     }
 
-    /// The buttons next to the last message, which show up when the pointer is there.
-    pub(super) fn rewrite_buttons(&self, index: usize, cx: &mut Context<Self>) -> Option<[Button; 2]> {
-        if self.transcript.last_question().is_none_or(|(last, _)| last != index) || !self.can_rewrite(cx) {
-            return None;
+    /// The buttons next to a message, which show up when the pointer is there. Only the last one can be changed.
+    pub(super) fn rewrite_buttons(&self, index: usize, cx: &mut Context<Self>) -> [Option<Button>; 2] {
+        let can_rewrite = self.can_rewrite(cx);
+        let is_last = can_rewrite && self.transcript.last_question().is_some_and(|(last, _)| last == index);
+        let edit = is_last.then(|| {
+            let edit = Button::new("edit").icon(pencil_icon()).tooltip("Edit");
+            edit.on_click(cx.listener(|this, _, window, cx| this.edit_last(window, cx)))
+        });
+        let key = self.transcript.entries().get(index).map(|entry| entry.key);
+        let restore = key.filter(|_| can_rewrite && self.can_restore(index)).map(|key| {
+            let restore = Button::new(("restore", key)).icon(restore_icon());
+            let restore = restore.tooltip("Restore checkpoint: run again from here");
+            restore.on_click(cx.listener(move |this, _, window, cx| this.ask_to_restore(key, window, cx)))
+        });
+        [edit, restore].map(|button| button.map(|it| it.ghost().xsmall()))
+    }
+
+    /// Whether Hermes surely takes the message at `index` as the one to go back to.
+    fn can_restore(&self, index: usize) -> bool {
+        let is_message = |text: &str| commands::why_no_message(text).is_none();
+        let item = self.transcript.entries().get(index).map(|entry| &entry.item);
+        let is_message = matches!(item, Some(Item::User(text)) if is_message(text));
+        is_message && self.transcript.can_restore(index) && self.is_of_user(index)
+    }
+
+    /// Asks before the chat goes back to a message. What is lost by that is counted in the rows of Hermes.
+    fn ask_to_restore(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let index = self.transcript.entries().iter().position(|entry| entry.key == key);
+        let index = index.filter(|index| self.can_rewrite(cx) && self.can_restore(*index));
+        let (Some(index), Some(gateway)) = (index, self.gateway.clone()) else { return };
+        let row = self.transcript.entries()[index].row;
+        let expected = Expected::Shown { row, words: self.transcript.words_from(index) };
+        self.start_rewriting(cx);
+        let params = self.params(json!({}));
+        cx.spawn_in(window, async move |this, cx| {
+            let stored = read_stored(&gateway, params, &expected).await;
+            let stored = stored.and_then(|stored| match commands::why_no_message(&stored.words) {
+                Some(why) => bail!(why),
+                None => Ok(stored),
+            });
+            let weak = this.clone();
+            this.update_in(cx, |this, window, cx| {
+                this.is_preparing = false;
+                match stored {
+                    Ok(Stored { row, rows, .. }) => {
+                        let last = transcript::last_row(&rows);
+                        let later = rows.iter().skip(1).map(|row| transcript::questions(row).len()).sum();
+                        let handle = window.window_handle();
+                        let title = "Restore to this checkpoint?";
+                        let agree = "Restore and run again";
+                        ask::confirm(title, restore_question(later), agree, window, cx, move |cx| {
+                            let this = weak.clone();
+                            // The window is busy with the question until then.
+                            cx.defer(move |cx| {
+                                let restore = |_, window: &mut Window, cx: &mut gpui::App| {
+                                    let expected = Expected::Checkpoint { row, last, key };
+                                    this.update(cx, |this, cx| this.restore(expected, window, cx)).ok();
+                                };
+                                handle.update(cx, restore).ok();
+                            });
+                        });
+                    }
+                    Err(error) => {
+                        this.rewrite_error = Some(format!("{NOT_AGAIN} {}", reason(&error)).into());
+                        // The messages here can be old.
+                        this.open(cx);
+                    }
+                }
+                this.redraw(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The user agreed, which can be long after the question.
+    fn restore(&mut self, expected: Expected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.can_rewrite(cx) {
+            return self.replace_last(expected, None, window, cx);
         }
-        let edit = Button::new("edit").icon(pencil_icon()).tooltip("Edit");
-        let retry = Button::new("again").icon(retry_icon()).tooltip("Send again");
-        let edit = edit.on_click(cx.listener(|this, _, window, cx| this.edit_last(window, cx)));
-        let retry = retry.on_click(cx.listener(|this, _, window, cx| {
-            if let Some(expected) = this.expected(cx) {
-                this.replace_last(expected, None, window, cx);
-            }
-        }));
-        Some([edit, retry].map(|button| button.ghost().xsmall()))
+        self.rewrite_error =
+            Some(format!("{NOT_AGAIN} Something else happened in the chat meanwhile.").into());
+        self.redraw(cx);
     }
 
     /// Whether the message box is for a change of the last message.
@@ -326,7 +473,8 @@ impl ChatView {
         (self.attachments, self.kept, self.quote) = (attachments, kept, quote);
     }
 
-    /// Makes Hermes forget the last message, and then sends what the user made of it, or the same again.
+    /// Makes Hermes forget the last message, or the one that the user goes back to, and then sends what the user made
+    /// of it, or the same again.
     fn replace_last(
         &mut self,
         expected: Expected,
@@ -394,7 +542,10 @@ impl ChatView {
                 this.is_preparing = false;
                 // If the chat was left, the next rows show the message.
                 if !is_left {
-                    this.transcript.rewind();
+                    match expected {
+                        Expected::Checkpoint { row, key, .. } => this.forget_from(row, key),
+                        _ => this.transcript.rewind(),
+                    }
                     this.files.update(cx, |files, _| attachments.iter().for_each(|it| files.add_own(it)));
                     this.show_sending(&id, shown, quote, cx);
                 }
@@ -407,6 +558,16 @@ impl ChatView {
             this.update(cx, |this, cx| this.delivered(&id, result, cx)).ok();
         })
         .detach();
+    }
+
+    /// Hermes has forgotten this message, with all that came after it.
+    fn forget_from(&mut self, row: i64, key: u64) {
+        let entries = self.transcript.entries();
+        let is_it = |entry: &Entry| entry.row == Some(row) && matches!(entry.item, Item::User(_));
+        let index = entries.iter().position(is_it);
+        let index = index.or_else(|| entries.iter().position(|entry| entry.key == key));
+        // The chat may have been read again since, only from a later message on.
+        self.transcript.restore(index.unwrap_or(0), row, self.model.generation);
     }
 
     /// Shows a message that goes out as the last one of the chat.
@@ -715,35 +876,65 @@ impl ChatView {
 }
 
 const NOT_AGAIN: &str = "Nothing was sent again.";
+const CHANGED: &str = "Something else was written in the chat meanwhile.";
+const SUMMARIZED: &str = "Hermes has summarized it already.";
 
-/// Reads the last message of the user, and makes sure that it is the right one.
+/// What the user is asked before the chat goes back, with how many `later` messages of the user are lost.
+fn restore_question(later: usize) -> String {
+    let count = match later {
+        0 => String::new(),
+        1 => " That includes 1 later message of yours.".into(),
+        _ => format!(" That includes {later} later messages of yours."),
+    };
+    format!(
+        "Everything after this message is removed from the chat, and the message runs again.{count} Files that were \
+         changed stay as they are."
+    )
+}
+
+/// Reads a message of the user, and makes sure that it is the right one.
 async fn read_stored(gateway: &Gateway, params: Value, expected: &Expected) -> Result<Stored> {
     let mut params = newest_page(params);
     let mut rows = Vec::new();
-    let (row, text) = loop {
+    let start = loop {
         let page = read_page(gateway, params.clone()).await?;
         rows.splice(0..0, page.rows);
-        if let Some(found) = transcript::last_question(&rows) {
-            break found;
+        match (expected.find(&rows), page.older) {
+            (Spot::At(index), _) => break index,
+            (Spot::Changed, _) => bail!(CHANGED),
+            // Hermes may have done a lot since.
+            (Spot::Older, Some(cursor)) => {
+                (params["cursor"], params["limit"]) = (cursor.into(), LARGE_PAGE.into());
+            }
+            (Spot::Older | Spot::Gone, _) => bail!("Hermes doesn't have it any more."),
         }
-        // Hermes may have done a lot since.
-        let Some(cursor) = page.older else { bail!("Hermes doesn't have it any more.") };
-        params["cursor"] = cursor.into();
     };
-    let start = rows.iter().position(|it| it["row_id"] == row).unwrap_or(0);
-    if rows.get(start).is_some_and(transcript::has_news) {
+    let row = rows[start]["row_id"].as_i64();
+    let Some((row, text)) = row.zip(transcript::questions(&rows[start]).into_iter().next()) else {
+        bail!("Hermes doesn't have it any more.")
+    };
+    if transcript::has_news(&rows[start]) {
         bail!("Hermes got it together with other news, which would be lost.");
+    }
+    if expected.is_checkpoint() {
+        let is_summary = |it: &Value| transcript::is_summary(it) && it["row_id"].as_i64() > Some(row);
+        if rows.iter().any(is_summary) {
+            bail!(SUMMARIZED);
+        }
+        if !transcript::is_own(&rows[start]) {
+            bail!("It isn't only what you wrote.");
+        }
     }
     let (files, words) = refs::split_kept(&text);
     let quote = rows.get(start).and_then(transcript::quote);
     let stored = Stored { row, files, words, quote, rows: rows.split_off(start) };
     if !expected.fits(&stored) {
-        bail!("Something else was written in the chat meanwhile.");
+        bail!(CHANGED);
     }
     Ok(stored)
 }
 
-/// Makes Hermes forget the last message. What comes in its place is on the disk before, with its files, and
+/// Makes Hermes forget the message. What comes in its place is on the disk before, with its files, and
 /// Hermes has those too, so that nothing can stop it from going out afterwards.
 async fn rewind(
     this: &WeakEntity<ChatView>,
@@ -794,15 +985,16 @@ async fn rewind(
         }
         let newest = transcript::last_row(&stored.rows);
         if last.replace(newest).is_some_and(|last| last != newest) {
-            return refused(anyhow!("Something else was written in the chat meanwhile."), ready);
+            return refused(anyhow!(CHANGED), ready);
         }
         let mut next = match ready.take() {
             Some(ready) => ready,
             None => {
                 let Some(mut new) = draft(Some(&stored)) else { continue };
-                if let Err(error) = new.upload(gateway, session, cx).await {
+                if let Err(error) = new.upload(gateway, session, !expected.is_checkpoint(), cx).await {
                     return refused(error, None);
                 }
+                new.copy.last = newest;
                 new
             }
         };
@@ -892,6 +1084,8 @@ impl Expected {
     fn row(&self) -> Option<i64> {
         match self {
             Self::Row { row, .. } => Some(*row),
+            Self::Checkpoint { row, .. } => Some(*row),
+            Self::Shown { row, .. } => *row,
             Self::Words(_) | Self::Failed { .. } => None,
         }
     }
@@ -924,6 +1118,7 @@ impl Ready {
                 chat,
                 title,
                 row,
+                last: None,
                 waiting: None,
                 revision: None,
                 message,
@@ -958,7 +1153,13 @@ impl Ready {
 
     /// Hands all files to Hermes. It takes a picture only right after it was uploaded, and keeps the one of an
     /// earlier message for a day, so that one is read first and uploaded again.
-    async fn upload(&mut self, gateway: &Gateway, session: &Session, cx: &AsyncApp) -> Result<()> {
+    async fn upload(
+        &mut self,
+        gateway: &Gateway,
+        session: &Session,
+        can_edit: bool,
+        cx: &AsyncApp,
+    ) -> Result<()> {
         let (kept, words) = self.copy.parts();
         let (pictures, kept): (Vec<_>, Vec<_>) = kept.into_iter().partition(|it| it.is_seen);
         let mut attachments = Vec::new();
@@ -978,7 +1179,10 @@ impl Ready {
             });
             match read.await {
                 Ok(file) => attachments.push(file),
-                Err(error) => bail!("{error} You can edit your message and take {name} out of it."),
+                Err(error) if can_edit => {
+                    bail!("{error} You can edit your message and take {name} out of it.")
+                }
+                Err(error) => bail!("{error} Without {name}, it wouldn't be the same message."),
             }
         }
         attachments.append(&mut self.attachments);
@@ -1020,7 +1224,7 @@ fn reason(error: &anyhow::Error) -> String {
     let refusal = error.downcast_ref::<Refusal>();
     let detail = refusal.and_then(|it| it.data["detail"].as_str()).unwrap_or_default();
     match error.to_string().as_str() {
-        _ if detail.starts_with("compacted:") => "Hermes has summarized it already.".into(),
+        _ if detail.starts_with("compacted:") => SUMMARIZED.into(),
         "session_busy" => "Hermes works in this chat.".into(),
         other => other.to_owned(),
     }
@@ -1061,6 +1265,72 @@ mod tests {
         }
         assert!(!expected(Some(4)).fits(&stored(9, "Hi", &[])));
         assert!(!expected(None).fits(&stored(4, "Something else", &[])));
+    }
+
+    fn user(row: i64, text: &str) -> Value {
+        json!({"role": "user", "row_id": row, "text": text})
+    }
+
+    fn reply(row: i64) -> Value {
+        json!({"role": "assistant", "row_id": row, "text": "Yes."})
+    }
+
+    fn summary(row: i64) -> Value {
+        json!({"role": "system", "row_kind": "compaction", "row_id": row, "text": "They talked."})
+    }
+
+    fn shown(row: Option<i64>, words: &[&str]) -> Expected {
+        Expected::Shown { row, words: words.iter().map(|it| (*it).into()).collect() }
+    }
+
+    #[test]
+    fn finds_the_message_to_go_back_to() {
+        let rows =
+            [user(4, "Go on"), reply(5), user(6, "Go on"), reply(7), user(8, IMAGE_QUESTION), reply(9)];
+        assert_eq!(shown(Some(4), &[]).find(&rows), Spot::At(0));
+        assert_eq!(shown(Some(6), &[]).find(&rows), Spot::At(2));
+        // Without its number, the messages after it say which one it is.
+        assert_eq!(shown(None, &["Go on", "Go on", ""]).find(&rows), Spot::At(0));
+        assert_eq!(shown(None, &["Go on", ""]).find(&rows), Spot::At(2));
+        assert_eq!(shown(None, &[""]).find(&rows), Spot::At(4));
+        // Another app wrote something, or took a message back.
+        assert_eq!(shown(None, &["Go on"]).find(&rows), Spot::Changed);
+        assert_eq!(shown(None, &["Go on", "Go on"]).find(&rows), Spot::Changed);
+        assert_eq!(shown(None, &[]).find(&rows), Spot::Changed);
+        assert_eq!(shown(None, &["Hi", "Go on", "Go on", ""]).find(&rows), Spot::Older);
+        assert_eq!(shown(Some(3), &[]).find(&rows), Spot::Older);
+        assert_eq!(shown(Some(3), &[]).find(&[user(2, "Hi"), user(4, "Go on")]), Spot::Gone);
+    }
+
+    #[test]
+    fn finds_a_message_beside_the_summary_of_a_compressed_chat() {
+        // Hermes kept the last message, and shows it where it was, before the summary.
+        let rows = [user(1, "Hi"), reply(2), user(6, "Go on"), reply(7), summary(5), user(8, "And?")];
+        assert_eq!(shown(Some(6), &[]).find(&rows), Spot::At(2));
+        assert_eq!(shown(Some(6), &[]).find(&rows[4..]), Spot::Older, "the summary isn't an older message");
+        // Or the summary is in the row of that message.
+        assert_eq!(shown(Some(5), &[]).find(&[summary(5), user(5, "Go on"), reply(6)]), Spot::At(1));
+    }
+
+    #[test]
+    fn goes_back_only_if_nothing_is_lost_that_was_not_counted() {
+        let at = |last| Expected::Checkpoint { row: 4, last, key: 1 };
+        let counted = stored(4, "Hi", &[reply(5), user(6, "Hi"), reply(7)]);
+        assert!(at(Some(7)).fits(&counted));
+        assert!(!at(Some(5)).fits(&counted) && !at(None).fits(&counted));
+        // Another app took one back.
+        assert!(!at(Some(7)).fits(&stored(4, "Hi", &[reply(5)])));
+        assert!(!at(Some(7)).fits(&stored(6, "Hi", &[reply(7)])));
+        // The last one is never changed in the place of an earlier one.
+        assert_eq!(Expected::Row { row: 4, last: None }.find(&counted.rows), Spot::At(2));
+    }
+
+    #[test]
+    fn the_question_says_how_much_is_lost() {
+        assert!(!restore_question(0).contains("later"));
+        assert!(restore_question(1).contains("1 later message of yours."));
+        assert!(restore_question(3).contains("3 later messages of yours."));
+        assert!(restore_question(0).ends_with("runs again. Files that were changed stay as they are."));
     }
 
     #[test]

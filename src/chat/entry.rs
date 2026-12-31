@@ -212,9 +212,9 @@ impl ChatView {
                 let buttons = buttons.children(reply).children(rewrites);
                 let is_last = self.transcript.last_question().is_some_and(|it| it.0 == index);
                 let buttons = match (is_last, is_narrow) {
-                    (false, _) => Buttons::Beside(buttons),
+                    (_, true) => Buttons::Below(buttons),
                     (true, false) => Buttons::Last(buttons),
-                    (true, true) => Buttons::Below(buttons),
+                    (false, false) => Buttons::Beside(buttons),
                 };
                 user_message(files, quote, text, Some(buttons), copy, theme).into_any_element()
             }
