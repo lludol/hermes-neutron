@@ -9,7 +9,7 @@ mod reading;
 mod reads;
 mod unsent;
 
-pub use menu::{add_chat_menu, add_copies, add_copy_id, add_read_item};
+pub use menu::{add_chat_menu, add_copies, add_copy_id, add_read_item, add_start_over_item};
 pub use permanent::Sign;
 
 use self::{
@@ -18,6 +18,7 @@ use self::{
     reads::Reads,
 };
 use crate::{
+    agents::AgentKey,
     ago::{ago, now},
     api::{Chat, ChatList, HAS_NEWS, Hit, Session},
     ask,
@@ -102,6 +103,8 @@ pub enum SidebarEvent {
     Hovered(ChatKey),
     /// The user wants to archive a chat, or to delete it.
     Remove { chat: ChatRef, is_deleted: bool },
+    /// The user wants an agent to go on without its chat so far.
+    StartOver(AgentKey),
     /// The chat was archived or deleted.
     Removed(ChatKey),
     /// Hermes has the chat as unread now, or as read.
@@ -483,7 +486,7 @@ impl Sidebar {
     }
 
     /// Reads the archived chats if they are shown.
-    fn load_archived(&mut self, cx: &mut Context<Self>) {
+    pub fn load_archived(&mut self, cx: &mut Context<Self>) {
         if self.archived.is_none() {
             return;
         }
@@ -1064,7 +1067,7 @@ impl Sidebar {
         }
     }
 
-    fn renamed(&mut self, key: &ChatKey, title: &str, cx: &mut Context<Self>) {
+    pub fn renamed(&mut self, key: &ChatKey, title: &str, cx: &mut Context<Self>) {
         let (title, tag) = tags::split(title);
         let archived = self.archived.iter_mut().flatten();
         let rows = self.rows.iter_mut().chain(archived).chain(&mut self.hits);
@@ -1573,7 +1576,7 @@ pub fn notice_box(theme: Theme, text: impl IntoElement, buttons: Vec<Button>) ->
 }
 
 /// Why the gateway refuses to change a chat.
-fn reason(refusal: &str) -> String {
+pub fn reason(refusal: &str) -> String {
     match refusal {
         HAS_NEWS => "It has something new.".into(),
         "session_busy" => "Hermes works in it. Stop it first.".into(),

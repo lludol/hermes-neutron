@@ -1,7 +1,7 @@
 //! The permanent chats of the agents. They have a list of their own, and are never among the chats here nor in their
 //! number. But what Hermes does in them, and whether they were read, is found out in the same way.
 
-use super::{Row, Sidebar};
+use super::{Row, Sidebar, Source};
 use crate::{
     agents::{AgentKey, Permanent},
     chat::{ChatKey, Status, resend::Resends},
@@ -11,7 +11,7 @@ use crate::{
     theme::profile_hue,
 };
 use gpui::{App, Context, SharedString};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// What the row of an agent says about its chat, besides the last message.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -99,6 +99,19 @@ impl Permanents {
         (changed, moved)
     }
 
+    fn of(&self, agent: &AgentKey) -> Option<&Row> {
+        self.rows.iter().find(|row| row.key.machine == agent.machine && row.key.profile == agent.profile)
+    }
+
+    fn can_start_over(
+        &self,
+        agent: &AgentKey,
+        is_connected: bool,
+        leaving: &HashSet<ChatKey>,
+    ) -> Option<bool> {
+        self.of(agent).filter(|_| is_connected).map(|row| leaving.contains(&row.key))
+    }
+
     pub fn remove_machine(&mut self, id: &SharedString) {
         self.rows.retain(|row| row.key.machine != *id);
         self.listed_at.retain(|key, _| key.machine != *id);
@@ -136,10 +149,29 @@ impl Sidebar {
         }
     }
 
+    /// Whether the app is already starting over with an agent. There is nothing if that isn't possible, since the agent
+    /// has no chat or its machine isn't connected.
+    pub(super) fn can_start_over(&self, agent: &AgentKey) -> Option<bool> {
+        let is_connected = |source: &Source| source.id == agent.machine && source.gateway.is_some();
+        self.permanent.can_start_over(agent, self.sources.iter().any(is_connected), &self.leaving)
+    }
+
+    /// Whether Hermes is changing this chat.
+    pub fn is_leaving(&self, key: &ChatKey) -> bool {
+        self.leaving.contains(key)
+    }
+
+    /// The app begins to archive the chat of an agent, or is done with that. Returns whether this is new.
+    pub fn set_leaving(&mut self, key: &ChatKey, is_leaving: bool) -> bool {
+        match is_leaving {
+            true => self.leaving.insert(key.clone()),
+            false => self.leaving.remove(key),
+        }
+    }
+
     /// What is known of the permanent chat of an agent. There is nothing if it has none.
     pub fn sign(&self, agent: &AgentKey, cx: &App) -> Option<Sign> {
-        let is_it = |row: &&Row| row.key.machine == agent.machine && row.key.profile == agent.profile;
-        let row = self.permanent.rows.iter().find(is_it)?;
+        let row = self.permanent.of(agent)?;
         let source = self.sources.iter().find(|source| source.id == agent.machine)?;
         let stopped = source.followed.get(&row.key).and_then(|followed| followed.1);
         let stopped = Resends::of(&row.key, cx).and_then(|copy| copy.mark()).or(stopped);
@@ -179,6 +211,20 @@ mod tests {
         assert_eq!(take("c", "a", 3.), (vec![key("c")], vec![[key("b"), key("c")]]));
         // It was deleted, and there is another one now.
         assert_eq!(take("x", "x", 3.), (vec![key("x")], vec![]));
+    }
+
+    #[test]
+    fn starting_over_needs_a_chat_and_a_connection() {
+        let mut all = Permanents::default();
+        let agent = AgentKey { machine: "m".into(), profile: "garden".into() };
+        let other = AgentKey { profile: "shed".into(), ..agent.clone() };
+        assert_eq!(all.can_start_over(&agent, true, &HashSet::new()), None);
+        all.take(&"m".into(), vec![row("b", "a")], vec![Some(5.)]);
+        assert_eq!(all.can_start_over(&agent, true, &HashSet::new()), Some(false));
+        assert_eq!(all.can_start_over(&agent, false, &HashSet::new()), None);
+        assert_eq!(all.can_start_over(&other, true, &HashSet::new()), None);
+        // It is on its way already.
+        assert_eq!(all.can_start_over(&agent, true, &HashSet::from([key("b")])), Some(true));
     }
 
     #[test]

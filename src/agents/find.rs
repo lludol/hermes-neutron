@@ -13,26 +13,42 @@ const UNCLEAR: &str =
 
 /// Which chat has the title.
 #[derive(Debug, PartialEq)]
-enum Found {
+pub(super) enum Found {
     Chat(String),
     None,
     /// The answer proves nothing.
     Unclear,
 }
 
-fn read(answer: &Value) -> Found {
-    let Some(rows) = answer["sessions"].as_array() else { return Found::Unclear };
+/// The row of the chat that has the title.
+fn row(answer: &Value) -> Option<&Value> {
     // After a compression, the first part has the title.
     let is_it = |row: &&Value| match row["root_title"].as_str().filter(|title| !title.is_empty()) {
         Some(title) => title == TITLE,
         None => row["title"] == TITLE,
     };
-    let id_of = |row: &Value| {
-        let mut ids = ["resolved_id", "session_id", "id"].into_iter().map(|name| string(row, name));
-        ids.find(|id| !id.is_empty()).map(str::to_owned)
-    };
-    match rows.iter().find(is_it) {
-        Some(row) => id_of(row).map_or(Found::Unclear, Found::Chat),
+    answer["sessions"].as_array()?.iter().find(is_it)
+}
+
+/// All ids of a chat, the one to open first.
+fn ids(row: &Value) -> impl Iterator<Item = &str> {
+    ["resolved_id", "session_id", "id"].into_iter().map(|name| string(row, name)).filter(|id| !id.is_empty())
+}
+
+/// Whether the chat that has the title is known by one of these ids.
+pub(super) fn is_one_of(answer: &Value, known: &[&str]) -> bool {
+    row(answer).is_some_and(|row| ids(row).any(|id| known.contains(&id)))
+}
+
+/// What to ask to find the chat of a profile that has the title.
+pub(super) fn question(profile: &ProfileId) -> Value {
+    json!({"profile": profile, "title": TITLE, "limit": 200, "include_hidden": true})
+}
+
+pub(super) fn read(answer: &Value) -> Found {
+    let Some(rows) = answer["sessions"].as_array() else { return Found::Unclear };
+    match row(answer) {
+        Some(row) => ids(row).next().map_or(Found::Unclear, |id| Found::Chat(id.to_owned())),
         None if rows.is_empty() => Found::None,
         // An older Hermes gives its last chats, whatever title it is asked for.
         None => Found::Unclear,
@@ -55,10 +71,7 @@ pub async fn find_or_make(
     profile: &ProfileId,
     mut creation: Value,
 ) -> Result<(Value, bool)> {
-    let look_up = async || {
-        let params = json!({"profile": profile, "title": TITLE, "limit": 200, "include_hidden": true});
-        call("session.list", params).await.map(|answer| read(&answer))
-    };
+    let look_up = async || call("session.list", question(profile)).await.map(|answer| read(&answer));
     let take = async |id: String| {
         let params = json!({"session_id": id, "profile": profile, "omit_messages": true});
         call("session.resume", params).await.map(|snapshot| (snapshot, true))

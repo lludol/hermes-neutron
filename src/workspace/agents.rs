@@ -5,7 +5,7 @@ use crate::{
     agents::{AgentKey, Agents, AgentsEvent, Faces, Pinned, TITLE, Talk, add_pin_items},
     chat::{ChatKey, ChatRef, ChatView},
     ids::ChatId,
-    sidebar::ROW_HEIGHT,
+    sidebar::{ROW_HEIGHT, add_start_over_item},
     theme::{Theme, around_dot, status_dot},
     transcript::Event,
 };
@@ -122,6 +122,7 @@ impl Workspace {
         });
         let (name, key) = (pin.name.clone(), pin.key.clone());
         let (opened, pressed, entity) = (key.clone(), key.clone(), self.agents.clone());
+        let sidebar = self.sidebar.downgrade();
         let photo = Faces::draw(&pin.key, &pin.name, rems(1.75), theme, cx);
         let item: Stateful<Div> = div()
             .id(SharedString::from(format!("pin-{}/{}", key.machine, key.profile)))
@@ -156,7 +157,10 @@ impl Workspace {
         }))
         .child(photo.when(!pin.is_connected, |photo| photo.opacity(0.4)))
         .children(dot)
-        .context_menu(move |menu, _, cx| add_pin_items(menu, &entity, &key, true, cx))
+        .context_menu(move |menu, _, cx| {
+            let menu = add_pin_items(menu, &entity, &key, true, cx);
+            add_start_over_item(menu, &sidebar, &key, cx)
+        })
     }
 
     /// Takes over what the rail shows of the pinned agents.

@@ -7,6 +7,7 @@ mod face;
 mod find;
 mod pins;
 mod roster;
+pub mod start_over;
 
 pub use face::{Faces, color};
 pub use find::find_or_make;
@@ -20,7 +21,7 @@ use crate::{
     gateway::{Refusal, is_unknown},
     ids::{ChatId, ProfileId},
     picture::Picture,
-    sidebar::{Sidebar, Sign, add_read_item},
+    sidebar::{Sidebar, Sign, add_read_item, add_start_over_item},
     store,
     theme::{BAR_HEIGHT, Theme, status_dot, title_tooltip},
     transcript::{list, string},
@@ -100,6 +101,8 @@ struct Machine {
     photos: HashMap<ProfileId, (SharedString, Option<Arc<RenderImage>>)>,
     /// Something changed in the chats of these agents.
     outdated: Vec<ProfileId>,
+    /// When these agents lost their chat to the archive. What Hermes was asked before can still have it.
+    started_over: HashMap<ProfileId, Instant>,
     wake: Sender<Wake>,
     asking: Task<()>,
 }
@@ -412,6 +415,7 @@ impl Agents {
                 error: None,
                 photos: HashMap::new(),
                 outdated: Vec::new(),
+                started_over: HashMap::new(),
                 wake,
                 asking,
             }),
@@ -426,8 +430,26 @@ impl Agents {
         self.arrange(cx);
     }
 
-    /// Takes over what Hermes says about the agents of a machine. Returns whether to ask again at all.
-    fn answered(&mut self, id: &SharedString, answer: Result<Value>, cx: &mut Context<Self>) -> bool {
+    /// The chat of an agent is in the archive now, so the agent has none until the next message.
+    pub fn started_over(&mut self, key: &AgentKey, cx: &mut Context<Self>) {
+        let Some(machine) = self.machine_mut(&key.machine) else { return };
+        machine.started_over.insert(key.profile.clone(), Instant::now());
+        for agent in machine.agents.iter_mut().filter(|agent| agent.profile == key.profile) {
+            agent.talk = Talk::None;
+        }
+        self.show_chats(&key.machine, cx);
+        self.outdate(&key.machine);
+    }
+
+    /// Takes over what Hermes says about the agents of a machine, which was asked for at `asked_at`. Returns whether to
+    /// ask again at all.
+    fn answered(
+        &mut self,
+        id: &SharedString,
+        asked_at: Instant,
+        answer: Result<Value>,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(machine) = self.machine_mut(id) else { return false };
         let agents = match &answer {
             Ok(answer) => roster::parse(answer),
@@ -441,7 +463,8 @@ impl Agents {
                 return true;
             }
         };
-        let (has_agents, agents) = (Some(agents.is_some()), agents.unwrap_or_default());
+        let (has_agents, mut agents) = (Some(agents.is_some()), agents.unwrap_or_default());
+        roster::keep_newer(&mut agents, &machine.agents, &machine.started_over, asked_at);
         let is_same = machine.error.is_none() && machine.has_agents == has_agents && machine.agents == agents;
         if is_same {
             return has_agents == Some(true);
@@ -457,14 +480,19 @@ impl Agents {
             store::save_pinned_agents(self.pins.clone());
         }
         self.show_faces(id, cx);
+        self.show_chats(id, cx);
+        has_agents == Some(true)
+    }
+
+    /// Shows which chats the agents of a machine have now.
+    fn show_chats(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        let agents = self.machine(id).into_iter().flat_map(|machine| &machine.agents);
         let chats = agents
-            .iter()
             .filter_map(|agent| Some((agent.profile.clone(), agent.name.clone(), agent.chat()?.clone())));
         let chats = chats.collect();
         self.sidebar.update(cx, |sidebar, cx| sidebar.set_permanent(id, chats, cx));
         self.arrange(cx);
         cx.notify();
-        has_agents == Some(true)
     }
 
     /// The photos that have to be asked for: those that nobody asked for yet, or that changed since.
@@ -673,10 +701,11 @@ impl Agents {
         let (key, chat) = (row.key.clone(), row.chat.clone());
         move |menu, _, cx| {
             let menu = add_pin_items(menu, &agents, &key, false, cx);
-            match &chat {
+            let menu = match &chat {
                 Some(chat) => add_read_item(menu, &sidebar, chat, cx),
                 None => menu,
-            }
+            };
+            add_start_over_item(menu, &sidebar, &key, cx)
         }
     }
 }
@@ -813,6 +842,7 @@ async fn follow(
     let mut line: Option<Line> = None;
     let mut tries: usize = 0;
     loop {
+        let asked_at = Instant::now();
         let (kept, answer) = {
             let session = session.clone();
             cx.background_spawn(async move {
@@ -825,7 +855,7 @@ async fn follow(
         line = kept;
         let answered_at = Instant::now();
         tries = if answer.is_ok() { 0 } else { tries + 1 };
-        if !matches!(this.update(cx, |this, cx| this.answered(&id, answer, cx)), Ok(true)) {
+        if !matches!(this.update(cx, |this, cx| this.answered(&id, asked_at, answer, cx)), Ok(true)) {
             return;
         }
         let Ok(missing) = this.read_with(cx, |this, _| this.missing_photos(&id)) else { return };

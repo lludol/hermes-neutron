@@ -7,7 +7,7 @@ use crate::{
 };
 use gpui::SharedString;
 use serde_json::Value;
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashMap, time::Instant};
 
 /// What Hermes calls the permanent chat of each agent. The chat is known by it, and never by a saved id.
 pub const TITLE: &str = "Bot Chat";
@@ -107,6 +107,22 @@ pub fn parse(answer: &Value) -> Option<Vec<Agent>> {
         .then(|| rows.iter().filter_map(Agent::parse).collect())
 }
 
+/// Leaves the chats of those agents as they were `known` that `started_over` after Hermes was asked for the `new` list.
+/// It can still have the old chat.
+pub fn keep_newer(
+    new: &mut [Agent],
+    known: &[Agent],
+    started_over: &HashMap<ProfileId, Instant>,
+    asked_at: Instant,
+) {
+    let is_old = |agent: &&mut Agent| started_over.get(&agent.profile).is_some_and(|time| *time >= asked_at);
+    for agent in new.iter_mut().filter(is_old) {
+        if let Some(known) = known.iter().find(|known| known.profile == agent.profile) {
+            agent.talk = known.talk.clone();
+        }
+    }
+}
+
 /// The one with the last message comes first. Those without one come after them, by their names.
 pub fn order(one: (Option<f64>, &str), other: (Option<f64>, &str)) -> Ordering {
     let time = |time: Option<f64>| time.unwrap_or(0.);
@@ -124,6 +140,7 @@ pub fn profile_of(handle: &str, profiles: &[ProfileId]) -> Option<ProfileId> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::Duration;
 
     fn agent(row: Value) -> Agent {
         Agent::parse(&row).unwrap()
@@ -168,6 +185,30 @@ mod tests {
         assert_eq!(parse(&json!({})), None);
         let one = json!({"profiles": [{"name": "default", "canonical_session": null}, {"name": "garden"}]});
         assert_eq!(parse(&one).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_late_list_does_not_bring_the_old_chat_back() {
+        let list = |id: Value| {
+            let chat = |id: &Value| if id.is_null() { Value::Null } else { json!({"id": id}) };
+            let rows = [("garden", chat(&id)), ("shed", chat(&"b".into()))];
+            let rows = rows.map(|(name, chat)| json!({"name": name, "canonical_session": chat}));
+            parse(&json!({"profiles": rows})).unwrap()
+        };
+        let before = Instant::now();
+        let over = before + Duration::from_secs(1);
+        let after = over + Duration::from_secs(1);
+        let started_over = HashMap::from([("garden".into(), over)]);
+        let take = |new: Value, asked_at| {
+            let mut new = list(new);
+            keep_newer(&mut new, &list(Value::Null), &started_over, asked_at);
+            assert_eq!(&*new[1].chat().unwrap().id, "b", "the others are as Hermes says");
+            new[0].chat().map(|chat| chat.id.to_string())
+        };
+        assert_eq!(take("old".into(), before), None);
+        assert_eq!(take("old".into(), over), None);
+        // The next message made it.
+        assert_eq!(take("new".into(), after), Some("new".into()));
     }
 
     #[test]

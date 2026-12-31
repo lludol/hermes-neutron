@@ -266,6 +266,15 @@ impl<T: PartialEq> Layout<T> {
         }
     }
 
+    /// Puts a tab in the place of another one, wherever that is, and leaves alone what is shown.
+    pub fn swap(&mut self, old: &T, new: T) {
+        if let Some((id, index)) = self.position(old)
+            && let Some(tab) = self.root.tile_mut(id).and_then(|tile| tile.tabs.get_mut(index))
+        {
+            *tab = new;
+        }
+    }
+
     /// Puts a tab in a place, from where it is now if it is open, and shows it.
     pub fn place(&mut self, tab: T, target: TileId, place: Place) {
         let source = self.position(&tab);
@@ -422,6 +431,18 @@ mod tests {
         layout.show(&'a');
         layout.add_behind('b');
         assert_eq!((layout.shown(), layout.tabs().collect::<String>()), (Some(&'a'), "abc".to_owned()));
+    }
+
+    #[test]
+    fn a_tab_takes_the_place_of_another_one() {
+        let mut layout = row("ab");
+        layout.add('c');
+        layout.show(&'a');
+        layout.swap(&'b', 'x');
+        assert_eq!(draw(&layout), "[a!|xc*]");
+        layout.swap(&'a', 'y');
+        layout.swap(&'z', 'w');
+        assert_eq!(draw(&layout), "[y!|xc*]");
     }
 
     #[test]

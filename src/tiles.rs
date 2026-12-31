@@ -9,7 +9,7 @@ use crate::{
     room::RoomView,
     routine::RoutineView,
     routines::RoutineRef,
-    sidebar::{Sidebar, add_chat_menu, add_copies, add_read_item},
+    sidebar::{Sidebar, add_chat_menu, add_copies, add_read_item, add_start_over_item},
     terminal::TerminalView,
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
@@ -450,6 +450,23 @@ impl Tiles {
         }
     }
 
+    /// Puts a tab in the place of another one. It gets the cursor if the user looks at it and `may_focus`.
+    pub fn swap(
+        &mut self,
+        old: &Tab,
+        new: Tab,
+        may_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout.swap(old, new.clone());
+        if may_focus && self.layout.shown() == Some(&new) {
+            new.focus(window, cx);
+        }
+        cx.emit(TilesEvent::Changed);
+        cx.notify();
+    }
+
     /// Closes what is gone for good, which can happen at any time.
     pub fn remove(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         self.layout.close(tab);
@@ -860,12 +877,14 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
     Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
         let (named, status) = (ChatRef { key: view.key.clone(), title: view.title().clone() }, view.status());
-        let (can_offer_goal, view_is_permanent) = (view.can_offer_goal(), view.is_permanent());
+        let (can_offer_goal, agent) = (view.can_offer_goal(), view.agent());
         let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
-        // The chat of an agent stays as it is.
-        let menu = match view_is_permanent {
-            true => add_copies(menu, &sidebar, &named, cx),
-            false => add_chat_menu(menu, &sidebar, &named, status, window, cx),
+        let menu = match agent {
+            Some(agent) => {
+                let menu = add_copies(menu, &sidebar, &named, cx);
+                add_start_over_item(menu, &sidebar, &agent, cx)
+            }
+            None => add_chat_menu(menu, &sidebar, &named, status, window, cx),
         };
         if !can_offer_goal {
             return menu;
