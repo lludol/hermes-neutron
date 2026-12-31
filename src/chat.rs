@@ -6,6 +6,7 @@ mod background;
 mod boxed;
 pub mod cards;
 mod command;
+mod connection;
 mod context;
 mod dm;
 mod doubt;
@@ -38,6 +39,7 @@ mod space;
 mod todo;
 mod voice;
 mod waiting;
+mod warning;
 
 use crate::{
     agents::{AgentKey, Faces, Talk},
@@ -45,7 +47,7 @@ use crate::{
     api::Session,
     attachment::{self, Attachment, Read, from_paths, readable_size},
     commands, device,
-    files::Files,
+    files::{Files, Sounds as _},
     find::{Finder, Searched},
     gateway::{Gateway, Subscription},
     history::History,
@@ -63,6 +65,7 @@ use crate::{
     theme::{Theme, icon_slot, loader, message_box, paperclip_icon, stop_icon},
     transcript::{self, Change, Event, Item, Phase, Transcript},
     voice::{Dictates, ReadsAloud, Speech, Voice},
+    warnings::Warnings,
     work,
 };
 pub use access::{MOVED, is_hidden, visible};
@@ -339,6 +342,8 @@ pub struct ChatView {
     answering: Option<RequestId>,
     /// Where the user types what the first prompt asks for, if that is secret.
     fields: Option<Entity<Fields>>,
+    /// What the user did on the card that connects apps.
+    connecting: connection::Connecting,
     is_stopping: bool,
     /// What goes on besides the turn.
     background: Background,
@@ -448,15 +453,23 @@ impl ChatView {
         cx.observe_global::<Theme>(|this, cx| this.mark_hits(cx)).detach();
         cx.observe_global_in::<History>(window, |this, window, cx| this.recall_arrived(window, cx)).detach();
         cx.observe_self(|this, cx| this.update_card(cx)).detach();
+        cx.observe_window_activation(window, |this, window, _| this.back_from_browser(window)).detach();
         cx.observe_global::<Resends>(|this, cx| this.copy_changed(cx)).detach();
         let limits = Limits::of(cx);
         cx.observe(&limits, |_, _, cx| cx.notify()).detach();
         let sign_ins = SignIns::of(cx);
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
+        let warnings = Warnings::of(cx);
+        cx.observe(&warnings, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<Voice>(|this, cx| this.follow_offer(cx)).detach();
         cx.observe_global::<Faces>(|this, cx| this.redraw(cx)).detach();
         // What the user made of a waiting message is only here until it is saved.
-        cx.on_release(|this, cx| this.keep_edit(cx)).detach();
+        cx.on_release(|this, cx| {
+            this.keep_edit(cx);
+            let place = this.place();
+            Warnings::of(cx).update(cx, |all, cx| all.forget(&place, cx));
+        })
+        .detach();
         cx.on_app_quit(|this, cx| {
             this.keep_edit(cx);
             store::finish()
@@ -544,6 +557,7 @@ impl ChatView {
             unticked: BTreeSet::new(),
             answering: None,
             fields: None,
+            connecting: connection::Connecting::default(),
             is_stopping: false,
             background: Background::default(),
             follow: follow::Follow::default(),
@@ -570,7 +584,7 @@ impl ChatView {
 
     fn turn_status(&self) -> Status {
         match (&self.transcript.lost, self.transcript.phase) {
-            _ if !self.transcript.prompts.is_empty() => Status::Waiting,
+            _ if self.transcript.asks() => Status::Waiting,
             (Some(lost), _) if !lost.is_held => Status::Waiting,
             (Some(_), _) | (None, Phase::Idle) => Status::Idle,
             _ => Status::Working,
@@ -779,18 +793,19 @@ impl ChatView {
         self.end_access(device::NOT_OPEN, cx);
         self.stop_listening("Stopped with its tab", cx);
         self.stop_reading(cx);
-        self.files.update(cx, |files, _| files.set_closed(true));
+        self.files.update(cx, |files, cx| files.set_closed(true, cx));
     }
 
     /// The closed chat gets a tab again.
     pub fn reopen(&mut self, cx: &mut Context<Self>) {
-        self.files.update(cx, |files, _| files.set_closed(false));
+        self.files.update(cx, |files, cx| files.set_closed(false, cx));
     }
 
     /// Stops the chat's events, and returns the text that wasn't sent.
     pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, Unsent) {
         self.end_access(device::NOT_OPEN, cx);
         self.stop_reading(cx);
+        self.files.update(cx, |files, cx| files.stop_sound(cx));
         self.folds.leave(&self.key, cx);
         self.gateway = None;
         self.subscription = None;
@@ -840,7 +855,7 @@ impl ChatView {
                 return self.open(cx);
             }
             self.remember(event);
-            if self.hear_side(event, cx) {
+            if self.hear_side(event, cx) || self.hear_warning(event, cx) {
                 continue;
             }
             has_work_changed |= self.follow_work(event, cx) | self.follow_todos(event);
@@ -985,6 +1000,7 @@ impl ChatView {
             // What was typed must not stay in memory.
             self.fields = None;
         }
+        self.follow_connecting();
         self.change_arrived(cx);
         self.repair(cx);
         self.tick(cx);
@@ -1467,6 +1483,7 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
         self.update_fields(window, cx);
+        self.update_connecting(window, cx);
         self.update_answer_box(window, cx);
         self.restore_edit(window, cx);
         self.follow_queued_edit();
@@ -1613,6 +1630,7 @@ impl Render for ChatView {
                                 .flex_col()
                                 .gap_2()
                                 .children(problems)
+                                .children(self.warning_line(theme, cx))
                                 .children(self.command_note(theme))
                                 .children(goals)
                                 .child(self.composer(extras, share.is_tight, theme, window, cx)),

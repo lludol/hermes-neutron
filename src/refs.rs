@@ -1,6 +1,7 @@
 //! Finds the files that messages name. Hermes sends a file as a `MEDIA:/path` line, and a message of the
 //! user names its files as `@file:path` and `@image:path`.
 
+use crate::drawings;
 use std::borrow::Cow;
 
 /// Without a line for each of these, a stored message says that an image was there.
@@ -18,7 +19,7 @@ pub enum Part {
 /// Splits a reply of Hermes. While it `is_open`, more text may come, so a path that isn't complete yet is
 /// left out.
 pub fn split_reply(text: &str, is_open: bool) -> Vec<Part> {
-    if !text.contains("MEDIA:") && !text.contains("![") {
+    if !["MEDIA:", "![", PREVIEW].iter().any(|it| text.contains(it)) {
         return vec![Part::Text(text.to_owned())];
     }
     let mut parts = Parts::default();
@@ -26,8 +27,11 @@ pub fn split_reply(text: &str, is_open: bool) -> Vec<Part> {
     for line in text.split_inclusive('\n') {
         if fence.covers(line) {
             parts.text(line);
-        } else if let Some(part) = lone_image(line) {
+        } else if let Some(part) = lone_image(line).or_else(|| preview(line)) {
             parts.0.push(part);
+        } else if is_open && !line.ends_with('\n') && line.trim_start().starts_with(PREVIEW) {
+            // The rest of it is still to come.
+            parts.text("");
         } else {
             split_line(line, is_open && !line.ends_with('\n'), &mut parts);
         }
@@ -78,9 +82,15 @@ pub fn split_blocks(text: &str) -> Vec<&str> {
     let mut fence = Fence::default();
     let (mut start, mut end) = (0, 0);
     let (mut is_after_blank, mut is_after_title) = (false, false);
+    let mut formula_end = None;
     for line in text.split_inclusive('\n') {
-        let is_code = fence.0.is_some();
-        fence.covers(line);
+        let is_code = fence.0.is_some() || formula_end.is_some();
+        if fence.0.is_none() {
+            formula_end = drawings::formula_end(line, formula_end);
+        }
+        if formula_end.is_none() {
+            fence.covers(line);
+        }
         if line.trim().is_empty() {
             is_after_blank = !is_code;
         } else {
@@ -198,6 +208,16 @@ fn lone_image(line: &str) -> Option<Part> {
     }
     let path = target.strip_prefix("file://").unwrap_or(target);
     is_absolute(path).then(|| Part::File(path.to_owned()))
+}
+
+/// How a line starts with which Hermes shows a page of its own in the official app.
+const PREVIEW: &str = "::preview{";
+
+/// The file of such a line, which is a box here.
+fn preview(line: &str) -> Option<Part> {
+    let value = line.trim().strip_prefix(PREVIEW)?.strip_suffix('}')?.trim().strip_prefix("file=")?;
+    let (path, after) = quoted(value)?;
+    (after.is_empty() && is_absolute(path)).then(|| Part::File(path.to_owned()))
 }
 
 /// Splits a message of the user into the paths of its files and its own words.
@@ -404,6 +424,15 @@ pub fn extension(path: &str) -> String {
 /// An image that the app can show.
 pub fn is_image(path: &str) -> bool {
     matches!(extension(path).as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+}
+
+/// A sound that the programs which play here may know. They read nothing in an `m4a`.
+pub fn is_sound(path: &str) -> bool {
+    matches!(extension(path).as_str(), "mp3" | "wav" | "ogg" | "opus" | "flac")
+}
+
+pub fn is_video(path: &str) -> bool {
+    matches!(extension(path).as_str(), "mp4" | "webm" | "mov" | "mkv" | "avi")
 }
 
 /// Documents and media, which only show something when they are opened. Everything else might run.
@@ -623,6 +652,18 @@ mod tests {
     }
 
     #[test]
+    fn a_formula_stays_in_one_block() {
+        let words = "word ".repeat(400);
+        for (start, end) in [("$$", "$$"), ("\\[", "\\]")] {
+            let formula = format!("{start}\na = b\n\n# c\n{end}\n\n");
+            let text = format!("{words}\n\n{formula}{words}\n\nEnd");
+            let blocks = split_blocks(&text);
+            assert!(blocks.len() > 1 && blocks.iter().any(|block| block.contains(&formula)), "{blocks:?}");
+            assert_eq!(blocks.concat(), text);
+        }
+    }
+
+    #[test]
     fn code_can_hold_shorter_fences() {
         let words = "word ".repeat(200);
         let text = format!("````md\n```\n{words}\n```\n\n{words}\n````\n\nEnd");
@@ -689,7 +730,27 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_is_the_box_of_its_file() {
+        let file = |path: &str| Part::File(path.into());
+        let text = |text: &str| Part::Text(text.into());
+        let page = "Here:\n\n::preview{file=\"/srv/my page.html\"}\n\nDone.";
+        assert_eq!(split_reply(page, false), [text("Here:\n\n"), file("/srv/my page.html"), text("\nDone.")]);
+        // It comes letter by letter.
+        assert_eq!(split_reply("Here:\n\n::preview{file=\"/srv/my", true), [text("Here:\n\n")]);
+        // Where it is, or what it means, isn't known.
+        for unknown in ["::preview{file=\"page.html\"}", "::preview{id=1}", "a ::preview{file=\"/a.html\"}"] {
+            assert_eq!(split_reply(unknown, false), [text(unknown)]);
+        }
+        let code = "```\n::preview{file=\"/a.html\"}\n```";
+        assert_eq!(split_reply(code, false), [text(code)]);
+    }
+
+    #[test]
     fn opens_only_documents() {
+        assert!(["a.mp3", "b.WAV", "c.ogg", "d.opus", "e.flac"].into_iter().all(is_sound));
+        assert!(!["a.m4a", "b.mp4", "c.txt", "mp3", "d.mp3.sh"].into_iter().any(is_sound));
+        assert!(["a.mp4", "b.MOV", "c.webm", "d.mkv", "e.avi"].into_iter().all(is_video));
+        assert!(!["a.mp3", "b.png"].into_iter().any(is_video));
         assert!(["/a/b.PDF", "c.jpg", "d.docx"].into_iter().all(can_open));
         assert!(!["a.sh", "b.desktop", "c.exe", "d", "e.pdf.js", ".pdf/x"].into_iter().any(can_open));
         assert_eq!((name("/a/b.txt"), name(r"C:\x\y.z"), name("/")), ("b.txt", "y.z", "file"));
@@ -698,6 +759,10 @@ mod tests {
     /// The signs of this file.
     const MARKS: &[&str] = &[
         "MEDIA:",
+        "$$",
+        "\n$$\n",
+        "\n\\[",
+        "\\]\n",
         "MEDIA:/srv/a.png",
         "MEDIA:`/srv/my a.png`",
         "MEDIA:~/é.pdf",

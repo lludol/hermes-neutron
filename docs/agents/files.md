@@ -9,6 +9,7 @@ Read this before you change files in messages, or what is opened, saved or delet
 - Enter takes what is in the list and never sends. Right after typing, it waits a moment for the answer of Hermes: `FileList` in `src/chat/files_at.rs`.
 - The list never covers a card above the message box. A card closes it at once, and there is none while one is there. For the moment that a card takes no click, Enter and Tab do nothing, since they were meant for the list.
 - Hermes stores what it read behind the words of the user. `refs::authored` cuts it off, so that a message is always shown, changed and sent again as it was written.
+- A line `::preview{file="…"}` in an answer is the box of that file, as a `MEDIA:` line is, if its path is absolute: `split_reply` in `src/refs.rs`. The app shows no page of Hermes itself.
 
 ## Files that are opened and saved
 
@@ -30,6 +31,14 @@ Read this before you change files in messages, or what is opened, saved or delet
 - “Clear now” always asks. The question counts only what goes, names the edited files, and says that saved ones stay. Exactly what it counted is deleted, and what changed or came since stays: `Clearing` in `src/files/clean.rs`.
 - After “Save”, a program can still have the copy open and write to its old place. So its name and its folder are kept for it, for as long as an opened file stays. If a file comes back, it is newer than the saved one: “Open” opens it, “Save” is there again and gives it a name of its own, and it counts as edited.
 - What the user attached is his own file, and is never recorded, moved or deleted: `RemoteFile::own`.
+
+## A sound
+
+- The box of a sound has “Play”, which becomes “Stop”, first in its row: `src/files/sound.rs`. It plays with the program that reading aloud uses, and only for what that reads (`refs::is_sound`): not `m4a`. Without the program, there is no “Play”.
+- It takes the one copy, as “Open” does, and counts as opening it. While it is downloaded for this, “Stop” ends the download. The program gets the file open, so “Save” can move it while it plays.
+- There is one sound in the app, also with the microphone and the voice: `voice::take_for_sound`. It ends with the tab of its chat or group, and with the app.
+- The time is shown with the length only where the header says it (`src/files/length.rs`). It is never guessed.
+- A video has no “Play”: only the sign of a video on “Open”.
 
 ## The menu of a file
 

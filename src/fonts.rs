@@ -77,12 +77,12 @@ pub fn installed() -> Vec<Font> {
 
 /// All styles of all fonts, from where GPUI has them too. That opens no file if fontconfig knows them.
 #[cfg(target_os = "linux")]
-fn all_faces() -> fontdb::Database {
+pub fn all_faces() -> fontdb::Database {
     cosmic_text::FontSystem::new().into_locale_and_db().1
 }
 
 #[cfg(not(target_os = "linux"))]
-fn all_faces() -> fontdb::Database {
+pub fn all_faces() -> fontdb::Database {
     let mut fonts = fontdb::Database::new();
     fonts.load_system_fonts();
     fonts

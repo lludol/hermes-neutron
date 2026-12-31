@@ -1,8 +1,10 @@
 //! What a chat shows, built from stored rows and then kept up to date by the gateway's live events.
 //! It knows nothing of the UI or of the connection.
 
+mod connection;
 mod dm;
 mod edited;
+mod learned;
 mod prompt;
 mod prompted;
 mod queue;
@@ -21,10 +23,12 @@ use crate::{
     refs,
     routines::saved::Call,
 };
+pub use connection::{Action, Answer, Connection, Field, Kind, State, Step, Target, answer, go_on};
 pub use dm::Ended;
 use dm::of_hermes;
 use edited::Edited;
 pub use edited::Fate;
+use learned::LEARNED;
 pub use prompt::{FileChange, Prompt, PromptKind, Secret};
 use queue::is_pushed;
 pub use queue::{Lost, Queued};
@@ -288,17 +292,23 @@ pub struct Transcript {
     dropped: HashSet<String>,
     /// What the messages answer that this app has sent, since the queue of Hermes doesn't say it.
     quotes: HashMap<SubmissionId, Quote>,
+    /// The last question about connecting apps that is over. An older state of the chat can still have it.
+    connected: Option<RequestId>,
 }
 
 /// What a task in the background had to say, which was started with `/bg` in another app, what became of new
-/// routines, or what a command said. Hermes sends it once and doesn't store it.
+/// routines or of connecting apps, what Hermes learned, or what a command said. Hermes sends it once and doesn't store it.
 struct BackgroundResult {
     id: String,
     /// When it came, in seconds since the Unix epoch.
     at: f64,
+    /// The stored row that it comes after, if that is known. The clock of the machine can differ.
+    after: Option<i64>,
     items: Vec<Item>,
     /// The key of its last entry, if it is shown.
     shown: Option<u64>,
+    /// It is one line that belongs to the turn before it.
+    is_part: bool,
 }
 
 /// What the gateway says about the work.
@@ -342,10 +352,12 @@ impl Transcript {
 
     fn push_result(&mut self, result: &mut BackgroundResult) {
         let first = self.entries.len();
+        let begins = self.begins;
         for item in result.items.clone() {
             self.push(item);
         }
-        self.entries.iter_mut().skip(first).take(1).for_each(|entry| entry.is_start = true);
+        self.entries.iter_mut().skip(first).take(1).for_each(|entry| entry.is_start = !result.is_part);
+        self.begins = begins && result.is_part;
         let keys: Vec<_> = self.entries.iter().skip(first).map(|entry| entry.key).collect();
         keys.into_iter().for_each(|key| self.set_time(key, Some(result.at)));
         result.shown = Some(self.next_key);
@@ -367,21 +379,31 @@ impl Transcript {
     /// repeats. They have no time, so each gets that of the turn that came after it. `rows` are the last ones
     /// of the chat.
     pub fn take_missed(&mut self, events: &[Event], rows: &[Value]) {
-        let mut turns = rows.iter().rev().filter(|row| string(row, "role") == "user");
+        let mut turns = rows.iter().rev().filter(|row| stored::begins_turn(row));
         let mut at = now();
         let mut missed = Vec::new();
+        // The turn after the one that they are about can have run already.
+        let mut lessons = Vec::new();
         for event in events.iter().rev() {
             match event.kind.as_str() {
                 "message.start" => {
                     at = turns.next().and_then(|row| row["timestamp"].as_f64()).unwrap_or(0.);
+                    missed.extend(lessons.drain(..).map(|it| (it, at)));
                 }
-                RESULT => missed.push((event, at)),
+                "message.complete" | "error" => missed.extend(lessons.drain(..).map(|it| (it, at))),
+                LEARNED => lessons.push(event),
+                RESULT | connection::UPDATE => missed.push((event, at)),
                 _ if event.is_outcome() => missed.push((event, at)),
                 _ => {}
             }
         }
+        missed.extend(lessons.into_iter().map(|it| (it, at)));
         for (event, at) in missed.into_iter().rev() {
-            self.take_result(event, at);
+            match event.kind.as_str() {
+                LEARNED => self.learned_before(event, at),
+                connection::UPDATE => self.missed_connection(&event.payload, at),
+                _ => self.take_result(event, at),
+            }
         }
     }
 
@@ -417,9 +439,14 @@ impl Transcript {
         self.show_results()
     }
 
+    /// Shows what came besides the events.
+    pub fn show_news(&mut self) -> Vec<Change> {
+        self.show_results()
+    }
+
     /// Whether something waits until a reply is written.
     pub fn has_hidden_results(&self) -> bool {
-        self.results.iter().any(|it| it.shown.is_none())
+        self.results.iter().any(|it| it.shown.is_none() && !it.is_part)
     }
 
     /// The event of a result can come twice.
@@ -428,16 +455,25 @@ impl Transcript {
             return;
         }
         let index = self.results.partition_point(|it| it.at <= at);
-        self.results.insert(index, BackgroundResult { id, at, items, shown: None });
+        let result = BackgroundResult { id, at, after: None, items, shown: None, is_part: false };
+        self.results.insert(index, result);
+    }
+
+    /// Adds a line that belongs to the turn before it.
+    fn add_part(&mut self, id: String, item: Item, at: f64) {
+        self.add_result(id.clone(), vec![item], at);
+        self.results.iter_mut().filter(|it| it.id == id).for_each(|it| it.is_part = true);
     }
 
     /// Takes over what Hermes waits for.
     pub fn take_prompts(&mut self, snapshot: &Value) {
+        let connection = self.open_connection(&snapshot["pending_connection"]);
         // Hermes doesn't repeat commands for this computer, and nobody else can answer them.
         self.prompts.retain(Prompt::is_command);
         self.prompts.extend(list(&snapshot["prompts"]).filter_map(Prompt::parse));
         let requests = list(&snapshot["open_requests"]).filter_map(Prompt::parse_request);
         self.prompts.extend(requests.filter(|it| !it.is_command()));
+        self.prompts.extend(connection);
     }
 
     /// Takes the state of a chat that was just opened. `events` are those of its running turn, as far as
@@ -477,7 +513,8 @@ impl Transcript {
         self.is_stale = true;
         let start = events.iter().rposition(|event| event.kind == "message.start").unwrap_or(0);
         let mut turn = Transcript::default();
-        for event in &events[start..] {
+        // What Hermes learned is about the turn before.
+        for event in events[start..].iter().filter(|event| event.kind != LEARNED) {
             turn.apply(event);
         }
         // What is open belongs to a notice or a letter only if that surely began this turn. Its message may not be stored yet.
@@ -587,6 +624,10 @@ impl Transcript {
     pub fn rewind(&mut self) {
         if let Some((index, _)) = self.last_question() {
             let gone: HashSet<_> = self.entries.drain(index..).map(|entry| entry.key).collect();
+            // These were about what is gone.
+            let is_gone =
+                |it: &mut BackgroundResult| it.is_part && it.shown.is_some_and(|key| gone.contains(&key));
+            self.dropped.extend(self.results.extract_if(.., is_gone).map(|result| result.id));
             let results = self.results.iter_mut();
             results.for_each(|result| _ = result.shown.take_if(|key| gone.contains(key)));
         }
@@ -932,6 +973,15 @@ impl Transcript {
                 self.settle(&RequestId::new(string(payload, "prompt_id")));
                 Vec::new()
             }
+            connection::REQUEST => {
+                self.ask_connection(payload);
+                Vec::new()
+            }
+            connection::UPDATE => {
+                self.follow_connection(payload);
+                Vec::new()
+            }
+            LEARNED => self.learn(event),
             RESULT | "status.update" => {
                 self.take_result(event, now());
                 Vec::new()
@@ -970,14 +1020,19 @@ impl Transcript {
 
     /// Whether Hermes works on the turn that the last entry belongs to, and doesn't wait for the user in it.
     pub fn works_on_last(&self) -> bool {
-        let waits = !self.prompts.is_empty() || self.lost.is_some();
+        let waits = self.asks() || self.lost.is_some();
         self.phase == Phase::Working && !self.begins && !waits
+    }
+
+    /// Whether Hermes waits for the user, and not only for something that the user agreed to.
+    pub fn asks(&self) -> bool {
+        self.prompts.iter().any(Prompt::needs_user)
     }
 
     /// Why the last turn needs the user, with the place of an entry of it.
     pub fn need(&self) -> Option<(usize, Need)> {
         let last = self.entries.len().checked_sub(1).filter(|_| !self.begins);
-        let waits = match (self.prompts.first(), &self.lost) {
+        let waits = match (self.prompts.iter().find(|it| it.needs_user()), &self.lost) {
             (Some(prompt), _) => Some(Need::Answer(prompt.id.clone())),
             (None, Some(_)) => Some(Need::Lost),
             (None, None) => None,
@@ -1002,7 +1057,7 @@ impl Transcript {
         if self.phase == Phase::Idle && (self.lost.is_none() || self.queued.is_empty()) {
             return None;
         }
-        if !self.prompts.is_empty() {
+        if self.asks() {
             return Some("Waiting for your answer".into());
         }
         if let Some(lost) = &self.lost {

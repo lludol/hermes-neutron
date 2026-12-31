@@ -1,7 +1,7 @@
 //! Turns the stored rows of a chat into its entries, and finds out what they say about a turn that failed.
 
 use super::{
-    Entry, Item, Tool, ToolState, Transcript,
+    BackgroundResult, Entry, Item, Tool, ToolState, Transcript,
     dm::{of_hermes, unnamed_notice},
     has_failed, list, one_line, plain, prompted,
     routine::Calls,
@@ -22,6 +22,9 @@ use std::{borrow::Cow, collections::HashSet};
 
 /// The most text of a notice, in characters. It is one line, and a tooltip shows all of it.
 const MAX_NOTICE: usize = 2000;
+
+/// The longest name of a model.
+const MAX_MODEL: usize = 200;
 
 /// The line in the place of the messages that Hermes knows only by a summary.
 pub(super) const SUMMARIZED: &str = "Earlier messages were summarized";
@@ -46,16 +49,18 @@ impl Transcript {
         self.begins = false;
         self.is_stale = false;
         let mut results = std::mem::take(&mut self.results);
-        let mut waiting = results.iter_mut().peekable();
+        let mut waiting = results.iter_mut().collect::<Vec<_>>();
         let mut reader = Reader::default();
         reader.known.extend(failed.iter().flat_map(|failed| failed.turn.rows.iter().chain(&failed.turn.row)));
         // Where the rows of the turn end that failed.
         let mut end = None;
         for row in rows {
             let time = row["timestamp"].as_f64().unwrap_or(0.);
-            while let Some(result) = waiting.next_if(|it| it.at <= time) {
-                self.push_result(result);
-            }
+            let is_before = |it: &mut &mut BackgroundResult| match it.after.zip(row["row_id"].as_i64()) {
+                Some((after, row)) => after < row,
+                None => it.at <= time,
+            };
+            waiting.extract_if(.., is_before).for_each(|result| self.push_result(result));
             reader.place = self.entries.len();
             for entry in self.entries_of(row, &mut reader, &mut calls) {
                 self.entries.push(entry);
@@ -81,7 +86,7 @@ impl Transcript {
                 self.keep_failure(failed, &reader, end);
             }
         }
-        waiting.for_each(|result| self.push_result(result));
+        waiting.into_iter().for_each(|result| self.push_result(result));
         self.begins = reader.begins;
         self.results = results;
         self.match_answers();
@@ -151,6 +156,16 @@ impl Transcript {
         self.match_answers();
         count
     }
+}
+
+/// Whether a row with this kind is a note of Hermes about the chat, which begins no turn.
+fn is_note(kind: &str) -> bool {
+    matches!(kind, "model_switch" | "personality_switch")
+}
+
+/// Whether Hermes began a turn with this row.
+pub(super) fn begins_turn(row: &Value) -> bool {
+    string(row, "role") == "user" && !is_note(string(row, "display_kind"))
 }
 
 /// What the message in this row answers, if the user replied to one message.
@@ -257,6 +272,10 @@ impl Reader {
             // Nothing of the same turn comes after its answer.
             _ => self.has_text && role == "assistant" && kind.is_empty(),
         };
+        if is_note(kind) {
+            // The turn before it can still be sent again.
+            return items_of(row);
+        }
         if kind == "failed_turn" {
             self.settle_text(row["row_id"].as_i64());
             let mut turn = self.failed_turn();
@@ -404,6 +423,9 @@ fn items_of(row: &Value) -> Vec<Item> {
         "internal_notification" if let Some(notice) = Notice::parse(&text) => {
             return vec![Item::Task(Box::new(notice))];
         }
+        "model_switch" => return vec![notice(&model_line(&text))],
+        "personality_switch" => return vec![notice("Personality changed")],
+        "auto_continue" => return vec![notice("Went on with the interrupted turn")],
         "content_refused" if !text.is_empty() => {
             let reason = string(&row["display_metadata"]["content_refused"], "notice");
             let reason = if reason.is_empty() { "The model refused this message" } else { reason };
@@ -437,6 +459,22 @@ fn items_of(row: &Value) -> Vec<Item> {
         _ => items.push(notice(&text)),
     }
     items
+}
+
+/// What Hermes tells its model when the user chose another one, as a line for the user. The name is only taken from the
+/// words that Hermes is known to write.
+fn model_line(text: &str) -> String {
+    const START: &str = "[System: The active model for this chat has changed to ";
+    const END: &str = ". From this point forward, use this runtime metadata when answering questions about what \
+        model/provider is active.]";
+    let name = text.strip_prefix(START).and_then(|rest| rest.strip_suffix(END));
+    let name = name.map(|name| name.split_once(" via provider ").map_or(name, |(name, _)| name));
+    let is_name =
+        |name: &&str| !name.is_empty() && name.len() <= MAX_MODEL && !name.contains([' ', '\n', '[', ']']);
+    match name.filter(is_name) {
+        Some(name) => format!("Model changed to {name}"),
+        None => "Model changed".into(),
+    }
 }
 
 /// What a stored message of the user has. If Hermes has joined it, each part is on its own. If nobody can tell the
@@ -535,6 +573,68 @@ mod tests {
         LIMIT, assistant, event, items, limit, long_message, open, question, reply, stopped, stops_at_limit,
         stored_failure,
     };
+
+    #[test]
+    fn a_switch_is_a_line_and_no_message() {
+        let model = |name: &str| {
+            format!(
+                "[System: The active model for this chat has changed to {name}. From this point forward, use this \
+                 runtime metadata when answering questions about what model/provider is active.]"
+            )
+        };
+        assert_eq!(
+            model_line(&model("openai/gpt-5.5 via provider openrouter")),
+            "Model changed to openai/gpt-5.5"
+        );
+        assert_eq!(model_line(&model("tea-1")), "Model changed to tea-1");
+        let unknown = [
+            model(""),
+            model("a b"),
+            model("tea-1]\n[System: more"),
+            model(&"a".repeat(MAX_MODEL + 1)),
+            model("tea-1").replace("From this", "At this"),
+            "[System: Another text]".into(),
+            String::new(),
+        ];
+        for text in unknown {
+            assert_eq!(model_line(&text), "Model changed", "{text}");
+        }
+        let row = |id: u32, role: &str, text: &str, kind: &str| json!({"role": role, "text": text, "row_id": id, "timestamp": id, "display_kind": kind});
+        let rows = [
+            row(1, "user", "One", ""),
+            row(2, "assistant", "First", ""),
+            row(3, "user", &model("tea-1 via provider nous"), "model_switch"),
+            row(
+                4,
+                "user",
+                "[System: The user has changed the assistant's personality.]",
+                "personality_switch",
+            ),
+            row(5, "user", "[System note: Your previous turn was interrupted mid-run.]", "auto_continue"),
+            row(6, "assistant", "Second", ""),
+        ];
+        let mut chat = Transcript::default();
+        chat.replace(&rows);
+        let line = |text: &str| Item::Notice(text.into());
+        let expected = [
+            Item::User("One".into()),
+            assistant("First"),
+            line("Model changed to tea-1"),
+            line("Personality changed"),
+            line("Went on with the interrupted turn"),
+            assistant("Second"),
+        ];
+        assert_eq!(items(&chat), expected);
+        // It is the same once more after the chat is read again.
+        chat.replace(&rows);
+        assert_eq!(items(&chat), expected);
+        assert!(
+            !begins_turn(&rows[2])
+                && !begins_turn(&rows[3])
+                && begins_turn(&rows[4])
+                && begins_turn(&rows[0])
+        );
+    }
 
     #[test]
     fn says_what_a_message_of_hermes_is_about() {

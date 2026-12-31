@@ -74,7 +74,8 @@ fn word(word: &str) -> Option<String> {
     let core = word.trim_matches('_');
     let start = core.trim_start_matches(['(', '[', '<', '"', '“']);
     let is_path = (start.starts_with('/') || start.starts_with("~/")) && start.len() > 2;
-    let is_silent = ["http://", "https://", "MEDIA:"].iter().any(|it| start.starts_with(it)) || is_path;
+    let is_silent =
+        ["http://", "https://", "MEDIA:", "::preview{"].iter().any(|it| start.starts_with(it)) || is_path;
     if is_silent {
         let end = start.chars().next_back().filter(|it| is_end(*it) || *it == ',');
         return end.map(String::from);

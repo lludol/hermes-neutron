@@ -10,12 +10,13 @@ use super::{
 use crate::{
     agents::{AgentKey, Faces, color},
     dm::{Answer, Asked, Letter, State, first_line},
+    drawings,
     ids::ProfileId,
     theme::{Theme, loader, subagent_icon, title_tooltip},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, HighlightStyle, Hsla, Rems, SharedString, StyledText, Window, div,
-    prelude::*, rems,
+    AnyElement, App, Context, Div, FontWeight, HighlightStyle, Hsla, Rems, SharedString, StyledText, Window,
+    div, prelude::*, rems,
 };
 use gpui_kit::{base::TextView, component::Sizable};
 use std::ops::Range;
@@ -117,7 +118,7 @@ impl ChatView {
         call: &str,
         asked: &Asked,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let others = asked.targets.iter().map(|handle| self.other(handle, None, theme, cx));
@@ -156,11 +157,12 @@ impl ChatView {
         key: u64,
         asked: &Asked,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let style = theme.markdown(theme.text, window);
-        let message = TextView::markdown(("asked-message", key), asked.message.clone()).style(style);
+        let id = format!("asked-message-{key}").into();
+        let message = drawings::markdown(id, &asked.message, window, cx).style(style);
         let answers = asked.answers().iter().enumerate().map(|(index, answer)| {
             let other = self.answering(asked, answer, theme, cx);
             let nothing =
@@ -170,7 +172,7 @@ impl ChatView {
                 .children(other.as_ref().map(|other| other.photo(theme, cx)))
                 .children(other.as_ref().map(Other::label))
                 .children(nothing);
-            below(theme).child(head).child(answer_text(key, index, answer, theme, window))
+            below(theme).child(head).child(answer_text(key, index, answer, theme, window, cx))
         });
         let answers = answers.collect::<Vec<_>>();
         box_below(theme).child(message).children(answers)
@@ -238,7 +240,7 @@ impl ChatView {
         is_open: bool,
         space: Rems,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let entries = self.transcript.entries();
@@ -272,7 +274,7 @@ impl ChatView {
         }
         let is_one = all.len() == 1;
         let texts = all.iter().map(|(key, index, asked, answer)| {
-            let text = answer_text(*key, *index, answer, theme, window);
+            let text = answer_text(*key, *index, answer, theme, window, cx);
             let name = self.answering(asked, answer, theme, cx).filter(|_| !is_one);
             let state = if answer.is_reply { State::Answered(1, 1) } else { State::Answered(0, 1) };
             let name = name.map(|it| {
@@ -294,10 +296,18 @@ impl ChatView {
     }
 }
 
-fn answer_text(key: u64, index: usize, answer: &Answer, theme: Theme, window: &Window) -> TextView {
+fn answer_text(
+    key: u64,
+    index: usize,
+    answer: &Answer,
+    theme: Theme,
+    window: &mut Window,
+    cx: &mut App,
+) -> TextView {
     let color = if answer.is_reply { theme.text } else { theme.muted };
     let id = SharedString::from(format!("asked-answer-{key}-{index}"));
-    TextView::markdown(id, answer.text.clone()).style(theme.markdown(color, window))
+    let style = theme.markdown(color, window);
+    drawings::markdown(id, &answer.text, window, cx).style(style)
 }
 
 #[cfg(test)]
