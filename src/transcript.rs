@@ -30,10 +30,11 @@ use queue::is_pushed;
 pub use queue::{Lost, Queued};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
+use stored::{SUMMARIZED, live_message, notice, said, task, with_files};
 pub use stored::{
-    has_news, has_only_failed, is_submission, last_question, last_row, last_user_message, questions, quote,
+    has_news, has_only_failed, is_own, is_submission, is_summary, last_question, last_row, last_user_message,
+    questions, quote,
 };
-use stored::{live_message, notice, said, task, with_files};
 
 /// The most text that a tool call shows when it is open, in bytes.
 const MAX_DETAIL: usize = 16 * 1024;
@@ -232,6 +233,8 @@ impl Begun {
 pub struct Transcript {
     entries: Vec<Entry>,
     next_key: u64,
+    /// When the entry with this key was written, in seconds since the Unix epoch, as far as that is known.
+    times: HashMap<u64, f64>,
     pub phase: Phase,
     pub prompts: Vec<Prompt>,
     pub queued: VecDeque<Queued>,
@@ -278,6 +281,11 @@ pub struct Transcript {
     results: Vec<BackgroundResult>,
     /// The calls for a message to another agent that Hermes refused. The stored messages don't say it.
     refused: HashSet<String>,
+    /// The first turn that Hermes can start after the user went back to an earlier message. What comes of one before it
+    /// is late.
+    restored: Option<u64>,
+    /// The results of tasks in the background that went with the messages after that one.
+    dropped: HashSet<String>,
     /// What the messages answer that this app has sent, since the queue of Hermes doesn't say it.
     quotes: HashMap<SubmissionId, Quote>,
 }
@@ -307,6 +315,25 @@ impl Transcript {
         &self.entries
     }
 
+    /// When the entry with this key was written.
+    pub fn time_of(&self, key: u64) -> Option<f64> {
+        self.times.get(&key).copied()
+    }
+
+    fn set_time(&mut self, key: u64, time: Option<f64>) {
+        match time.filter(|it| *it > 0.) {
+            Some(time) => _ = self.times.insert(key, time),
+            None => _ = self.times.remove(&key),
+        }
+    }
+
+    /// Whether no later text of Hermes belongs to the turn of the entry at this index.
+    pub fn is_last_text(&self, index: usize) -> bool {
+        let later = self.entries.iter().skip(index + 1);
+        let mut turn = later.take_while(|it| !it.is_start && !it.item.is_message());
+        !turn.any(|it| matches!(it.item, Item::Assistant(_)))
+    }
+
     /// The entry that Hermes writes in now, whose text can end anywhere.
     pub fn open_reply(&self) -> Option<u64> {
         let index = self.segment.as_ref()?.entry?;
@@ -319,6 +346,8 @@ impl Transcript {
             self.push(item);
         }
         self.entries.iter_mut().skip(first).take(1).for_each(|entry| entry.is_start = true);
+        let keys: Vec<_> = self.entries.iter().skip(first).map(|entry| entry.key).collect();
+        keys.into_iter().for_each(|key| self.set_time(key, Some(result.at)));
         result.shown = Some(self.next_key);
     }
 
@@ -395,7 +424,7 @@ impl Transcript {
 
     /// The event of a result can come twice.
     fn add_result(&mut self, id: String, items: Vec<Item>, at: f64) {
-        if !id.is_empty() && self.results.iter().any(|it| it.id == id) {
+        if !id.is_empty() && (self.dropped.contains(&id) || self.results.iter().any(|it| it.id == id)) {
             return;
         }
         let index = self.results.partition_point(|it| it.at <= at);
@@ -415,6 +444,8 @@ impl Transcript {
     /// the gateway still has them.
     pub fn join(&mut self, snapshot: &Value, events: &[Event], last_user_message: Option<f64>) {
         self.generation = snapshot["execution_generation"].as_u64();
+        // It can be another Hermes now, or a copy from before.
+        self.restored.take_if(|first| self.generation.is_none_or(|it| it < *first));
         self.take_prompts(snapshot);
         (self.turn, self.begun) = (None, None);
         (self.misses_question, self.is_run) = (false, false);
@@ -563,6 +594,58 @@ impl Transcript {
         self.thinking = None;
         // What a task in the background had to say is no answer to the message.
         self.show_results();
+    }
+
+    /// Forgets the message at `index`, which is the row `row` of Hermes, with all that came after it. `next` is the first
+    /// turn that Hermes can start then. The results of tasks in the background go too, since they were about what is
+    /// gone.
+    pub fn restore(&mut self, index: usize, row: i64, next: Option<u64>) {
+        let mut gone = self.entries.split_off(index.min(self.entries.len()));
+        // Hermes shows the summary of a compressed chat after the messages that it still has, but wrote it before them.
+        self.entries.extend(gone.extract_if(.., |entry| entry.row.is_some_and(|it| it < row)));
+        let is_gone = |result: &mut BackgroundResult| gone.iter().any(|it| result.shown == Some(it.key));
+        self.dropped.extend(self.results.extract_if(.., is_gone).map(|result| result.id));
+        (self.segment, self.thinking, self.status) = (None, None, None);
+        self.restored = next;
+        self.show_results();
+    }
+
+    /// Whether an event is about a turn that Hermes has forgotten since.
+    fn is_late(&self, event: &Event) -> bool {
+        let kind = event.kind.as_str();
+        let is_content = matches!(kind, "error" | "status.update" | "thinking.delta")
+            || ["message.", "reasoning.", "tool."].iter().any(|it| kind.starts_with(it));
+        is_content && event.generation.zip(self.restored).is_some_and(|(it, first)| it < first)
+    }
+
+    /// Whether the user can go back to the message at `index`: it is only what the user wrote, and Hermes has it itself,
+    /// not only the summary of a compressed chat.
+    pub fn can_restore(&self, index: usize) -> bool {
+        let Some(entry) = self.entries.get(index).filter(|it| matches!(it.item, Item::User(_))) else {
+            return false;
+        };
+        let is_summary = |it: &Entry| matches!(&it.item, Item::Notice(text) if text == SUMMARIZED);
+        let mut summaries = self.entries.iter().enumerate().filter(|(_, it)| is_summary(it));
+        // Hermes writes what it keeps once more after the summary, and shows it where it was.
+        summaries.all(|(place, it)| match it.row.zip(entry.row) {
+            Some((summary, row)) => summary <= row,
+            None => place < index,
+        })
+    }
+
+    /// Whether the message at `index` is the first one of the user here.
+    pub fn is_first_question(&self, index: usize) -> bool {
+        let is_question = |entry: &Entry| matches!(entry.item, Item::User(_) | Item::Said(_));
+        !self.entries.iter().take(index).any(is_question)
+    }
+
+    /// The words of the message at `index`, and of each one of the user after it.
+    pub fn words_from(&self, index: usize) -> Vec<String> {
+        let words = self.entries.iter().skip(index).filter_map(|entry| match &entry.item {
+            Item::User(text) | Item::Said(text) => Some(refs::split_message(text).1),
+            _ => None,
+        });
+        words.collect()
     }
 
     /// Another app made Hermes forget the message with this number, to send it again. Returns whether that was the one
@@ -754,6 +837,9 @@ impl Transcript {
 
     /// Follows a live event, and returns what it changed in the entries.
     pub fn apply(&mut self, event: &Event) -> Vec<Change> {
+        if self.is_late(event) {
+            return Vec::new();
+        }
         let mut changes = self.follow(event);
         changes.extend(self.show_results());
         if matches!(&*event.kind, "message.start" | "tool.complete") {
@@ -1303,6 +1389,8 @@ impl Transcript {
 
     fn entry(&mut self, item: Item) -> Entry {
         self.next_key += 1;
+        // What comes live is from now. A stored row and a result have their own time.
+        self.times.insert(self.next_key, now());
         Entry { key: self.next_key, item, row: None, quote: None, is_start: false }
     }
 }
@@ -1466,6 +1554,48 @@ mod tests {
         let all =
             [Item::User("One".into()), assistant("Two"), note, Item::User("Three".into()), assistant("Four")];
         assert_eq!(items(&chat), all);
+    }
+
+    #[test]
+    fn a_message_has_the_time_of_its_row_or_of_now() {
+        let times = |chat: &Transcript| {
+            chat.entries().iter().map(|entry| chat.time_of(entry.key)).collect::<Vec<_>>()
+        };
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            json!({"role": "user", "text": "One", "timestamp": 5.5}),
+            json!({"role": "assistant", "text": "Two"}),
+        ]);
+        chat.prepend(&[json!({"role": "assistant", "text": "Zero", "timestamp": 2.})]);
+        assert_eq!(times(&chat), [Some(2.), Some(5.5), None]);
+
+        let before = now();
+        chat.send(&"a".into(), "Three".into(), before);
+        chat.apply(&event("message.start", json!({"turn_id": "t"})));
+        chat.apply(&delta(1, 0, "Four"));
+        let live = &times(&chat)[3..];
+        assert!(live.len() == 2 && live.iter().all(|time| time.is_some_and(|time| time >= before)));
+    }
+
+    #[test]
+    fn only_the_last_text_of_a_turn_has_the_row_of_buttons() {
+        let row = |role: &str, text: &str| json!({"role": role, "text": text});
+        let tool = json!({"role": "tool", "name": "terminal", "tool_call_id": "a", "content": "{}"});
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            row("user", "Go"),
+            row("assistant", "I look"),
+            tool,
+            row("assistant", "Found it"),
+            row("user", "Thanks"),
+            row("assistant", "Sure"),
+            // Nothing of the same turn comes after its answer.
+            row("assistant", "And one more"),
+        ]);
+        let entries = chat.entries().iter().enumerate();
+        let texts = entries.filter(|(_, entry)| matches!(entry.item, Item::Assistant(_)));
+        let lasts: Vec<_> = texts.map(|(index, _)| chat.is_last_text(index)).collect();
+        assert_eq!(lasts, [false, true, true, true]);
     }
 
     /// A turn with a thought, a tool call between two parts of the reply, and its end.
@@ -2798,5 +2928,127 @@ mod tests {
         chat.apply(&event("status.update", json!({"kind": "fallback", "text": "Switched to model B"})));
         chat.apply(&thinks(""));
         assert_eq!(chat.activity(true).unwrap(), "Switched to model B");
+    }
+
+    /// The user goes back to a message, as the app does it once Hermes has forgotten the rows.
+    fn goes_back(chat: &mut Transcript, row: i64, next: Option<u64>) {
+        let index = chat.entries().iter().position(|it| it.row == Some(row)).unwrap();
+        assert!(chat.can_restore(index));
+        chat.restore(index, row, next);
+    }
+
+    fn summary(row: i64) -> Value {
+        json!({"role": "system", "row_kind": "compaction", "text": "They talked.", "row_id": row, "timestamp": 2.})
+    }
+
+    #[test]
+    fn going_back_takes_all_that_came_after_the_message() {
+        let wake = json!({"role": "user", "text": crate::kanban::tests::message("completed", "Tea", "work", ""),
+            "display_kind": "internal_notification", "row_id": 7, "timestamp": 1.});
+        let tool = json!({"role": "tool", "name": "terminal", "tool_call_id": "a", "content": "ok"});
+        let rows = [
+            question(1, "Go on"),
+            reply(2, "One"),
+            question(3, "Go on"),
+            tool,
+            reply(5, "Two"),
+            wake,
+            reply(8, "Three"),
+            question(9, "Go on"),
+            reply(10, "Four"),
+        ];
+        let mut chat = Transcript::default();
+        chat.replace(&rows[2..]);
+        // An older page came later.
+        chat.prepend(&rows[..2]);
+        assert!(items(&chat).iter().any(|it| matches!(it, Item::Task(_))));
+        assert_eq!(chat.words_from(2), ["Go on", "Go on"]);
+        goes_back(&mut chat, 3, Some(6));
+        assert_eq!(items(&chat), [Item::User("Go on".into()), assistant("One")]);
+        chat.send(&"b".into(), "Go on".into(), 2.);
+        assert_eq!(chat.entries().len(), 3);
+    }
+
+    #[test]
+    fn what_is_gone_does_not_come_back() {
+        let mut chat = Transcript::default();
+        chat.replace(&[question(1, "One"), reply(2, "Yes")]);
+        let result = event(RESULT, json!({"task_id": "bg", "text": "Done"}));
+        chat.apply(&result);
+        chat.add_output("/status".into(), "All is well".into());
+        assert_eq!(chat.entries().len(), 6);
+        goes_back(&mut chat, 1, Some(5));
+        assert!(chat.entries().is_empty());
+        chat.send(&"b".into(), "One".into(), 2.);
+        let late = |kind: &str, payload: Value| Event { generation: Some(4), ..event(kind, payload) };
+        for event in [
+            late("message.start", json!({"turn_id": "t"})),
+            late("message.delta", json!({"turn_id": "t", "segment": 0, "offset": 0, "text": "Late"})),
+            late("reasoning.delta", json!({"text": "Late"})),
+            late("tool.start", json!({"tool_id": "x", "name": "terminal"})),
+            late("tool.complete", json!({"tool_id": "x", "name": "terminal"})),
+            late("status.update", json!({"kind": "schedule_outcome", "text": "Saved: News"})),
+            late("error", json!({"message": "Late"})),
+            late("message.complete", json!({"text": "Late", "status": "complete"})),
+            // Hermes repeats it after a new connection.
+            result,
+        ] {
+            assert_eq!(chat.apply(&event), [], "{}", event.kind);
+        }
+        assert_eq!((items(&chat), chat.phase), (vec![Item::User("One".into())], Phase::Sending));
+        // The new turn is shown, and what a task says that ends only now.
+        let new = |kind: &str, payload: Value| Event { generation: Some(5), ..event(kind, payload) };
+        chat.apply(&new("message.start", json!({"turn_id": "u"})));
+        chat.apply(&new("message.complete", json!({"text": "Yes", "status": "complete"})));
+        chat.apply(&event(RESULT, json!({"task_id": "other", "text": "Done"})));
+        assert_eq!(chat.entries().len(), 4);
+        // Another Hermes counts from the start.
+        chat.join(&json!({"running": false, "execution_generation": 1, "pending": []}), &[], None);
+        chat.apply(&Event { generation: Some(2), ..event("error", json!({"message": "New"})) });
+        assert_eq!(chat.entries().len(), 5);
+    }
+
+    #[test]
+    fn goes_back_only_to_what_hermes_still_has() {
+        let can = |rows: &[Value]| {
+            let mut chat = Transcript::default();
+            chat.replace(rows);
+            (0..chat.entries().len()).map(|index| chat.can_restore(index)).collect::<Vec<_>>()
+        };
+        assert_eq!(can(&[question(1, "One"), reply(2, "Yes"), question(3, "Two")]), [true, false, true]);
+        assert_eq!(can(&[question(1, "One"), summary(5), question(6, "Two")]), [false, false, true]);
+        // Hermes kept the second one beside the summary, and shows it where it was.
+        let kept =
+            [question(1, "One"), question(6, "Two"), reply(7, "Yes"), summary(5), question(8, "Three")];
+        assert_eq!(can(&kept), [false, true, false, false, true]);
+        let mut chat = Transcript::default();
+        chat.replace(&kept);
+        goes_back(&mut chat, 6, None);
+        assert_eq!(items(&chat), [Item::User("One".into()), Item::Notice(SUMMARIZED.into())]);
+        // Without a number, only its place says it.
+        chat.send(&"b".into(), "Two".into(), 2.);
+        assert!(chat.can_restore(2) && !chat.can_restore(9));
+    }
+
+    #[test]
+    fn never_goes_back_to_what_is_not_only_the_users() {
+        let row =
+            |kind: &str, text: &str| json!({"role": "user", "row_id": 1, "text": text, "display_kind": kind});
+        let joined = "[User message]\nHi\n\n[Internal notification, not user input]\n[IMPORTANT: Background process p1 \
+            completed normally (exit code 0).\nCommand: make\nOutput:\nok]\n\n[INTERNAL NOTIFICATION — generated by the \
+            Hermes gateway, not written by a human user.]";
+        for row in [
+            row("skill_invocation", "/tidy"),
+            row("internal_notification", "[IMPORTANT: Something ended]"),
+            row("content_refused", "Hi"),
+            row("process_complete", "[wake]"),
+            row("", joined),
+        ] {
+            let mut chat = Transcript::default();
+            chat.replace(std::slice::from_ref(&row));
+            assert!(!chat.entries().is_empty() && !is_own(&row), "{row}");
+            assert!((0..chat.entries().len()).all(|index| !chat.can_restore(index)), "{row}");
+        }
+        assert!(is_own(&question(1, "Hi")) && !is_own(&reply(1, "Hi")));
     }
 }

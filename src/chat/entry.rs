@@ -2,6 +2,7 @@
 
 use super::{Buttons, ChatView, boxed, card, code, column, user_message};
 use crate::{
+    ago::{moment, time_of_day, user_zone},
     find::Searched,
     highlight::{self, Colors},
     lazy::{Heights, LazyColumn},
@@ -22,6 +23,7 @@ use gpui_kit::{
     base::{TextView, TextViewState},
     component::{Icon, IconName, Sizable, clipboard::Clipboard},
 };
+use jiff::Timestamp;
 use std::{
     cell::RefCell,
     rc::Rc,
@@ -36,12 +38,6 @@ const FORMATTED_ABOVE: usize = 30;
 
 /// How much text of the newest replies is formatted before a chat is drawn. It fills a tall window.
 const FORMATTED_FIRST: usize = 12_000;
-
-/// The space at both sides of the messages, `px_5`.
-const ROW_SPACE: Rems = rems(1.25);
-
-/// How far the area of an answer that shows its buttons reaches above and below it.
-const BEYOND: Rems = rems(0.625);
 
 /// A tile that is narrower has no space for the buttons of the last message beside its words.
 const NARROW: Rems = rems(18.);
@@ -212,16 +208,17 @@ impl ChatView {
                 });
                 let quote = self.quoted_line(index, theme, cx).map(IntoElement::into_any_element);
                 let reply = self.reply_button(index, cx).filter(|_| text.is_some());
-                let buttons = self.rewrite_buttons(index, cx).into_iter().flatten();
-                let copy = self.copy_button(index);
-                let buttons = div().flex().flex_none().children(buttons).children(reply).children(copy);
+                let rewrites = self.rewrite_buttons(index, cx).into_iter().flatten();
+                let copy = self.menu_copy(index).map(|text| (key, text));
+                let buttons = div().flex().flex_none().items_center().children(self.time_label(key, theme));
+                let buttons = buttons.children(reply).children(rewrites);
                 let is_last = self.transcript.last_question().is_some_and(|it| it.0 == index);
                 let buttons = match (is_last, is_narrow) {
-                    (false, _) => Buttons::Beside(buttons),
+                    (_, true) => Buttons::Below(buttons),
                     (true, false) => Buttons::Last(buttons),
-                    (true, true) => Buttons::Below(buttons),
+                    (false, false) => Buttons::Beside(buttons),
                 };
-                user_message(files, quote, text, Some(buttons), theme).into_any_element()
+                user_message(files, quote, text, Some(buttons), copy, theme).into_any_element()
             }
             Item::Assistant(text) => {
                 let is_open = self.open_reply == Some(key);
@@ -254,9 +251,7 @@ impl ChatView {
                         .child(block)
                         .into_any_element()
                 };
-                let reply = LazyColumn::new(reply.heights.clone(), block).into_any_element();
-                let space = if place.is_some() { boxed::padding(is_narrow) } else { rems(0.) };
-                self.with_reply_button(index, reply, space, cx)
+                LazyColumn::new(reply.heights.clone(), block).into_any_element()
             }
             Item::Thinking(text) => self.thought(index, key, text, theme, window, cx),
             Item::Tool(tool) => {
@@ -284,8 +279,7 @@ impl ChatView {
             }
             Item::Letter(letter) => {
                 let letter = letter.clone();
-                let letter = self.letter(key, &letter, theme, cx).into_any_element();
-                self.with_reply_button(index, letter, rems(0.), cx)
+                self.letter(key, &letter, theme, cx).into_any_element()
             }
             Item::Task(notice) => {
                 let head = self.head(index, boxed::padding(is_narrow), cx);
@@ -312,13 +306,17 @@ impl ChatView {
         let is_after_box = !is_in_box && above.is_some_and(|above| self.boxed(above, cx).is_some());
         let is_after_line = above.is_some_and(|above| is_line(&entries[above].item)) && !is_after_box;
         let is_question = entries[index].item.is_message();
-        let is_answer = matches!(entries[index].item, Item::Assistant(_));
         let is_asked_open = match &entries[index].item {
             Item::Tool(tool) => self.open_asked.contains(tool.id()),
             _ => false,
         };
         let is_unfolded = self.expanded.contains(&key) || self.tasks.is_unfolded(key) || is_asked_open;
-        let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
+        let has_row = match &entries[index].item {
+            Item::Assistant(_) => self.transcript.is_last_text(index),
+            Item::Letter(_) => true,
+            _ => false,
+        };
+        let actions = has_row.then(|| self.answer_row(index, key, theme, cx));
         let content = match self.is_marked(key) {
             // Around the text, so that nothing moves.
             true => {
@@ -336,13 +334,13 @@ impl ChatView {
                 false => div()
                     .group("answer")
                     .px(space)
-                    .when(!is_line_here && aloud.is_none(), |it| it.pb_3())
+                    .when(!is_line_here && actions.is_none(), |it| it.pb_3())
                     .when(is_line_here && (is_unfolded || is_last), |it| it.pb_2())
-                    .when(aloud.is_some() && is_last, |it| it.pb_1())
+                    .when(actions.is_some(), |it| it.pb_1())
                     .when(!is_line_here && is_after_line, |it| it.pt_3())
                     .when(place.answer == Some(index), |it| if is_line_here { it.pt_2() } else { it.pt_3() })
                     .child(content)
-                    .children(aloud),
+                    .children(actions),
             };
             return column()
                 // A bit more than between messages.
@@ -356,7 +354,8 @@ impl ChatView {
         }
         column()
             .group("answer")
-            .when(!is_line_here && aloud.is_none(), |it| it.pb_3())
+            .when(!is_line_here && actions.is_none(), |it| it.pb_3())
+            .when(actions.is_some(), |it| it.pb_1())
             // Each question starts a new part of the chat.
             .when(is_question && !is_after_line, |it| it.pt_3())
             .when(!is_question && is_after_box, |it| it.pt_2())
@@ -367,49 +366,36 @@ impl ChatView {
             .when(is_line_here && is_unfolded, |it| it.pb_2())
             .children(older)
             .child(content)
-            .children(aloud)
+            .children(actions)
             .into_any_element()
     }
 
-    /// A reply with its buttons in the space at its left, at its end, where they cover nothing and move nothing. That
-    /// space has room for one in width, so they are one above the other. In a box they are left of it too, and `inside` is
-    /// how far the reply is from the edge.
-    fn with_reply_button(
-        &self,
-        index: usize,
-        reply: AnyElement,
-        inside: Rems,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let (copy, button) = (self.copy_button(index), self.reply_button(index, cx));
-        if copy.is_none() && button.is_none() {
-            return reply;
-        }
-        // Two buttons are higher than an answer of one line. So the area that shows them reaches a bit above and below
-        // it, which moves nothing. Nothing is above the first entry, where all of that is below.
-        let shows_steps = Preferences::of(cx).shows_steps;
-        let is_first =
-            !self.transcript.entries().iter().take(index).any(|it| is_shown(&it.item, shows_steps));
-        let (above, below) = match is_first {
-            true => (rems(0.), rems(BEYOND.0 * 2.)),
-            false => (BEYOND, BEYOND),
-        };
-        let buttons = div().flex_none().flex().flex_col().children(copy).children(button);
-        // The space under the buttons gives way to them in a short answer.
-        let column = div().absolute().left_0().top_0().bottom_0().flex().flex_col().justify_end().invisible();
-        let column = column.child(buttons).child(div().h(below).min_h_0());
-        div()
-            .relative()
-            .group("reply")
-            .ml(-ROW_SPACE - inside)
-            .pl(ROW_SPACE + inside)
-            .mt(-above)
-            .pt(above)
-            .mb(-below)
-            .pb(below)
-            .child(reply)
-            .child(column.group_hover("reply", |style| style.visible()))
-            .into_any_element()
+    /// When a message was written, with more about that in its tooltip.
+    fn time_label(&self, key: u64, theme: Theme) -> Option<Stateful<Div>> {
+        let time = Timestamp::from_second(self.transcript.time_of(key)? as i64).ok()?;
+        let label = div().id(("time", key)).px_1().text_xs().text_color(theme.muted);
+        // How long ago it was is asked when the tooltip opens.
+        let label = label.tooltip(move |window, cx| {
+            title_tooltip(moment(time, Timestamp::now(), &user_zone()).into())(window, cx)
+        });
+        Some(label.child(time_of_day(time, &user_zone())))
+    }
+
+    /// The row below an answer: Reply, its time, Copy, and reading it aloud. It shows under the pointer, and its place
+    /// is always there, so that nothing moves. A reply that is still written has only the place.
+    fn answer_row(&self, index: usize, key: u64, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let row = div().flex().items_center().h(rems(1.25));
+        let is_written = self.open_reply != Some(key);
+        let time = self.time_label(key, theme).filter(|_| is_written);
+        let (reply, copy) = (self.reply_button(index, cx), self.copy_button(index));
+        // The icon of the first button is where the text above it begins.
+        let buttons =
+            div().flex().items_center().ml(rems(-0.25)).children(reply).children(time).children(copy);
+        let buttons = buttons.invisible().group_hover("answer", |style| style.visible());
+        let is_answer =
+            matches!(self.transcript.entries().get(index), Some(it) if matches!(it.item, Item::Assistant(_)));
+        let aloud = is_answer.then(|| self.aloud_row(key, cx)).flatten();
+        row.child(buttons).children(aloud)
     }
 
     /// A row that shows more when it is clicked.

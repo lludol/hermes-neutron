@@ -3,13 +3,15 @@
 use super::cards::{Asking, card_buttons, card_title};
 use crate::theme::{Theme, selectable};
 use gpui::{
-    AnyElement, App, Div, HighlightStyle, Hsla, SharedString, Stateful, Window, div, prelude::*, rems,
+    AnyElement, App, ClipboardItem, Div, HighlightStyle, Hsla, SharedString, Stateful, Window, div,
+    prelude::*, rems,
 };
 use gpui_kit::{
     base::SelectableText,
     component::{
         ActiveTheme, IconName, Sizable,
         button::{Button, ButtonVariants},
+        menu::{ContextMenuExt, PopupMenuItem},
     },
 };
 use std::ops::Range;
@@ -112,7 +114,7 @@ pub fn marked_code(
 /// Where the buttons of a message of the user are.
 pub enum Buttons {
     Beside(Div),
-    /// Beside the last message, which can have four: Edit, Send again, Reply and Copy.
+    /// Beside the last message, which has its time and can have three: Reply, Edit and Restore.
     Last(Div),
     /// Below it, in a tile that has no space for them beside its words.
     Below(Div),
@@ -123,16 +125,31 @@ pub fn user_message(
     quote: Option<AnyElement>,
     text: Option<SelectableText>,
     buttons: Option<Buttons>,
+    // What the menu of the bubble copies, with the key of the message.
+    copy: Option<(u64, String)>,
     theme: Theme,
 ) -> impl IntoElement {
     let bubble = (quote.is_some() || text.is_some()).then(|| {
         let bubble = div().min_w_0().max_w(rems(45.)).px_3().py_2().rounded_md().bg(theme.raised);
-        bubble.flex().flex_col().gap_1().children(quote).children(text)
+        let bubble = bubble.flex().flex_col().gap_1().children(quote).children(text);
+        match copy {
+            Some((key, words)) => {
+                let menu = bubble.id(("bubble", key)).context_menu(move |menu, _, _| {
+                    let words = words.clone();
+                    let item = PopupMenuItem::new("Copy message");
+                    menu.item(item.on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(words.clone()));
+                    }))
+                });
+                menu.into_any_element()
+            }
+            None => bubble.into_any_element(),
+        }
     });
     let (buttons, least, is_below) = match buttons {
         None => (None, 4., false),
-        Some(Buttons::Beside(row)) => (Some(row), 4., false),
-        Some(Buttons::Last(row)) => (Some(row), 5.25, false),
+        Some(Buttons::Beside(row)) => (Some(row), 5.5, false),
+        Some(Buttons::Last(row)) => (Some(row), 6.75, false),
         Some(Buttons::Below(row)) => (Some(row), 0., true),
     };
     let buttons = buttons.map(|it| it.invisible().group_hover("question", |style| style.visible()));

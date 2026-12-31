@@ -20,6 +20,9 @@ use std::{borrow::Cow, collections::HashSet};
 /// The most text of a notice, in characters. It is one line, and a tooltip shows all of it.
 const MAX_NOTICE: usize = 2000;
 
+/// The line in the place of the messages that Hermes knows only by a summary.
+pub(super) const SUMMARIZED: &str = "Earlier messages were summarized";
+
 impl Transcript {
     /// Shows stored rows instead of the current entries.
     pub fn replace(&mut self, rows: &[Value]) {
@@ -108,10 +111,13 @@ impl Transcript {
     fn entries_of(&mut self, row: &Value, reader: &mut Reader, calls: &mut Calls) -> Vec<Entry> {
         calls.follow(row);
         let mut quote = quote(row);
+        let time = row["timestamp"].as_f64();
         let mut entry = |item| {
             let is_question = matches!(item, Item::User(_) | Item::Said(_));
             let quote = quote.take_if(|_| is_question);
-            Entry { row: row["row_id"].as_i64(), quote, ..self.entry(calls.place(item)) }
+            let entry = Entry { row: row["row_id"].as_i64(), quote, ..self.entry(calls.place(item)) };
+            self.set_time(entry.key, time);
+            entry
         };
         let mut entries: Vec<_> = reader.read(row).into_iter().map(&mut entry).collect();
         if let Some(first) = entries.first_mut() {
@@ -169,6 +175,16 @@ pub fn questions(row: &Value) -> Vec<String> {
         _ => None,
     };
     items_of(row).into_iter().filter_map(words).collect()
+}
+
+/// Whether this row is one message that is only what the user wrote.
+pub fn is_own(row: &Value) -> bool {
+    matches!(items_of(row)[..], [Item::User(_)])
+}
+
+/// Whether this row is the summary of a compressed chat.
+pub fn is_summary(row: &Value) -> bool {
+    string(row, "row_kind") == "compaction"
 }
 
 /// Whether Hermes has put news into this message of the user, or may have, which it would forget with the message.
@@ -361,7 +377,7 @@ pub(super) fn text_of(row: &Value) -> String {
 fn items_of(row: &Value) -> Vec<Item> {
     let text = text_of(row);
     if string(row, "row_kind") == "compaction" {
-        return vec![Item::Notice("Earlier messages were summarized".into())];
+        return vec![Item::Notice(SUMMARIZED.into())];
     }
     match string(row, "display_kind") {
         "" => {}

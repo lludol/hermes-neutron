@@ -21,7 +21,7 @@ So this is the 10% that I use, with no browser inside. It is written in Rust wit
 | | |
 |---|---|
 | **Agents** | The one permanent chat of each agent on a page of its own, with its photo, the last message and what it does now, from all machines. Pin agents to the bar at the left. Start over with an agent: its chat moves to the archived chats. See in a chat what an agent asked the others and what they answered (needs Hermes 1.1.2) |
-| **Chats** | Write, queue, edit and retry messages, reply to a certain one, copy a whole message, change the last waiting message or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
+| **Chats** | Write, queue, edit and retry messages, go back to an earlier one and run the chat again from there, reply to a certain one, copy a whole message, see when each was written, change the last waiting message or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. See each task that the chat hands out on the kanban board as a row that says how it is now, and how it ended, with its result, files and comments one click away. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
 | **Groups** | Talk with agents of several machines, also of those without a public address that Hermes has saved (needs Hermes 1.1.2), `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
@@ -65,6 +65,8 @@ Everything that was planned works. What is left waits for something else, or is 
 - After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
 - Making and changing agents, their photos, and sections for them (`profiles.create`, `profiles.set_asset`, `profiles.configure`).
 - A row for the first message in the chat of a worker of the kanban board, which looks like the notice about the end of a task.
+- Branch a chat from a message (`session.branch`).
+- Ask for another answer to the same message.
 
 #### Not planned
 
@@ -74,7 +76,7 @@ Decided against:
 
 - A task in the background (`prompt.background`): the API has no way to stop one, and it seems that nobody is asked when it needs a permission. A new chat does the same and has both. The app still shows the result of one that was started elsewhere.
 - The next message, suggested in the empty box (event `prompt.suggestion`): Hermes makes one more request to the model after most replies for it.
-- Branching a chat, and undoing changes of files (`session.branch`, `rollback.*`).
+- Undoing changes of files (`rollback.*`).
 - Cleaning up empty and old chats at once (`/api/sessions/empty`, `/api/sessions/prune`): Hermes deletes old ones by itself, if you turn that on there (`sessions.auto_prune`, `retention_days`).
 - Stopping and going on with a message in one step (`session.redirect`): stopping already begins the message that waits, and keeps its files.
 - Signing in to Anthropic within the app: Anthropic doesn't permit other apps to offer that. The app shows the command and opens a terminal, and does nothing in it.
@@ -166,7 +168,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `prompt.resolve_unknown` | Going on after an answer that Hermes may not have finished |
 | `provider.auth.status`, `provider.auth.refresh` | Saying when the sign-in of a provider stopped working, with the event `provider.auth.changed`, and checking it again after you renewed it. The app only shows the command for that, and never runs it |
 | `model.options`, `session.mutate` | Changing the model of a chat |
-| `session.mutate` | Editing your last message, or sending it again |
+| `session.mutate` | Editing your last message, or going back to an earlier one and sending it again |
 | `session.context_breakdown`, event `session.usage` | How full the context of a chat is, and what fills it. The first one is asked while its popup is open, and once in the background if the number isn't known |
 | `session.mutate` | Compressing a chat, only after a click on “Compress now”. This has a connection of its own, since Hermes answers nothing else on it meanwhile |
 | `approval.respond`, `clarify.respond` | Permissions, with the change of a file (`file_diff`), new routines that Hermes suggests, and questions |

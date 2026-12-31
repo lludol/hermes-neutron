@@ -101,6 +101,7 @@ impl Resend {
             chat,
             title,
             row: 0,
+            last: None,
             waiting: Some(Waiting { id, is_over: false }),
             revision: None,
             message,
