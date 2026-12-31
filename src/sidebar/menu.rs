@@ -2,7 +2,10 @@
 //! menu.
 
 use super::{Action, Row, Sidebar, SidebarEvent, ask_for_name, export, projects};
-use crate::chat::{ChatKey, ChatRef, Status};
+use crate::{
+    agents::AgentKey,
+    chat::{ChatKey, ChatRef, Status},
+};
 use gpui::{ClipboardItem, Context, WeakEntity, Window};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 
@@ -87,7 +90,8 @@ pub fn add_chat_menu(
     add_copy_id(menu, &chat.key).item(archive).item(delete)
 }
 
-/// Adds what the user can do with the one chat of an agent, which can't be renamed, moved, archived or deleted.
+/// Adds what the user can do with the one chat of an agent, which can't be renamed, moved or deleted, and is archived
+/// only by starting over.
 pub fn add_copies(
     menu: PopupMenu,
     sidebar: &WeakEntity<Sidebar>,
@@ -95,6 +99,23 @@ pub fn add_copies(
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
     add_copy_id(export::add_item(menu, sidebar, chat, false, cx), &chat.key)
+}
+
+/// Adds a way to put the one chat of an agent into the archive, so that the next message makes a new one. There is
+/// nothing to add without such a chat, or without a connection.
+pub fn add_start_over_item(
+    menu: PopupMenu,
+    sidebar: &WeakEntity<Sidebar>,
+    agent: &AgentKey,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let Ok(Some(is_starting)) = sidebar.read_with(cx, |this, _| this.can_start_over(agent)) else {
+        return menu;
+    };
+    let (sidebar, agent) = (sidebar.clone(), agent.clone());
+    menu.item(PopupMenuItem::new("Start over…").disabled(is_starting).on_click(move |_, _, cx| {
+        sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::StartOver(agent.clone()))).ok();
+    }))
 }
 
 /// Adds a way to copy the id that Hermes gives a chat. A new chat has none yet.

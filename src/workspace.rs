@@ -9,6 +9,7 @@ mod renew;
 mod rooms;
 mod routines;
 mod sign_ins;
+mod start_over;
 mod terminals;
 mod usage;
 
@@ -588,6 +589,7 @@ impl Workspace {
                 self.inbox.update(cx, |inbox, cx| inbox.marked(key, *is_unread, cx));
             }
             SidebarEvent::Remove { chat, is_deleted } => self.remove_chat(chat, *is_deleted, window, cx),
+            SidebarEvent::StartOver(agent) => self.ask_to_start_over(agent, window, cx),
             SidebarEvent::Refresh => self.wake_all(),
         }
     }
@@ -1351,6 +1353,9 @@ impl Workspace {
             match connection {
                 Some((gateway, session)) => chat.connected(gateway, session, cx),
                 None => chat.disconnected(problem, cx),
+            }
+            if self.sidebar.read(cx).is_leaving(&chat.key) {
+                chat.hold(true, cx);
             }
         });
         chat

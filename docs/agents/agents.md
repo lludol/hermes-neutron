@@ -8,8 +8,18 @@ Read this before you change the page of the agents, their one chat, the pinned p
 - `profiles.list` gives `canonical_session` for each profile. `id` stays the same, and events and `session.active_list` use it. `resolved_id` is the one to open, and another one after a compression: `ChatView::set_permanent` takes it over. If the field is missing, nothing is known of the chat, such as for a profile that Hermes doesn't serve. `null` means that it found none, or couldn't read them. A Hermes that gives the field for no profile has no section “Agents”.
 - Only the first message makes the chat, in `find_or_make` of `src/agents/find.rs`. Right before, Hermes is asked for the title, and only an empty list proves that there is no such chat. Rows with other titles are from a Hermes that ignores the question, and prove nothing. If two make it at once, Hermes refuses the title to one of them, which takes the other chat. There is never a second one, and the words are back in the box after every failure.
 - An empty tab of an agent isn't kept for the next launch, but its draft is: `draft_key` in `src/workspace/agents.rs`.
-- It isn't renamed, archived, deleted or moved to a project, since the next message would make another one. `/new`, `/reset` and `/clear` compress it and say that it goes on. The button and the shortcut for a new chat make an ordinary one.
+- It isn't renamed, deleted or moved to a project, and it is archived only by “Start over…”, since the next message would make another one. `/new`, `/reset` and `/clear` compress it and say that it goes on. The button and the shortcut for a new chat make an ordinary one.
 - In the layout, its tab is a chat with `is_permanent`, which an earlier version reads as a chat like any other: `AgentTab` in `src/tiles.rs`.
+
+## Starting over
+
+- “Start over…” archives the chat, and the next message makes a new one. When a user archives the chat “Bot Chat”, Hermes takes its title away, shows it, and clears what would let it come back by itself. After that it is a chat like any other, also when it is restored.
+- Hermes doesn't refuse to archive a chat that it works in. So `archive_once` in `src/agents/start_over.rs` asks in this order: which chat has the title, its version, what goes on in it (`session.resume` without messages, then `subagent.roster`), and only then the archive, once, with that version. If the version is old, all of it is asked again, 3 times at most. A command in the background doesn't count, since it can be a server that never ends.
+- Without a clear answer, the title says what is true. The app looks for it a few times, and never sends the archive again. A chat that still has it after that stays as it was here, and the user is told that nothing is sure.
+- Until Hermes has archived it, nothing changes here, but nothing can be sent to the chat either: `ChatView::hold`.
+- A list of agents that was asked for before the archive can still have the old chat: `keep_newer` in `src/agents/roster.rs`. The tab becomes a new `ChatView` in the same place, so no late event of the old chat can reach it.
+- The words, the files and what was dictated go to the empty tab. A quote doesn't, since its message is in the old chat. Questions on the side and what was written to subagents or for a goal stay with the old chat: `Unsent::split`.
+- The old chat is called “NAME until 30 Dec 2026” then, with a number if that is taken. If only this fails, starting over has worked.
 
 ## The page and the pins
 
