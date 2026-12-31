@@ -9,7 +9,7 @@ mod formula;
 mod picture;
 mod worker;
 
-use crate::theme::Theme;
+use crate::theme::{Theme, link_tooltip};
 use draw::{Kind, Look};
 pub use formula::formula_end;
 use gpui::{App, Div, FontWeight, Global, Hsla, Pixels, SharedString, Window, div, prelude::*, rems};
@@ -143,7 +143,7 @@ pub fn markdown(id: SharedString, text: &str, window: &mut Window, cx: &mut App)
         window.use_keyed_state(SharedString::from(format!("{id}-drawn")), cx, |_, _| Drawn::default());
     let drawn = drawn.read(cx);
     let (text, extensions) = (drawn.prepare(text, cx), drawn.extensions(cx));
-    TextView::markdown(id, text).markdown_extensions(extensions)
+    TextView::markdown(id, text).markdown_extensions(extensions).link_tooltip(link_tooltip)
 }
 
 /// Finds the blocks, or the formulas in the lines, that have a drawing.

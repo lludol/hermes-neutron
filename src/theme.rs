@@ -7,12 +7,12 @@
 //! else, and GPUI Kit's larger ones for what floats above the window. A round dot is a status, and a square
 //! one is a profile. The photo of an agent is round too.
 
-use crate::preferences::Preferences;
+use crate::{chat::visible, preferences::Preferences};
 use gpui::{
-    AnyElement, AnyView, App, ClipboardItem, Div, ElementId, Entity, Font, FontFeatures, FontStyle,
+    AnyElement, AnyView, App, ClipboardItem, Context, Div, ElementId, Entity, Font, FontFeatures, FontStyle,
     FontWeight, Global, Hsla, ObjectFit, Pixels, Rems, RenderImage, Rgba, ShapedLine, SharedString, Stateful,
-    StyleRefinement, Svg, TextAlign, TextRun, TextStyle, TimedTransformation, Transformation, Window,
-    WindowAppearance, canvas, div, font, hsla, img, point, prelude::*, px, relative, rems, rgb, svg,
+    StyleRefinement, Svg, TextAlign, TextRun, TextStyle, TimedTransformation, Transformation, WeakEntity,
+    Window, WindowAppearance, canvas, div, font, hsla, img, point, prelude::*, px, relative, rems, rgb, svg,
 };
 use gpui_kit::{
     base::{SelectableText, TextViewStyle},
@@ -31,6 +31,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use url::Url;
 
 /// The bars at the top of the list and of the chats, which form one line.
 pub const BAR_HEIGHT: Rems = rems(2.5);
@@ -289,6 +290,66 @@ pub fn title_tooltip(title: SharedString) -> impl Fn(&mut Window, &mut App) -> A
         })
         .build(window, cx)
     }
+}
+
+/// The address that a click on a link opens, as `link_tooltip` shows it.
+struct LinkTooltip {
+    shown: AnyView,
+    is_due: bool,
+}
+
+impl Render for LinkTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().when(self.is_due, |it| it.child(self.shown.clone()))
+    }
+}
+
+/// Shows where a link in Markdown really leads. GPUI Kit asks for it as soon as the pointer is on the link, so it
+/// waits as long as GPUI does for all other tooltips, and nothing flashes while the user moves over a text.
+pub fn link_tooltip(url: &SharedString, window: &mut Window, cx: &mut App) -> AnyView {
+    let (address, host) = (whole_address(url), hidden_host(url));
+    let shown = Tooltip::element(move |window, cx| {
+        let lines = (window.viewport_size().height / (window.rem_size() * 1.5)) as usize;
+        // The host has space below also if the address is longer than the window.
+        let lines = lines.saturating_sub(if host.is_some() { 8 } else { 2 }).max(1);
+        let host = host.as_ref().map(|host| format!("Leads to {host}"));
+        div()
+            .max_w(rems(26.25))
+            .child(div().line_clamp(lines).text_ellipsis().child(address.clone()))
+            .children(host.map(|host| div().text_color(Theme::of(cx).warning).child(host)))
+    })
+    .build(window, cx);
+    let tooltip = cx.new(|cx| {
+        cx.spawn(async move |this: WeakEntity<LinkTooltip>, cx| {
+            cx.background_executor().timer(Duration::from_millis(500)).await;
+            this.update(cx, |this, cx| {
+                this.is_due = true;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        LinkTooltip { shown, is_due: false }
+    });
+    tooltip.into()
+}
+
+/// An address with everything that could hide a part of it.
+fn whole_address(url: &str) -> String {
+    visible(url).replace('\n', "\\u{a}").replace('\t', "\\u{9}")
+}
+
+/// The host that a browser opens, if the address doesn't plainly begin with it: there is a user before it, or it is
+/// written with other letters, which can look like those of another site.
+fn hidden_host(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+    let written = url.split_once("//").map_or(url, |(_, rest)| rest).to_ascii_lowercase();
+    let is_plain = written
+        .strip_prefix(host)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#', ':']));
+    let has_user = !parsed.username().is_empty() || parsed.password().is_some();
+    (has_user || !is_plain).then(|| host.to_owned())
 }
 
 /// The name of a file on one line. Its ending says what it is, so it is cut in its middle, and shown whole in a tooltip.
@@ -1118,6 +1179,38 @@ mod tests {
     /// Rows that are under the pointer or chosen.
     fn rows(theme: Theme) -> [Hsla; 2] {
         [theme.hover, theme.panel.blend(theme.accent.opacity(0.14))]
+    }
+
+    #[test]
+    fn a_link_shows_where_it_leads() {
+        let shown = |url: &str| (whole_address(url), hidden_host(url));
+        let long =
+            format!("https://shop.example/{}?next=https://other.example/@a", "part-of-a-path/".repeat(40));
+        for url in [
+            "https://docs.example/guide",
+            "HTTPS://Docs.Example:8443?a@b#c",
+            "https://docs.example/caf\u{e9}",
+            "http://[::1]:9119/",
+            "mailto:anna@mail.example",
+            "notes/today.md",
+            &long,
+        ] {
+            assert_eq!(shown(url), (url.to_owned(), None));
+        }
+        for (url, host) in [
+            ("https://bank.example@evil.example", "evil.example"),
+            ("https://bank.example:443@evil.example/a", "evil.example"),
+            ("https://evil.example:a@evil.example", "evil.example"),
+            ("https://@evil.example", "evil.example"),
+            ("https:\\\\evil.example\\@bank.example", "evil.example"),
+            ("https://b\u{fc}cher.example/a", "xn--bcher-kva.example"),
+            ("https://%65vil.example", "evil.example"),
+        ] {
+            assert_eq!(shown(url), (url.to_owned(), Some(host.to_owned())));
+        }
+        let hidden = "https://bank.example\u{200b}.evil.example/\u{202e}a\n\tb";
+        let whole = r"https://bank.example\u{200b}.evil.example/\u{202e}a\u{a}\u{9}b";
+        assert_eq!(shown(hidden), (whole.to_owned(), Some("bank.example.evil.example".to_owned())));
     }
 
     #[test]

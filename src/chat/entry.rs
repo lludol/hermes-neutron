@@ -10,8 +10,8 @@ use crate::{
     preferences::Preferences,
     refs::{self, Part},
     theme::{
-        Theme, beside_text, code_block_button, code_block_with_button, icon_slot, loader, selectable,
-        title_tooltip,
+        Theme, beside_text, code_block_button, code_block_with_button, icon_slot, link_tooltip, loader,
+        selectable, title_tooltip,
     },
     transcript::{Item, Tool, ToolState},
     voice::ReadsAloud,
@@ -578,6 +578,7 @@ pub fn reply_text(
             code_block_button(buttons.child(copy))
         })
         .markdown_extensions(drawn.extensions(cx))
+        .link_tooltip(link_tooltip)
 }
 
 impl Reply {
