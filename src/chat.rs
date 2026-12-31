@@ -437,7 +437,8 @@ impl ChatView {
         })
         .detach();
         let files = cx.new(|cx| Files::new(key.clone(), cx));
-        let folds = boxed::Folds::take(&key, cx);
+        let mut transcript = Transcript::default();
+        let folds = boxed::Folds::take(&key, &mut transcript, cx);
         cx.observe(&files, |this, _, cx| this.redraw(cx)).detach();
         cx.observe_global::<Preferences>(|this, cx| {
             // The steps take space or not, and the text may have another size.
@@ -489,7 +490,7 @@ impl ChatView {
             is_preparing: false,
             sending: 0,
             returned: None,
-            transcript: Transcript::default(),
+            transcript,
             replies: HashMap::new(),
             questions: HashMap::new(),
             drawn: 0,
@@ -806,7 +807,7 @@ impl ChatView {
         self.end_access(device::NOT_OPEN, cx);
         self.stop_reading(cx);
         self.files.update(cx, |files, cx| files.stop_sound(cx));
-        self.folds.leave(&self.key, cx);
+        self.folds.leave(&self.key, &mut self.transcript, cx);
         self.gateway = None;
         self.subscription = None;
         // What is still being read isn't for this chat any more, and would follow it again.

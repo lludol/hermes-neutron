@@ -345,6 +345,9 @@ impl Transcript {
         {
             lost.error = before.error;
         }
+        if self.lost.is_some() {
+            self.doubt_last(None);
+        }
         let mut known = std::mem::take(&mut self.queued);
         for row in rows.iter().filter(|row| !is_pushed(row)) {
             known.extend(self.give_back(&AdmissionId::new(string(row, "admission_id")), &mut changes));

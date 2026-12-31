@@ -9,6 +9,7 @@ use super::{
     entry::{MAX_FORMATTING, step_row, text_column, texts_with_state},
 };
 use crate::{
+    agents::{AgentKey, Faces},
     ago::{user_zone, when},
     api::{NO_TASK, Session},
     attachment::readable_size,
@@ -439,7 +440,17 @@ impl ChatView {
             .tooltip(title_tooltip(title));
         let name = task.assignee.map(|it| profile(it, theme).text_xs().max_w(relative(0.33)));
         let state = task.state.map(|it| div().flex_none().text_xs().text_color(color).child(it.name()));
-        let texts = texts_with_state(title, name, state);
+        let is_silent = head.is_some_and(|head| head.is_silent);
+        let comment = is_silent.then(|| {
+            let agent = AgentKey { machine: self.key.machine.clone(), profile: self.key.profile.clone() };
+            let agent = Faces::name(&agent, cx).unwrap_or_else(|| agent.profile.text());
+            let more = if has_answer { "" } else { " Click for the result of the task." };
+            let whole = format!("{agent} had nothing to add.{more}");
+            let comment = div().id("comment").flex_none().text_xs().text_color(theme.muted);
+            comment.child("No comment").tooltip(title_tooltip(whole.into())).into_any_element()
+        });
+        let states = state.map(IntoElement::into_any_element).into_iter().chain(comment);
+        let texts = texts_with_state(title, name, states);
         let sign = match task.state {
             _ if head.is_some_and(|head| head.is_working) => loader(12., theme.accent).into_any_element(),
             Some(State::Working) => loader(12., color).into_any_element(),
@@ -448,12 +459,13 @@ impl ChatView {
         // There is nothing to unfold before Hermes said what it calls the task.
         let can_click = task.task.is_some();
         let is_open = match head {
-            Some(head) => head.is_open,
+            // Without an answer, the row unfolds the task.
+            Some(head) => head.is_open.or((is_silent && can_click).then_some(unfolded.is_some())),
             None => can_click.then_some(unfolded.is_some()),
         };
         let row = step_row(("task", key), sign, [texts], is_open, theme)
             .text_sm()
-            // Without an answer, it has no chevron, but still shows the task.
+            // As long as an answer can come, it has no chevron, but still shows the task.
             .when(can_click && is_open.is_none(), |row| {
                 row.cursor_pointer().hover(|style| style.bg(theme.hover))
             })

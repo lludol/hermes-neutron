@@ -6,6 +6,7 @@ use super::{
     has_failed, list, one_line, plain, prompted,
     routine::Calls,
     string,
+    unsure::Unsure,
 };
 use crate::{
     dm::Letter,
@@ -48,6 +49,7 @@ impl Transcript {
         self.thinking = None;
         self.begins = false;
         self.is_stale = false;
+        self.unsure.iter_mut().for_each(|it| it.key = None);
         let mut results = std::mem::take(&mut self.results);
         let mut waiting = results.iter_mut().collect::<Vec<_>>();
         let mut reader = Reader::default();
@@ -89,6 +91,7 @@ impl Transcript {
         waiting.into_iter().for_each(|result| self.push_result(result));
         self.begins = reader.begins;
         self.results = results;
+        self.find_unsure();
         self.match_answers();
     }
 
@@ -130,6 +133,13 @@ impl Transcript {
         let mut entries: Vec<_> = reader.read(row).into_iter().map(&mut entry).collect();
         if let Some(first) = entries.first_mut() {
             first.is_start = std::mem::take(&mut reader.begins);
+            // Hermes only wrote it down, such as in an archived chat, and no turn began.
+            if matches!(first.item, Item::Task(_))
+                && row["display_metadata"]["completion_note"].is_array()
+                && self.unsure.iter().all(|it| it.row.is_none() || it.row != first.row)
+            {
+                self.unsure.push(Unsure { key: None, row: first.row, notice: first.item.clone() });
+            }
         }
         entries
     }
@@ -153,6 +163,7 @@ impl Transcript {
         {
             *index += count;
         }
+        self.find_unsure();
         self.match_answers();
         count
     }
