@@ -4,15 +4,15 @@ use super::log::RoomFile;
 use crate::{
     attachment::readable_size,
     files::{
-        Action, COPIED, Copies, Download, Facts, Fetched, Label, NOT_HERE, Place, Sign, Source, Takes,
-        Target, Told, Transfer, busy_buttons, file_box, file_buttons, fill_menu, follow, give, open_copy,
-        read_for_clipboard, reveal, saved_note, shown_picture,
+        Action, COPIED, Copies, Download, Facts, Fetched, Label, NOT_HERE, Place, Sign, Sound, Sounds,
+        Source, Takes, Target, Told, Transfer, busy_buttons, file_buttons, fill_menu, follow, give,
+        open_copy, read_for_clipboard, reveal, saved_note, shown_picture, sound, sound_box, sound_buttons,
     },
     gateway::Gateway,
     groups::rooms::RoomKey,
     picture::Picture,
     refs,
-    theme::Theme,
+    theme::{Theme, loader, video_icon},
 };
 use anyhow::{Context as _, Result, anyhow};
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -49,6 +49,8 @@ pub struct RoomFiles {
     room: RoomKey,
     gateway: Option<Arc<Gateway>>,
     files: HashMap<String, Known>,
+    /// The sound of a file of this group that is played, or fetched to be played.
+    sound: Option<Sound>,
 }
 
 impl Render for RoomFiles {
@@ -68,7 +70,7 @@ impl RoomFiles {
             }
         })
         .detach();
-        Self { room, gateway: None, files: HashMap::new() }
+        Self { room, gateway: None, files: HashMap::new(), sound: None }
     }
 
     pub fn set_gateway(&mut self, gateway: Option<Arc<Gateway>>) {
@@ -131,6 +133,7 @@ impl RoomFiles {
                         let read = |path: &Path| read_for_clipboard(path, takes);
                         copies.use_file(&source, &room, &running, load, read).map(Fetched::Item)
                     }
+                    Target::Sound => copies.use_file(&source, &room, &running, load, sound::read),
                     Target::Program | Target::Folder | Target::Message => {
                         copies.open(&source, &room, &running, load).map(Fetched::File)
                     }
@@ -159,9 +162,15 @@ impl RoomFiles {
                     Ok(Fetched::File(path)) if target == Target::Program => cx.open_with_system(&path),
                     Ok(Fetched::File(path)) if target == Target::Folder => cx.reveal_path(&path),
                     Ok(Fetched::Item(item)) => this.give(id, item, cx),
+                    Ok(Fetched::Sound(file, length)) => sound::play(this, &id, file, length, cx),
                     // The record has its place.
                     Ok(Fetched::File(_)) => {}
-                    Err(error) => known.error = Some(format!("{error:#}").into()),
+                    Err(error) => {
+                        known.error = Some(format!("{error:#}").into());
+                        if target == Target::Sound {
+                            this.sound.take_if(|sound| sound.is_of(&id));
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -218,6 +227,12 @@ impl RoomFiles {
         // A group without a tab has no view.
         let fetch = move |this: &mut Self, cx: &mut Context<Self>| this.fetch(&wanted, Target::Program, cx);
         open_copy(self.source(file), |_| true, cx, fetch);
+    }
+
+    /// Only for a click.
+    fn play(&mut self, file: &RoomFile, cx: &mut Context<Self>) {
+        sound::begin(self, &file.id, cx);
+        self.fetch(file, Target::Sound, cx);
     }
 
     fn cancel(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -282,16 +297,40 @@ impl RoomFiles {
         let button = |name: &str, label: &'static str| {
             Button::new(SharedString::from(format!("{name}-{id}"))).xsmall().outline().label(label)
         };
+        let playing = self.sound.as_ref().filter(|it| it.is_of(&file.id));
+        let play = sound::is_offered(&file.name).then(|| match playing {
+            Some(_) => button("stop", "Stop").on_click(cx.listener(|this, _, _, cx| this.stop_sound(cx))),
+            None => {
+                let file = file.clone();
+                button("play", "Play").on_click(cx.listener(move |this, _, _, cx| this.play(&file, cx)))
+            }
+        });
         let buttons = if known.is_busy {
-            busy_buttons(&id, known.download.as_ref(), cancel_file(), theme)
+            // While a sound is fetched to be played, Stop ends that.
+            let buttons = match known.download.as_ref().is_some_and(Download::is_for_sound) {
+                true => file_buttons().child(loader(12., theme.accent)),
+                false => busy_buttons(&id, known.download.as_ref(), cancel_file(), theme),
+            };
+            match playing {
+                Some(_) => sound_buttons(play, buttons),
+                None => buttons,
+            }
         } else {
-            let open = refs::can_open(&file.name).then(|| button("open", "Open").on_click(open_file()));
-            file_buttons().children(open).child(match known.id.clone().filter(|_| saved.is_some()) {
-                Some(id) => {
-                    button("reveal", "Show in folder").on_click(move |_, _, cx| reveal(id.clone(), cx))
+            let open = refs::can_open(&file.name).then(|| {
+                let open = button("open", "Open").on_click(open_file());
+                match refs::is_video(&file.name) {
+                    true => open.icon(video_icon()),
+                    false => open,
                 }
-                None => button("save", "Save").on_click(act(Target::Downloads)),
-            })
+            });
+            file_buttons().children(play).children(open).child(
+                match known.id.clone().filter(|_| saved.is_some()) {
+                    Some(id) => {
+                        button("reveal", "Show in folder").on_click(move |_, _, cx| reveal(id.clone(), cx))
+                    }
+                    None => button("save", "Save").on_click(act(Target::Downloads)),
+                },
+            )
         };
         let note = match (&known.error, saved) {
             _ if known.is_busy => is_slow.then(|| (size(), theme.muted)),
@@ -301,8 +340,28 @@ impl RoomFiles {
             (None, None) => None,
         };
         let is_error = !known.is_busy && known.error.is_some();
-        let row = file_box(id, label, note, is_error, buttons, theme);
+        let line = playing.and_then(|sound| sound.line(theme));
+        let row = sound_box(id, label, line, note, is_error, buttons, theme);
         row.context_menu(menu).into_any_element()
+    }
+}
+
+impl Sounds for RoomFiles {
+    fn sound(&mut self) -> &mut Option<Sound> {
+        &mut self.sound
+    }
+
+    fn end_fetch(&mut self, id: &str, cx: &mut Context<Self>) {
+        let download = self.files.get(id).and_then(|it| it.download.as_ref());
+        if download.is_some_and(Download::is_for_sound) {
+            self.cancel(id, cx);
+        }
+    }
+
+    fn cannot_play(&mut self, id: &str, why: SharedString) {
+        if let Some(known) = self.files.get_mut(id) {
+            known.error = Some(why);
+        }
     }
 }
 

@@ -34,7 +34,7 @@ In detail:
 | **Chats** | Several side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **Diagrams and formulas** | Mermaid diagrams are drawn in the colors of the app, also while Hermes writes and in groups. Click one to see it large, or show its code. Formulas in LaTeX are drawn between the words or on a line of their own, and notes, tips and warnings are colored boxes |
 | **Messages** | Write, queue, edit and retry them, reply to a certain one, copy a whole one, and see when each was written. Go back to an earlier one and run the chat again from there. Change the last waiting message, or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. One quiet line says what Hermes learned after a turn, or that the model changed. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages |
-| **Files and voice** | Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
+| **Files and voice** | Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Play a sound in the chat. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Questions and permissions** | Answer them in the chat, and see the change of a file before you allow it (needs Hermes 1.1.2). Connect an app in your browser, or allow Hermes to set up an MCP server, a plugin or a skill, when it asks for it: you see before what it runs or where it comes from. What Hermes warns of, such as a full disk, is one line above the message box |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
@@ -249,7 +249,7 @@ cargo run --release
 
 To have it in the launcher of your Linux desktop, run `./install.sh`. It builds the app and puts it into `~/.local`, for your user only. Run it again after `git pull` to update, or `./install.sh remove` to take it away.
 
-To dictate, the app needs `pw-record`, and to read aloud `pw-play` or `paplay` (PipeWire or PulseAudio). Without them, the buttons aren't there. The button to read an answer aloud is also off until you turn it on in the settings, under “Chats”.
+To dictate, the app needs `pw-record`, and to read aloud or to play a sound `pw-play` or `paplay` (PipeWire or PulseAudio). Without them, the buttons aren't there. The button to read an answer aloud is also off until you turn it on in the settings, under “Chats”.
 
 The first launch asks for the address, username and password of a machine that runs Hermes. The gear at the bottom left opens the settings later, to add, edit or remove machines.
 

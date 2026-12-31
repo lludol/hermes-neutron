@@ -139,7 +139,24 @@ pub trait Speaks: Sized + 'static {
     fn voice_changed(&mut self, cx: &mut Context<Self>);
 }
 
+/// Takes the microphone and the voice away from everybody, for the sound of a file in this view. `quiet` ends it.
+pub fn take_for_sound<T: 'static>(quiet: fn(&mut T, &mut Context<T>), cx: &mut Context<T>) {
+    let this = cx.weak_entity();
+    let quiet = move |cx: &mut App| _ = this.update(cx, quiet);
+    let holder = Holder { id: cx.entity_id(), quiet: Box::new(quiet) };
+    for other in cx.default_global::<Voice>().give_to_sound(holder) {
+        (other.quiet)(cx);
+    }
+}
+
 impl Voice {
+    /// The one who holds the sound of a file is the speaker, and nobody listens. Returns who has to fall silent.
+    fn give_to_sound(&mut self, holder: Holder) -> impl Iterator<Item = Holder> + use<> {
+        let id = holder.id;
+        let others = [self.listener.take(), self.speaker.replace(holder)];
+        others.into_iter().flatten().filter(move |other| other.id != id)
+    }
+
     pub fn offer(key: &Key, cx: &App) -> Offer {
         let known = cx.try_global::<Self>().and_then(|it| it.known.get(key));
         known.map(|it| it.offer.clone()).unwrap_or_default()
@@ -397,6 +414,18 @@ pub fn say(session: &Session, profile: &ProfileId, text: &str) -> Result<String,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sound_takes_the_microphone_and_the_voice_from_the_others() {
+        let id = |number: u64| EntityId::from(1 << 32 | number);
+        let holder = |number| Holder { id: id(number), quiet: Box::new(|_| {}) };
+        let mut voice = Voice { listener: Some(holder(1)), speaker: Some(holder(2)), ..Default::default() };
+        let mut take = |number| voice.give_to_sound(holder(number)).map(|it| it.id).collect::<Vec<_>>();
+        assert_eq!(take(3), [id(1), id(2)], "one that dictates and one that reads aloud");
+        assert_eq!(take(3), [], "the same view goes on itself");
+        assert_eq!(take(4), [id(3)], "another sound");
+        assert!(voice.listener.is_none());
+    }
 
     fn web(name: &str) -> Service {
         Service::Web(name.to_owned().into())

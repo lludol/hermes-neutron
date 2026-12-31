@@ -7,7 +7,7 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{Seek, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -21,8 +21,15 @@ pub struct Player(Program);
 impl Player {
     /// Starts to play a sound that Hermes sent. This blocks for a moment.
     pub fn start(data_url: &str) -> Result<Self> {
-        let program = program().context("There is no program that plays sound.")?;
-        let file = nameless(&bytes(data_url)?).context("There is no space for the sound.")?;
+        Self::file(nameless(&bytes(data_url)?).context("There is no space for the sound.")?)
+    }
+
+    /// Starts to play what is in a file, which may move while it is played. This blocks for a moment.
+    pub fn file(file: File) -> Result<Self> {
+        Self::with(&program().context("There is no program that plays sound.")?, file)
+    }
+
+    fn with(program: &Path, file: File) -> Result<Self> {
         // The programs need a file that they can go back in, and a pipe is none.
         let mut command = Command::new(program);
         let command = command.arg("/dev/stdin").stdin(file).stdout(Stdio::null()).stderr(Stdio::null());
@@ -83,6 +90,37 @@ mod tests {
         for other in ["", "data:text/plain;base64,aGk=", "data:audio/mpeg;base64,???", "/srv/a.mp3"] {
             assert!(bytes(other).is_err(), "{other}");
         }
+    }
+
+    /// How a fake program ends, which gets the sound as the real ones do. `None` if it still runs after a while.
+    fn played(script: &str) -> (Option<bool>, Player) {
+        let player = Player::with(Path::new("/bin/sh"), nameless(script.as_bytes()).unwrap()).unwrap();
+        let result = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            player.result()
+        });
+        (result, player)
+    }
+
+    #[test]
+    fn says_how_a_sound_ended_and_leaves_no_process() {
+        // `/bin/sh /dev/stdin` runs what the file says.
+        assert_eq!(played("exit 0").0, Some(true));
+        assert_eq!(played("exit 1").0, Some(false), "a format that it can't play");
+        let (result, player) = played("exec /bin/sleep 60");
+        assert_eq!(result, None);
+        let program = player.0.clone();
+        drop(player);
+        let ended = (0..200).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            program.result()
+        });
+        assert_eq!(ended, Some(false));
+    }
+
+    #[test]
+    fn a_program_that_is_missing_is_an_error() {
+        assert!(Player::with(Path::new("/nowhere/pw-play"), nameless(b"a").unwrap()).is_err());
     }
 
     #[test]

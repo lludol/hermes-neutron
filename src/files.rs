@@ -6,14 +6,17 @@ mod copies;
 mod gather;
 #[cfg(test)]
 mod kit;
+mod length;
 mod menu;
 mod place;
+pub mod sound;
 mod transfer;
 
 pub use clean::{Clearing, Overview};
 pub use clip::{Takes, Told, follow, give, read as read_for_clipboard};
 pub use copies::{Copies, Source, folder_name, save_new, saved_folder, saved_note};
 pub use menu::{Action, Facts, Place, fill as fill_menu};
+pub use sound::{Sound, Sounds, buttons as sound_buttons, sound_box};
 pub use transfer::{Transfer, end_all};
 
 use crate::{
@@ -23,7 +26,7 @@ use crate::{
     ids::ChatId,
     picture::Picture,
     refs,
-    theme::{Theme, file_name, image_icon, loader, title_tooltip},
+    theme::{Theme, file_name, image_icon, loader, title_tooltip, video_icon},
 };
 use anyhow::{Context as _, Result, anyhow, bail};
 use futures::channel::oneshot;
@@ -38,6 +41,7 @@ use gpui_kit::component::{
 };
 use std::{
     collections::HashMap,
+    fs::File,
     path::{Path, PathBuf},
     sync::Arc,
     thread,
@@ -66,6 +70,8 @@ pub struct Files {
     files: HashMap<String, RemoteFile>,
     /// The chat has no tab now, and is only kept.
     is_closed: bool,
+    /// The sound of a file of this chat that is played, or fetched to be played.
+    sound: Option<Sound>,
 }
 
 /// What the app has of a file that a message names.
@@ -124,6 +130,11 @@ impl Download {
 
     pub fn is_slow(&self) -> bool {
         self.is_slow
+    }
+
+    /// Whether the file is fetched to be played.
+    pub fn is_for_sound(&self) -> bool {
+        self.target == Target::Sound
     }
 
     /// Reads how far it is, and says whether there is something new to show.
@@ -196,12 +207,14 @@ pub enum Target {
     /// The same as for a program, but then its folder is shown.
     Folder,
     Clipboard,
+    /// The same as for a program, but the app plays it.
+    Sound,
 }
 
 impl Target {
     /// It does something on the desktop once the file is there, which only a chat or group with a tab may do.
     fn is_for_desktop(self) -> bool {
-        matches!(self, Self::Program | Self::Folder | Self::Clipboard)
+        matches!(self, Self::Program | Self::Folder | Self::Clipboard | Self::Sound)
     }
 }
 
@@ -210,6 +223,8 @@ pub enum Fetched {
     Picture(Picture),
     File(PathBuf),
     Item(ClipboardItem),
+    /// With its length, if the file says it.
+    Sound(File, Option<Duration>),
 }
 
 impl Files {
@@ -221,7 +236,8 @@ impl Files {
             this.drop_pictures(cx);
         })
         .detach();
-        Self { session: None, chat: owner.id.clone(), owner, files: HashMap::new(), is_closed: false }
+        let (chat, files) = (owner.id.clone(), HashMap::new());
+        Self { session: None, chat, owner, files, is_closed: false, sound: None }
     }
 
     pub fn connected(&mut self, session: Session, cx: &mut Context<Self>) {
@@ -242,8 +258,11 @@ impl Files {
     }
 
     /// Whether the chat has lost its tab. What the user waited for there still comes, but nothing opens then.
-    pub fn set_closed(&mut self, is_closed: bool) {
+    pub fn set_closed(&mut self, is_closed: bool, cx: &mut Context<Self>) {
         self.is_closed = is_closed;
+        if is_closed {
+            self.stop_sound(cx);
+        }
     }
 
     /// Hermes has the chat now, and this is its name in the list.
@@ -290,7 +309,12 @@ impl Files {
         let request = Request {
             session,
             source: source.clone(),
-            own: file.own.clone().filter(|_| matches!(target, Target::Folder | Target::Clipboard)),
+            own: file.own.clone().filter(|own| match target {
+                Target::Folder | Target::Clipboard => true,
+                // Without it, Hermes may still have the file.
+                Target::Sound => own.path.as_ref().is_some_and(|path| path.exists()),
+                Target::Message | Target::Program | Target::Downloads => false,
+            }),
             takes: Takes::of(cx),
             owner: self.owner.clone(),
             chat: self.chat.clone(),
@@ -313,7 +337,7 @@ impl Files {
         match target {
             Target::Message => cx.background_spawn(async move { run() }).detach(),
             // It can take long, and must not keep the threads of the app from others.
-            Target::Program | Target::Downloads | Target::Folder | Target::Clipboard => {
+            Target::Program | Target::Downloads | Target::Folder | Target::Clipboard | Target::Sound => {
                 _ = thread::spawn(run);
             }
         }
@@ -340,9 +364,15 @@ impl Files {
                     Ok(Fetched::File(path)) if target == Target::Program => cx.open_with_system(&path),
                     Ok(Fetched::File(path)) if target == Target::Folder => cx.reveal_path(&path),
                     Ok(Fetched::Item(item)) => this.give(path, item, cx),
+                    Ok(Fetched::Sound(file, length)) => sound::play(this, &path, file, length, cx),
                     // The record has its place.
                     Ok(Fetched::File(_)) => {}
-                    Err(error) => file.state = State::Failed(format!("{error:#}").into()),
+                    Err(error) => {
+                        file.state = State::Failed(format!("{error:#}").into());
+                        if target == Target::Sound {
+                            this.sound.take_if(|sound| sound.is_of(&path));
+                        }
+                    }
                 }
                 cx.notify();
             })
@@ -412,6 +442,12 @@ impl Files {
         download.cancel(cx);
         file.state = State::Done;
         cx.notify();
+    }
+
+    /// Only for a click.
+    fn play(&mut self, path: &str, cx: &mut Context<Self>) {
+        sound::begin(self, path, cx);
+        self.fetch(path, Target::Sound, cx);
     }
 
     fn open(&mut self, path: &str, cx: &mut Context<Self>) {
@@ -488,6 +524,11 @@ impl Files {
             return shown_picture(id, picture, label, note, download, sign, open, cancel, menu, theme);
         }
         let is_busy = file.state == State::Busy;
+        // While a sound is fetched to be played, Stop ends that.
+        let fetches_sound = file.download.as_ref().is_some_and(Download::is_for_sound);
+        let sound = self.sound.as_ref().filter(|sound| sound.is_of(path));
+        // What the user pasted is in no file.
+        let has_file = file.own.as_ref().is_none_or(|own| own.path.is_some());
         let saved = file.id.as_ref().and_then(|id| Copies::of(cx).saved(id));
         let name = match is_remote {
             true => format!("Image on {}", path.split('/').nth(2).unwrap_or_default()),
@@ -496,15 +537,32 @@ impl Files {
         let button = |name: &str, label: &str| {
             Button::new(SharedString::from(format!("{name}-{id}"))).xsmall().outline().label(label.to_owned())
         };
+        let play = (has_file && !is_remote && sound::is_offered(path)).then(|| match sound {
+            Some(_) => button("stop", "Stop").on_click(cx.listener(|this, _, _, cx| this.stop_sound(cx))),
+            None => button("play", "Play").on_click(on_click(path, Self::play)),
+        });
         let mut buttons = file_buttons();
         if is_busy {
-            buttons = busy_buttons(&id, file.download.as_ref(), on_click(path, Self::cancel), theme);
+            let cancel = on_click(path, Self::cancel);
+            buttons = match fetches_sound {
+                true => file_buttons().child(loader(12., theme.accent)),
+                false => busy_buttons(&id, file.download.as_ref(), cancel, theme),
+            };
+            // Stop stays first also while another button waits for the file.
+            if sound.is_some() {
+                buttons = sound_buttons(play, buttons);
+            }
         } else if is_remote {
             let show = on_click(path, |this, path, cx| this.fetch(path, Target::Message, cx));
             buttons = buttons.child(button("show", "Show").on_click(show));
         } else {
+            buttons = buttons.children(play);
             if refs::can_open(path) {
-                buttons = buttons.child(button("open", "Open").on_click(on_click(path, Self::open)));
+                let open = button("open", "Open").on_click(on_click(path, Self::open));
+                buttons = buttons.child(match refs::is_video(path) {
+                    true => open.icon(video_icon()),
+                    false => open,
+                });
             }
             buttons = match file.id.clone().filter(|_| saved.is_some()) {
                 Some(id) => buttons.child(
@@ -525,7 +583,8 @@ impl Files {
             _ => saved.map(|path| (saved_note(&path), theme.success)),
         };
         let label = Label { name: name.into(), is_image, menus: file.menus };
-        let file = file_box(id, label, note, is_error, buttons, theme);
+        let line = sound.and_then(|sound| sound.line(theme));
+        let file = sound_box(id, label, line, note, is_error, buttons, theme);
         file.context_menu(menu).into_any_element()
     }
 }
@@ -769,6 +828,25 @@ impl Render for Files {
     }
 }
 
+impl Sounds for Files {
+    fn sound(&mut self) -> &mut Option<Sound> {
+        &mut self.sound
+    }
+
+    fn end_fetch(&mut self, path: &str, cx: &mut Context<Self>) {
+        let download = self.files.get(path).and_then(|it| it.download.as_ref());
+        if download.is_some_and(Download::is_for_sound) {
+            self.cancel(path, cx);
+        }
+    }
+
+    fn cannot_play(&mut self, path: &str, why: SharedString) {
+        if let Some(file) = self.files.get_mut(path) {
+            file.state = State::Failed(why);
+        }
+    }
+}
+
 struct Request {
     session: Option<Session>,
     source: Source,
@@ -786,7 +864,10 @@ struct Request {
 impl Request {
     fn run(self, copies: &Copies) -> Result<Fetched> {
         if let Some(own) = &self.own {
-            return own.run(self.target, self.takes);
+            return match &own.path {
+                Some(path) if self.target == Target::Sound => sound::read(path),
+                _ => own.run(self.target, self.takes),
+            };
         }
         let session = || self.session.as_ref().context(NOT_HERE);
         let is_public = self.path.starts_with("https://");
@@ -832,6 +913,7 @@ impl Request {
                 let read = |path: &Path| clip::read(path, self.takes);
                 copies.use_file(&self.source, &self.owner.id, &self.transfer, load, read).map(Fetched::Item)
             }
+            Target::Sound => copies.use_file(&self.source, &self.owner.id, &self.transfer, load, sound::read),
         }
     }
 }
@@ -847,7 +929,7 @@ mod tests {
             Download::new(transfer.clone(), target).leave();
             transfer.is_cancelled()
         };
-        for target in [Target::Program, Target::Folder, Target::Clipboard] {
+        for target in [Target::Program, Target::Folder, Target::Clipboard, Target::Sound] {
             assert!(target.is_for_desktop() && left(target));
         }
         assert!(!Target::Downloads.is_for_desktop() && !left(Target::Downloads));

@@ -20,6 +20,7 @@ use self::{
     outbox::{Mark, Message, Stage},
     state::{Asked, Decision, State},
 };
+use crate::files::Sounds as _;
 use crate::{
     ago::now,
     api::Session,
@@ -287,6 +288,7 @@ impl RoomView {
     /// Ends the microphone and the voice, and returns what wasn't sent, for when the room is closed.
     pub fn leave(&mut self, cx: &mut Context<Self>) -> Unsent {
         self.stop_reading(cx);
+        self.files.update(cx, |files, cx| files.stop_sound(cx));
         let (said, text) = self.take_words(cx);
         Unsent {
             title: self.title.clone(),
