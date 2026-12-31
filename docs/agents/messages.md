@@ -4,6 +4,7 @@ Read this before you change what the chat shows for a message or a notice, also 
 
 ## Messages and the queue
 
+- A chat opens with 60 stored rows. Older ones come 500 at a time, one request at a time, while fewer than 50 entries with something to see are above what is drawn (`needs_older` in `src/chat/entry.rs`). Nothing that such a page changes may move what is read, such as a space that only the first row has.
 - A notice between the messages is one line. What Hermes sends for it goes through `notice` in `src/transcript/stored.rs`. What a person wrote is never a notice, and can always be read whole.
 - What agents write to each other is in [agents.md](agents.md).
 - Hermes joins news from the background and messages of the user into one row. `src/joined.rs` is the only place that takes it apart, and only if it has exactly the form of Hermes. Then each message is a bubble with only the words of the user, and the news is `Item::News`, a notice with the whole text in its tooltip. After a picture, Hermes can add notes about routines without any label. They are news too, if nothing else is there. If in doubt, all of it is shown as it is, and counts as joined.

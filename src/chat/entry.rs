@@ -30,8 +30,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Older rows are read when the user is this close to the oldest entry.
-const NEAR_START: usize = 3;
+/// Older rows are read while fewer entries than this have something to show above a drawn one. That is several
+/// screens of text, so that they are there before a user who scrolls up is.
+const ENOUGH_ABOVE: usize = 50;
 
 /// How many entries above the drawn ones have their replies formatted already, for a user who scrolls up.
 const FORMATTED_ABOVE: usize = 30;
@@ -169,8 +170,17 @@ impl ChatView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if index < NEAR_START {
-            self.load_older(cx);
+        // Not while a page is on its way, which spares the count.
+        if !self.is_reading {
+            let above = (0..index.min(self.transcript.entries().len())).rev().map(|index| {
+                self.is_shown(index, cx)
+                    && !self
+                        .boxed(index, cx)
+                        .is_some_and(|(place, is_folded)| is_folded && index > place.head)
+            });
+            if needs_older(self.older.is_some(), self.older_error.is_some(), above) {
+                self.load_older(cx);
+            }
         }
         self.format_above(index, cx);
         self.ask_about_call(index, window.is_window_active(), cx);
@@ -615,6 +625,12 @@ impl Reply {
     }
 }
 
+/// Whether older rows are read. `above` says for each entry above a drawn one, from that one up, whether there is
+/// something to see of it. A page can have hidden entries only, and then the next one is read.
+fn needs_older(has_older: bool, has_failed: bool, above: impl Iterator<Item = bool>) -> bool {
+    has_older && !has_failed && above.filter(|shown| *shown).nth(ENOUGH_ABOVE - 1).is_none()
+}
+
 /// Whether an entry is a thought or a tool call. They are drawn as lines that can be unfolded, or not at all.
 fn is_step(item: &Item) -> bool {
     matches!(item, Item::Tool(_) | Item::Thinking(_))
@@ -641,6 +657,29 @@ mod tests {
         transcript::Transcript,
     };
     use serde_json::{Value, json};
+
+    #[test]
+    fn older_rows_are_read_until_enough_is_shown_above() {
+        let tool = |id: usize| json!({"role": "tool", "name": "terminal", "args": {}, "tool_call_id": id.to_string(), "content": "{}"});
+        let reply = |id: usize| json!({"role": "assistant", "text": format!("Reply {id}")});
+        let needs = |chat: &Transcript, has_older, has_failed| {
+            let above = chat.entries().iter().rev().map(|entry| is_shown(&entry.item, false));
+            needs_older(has_older, has_failed, above)
+        };
+        let mut chat = Transcript::default();
+        chat.replace(&(0..ENOUGH_ABOVE - 1).map(reply).collect::<Vec<_>>());
+        // Many steps don't count while they are hidden.
+        chat.prepend(&(0..3 * ENOUGH_ABOVE).map(tool).collect::<Vec<_>>());
+        assert!(needs(&chat, true, false));
+        // A page that only has hidden rows doesn't end it.
+        chat.prepend(&(0..ENOUGH_ABOVE).map(tool).collect::<Vec<_>>());
+        assert!(needs(&chat, true, false));
+        // The start of the chat does, and an error until the user tries again.
+        assert!(!needs(&chat, false, false));
+        assert!(!needs(&chat, true, true));
+        chat.prepend(&[reply(0)]);
+        assert!(!needs(&chat, true, false));
+    }
 
     #[test]
     fn a_task_is_shown_also_without_the_steps() {

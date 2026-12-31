@@ -1161,7 +1161,7 @@ impl ChatView {
             this.set_older_error(None, cx);
             this.load_older(cx);
         }));
-        Some(failure(error.into(), retry, theme).mb_3())
+        Some(failure(error.into(), retry, theme).mt_2().mb_3())
     }
 
     /// What Hermes does now, and for how long.
@@ -1450,8 +1450,13 @@ impl Render for Messages {
         let Some(chat) = self.chat.upgrade() else { return div() };
         let scroller = chat.read(cx).scroller.clone();
         let scroller = MessageScroller::new("messages", scroller, move |index, window, cx| {
-            chat.update(cx, |chat, cx| chat.entry(index, theme, window, cx))
+            chat.update(cx, |chat, cx| {
+                // Only above the start of the chat. A space that a page takes away again would move what is read.
+                let is_start = index == 0 && chat.older.is_none();
+                div().when(is_start, |it| it.pt_2()).child(chat.entry(index, theme, window, cx))
+            })
         })
+        .with_list_style(StyleRefinement::default().pt_0())
         .with_row_style(StyleRefinement::default().px_5().pb_0())
         .with_bottom_fade(theme.background);
         div().size_full().child(scroller)
