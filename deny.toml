@@ -5,8 +5,3 @@
 unmaintained = "none"
 unsound = "all"
 yanked = "warn"
-ignore = [
-    # The app has two versions of zbus. 6.9.0 has the fix, but parts of GPUI need 5, which has none. At worst, another
-    # program of the user cuts the app off from the services of the desktop. Delete this once zbus 5 is gone or fixed.
-    { id = "RUSTSEC-2026-0724", reason = "no fix for zbus 5, which GPUI needs" },
-]

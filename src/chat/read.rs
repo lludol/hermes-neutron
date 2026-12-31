@@ -14,10 +14,11 @@ use gpui::{AppContext, Context, SharedString};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 
-/// How many stored rows are read at once.
+/// How many stored rows are read when a chat opens.
 const PAGE: usize = 60;
 
-/// The same while the whole chat is searched. Hermes gives no more.
+/// The same further up, where most rows can be steps that are hidden, and while the whole chat is searched. Hermes
+/// gives no more, and fewer if they are very large.
 pub(super) const LARGE_PAGE: usize = 500;
 
 /// What is read when a chat opens.
@@ -266,7 +267,7 @@ impl ChatView {
         if let Some(cursor) = cursor {
             params["cursor"] = cursor.into();
         }
-        if self.finder.is_some() {
+        if cursor.is_some() || self.finder.is_some() {
             params["limit"] = LARGE_PAGE.into();
         }
         params
