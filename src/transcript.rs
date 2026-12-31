@@ -10,6 +10,7 @@ mod prompted;
 mod queue;
 mod routine;
 mod stored;
+mod unsure;
 
 use crate::{
     ago::now,
@@ -39,6 +40,7 @@ pub use stored::{
     has_news, has_only_failed, is_own, is_submission, is_summary, last_question, last_row, last_user_message,
     questions, quote,
 };
+pub use unsure::Unsure;
 
 /// The most text that a tool call shows when it is open, in bytes.
 const MAX_DETAIL: usize = 16 * 1024;
@@ -292,6 +294,10 @@ pub struct Transcript {
     dropped: HashSet<String>,
     /// What the messages answer that this app has sent, since the queue of Hermes doesn't say it.
     quotes: HashMap<SubmissionId, Quote>,
+    /// The notices about tasks that have no answer for another reason than that the agent had nothing to say.
+    pub unsure: Vec<Unsure>,
+    /// The key of the notice whose turn may be the running one, which the app joined without seeing its start.
+    may_run: Option<u64>,
     /// The last question about connecting apps that is over. An older state of the chat can still have it.
     connected: Option<RequestId>,
 }
@@ -518,6 +524,8 @@ impl Transcript {
             turn.apply(event);
         }
         // What is open belongs to a notice or a letter only if that surely began this turn. Its message may not be stored yet.
+        let has_start = events.iter().any(|event| event.kind == "message.start");
+        self.may_run = self.last_notice().filter(|_| !has_start).map(|entry| entry.key);
         let has_box = |entry: &&Entry| matches!(entry.item, Item::Task(_) | Item::Letter(_));
         let last = self.entries.iter().rev().find(|entry| entry.is_start).filter(has_box);
         self.begins = last.is_none_or(|last| turn.entries.first().is_none_or(|it| it.item != last.item));
@@ -596,6 +604,7 @@ impl Transcript {
         }
         self.phase = Phase::Sending;
         self.started_at = Some(now);
+        self.begins = true;
         let change = self.push(message.item.clone());
         self.quote_newest(&message.submission);
         self.sending = Some((message, self.next_key));
@@ -1294,6 +1303,7 @@ impl Transcript {
         changes.extend(self.finish(if interrupted { ToolState::Stopped } else { ToolState::Done }));
         changes.extend(failure.map(|failure| self.push(failure)));
         if interrupted {
+            self.doubt_last(payload["persisted_turn"]["user_row_id"].as_i64());
             changes.push(self.push(Item::Notice("Stopped".into())));
         }
         let warning = string(payload, "warning");
@@ -1432,7 +1442,10 @@ impl Transcript {
     }
 
     fn is_result(&self, entry: &Entry) -> bool {
-        self.results.iter().any(|it| it.shown == Some(entry.key))
+        // Its entries came right after each other.
+        let is_of =
+            |it: &BackgroundResult, last: u64| entry.key <= last && last - entry.key < it.items.len() as u64;
+        self.results.iter().any(|it| it.shown.is_some_and(|last| is_of(it, last)))
     }
 
     fn push(&mut self, item: Item) -> Change {

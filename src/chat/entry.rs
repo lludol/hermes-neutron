@@ -316,7 +316,7 @@ impl ChatView {
         let is_line = |item: &Item| is_step(item) && item.saved().is_none();
         let is_line_here = is_line(&entries[index].item);
         let above = (0..index).rfind(|index| self.is_shown(*index, cx));
-        let is_in_box = place.is_some_and(|(place, _)| index != place.first);
+        let is_in_box = place.is_some_and(|(place, _)| index != place.head);
         let box_above = above.and_then(|above| self.boxed(above, cx)).filter(|_| !is_in_box);
         let is_after_box = box_above.is_some();
         let is_after_frame = box_above.is_some_and(|it| self.is_framed(it));
@@ -343,7 +343,7 @@ impl ChatView {
             false => content,
         };
         if let Some((place, is_folded)) = frame {
-            let is_head = index <= place.head;
+            let is_head = index == place.head;
             let is_last = index == if is_folded { place.head } else { place.last };
             let space = boxed::padding(is_narrow);
             let content = match is_head {
@@ -352,7 +352,7 @@ impl ChatView {
                     let head = div().group("answer").py_1().child(content).children(actions);
                     // The space above the answer is here, so that the answer stays in its place if an older page brings
                     // the head of its box.
-                    let answer = place.answer.filter(|_| index == place.head && !is_folded);
+                    let answer = place.answer.filter(|_| !is_folded);
                     let space = answer.map(|answer| {
                         let height = if is_line(&entries[answer].item) { rems(0.5) } else { rems(0.75) };
                         div().h(height).border_t_1().border_color(theme.border)
@@ -371,7 +371,7 @@ impl ChatView {
             };
             return column()
                 // A bit more than between messages.
-                .when(index == place.first && above.is_some(), |it| {
+                .when(index == place.head && above.is_some(), |it| {
                     if is_after_line { it.pt_5() } else { it.pt_2() }
                 })
                 .when(is_last, |it| it.pb_3())
@@ -538,8 +538,12 @@ pub(super) fn step_row(
 }
 
 /// The texts of a row that is about something else: what it is, whose, and how it is with that. In a narrow tile, the last
-/// one goes below the others, where nothing is seen of it.
-pub(super) fn texts_with_state(title: Stateful<Div>, name: Option<Div>, state: Option<Div>) -> Div {
+/// ones go below the others, one after another, where nothing is seen of them.
+pub(super) fn texts_with_state(
+    title: Stateful<Div>,
+    name: Option<Div>,
+    states: impl IntoIterator<Item = impl IntoElement>,
+) -> Div {
     let height = rems(1.375);
     div()
         .flex()
@@ -551,7 +555,7 @@ pub(super) fn texts_with_state(title: Stateful<Div>, name: Option<Div>, state: O
         .overflow_hidden()
         .gap_x_2()
         .child(div().flex().flex_1().flex_basis(rems(14.)).min_w_0().gap_2().child(title).children(name))
-        .children(state)
+        .children(states)
 }
 
 /// Draws a text without files as a reply is drawn.

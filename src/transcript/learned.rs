@@ -49,7 +49,7 @@ impl Transcript {
     }
 
     /// Where the last turn that is over ends, among the entries.
-    fn last_end(&self) -> usize {
+    pub(super) fn last_end(&self) -> usize {
         let len = self.entries.len();
         match self.phase {
             Phase::Idle => len,
