@@ -282,8 +282,8 @@ impl ChatView {
                 self.letter(key, &letter, theme, cx).into_any_element()
             }
             Item::Task(notice) => {
-                let button = self.fold_button(index, theme, cx);
-                self.task(key, notice.row(), Some((button, boxed::padding(is_narrow))), theme, cx)
+                let head = self.head(index, boxed::padding(is_narrow), cx);
+                self.task(key, notice.row(), Some(head), theme, cx)
             }
             Item::Failure(failure) => self.failed(index, key, failure, theme, cx),
             Item::Error(text) | Item::Refused { text, .. } => card(theme.error)

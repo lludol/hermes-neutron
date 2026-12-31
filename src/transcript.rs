@@ -91,6 +91,15 @@ impl Event {
     }
 }
 
+/// Why a turn needs the user.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Need {
+    Answer(RequestId),
+    /// Hermes may not have finished it.
+    Lost,
+    Failure,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
@@ -743,7 +752,7 @@ impl Transcript {
 
     /// Whether the chat stopped at an error.
     pub fn has_failed(&self) -> bool {
-        matches!(self.end(), Some((_, Item::Failure(_) | Item::Error(_) | Item::Refused { .. })))
+        self.end().is_some_and(|(_, item)| item.is_failure())
     }
 
     /// The key of the entry that the chat stopped at, and the provider that didn't answer, if Hermes says which.
@@ -896,10 +905,23 @@ impl Transcript {
         self.prompts.retain(|it| it.id != *prompt);
     }
 
-    /// Whether Hermes works on the turn that the last entry belongs to, or waits for the user in it, or that turn failed.
-    pub fn needs_last(&self) -> bool {
-        let is_working = self.phase == Phase::Working && !self.begins;
-        is_working || !self.prompts.is_empty() || self.lost.is_some() || self.has_failed()
+    /// Whether Hermes works on the turn that the last entry belongs to, and doesn't wait for the user in it.
+    pub fn works_on_last(&self) -> bool {
+        let waits = !self.prompts.is_empty() || self.lost.is_some();
+        self.phase == Phase::Working && !self.begins && !waits
+    }
+
+    /// Why the last turn needs the user, with the place of an entry of it.
+    pub fn need(&self) -> Option<(usize, Need)> {
+        let last = self.entries.len().checked_sub(1).filter(|_| !self.begins);
+        let waits = match (self.prompts.first(), &self.lost) {
+            (Some(prompt), _) => Some(Need::Answer(prompt.id.clone())),
+            (None, Some(_)) => Some(Need::Lost),
+            (None, None) => None,
+        };
+        let failed =
+            || self.end().filter(|(_, item)| item.is_failure()).map(|(index, _)| (index, Need::Failure));
+        last.zip(waits).or_else(failed)
     }
 
     /// The questions for this computer that wait.

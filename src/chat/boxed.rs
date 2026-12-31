@@ -1,18 +1,14 @@
 //! The box around a notice about a task and the turn that it started. The list draws one entry at a time, so each entry
-//! draws its own part of the frame. The box can be folded to its head, the notices.
+//! draws its own part of the frame. The box is folded to its head, the notices, until the user or a need opens it.
 
 use super::{ChatKey, ChatView, entry::is_shown};
 use crate::{
     kanban::Notice,
     preferences::Preferences,
-    theme::{Theme, beside_text, fold_icon, unfold_icon},
-    transcript::{Entry, Item},
+    theme::Theme,
+    transcript::{Entry, Item, Need},
 };
 use gpui::{App, Context, Div, Global, Rems, div, prelude::*, px, rems};
-use gpui_kit::component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
-};
 use std::collections::HashMap;
 
 /// How far the frame of a part goes on where another part is next to it, so that the corners aren't seen there.
@@ -62,13 +58,26 @@ fn place(entries: &[Entry], index: usize, is_shown: impl Fn(&Item) -> bool) -> O
     Some(found)
 }
 
-/// A box that the user folded.
+/// How a notice is drawn as the head of its box.
+#[derive(Clone, Copy)]
+pub(super) struct Head {
+    /// Whether the answer is shown, if there is one.
+    pub is_open: Option<bool>,
+    /// Hermes works on the answer, and nothing else shows that.
+    pub is_working: bool,
+    /// How far what is in the box is from its edge.
+    pub space: Rems,
+}
+
+/// A box that was opened, or that the user closed although it needed them. All others are closed.
 #[derive(Clone)]
 struct Fold {
     /// The entry of its last notice, if that is loaded.
     key: Option<u64>,
     row: Option<i64>,
     notice: Notice,
+    /// What the user closed it in spite of. It is open if this is missing.
+    closed: Option<Need>,
 }
 
 #[derive(Clone, Default)]
@@ -95,16 +104,35 @@ impl Folds {
         }
     }
 
-    fn has(&self, key: u64) -> bool {
-        self.0.iter().any(|fold| fold.key == Some(key))
+    fn get(&self, key: u64) -> Option<&Fold> {
+        self.0.iter().find(|fold| fold.key == Some(key))
     }
 
-    fn set(&mut self, entry: &Entry, is_folded: bool) {
+    fn is_open(&self, key: u64) -> bool {
+        self.get(key).is_some_and(|fold| fold.closed.is_none())
+    }
+
+    /// Whether a box opens by itself for this. What the user closed opens only for something else.
+    fn opens_for(&self, key: u64, need: &Need) -> bool {
+        self.get(key).is_none_or(|fold| fold.closed.as_ref().is_some_and(|closed| closed != need))
+    }
+
+    fn open(&mut self, entry: &Entry) {
+        self.set(entry, None);
+    }
+
+    fn close(&mut self, entry: &Entry, need: Option<Need>) {
         self.0.retain(|fold| fold.key != Some(entry.key));
-        if let Item::Task(notice) = &entry.item
-            && is_folded
-        {
-            self.0.push(Fold { key: Some(entry.key), row: entry.row, notice: (**notice).clone() });
+        if need.is_some() {
+            self.set(entry, need);
+        }
+    }
+
+    fn set(&mut self, entry: &Entry, closed: Option<Need>) {
+        self.0.retain(|fold| fold.key != Some(entry.key));
+        if let Item::Task(notice) = &entry.item {
+            let notice = (**notice).clone();
+            self.0.push(Fold { key: Some(entry.key), row: entry.row, notice, closed });
         }
     }
 
@@ -119,7 +147,7 @@ impl Folds {
             let fold = &self.0[index];
             let is_same = |entry: &&Entry| {
                 let is_notice = matches!(&entry.item, Item::Task(notice) if **notice == fold.notice);
-                is_notice && (fold.row.is_none() || fold.row == entry.row) && !self.has(entry.key)
+                is_notice && (fold.row.is_none() || fold.row == entry.row) && self.get(entry.key).is_none()
             };
             if fold.key.is_none()
                 && let Some(entry) = entries.iter().rev().find(is_same)
@@ -136,33 +164,60 @@ impl ChatView {
         let shows_steps = Preferences::of(cx).shows_steps;
         let entries = self.transcript.entries();
         let place = place(entries, index, |item| is_shown(item, shows_steps))?;
-        let is_folded = place.answer.is_some() && self.folds.has(entries[place.head].key);
+        let is_folded = place.answer.is_some() && !self.folds.is_open(entries[place.head].key);
         Some((place, is_folded))
     }
 
-    /// Whether nothing of a box may be hidden: Hermes still writes in it, or it needs the user.
-    fn stays_open(&self, place: Place) -> bool {
-        place.end == self.transcript.entries().len() && self.transcript.needs_last()
-    }
-
-    /// Opens the box that an entry is in, if it is folded.
+    /// Opens the box that an entry is in. It stays so once it has an answer, if there is none yet.
     pub(super) fn open_box(&mut self, index: usize, cx: &mut Context<Self>) {
-        if let Some((place, true)) = self.boxed(index, cx) {
-            self.fold_box(place, false, cx);
+        let Some((place, _)) = self.boxed(index, cx) else { return };
+        let head = &self.transcript.entries()[place.head];
+        if !self.folds.is_open(head.key) {
+            self.folds.open(head);
+            self.box_folded(place, cx);
         }
     }
 
-    /// Opens the last box if something in it must be seen.
+    /// Opens the box of the last turn if that needs the user, unless they closed it in spite of that.
     pub(super) fn open_needed_box(&mut self, cx: &mut Context<Self>) {
-        if self.transcript.needs_last()
-            && let Some(last) = self.transcript.entries().len().checked_sub(1)
+        if let Some((index, need)) = self.transcript.need()
+            && let Some((place, _)) = self.boxed(index, cx)
+            && self.folds.opens_for(self.transcript.entries()[place.head].key, &need)
         {
-            self.open_box(last, cx);
+            self.open_box(index, cx);
         }
     }
 
-    fn fold_box(&mut self, place: Place, is_folded: bool, cx: &mut Context<Self>) {
-        self.folds.set(&self.transcript.entries()[place.head], is_folded);
+    /// Opens or closes the box that a notice is in, for the user.
+    pub(super) fn toggle_box(&mut self, key: u64, cx: &mut Context<Self>) {
+        let index = self.transcript.entries().iter().position(|entry| entry.key == key);
+        let Some((place, is_folded)) = index.and_then(|index| self.boxed(index, cx)) else { return };
+        // What the user looks at stays where it is, also at the end of the chat.
+        let top = self.scroller.read(cx).logical_scroll_top();
+        if is_folded {
+            self.open_box(place.head, cx);
+        } else {
+            let need = self.transcript.need();
+            let need = need.filter(|(index, _)| (place.first..place.end).contains(index));
+            self.folds.close(&self.transcript.entries()[place.head], need.map(|(_, need)| need));
+            self.box_folded(place, cx);
+        }
+        self.scroller.update(cx, |scroller, cx| scroller.scroll_to_offset(top, cx));
+    }
+
+    /// If the user reads what a closed box hides now, its head comes there instead.
+    pub(super) fn show_head(&self, cx: &mut Context<Self>) {
+        let scroller = self.scroller.read(cx);
+        let index = scroller.logical_scroll_top().item_ix;
+        let is_there = scroller.is_scrolled_up() && index < self.transcript.entries().len();
+        if let Some((place, true)) = is_there.then(|| self.boxed(index, cx)).flatten()
+            && index > place.head
+        {
+            self.scroller.update(cx, |scroller, cx| scroller.scroll_to_item(place.first, cx));
+        }
+    }
+
+    fn box_folded(&mut self, place: Place, cx: &mut Context<Self>) {
         self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(place.head..place.end, cx));
         self.redraw(cx);
     }
@@ -185,37 +240,18 @@ impl ChatView {
         }
     }
 
-    /// The place at the right end of a notice for the button that folds its box. It stays empty as long as there is no
-    /// answer, so that nothing moves once there is one.
-    pub(super) fn fold_button(&self, index: usize, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let slot = div().flex_none().size_5();
-        let Some((place, is_folded)) = self.boxed(index, cx) else { return slot };
-        if index != place.first || place.answer.is_none() {
-            return slot;
+    /// How the notice at `index` is drawn. If a box has several, the last one names it, and says whether Hermes works.
+    pub(super) fn head(&self, index: usize, space: Rems, cx: &App) -> Head {
+        let Some((place, is_folded)) = self.boxed(index, cx) else {
+            return Head { is_open: None, is_working: false, space };
+        };
+        let is_last = index == place.head && place.end == self.transcript.entries().len();
+        let is_closed = is_folded || place.answer.is_none();
+        Head {
+            is_open: place.answer.map(|_| !is_folded),
+            is_working: is_last && is_closed && self.transcript.works_on_last(),
+            space,
         }
-        let key = self.transcript.entries()[place.head].key;
-        let stays_open = self.stays_open(place);
-        let icon = if is_folded { unfold_icon() } else { fold_icon() };
-        let button = Button::new(("fold-box", key))
-            .xsmall()
-            .ghost()
-            // Without a color, it gets that of a button that can't be pressed.
-            .icon(icon.when(!stays_open, |icon| icon.text_color(theme.muted)))
-            .tooltip(match () {
-                _ if stays_open => "It stays open while Hermes works on it or needs you",
-                _ if is_folded => "Show the answer",
-                _ => "Hide the answer",
-            })
-            .disabled(stays_open)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                let index = this.transcript.entries().iter().position(|entry| entry.key == key);
-                let Some((place, is_folded)) = index.and_then(|index| this.boxed(index, cx)) else { return };
-                // What the user looks at stays where it is, also at the end of the chat.
-                let top = this.scroller.read(cx).logical_scroll_top();
-                this.fold_box(place, !is_folded, cx);
-                this.scroller.update(cx, |scroller, cx| scroller.scroll_to_offset(top, cx));
-            }));
-        slot.child(beside_text().child(button))
     }
 }
 
@@ -351,7 +387,7 @@ mod tests {
 
     #[test]
     fn a_failure_is_in_the_box() {
-        let failed = json!({"role": "assistant", "text": "It failed.", "display_kind": "failed_turn"});
+        let failed = json!({"role": "assistant", "text": "It failed.", "display_kind": "failed_turn", "display_metadata": {"error": "No"}});
         assert_eq!(drawn(&chat(&[task("One"), tool(), failed, user("Hi")]), true), "|Haa.");
     }
 
@@ -359,15 +395,15 @@ mod tests {
     fn a_live_box_grows() {
         let mut chat = chat(&[user("Hi"), reply("Yes")]);
         starts(&mut chat, "One");
-        assert_eq!((drawn(&chat, true), chat.needs_last()), ("..|H".into(), true));
+        assert_eq!((drawn(&chat, true), chat.works_on_last()), ("..|H".into(), true));
         writes(&mut chat, "t", "It is");
-        assert_eq!((drawn(&chat, true), chat.needs_last()), ("..|Ha".into(), true));
+        assert_eq!((drawn(&chat, true), chat.works_on_last()), ("..|Ha".into(), true));
         ends(&mut chat, "It is green");
-        assert_eq!((drawn(&chat, true), chat.needs_last()), ("..|Ha".into(), false));
+        assert_eq!((drawn(&chat, true), chat.works_on_last()), ("..|Ha".into(), false));
         // The start of the next turn was lost, or it says nothing of its message.
         let start = |chat: &mut Transcript| live(chat, "message.start", json!({}));
         start(&mut chat);
-        assert!(!chat.needs_last());
+        assert!(!chat.works_on_last());
         writes(&mut chat, "u", "Something else");
         assert_eq!(drawn(&chat, true), "..|Ha.");
         ends(&mut chat, "Something else");
@@ -412,7 +448,7 @@ mod tests {
             start(json!({"text": own, "display_text": "[kanban]", "display_kind": "internal_notification"}));
         let mut open = chat(&[user("Hi"), task("One")]);
         open.join(&snapshot, &[own, text.clone()], None);
-        assert_eq!((drawn(&open, true), open.needs_last()), (".|Ha".into(), true));
+        assert_eq!((drawn(&open, true), open.works_on_last()), (".|Ha".into(), true));
         // The message that this turn answers isn't stored yet.
         let other = start(json!({"user_text": "And red?", "user_submission_id": "x"}));
         for events in [vec![other, text.clone()], vec![text]] {
@@ -439,18 +475,104 @@ mod tests {
         let mut open = chat(&[]);
         starts(&mut open, "One");
         writes(&mut open, "t", "May I?");
-        let ask = json!({"id": "p", "method": "sudo", "params": {}});
-        live(&mut open, crate::transcript::REQUEST, ask);
-        assert!(open.needs_last());
+        assert!(open.works_on_last() && open.need().is_none());
+        asks(&mut open, "p");
+        // Nothing says that Hermes works while it waits for the user.
+        assert_eq!((open.works_on_last(), open.need()), (false, Some((1, Need::Answer("p".into())))));
+        open.settle(&"p".into());
+        assert!(open.works_on_last() && open.need().is_none());
         live(&mut open, "error", json!({"message": "No"}));
-        assert_eq!((drawn(&open, true), open.needs_last()), ("|Haa".into(), true));
+        assert_eq!((drawn(&open, true), open.need()), ("|Haa".into(), Some((2, Need::Failure))));
         // It is over once something else came.
         open.send(&"a".into(), "Go on".into(), 1.);
-        assert_eq!(drawn(&open, true), "|Haa.");
+        assert_eq!((drawn(&open, true), open.need()), ("|Haa.".into(), None));
+    }
+
+    /// The boxes that are open after the last one opened for what the chat needs, if anything.
+    fn opened(folds: &mut Folds, chat: &Transcript) -> Vec<usize> {
+        let entries = chat.entries();
+        let head = |index: usize| place(entries, index, |_| true).map(|it| it.head);
+        if let Some((index, need)) = chat.need()
+            && let Some(head) = head(index)
+            && folds.opens_for(entries[head].key, &need)
+        {
+            folds.open(&entries[head]);
+        }
+        (0..entries.len()).filter(|index| folds.is_open(entries[*index].key)).collect()
+    }
+
+    fn asks(chat: &mut Transcript, id: &str) {
+        live(chat, crate::transcript::REQUEST, json!({"id": id, "method": "sudo", "params": {}}));
     }
 
     #[test]
-    fn a_box_stays_folded_when_the_chat_is_read_again() {
+    fn a_box_is_closed_at_first() {
+        let mut folds = Folds::default();
+        let mut open = chat(&[reply("Look"), user("Hi"), task("Two"), reply("Yes")]);
+        assert!(opened(&mut folds, &open).is_empty());
+        open.prepend(&[task("One"), reply("Yes")]);
+        assert!(opened(&mut folds, &open).is_empty());
+        starts(&mut open, "Three");
+        assert!(opened(&mut folds, &open).is_empty() && open.works_on_last());
+        writes(&mut open, "t", "It is");
+        assert!(opened(&mut folds, &open).is_empty() && open.works_on_last());
+        ends(&mut open, "It is green");
+        assert!(opened(&mut folds, &open).is_empty() && !open.works_on_last());
+        // An old failure is over, also if it was in a box.
+        let failed = json!({"role": "assistant", "text": "It failed.", "display_kind": "failed_turn", "display_metadata": {"error": "No"}});
+        let old = chat(&[task("One"), failed, user("Hi"), reply("Yes")]);
+        assert!(opened(&mut folds, &old).is_empty());
+    }
+
+    #[test]
+    fn a_box_opens_for_a_question_and_a_failure() {
+        let mut folds = Folds::default();
+        let mut open = chat(&[task("One"), reply("Yes")]);
+        starts(&mut open, "Two");
+        // The answer comes only after the question, and is seen then.
+        asks(&mut open, "p");
+        assert_eq!(opened(&mut folds, &open), [2]);
+        writes(&mut open, "t", "May I?");
+        // It stays open once that is answered.
+        open.settle(&"p".into());
+        assert_eq!(opened(&mut folds, &open), [2]);
+        // The user closes it, and it opens for the next question, but not again for the same one.
+        folds.close(&open.entries()[2], None);
+        assert!(opened(&mut folds, &open).is_empty());
+        asks(&mut open, "q");
+        assert_eq!(opened(&mut folds, &open), [2]);
+        folds.close(&open.entries()[2], open.need().map(|it| it.1));
+        assert!(opened(&mut folds, &open).is_empty());
+        open.settle(&"q".into());
+        live(&mut open, "error", json!({"message": "No"}));
+        assert_eq!(opened(&mut folds, &open), [2]);
+    }
+
+    #[test]
+    fn a_failure_that_the_user_closed_stays_closed() {
+        let failed = json!({"role": "assistant", "text": "It failed.", "display_kind": "failed_turn", "display_metadata": {"error": "No"}});
+        let rows = [task("One"), failed];
+        let (mut folds, mut open) = (Folds::default(), chat(&rows));
+        assert_eq!(opened(&mut folds, &open), [0]);
+        folds.close(&open.entries()[0], open.need().map(|it| it.1));
+        for _ in 0..2 {
+            open.replace(&rows);
+            folds.forget_keys();
+            folds.find(open.entries());
+            assert!(opened(&mut folds, &open).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_question_of_the_next_turn_leaves_the_last_box_closed() {
+        let mut open = chat(&[task("One"), reply("Yes")]);
+        live(&mut open, "message.start", json!({}));
+        asks(&mut open, "p");
+        assert!(opened(&mut Folds::default(), &open).is_empty());
+    }
+
+    #[test]
+    fn a_box_stays_open_when_the_chat_is_read_again() {
         let mut folds = Folds::default();
         let mut open = chat(&[user("Hi")]);
         for _ in 0..2 {
@@ -459,7 +581,7 @@ mod tests {
             ends(&mut open, "Yes");
         }
         // The second one, which looks the same as the first.
-        folds.set(&open.entries()[3], true);
+        folds.open(&open.entries()[3]);
         let row = |id: i64, mut row: Value| {
             row["row_id"] = id.into();
             row
@@ -471,24 +593,24 @@ mod tests {
             row(4, task("One")),
             row(5, reply("Yes")),
         ];
-        let folded = |folds: &Folds, chat: &Transcript| {
-            chat.entries().iter().map(|entry| folds.has(entry.key)).collect::<Vec<_>>()
+        let opened = |folds: &Folds, chat: &Transcript| {
+            chat.entries().iter().map(|entry| folds.is_open(entry.key)).collect::<Vec<_>>()
         };
         for _ in 0..2 {
             open.replace(&rows);
             folds.forget_keys();
             folds.find(open.entries());
-            assert_eq!(folded(&folds, &open), [false, false, false, true, false]);
+            assert_eq!(opened(&folds, &open), [false, false, false, true, false]);
         }
         // Only an older page has it.
         let mut paged = chat(&rows[4..]);
         folds.forget_keys();
         folds.find(paged.entries());
-        assert_eq!(folded(&folds, &paged), [false]);
+        assert_eq!(opened(&folds, &paged), [false]);
         paged.prepend(&rows[..4]);
         folds.find(paged.entries());
-        assert_eq!(folded(&folds, &paged), [false, false, false, true, false]);
-        folds.set(&paged.entries()[3], false);
+        assert_eq!(opened(&folds, &paged), [false, false, false, true, false]);
+        folds.close(&paged.entries()[3], None);
         assert!(folds.0.is_empty());
     }
 
