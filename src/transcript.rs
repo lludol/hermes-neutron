@@ -152,6 +152,8 @@ pub struct Entry {
     pub row: Option<i64>,
     /// What it answers, if the user replied to one message.
     pub quote: Option<Quote>,
+    /// It isn't part of the turn before it, whether what began its own turn is shown or not.
+    pub is_start: bool,
 }
 
 /// A message that the running turn has read. Hermes lists it until the turn ends, and only then says whether that is
@@ -252,6 +254,8 @@ pub struct Transcript {
     begun: Option<Begun>,
     /// The gateway tells its queue, and so what it calls a message before the turn of that message starts.
     has_queue: bool,
+    /// The next entry isn't part of the turn that the last one belongs to, as far as anybody knows.
+    begins: bool,
     pub generation: Option<u64>,
     /// When the turn started, in seconds since the Unix epoch.
     pub started_at: Option<f64>,
@@ -301,9 +305,11 @@ impl Transcript {
     }
 
     fn push_result(&mut self, result: &mut BackgroundResult) {
+        let first = self.entries.len();
         for item in result.items.clone() {
             self.push(item);
         }
+        self.entries.iter_mut().skip(first).take(1).for_each(|entry| entry.is_start = true);
         result.shown = Some(self.next_key);
     }
 
@@ -434,6 +440,10 @@ impl Transcript {
         for event in &events[start..] {
             turn.apply(event);
         }
+        // What is open belongs to a notice only if that surely began this turn. Its message may not be stored yet.
+        let is_task = |entry: &&Entry| matches!(entry.item, Item::Task(_));
+        let last = self.entries.iter().rev().find(|entry| entry.is_start).filter(is_task);
+        self.begins = last.is_none_or(|last| turn.entries.first().is_none_or(|it| it.item != last.item));
         let known: HashSet<String> = self
             .entries
             .iter()
@@ -468,7 +478,7 @@ impl Transcript {
     pub fn catch_up(&mut self, snapshot: &Value) -> Vec<Change> {
         let payload = json!({"running": snapshot["running"], "pending": snapshot["pending"]});
         let changes = self.apply(&Event { kind: "session.info".into(), payload, ..Event::default() });
-        self.is_stale = true;
+        (self.is_stale, self.begins) = (true, true);
         changes
     }
 
@@ -754,6 +764,8 @@ impl Transcript {
         if let Some(generation) = event.generation {
             self.generation = Some(generation);
         }
+        // The last turn is over, also if the start of the next one got lost.
+        self.begins |= self.phase == Phase::Idle;
         match event.kind.as_str() {
             "message.start" => self.start(event.message.as_ref(), payload),
             "message.delta" => self.reply_delta(payload),
@@ -861,6 +873,12 @@ impl Transcript {
         self.prompts.retain(|it| it.id != *prompt);
     }
 
+    /// Whether Hermes works on the turn that the last entry belongs to, or waits for the user in it, or that turn failed.
+    pub fn needs_last(&self) -> bool {
+        let is_working = self.phase == Phase::Working && !self.begins;
+        is_working || !self.prompts.is_empty() || self.lost.is_some() || self.has_failed()
+    }
+
     /// The questions for this computer that wait.
     pub fn commands(&self) -> Vec<RequestId> {
         self.prompts.iter().filter(|it| it.is_command()).map(|it| it.id.clone()).collect()
@@ -959,6 +977,7 @@ impl Transcript {
         self.status = None;
         self.is_question = true;
         self.has_news = false;
+        self.begins = true;
         self.begun = None;
         self.misses_question = false;
         if is_sending {
@@ -1254,14 +1273,15 @@ impl Transcript {
     }
 
     fn push(&mut self, item: Item) -> Change {
-        let entry = self.entry(item);
+        let is_start = std::mem::take(&mut self.begins);
+        let entry = Entry { is_start, ..self.entry(item) };
         self.entries.push(entry);
         Change::Added
     }
 
     fn entry(&mut self, item: Item) -> Entry {
         self.next_key += 1;
-        Entry { key: self.next_key, item, row: None, quote: None }
+        Entry { key: self.next_key, item, row: None, quote: None, is_start: false }
     }
 }
 

@@ -55,7 +55,7 @@ impl Searched for RoomView {
         can_read
     }
 
-    fn scroll_to(&self, place: ListOffset, cx: &mut Context<Self>) {
+    fn scroll_to(&mut self, place: ListOffset, cx: &mut Context<Self>) {
         self.scroller.update(cx, |scroller, cx| scroller.scroll_to_offset(place, cx));
     }
 

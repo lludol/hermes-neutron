@@ -3,6 +3,7 @@
 mod access;
 mod answer;
 mod background;
+mod boxed;
 pub mod cards;
 mod command;
 mod context;
@@ -297,6 +298,8 @@ pub struct ChatView {
     open_asked: HashSet<String>,
     /// What is known of the tasks among them.
     tasks: kanban::Tasks,
+    /// The boxes around notices and their answers that show only the notices.
+    folds: boxed::Folds,
     scroller: Entity<MessageScrollerState>,
     messages: Entity<Messages>,
     /// Since when the first messages wait until their text is formatted.
@@ -429,6 +432,7 @@ impl ChatView {
         })
         .detach();
         let files = cx.new(|cx| Files::new(key.clone(), cx));
+        let folds = boxed::Folds::take(&key, cx);
         cx.observe(&files, |this, _, cx| this.redraw(cx)).detach();
         cx.observe_global::<Preferences>(|this, cx| {
             // The steps take space or not, and the text may have another size.
@@ -515,6 +519,7 @@ impl ChatView {
             expanded: HashSet::new(),
             open_asked: HashSet::new(),
             tasks: kanban::Tasks::default(),
+            folds,
             scroller,
             messages,
             formatting: None,
@@ -775,6 +780,7 @@ impl ChatView {
     pub fn leave(&mut self, cx: &mut Context<Self>) -> (ChatKey, Unsent) {
         self.end_access(device::NOT_OPEN, cx);
         self.stop_reading(cx);
+        self.folds.leave(&self.key, cx);
         self.gateway = None;
         self.subscription = None;
         // What is still being read isn't for this chat any more, and would follow it again.
@@ -909,6 +915,12 @@ impl ChatView {
             self.shown = None;
         }
         let (edits, mut updated) = edits(changes);
+        let count = self.transcript.entries().len();
+        let moved = edits.iter().map(|edit| match edit {
+            Edit::Append(new) => count.saturating_sub(*new),
+            Edit::Insert(index) | Edit::Remove(index) => *index,
+        });
+        let moved = moved.chain(updated.iter().copied()).collect::<BTreeSet<_>>();
         self.scroller.update(cx, |scroller, cx| {
             for edit in edits {
                 match edit {
@@ -941,6 +953,8 @@ impl ChatView {
                 scroller.remeasure_items(index..index + 1, cx);
             }
         });
+        moved.into_iter().for_each(|index| self.remeasure_box_above(index, cx));
+        self.open_needed_box(cx);
         if self.transcript.phase != Phase::Working {
             self.is_stopping = false;
         }
