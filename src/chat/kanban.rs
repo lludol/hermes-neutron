@@ -3,7 +3,9 @@
 //! other row says how the task is now, and asks for that while it is drawn.
 
 use super::{
-    ChatEvent, ChatKey, ChatRef, ChatView, Reply, elapsed,
+    ChatEvent, ChatKey, ChatRef, ChatView, Reply,
+    boxed::Head,
+    elapsed,
     entry::{MAX_FORMATTING, step_row, text_column, texts_with_state},
 };
 use crate::{
@@ -15,16 +17,18 @@ use crate::{
     kanban::{Comment, Details, Handed, Notice, Row, State},
     refs::{self, Part},
     theme::{
-        Theme, clock_icon, icon_slot, loader, pencil_icon, profile_hue, retry_icon, selectable,
+        Theme, beside_text, clock_icon, icon_slot, loader, pencil_icon, profile_hue, retry_icon, selectable,
         title_tooltip, todo_icon,
     },
     transcript::{Entry, Item},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, Rems, SharedString, Stateful, Task, div, prelude::*,
-    relative, rems,
+    AnyElement, Context, Div, FontWeight, Hsla, SharedString, Stateful, Task, div, prelude::*, relative, rems,
 };
-use gpui_kit::component::{Icon, IconName, Sizable, button::Button};
+use gpui_kit::component::{
+    Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+};
 use jiff::Timestamp;
 use std::{
     collections::HashMap,
@@ -406,26 +410,30 @@ impl ChatView {
         self.task(key, Row { state, ..row }, None, theme, cx)
     }
 
-    /// Draws the row of a task, and all about it below if it is unfolded. In the box of a notice, it has a button at its end,
-    /// and the space that the box has at its edges.
+    /// Draws the row of a task, and all about it below if it is unfolded. As the head of a box, it opens the answer, and a
+    /// button at its end unfolds the task.
     pub(super) fn task(
         &self,
         key: u64,
         task: Row,
-        boxed: Option<(Div, Rems)>,
+        head: Option<Head>,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let unfolded = self.tasks.unfolded.get(&key);
         let color = task.state.map_or(theme.muted, |state| color(state, theme));
-        let toggle = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| this.toggle_task(key, cx));
+        let has_answer = head.is_some_and(|head| head.is_open.is_some());
+        let toggle = cx.listener(move |this, _: &gpui::ClickEvent, _, cx| match has_answer {
+            true => this.toggle_box(key, cx),
+            false => this.toggle_task(key, cx),
+        });
         let title = SharedString::from(task.title.to_owned());
         let title = div()
             .id("title")
             .flex_1()
             .min_w_0()
             // Where it is too narrow for both, the name gives way.
-            .when(boxed.is_some(), |it| it.min_w(rems(2.5)))
+            .when(head.is_some(), |it| it.min_w(rems(2.5)))
             .truncate()
             .child(title.clone())
             .tooltip(title_tooltip(title));
@@ -433,27 +441,42 @@ impl ChatView {
         let state = task.state.map(|it| div().flex_none().text_xs().text_color(color).child(it.name()));
         let texts = texts_with_state(title, name, state);
         let sign = match task.state {
+            _ if head.is_some_and(|head| head.is_working) => loader(12., theme.accent).into_any_element(),
             Some(State::Working) => loader(12., color).into_any_element(),
             state => state.map_or_else(todo_icon, sign).xsmall().text_color(color).into_any_element(),
         };
         // There is nothing to unfold before Hermes said what it calls the task.
-        let is_open = task.task.map(|_| unfolded.is_some());
+        let can_click = task.task.is_some();
+        let is_open = match head {
+            Some(head) => head.is_open,
+            None => can_click.then_some(unfolded.is_some()),
+        };
         let row = step_row(("task", key), sign, [texts], is_open, theme)
             .text_sm()
-            .when(is_open.is_some(), |row| row.on_click(toggle));
+            // Without an answer, it has no chevron, but still shows the task.
+            .when(can_click && is_open.is_none(), |row| {
+                row.cursor_pointer().hover(|style| style.bg(theme.hover))
+            })
+            .when(can_click, |row| row.on_click(toggle));
         let details = unfolded.map(|it| self.task_details(key, task, it, theme, cx));
-        let Some((button, space)) = boxed else {
+        let Some(Head { space, .. }) = head else {
             return div()
                 .child(row)
                 .children(details.map(|it| box_below(theme).child(it)))
                 .into_any_element();
         };
+        let button = Button::new(("task-details", key))
+            .xsmall()
+            .ghost()
+            .icon(Icon::new(IconName::Info).text_color(theme.muted))
+            .tooltip("Task details")
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_task(key, cx)));
         // The row has a space of its own around it.
         let row = div().px(space - rems(0.5)).flex().items_center().gap_1().child(row.flex_1().min_w_0());
         // It is in a box already, so it only has a line above it.
         let details = details
             .map(|it| div().mt_1().px(space).pt_3().pb_2().border_t_1().border_color(theme.border).child(it));
-        div().child(row.child(button)).children(details).into_any_element()
+        div().child(row.child(beside_text().child(button))).children(details).into_any_element()
     }
 
     /// All about the task as it is now, or as the row has it as long as Hermes says no more.

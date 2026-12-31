@@ -123,6 +123,11 @@ impl Item {
         }
     }
 
+    /// Whether a turn stopped at it.
+    pub fn is_failure(&self) -> bool {
+        matches!(self, Self::Failure(_) | Self::Error(_) | Self::Refused { .. })
+    }
+
     /// Whether it began a turn, whoever wrote it.
     pub fn is_message(&self) -> bool {
         matches!(self, Self::User(_) | Self::Said(_) | Self::Letter(_))

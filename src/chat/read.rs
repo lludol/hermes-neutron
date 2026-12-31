@@ -59,6 +59,7 @@ impl ChatView {
     pub fn preview(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.loading == Loading::Busy && self.transcript.entries().is_empty() {
             self.replace_rows(page, cx);
+            self.open_needed_box(cx);
         }
     }
 
@@ -190,7 +191,7 @@ impl ChatView {
             self.shown = None;
             self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         }
-        self.last_phase = (self.transcript.phase, self.transcript.lost.is_some());
+        self.last_phase = self.phase();
         self.open_needed_box(cx);
         self.find_origin(cx);
         self.tick(cx);
@@ -298,6 +299,8 @@ impl ChatView {
                         });
                         // What was read before can be the rest of a box.
                         this.remeasure_box(count, cx);
+                        this.open_needed_box(cx);
+                        this.show_head(cx);
                         this.find_origin(cx);
                         // The user may have asked for them again, long after the search ended.
                         this.search_again(cx);
@@ -337,7 +340,10 @@ impl ChatView {
                 if this.transcript.phase == Phase::Idle {
                     this.transcript.is_stale = false;
                     match page {
-                        Ok(page) => this.replace_rows(page, cx),
+                        Ok(page) => {
+                            this.replace_rows(page, cx);
+                            this.open_needed_box(cx);
+                        }
                         Err(error) => this.loading = Loading::Failed(error.to_string().into()),
                     }
                 }

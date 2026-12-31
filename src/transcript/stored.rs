@@ -111,10 +111,13 @@ impl Transcript {
     fn entries_of(&mut self, row: &Value, reader: &mut Reader, calls: &mut Calls) -> Vec<Entry> {
         calls.follow(row);
         let mut quote = quote(row);
+        let time = row["timestamp"].as_f64();
         let mut entry = |item| {
             let is_question = matches!(item, Item::User(_) | Item::Said(_));
             let quote = quote.take_if(|_| is_question);
-            Entry { row: row["row_id"].as_i64(), quote, ..self.entry(calls.place(item)) }
+            let entry = Entry { row: row["row_id"].as_i64(), quote, ..self.entry(calls.place(item)) };
+            self.set_time(entry.key, time);
+            entry
         };
         let mut entries: Vec<_> = reader.read(row).into_iter().map(&mut entry).collect();
         if let Some(first) = entries.first_mut() {

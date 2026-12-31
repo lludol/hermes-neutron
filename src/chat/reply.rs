@@ -85,6 +85,11 @@ impl ChatView {
         Some(Clipboard::new(("copy-message", entry.key)).tooltip("Copy").value(text))
     }
 
+    /// The words of a message of the user, which the menu of its bubble copies.
+    pub(super) fn menu_copy(&self, index: usize) -> Option<String> {
+        copy_text(&self.transcript.entries().get(index)?.item, false)
+    }
+
     fn reply_to(&mut self, key: u64, window: &mut Window, cx: &mut Context<Self>) {
         let entry = self.transcript.entries().iter().find(|entry| entry.key == key);
         let Some(quote) = entry.and_then(Quote::of).filter(|_| self.can_reply()) else { return };

@@ -306,7 +306,7 @@ pub struct ChatView {
     formatting: Option<Instant>,
     ticking: Option<Task<()>>,
     /// What Hermes did when the messages were drawn last, and whether a turn was lost.
-    last_phase: (Phase, bool),
+    last_phase: (Phase, bool, bool),
     loading: Loading,
     /// Whether Hermes says something else about it.
     doubt: doubt::Doubt,
@@ -524,7 +524,7 @@ impl ChatView {
             messages,
             formatting: None,
             ticking: None,
-            last_phase: (Phase::Idle, false),
+            last_phase: (Phase::Idle, false, false),
             loading: Loading::Busy,
             doubt: doubt::Doubt::default(),
             goes_on: false,
@@ -927,6 +927,7 @@ impl ChatView {
         }
         let (edits, mut updated) = edits(changes);
         let count = self.transcript.entries().len();
+        let added = edits.iter().map(|edit| if let Edit::Append(new) = edit { *new } else { 0 }).sum();
         let moved = edits.iter().map(|edit| match edit {
             Edit::Append(new) => count.saturating_sub(*new),
             Edit::Insert(index) | Edit::Remove(index) => *index,
@@ -966,6 +967,12 @@ impl ChatView {
         });
         moved.into_iter().for_each(|index| self.remeasure_box_above(index, cx));
         self.open_needed_box(cx);
+        // The next turn can have started already, which then is the last one.
+        for index in count.saturating_sub(added)..count {
+            if self.transcript.entries()[index].item.is_failure() {
+                self.open_box(index, cx);
+            }
+        }
         if self.transcript.phase != Phase::Working {
             self.is_stopping = false;
         }
@@ -982,12 +989,17 @@ impl ChatView {
         self.repair(cx);
         self.tick(cx);
         self.search_again(cx);
-        // The buttons of the last message depend on what Hermes does.
-        let phase = (self.transcript.phase, self.transcript.lost.is_some());
+        // The buttons of the last message and the head of a closed box depend on what Hermes does.
+        let phase = self.phase();
         if std::mem::replace(&mut self.last_phase, phase) != phase {
             self.redraw(cx);
         }
         cx.notify();
+    }
+
+    /// What the messages show of what Hermes does.
+    fn phase(&self) -> (Phase, bool, bool) {
+        (self.transcript.phase, self.transcript.lost.is_some(), self.transcript.works_on_last())
     }
 
     fn is_live(&self) -> bool {

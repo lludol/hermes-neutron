@@ -92,6 +92,15 @@ impl Event {
     }
 }
 
+/// Why a turn needs the user.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Need {
+    Answer(RequestId),
+    /// Hermes may not have finished it.
+    Lost,
+    Failure,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     User(String),
@@ -224,6 +233,8 @@ impl Begun {
 pub struct Transcript {
     entries: Vec<Entry>,
     next_key: u64,
+    /// When the entry with this key was written, in seconds since the Unix epoch, as far as that is known.
+    times: HashMap<u64, f64>,
     pub phase: Phase,
     pub prompts: Vec<Prompt>,
     pub queued: VecDeque<Queued>,
@@ -304,6 +315,25 @@ impl Transcript {
         &self.entries
     }
 
+    /// When the entry with this key was written.
+    pub fn time_of(&self, key: u64) -> Option<f64> {
+        self.times.get(&key).copied()
+    }
+
+    fn set_time(&mut self, key: u64, time: Option<f64>) {
+        match time.filter(|it| *it > 0.) {
+            Some(time) => _ = self.times.insert(key, time),
+            None => _ = self.times.remove(&key),
+        }
+    }
+
+    /// Whether no later text of Hermes belongs to the turn of the entry at this index.
+    pub fn is_last_text(&self, index: usize) -> bool {
+        let later = self.entries.iter().skip(index + 1);
+        let mut turn = later.take_while(|it| !it.is_start && !it.item.is_message());
+        !turn.any(|it| matches!(it.item, Item::Assistant(_)))
+    }
+
     /// The entry that Hermes writes in now, whose text can end anywhere.
     pub fn open_reply(&self) -> Option<u64> {
         let index = self.segment.as_ref()?.entry?;
@@ -316,6 +346,8 @@ impl Transcript {
             self.push(item);
         }
         self.entries.iter_mut().skip(first).take(1).for_each(|entry| entry.is_start = true);
+        let keys: Vec<_> = self.entries.iter().skip(first).map(|entry| entry.key).collect();
+        keys.into_iter().for_each(|key| self.set_time(key, Some(result.at)));
         result.shown = Some(self.next_key);
     }
 
@@ -780,7 +812,7 @@ impl Transcript {
 
     /// Whether the chat stopped at an error.
     pub fn has_failed(&self) -> bool {
-        matches!(self.end(), Some((_, Item::Failure(_) | Item::Error(_) | Item::Refused { .. })))
+        self.end().is_some_and(|(_, item)| item.is_failure())
     }
 
     /// The key of the entry that the chat stopped at, and the provider that didn't answer, if Hermes says which.
@@ -936,10 +968,23 @@ impl Transcript {
         self.prompts.retain(|it| it.id != *prompt);
     }
 
-    /// Whether Hermes works on the turn that the last entry belongs to, or waits for the user in it, or that turn failed.
-    pub fn needs_last(&self) -> bool {
-        let is_working = self.phase == Phase::Working && !self.begins;
-        is_working || !self.prompts.is_empty() || self.lost.is_some() || self.has_failed()
+    /// Whether Hermes works on the turn that the last entry belongs to, and doesn't wait for the user in it.
+    pub fn works_on_last(&self) -> bool {
+        let waits = !self.prompts.is_empty() || self.lost.is_some();
+        self.phase == Phase::Working && !self.begins && !waits
+    }
+
+    /// Why the last turn needs the user, with the place of an entry of it.
+    pub fn need(&self) -> Option<(usize, Need)> {
+        let last = self.entries.len().checked_sub(1).filter(|_| !self.begins);
+        let waits = match (self.prompts.first(), &self.lost) {
+            (Some(prompt), _) => Some(Need::Answer(prompt.id.clone())),
+            (None, Some(_)) => Some(Need::Lost),
+            (None, None) => None,
+        };
+        let failed =
+            || self.end().filter(|(_, item)| item.is_failure()).map(|(index, _)| (index, Need::Failure));
+        last.zip(waits).or_else(failed)
     }
 
     /// The questions for this computer that wait.
@@ -1344,6 +1389,8 @@ impl Transcript {
 
     fn entry(&mut self, item: Item) -> Entry {
         self.next_key += 1;
+        // What comes live is from now. A stored row and a result have their own time.
+        self.times.insert(self.next_key, now());
         Entry { key: self.next_key, item, row: None, quote: None, is_start: false }
     }
 }
@@ -1507,6 +1554,48 @@ mod tests {
         let all =
             [Item::User("One".into()), assistant("Two"), note, Item::User("Three".into()), assistant("Four")];
         assert_eq!(items(&chat), all);
+    }
+
+    #[test]
+    fn a_message_has_the_time_of_its_row_or_of_now() {
+        let times = |chat: &Transcript| {
+            chat.entries().iter().map(|entry| chat.time_of(entry.key)).collect::<Vec<_>>()
+        };
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            json!({"role": "user", "text": "One", "timestamp": 5.5}),
+            json!({"role": "assistant", "text": "Two"}),
+        ]);
+        chat.prepend(&[json!({"role": "assistant", "text": "Zero", "timestamp": 2.})]);
+        assert_eq!(times(&chat), [Some(2.), Some(5.5), None]);
+
+        let before = now();
+        chat.send(&"a".into(), "Three".into(), before);
+        chat.apply(&event("message.start", json!({"turn_id": "t"})));
+        chat.apply(&delta(1, 0, "Four"));
+        let live = &times(&chat)[3..];
+        assert!(live.len() == 2 && live.iter().all(|time| time.is_some_and(|time| time >= before)));
+    }
+
+    #[test]
+    fn only_the_last_text_of_a_turn_has_the_row_of_buttons() {
+        let row = |role: &str, text: &str| json!({"role": role, "text": text});
+        let tool = json!({"role": "tool", "name": "terminal", "tool_call_id": "a", "content": "{}"});
+        let mut chat = Transcript::default();
+        chat.replace(&[
+            row("user", "Go"),
+            row("assistant", "I look"),
+            tool,
+            row("assistant", "Found it"),
+            row("user", "Thanks"),
+            row("assistant", "Sure"),
+            // Nothing of the same turn comes after its answer.
+            row("assistant", "And one more"),
+        ]);
+        let entries = chat.entries().iter().enumerate();
+        let texts = entries.filter(|(_, entry)| matches!(entry.item, Item::Assistant(_)));
+        let lasts: Vec<_> = texts.map(|(index, _)| chat.is_last_text(index)).collect();
+        assert_eq!(lasts, [false, true, true, true]);
     }
 
     /// A turn with a thought, a tool call between two parts of the reply, and its end.
