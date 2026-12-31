@@ -1,6 +1,7 @@
 //! Finds the files that messages name. Hermes sends a file as a `MEDIA:/path` line, and a message of the
 //! user names its files as `@file:path` and `@image:path`.
 
+use crate::drawings;
 use std::borrow::Cow;
 
 /// Without a line for each of these, a stored message says that an image was there.
@@ -78,9 +79,15 @@ pub fn split_blocks(text: &str) -> Vec<&str> {
     let mut fence = Fence::default();
     let (mut start, mut end) = (0, 0);
     let (mut is_after_blank, mut is_after_title) = (false, false);
+    let mut formula_end = None;
     for line in text.split_inclusive('\n') {
-        let is_code = fence.0.is_some();
-        fence.covers(line);
+        let is_code = fence.0.is_some() || formula_end.is_some();
+        if fence.0.is_none() {
+            formula_end = drawings::formula_end(line, formula_end);
+        }
+        if formula_end.is_none() {
+            fence.covers(line);
+        }
         if line.trim().is_empty() {
             is_after_blank = !is_code;
         } else {
@@ -623,6 +630,18 @@ mod tests {
     }
 
     #[test]
+    fn a_formula_stays_in_one_block() {
+        let words = "word ".repeat(400);
+        for (start, end) in [("$$", "$$"), ("\\[", "\\]")] {
+            let formula = format!("{start}\na = b\n\n# c\n{end}\n\n");
+            let text = format!("{words}\n\n{formula}{words}\n\nEnd");
+            let blocks = split_blocks(&text);
+            assert!(blocks.len() > 1 && blocks.iter().any(|block| block.contains(&formula)), "{blocks:?}");
+            assert_eq!(blocks.concat(), text);
+        }
+    }
+
+    #[test]
     fn code_can_hold_shorter_fences() {
         let words = "word ".repeat(200);
         let text = format!("````md\n```\n{words}\n```\n\n{words}\n````\n\nEnd");
@@ -698,6 +717,10 @@ mod tests {
     /// The signs of this file.
     const MARKS: &[&str] = &[
         "MEDIA:",
+        "$$",
+        "\n$$\n",
+        "\n\\[",
+        "\\]\n",
         "MEDIA:/srv/a.png",
         "MEDIA:`/srv/my a.png`",
         "MEDIA:~/é.pdf",

@@ -10,6 +10,7 @@ mod config;
 mod context;
 mod device;
 mod dm;
+mod drawings;
 mod effect;
 mod failure;
 mod files;
@@ -83,6 +84,7 @@ fn main() {
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
             highlight::init(cx);
+            drawings::init(cx);
             preferences::Preferences::init(cx);
             cx.set_app_identity("hermes-neutron", "Hermes");
             if !is_alone {

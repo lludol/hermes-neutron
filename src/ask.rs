@@ -1,7 +1,7 @@
 //! What the app asks in a dialog: whether something that can't be taken back is meant, and for a name. It also opens
 //! those that only explain something.
 
-use gpui::{App, Entity, SharedString, Window, div, prelude::*};
+use gpui::{App, Entity, Pixels, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{
     WindowExt,
     button::{Button, ButtonVariants},
@@ -85,6 +85,26 @@ pub fn show<V: Render>(
     cx: &mut App,
 ) {
     show_until(title, content, |_| {}, window, cx);
+}
+
+/// The same for something that needs as much space as there is.
+pub fn show_large<V: Render>(
+    title: impl Into<SharedString>,
+    content: Entity<V>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let title = title.into();
+    window.open_dialog(cx, move |dialog, window, _| {
+        let title = div().text_xl().child(title.clone());
+        let dialog = dialog.centered().close_button(false).p_6().title(title).w(large_width(window));
+        dialog.child(content.clone())
+    });
+}
+
+/// How wide such a dialog is.
+pub fn large_width(window: &Window) -> Pixels {
+    window.viewport_size().width * 0.92
 }
 
 /// The same for something to fill in. It calls `closed` if the user closes it without one of its buttons.

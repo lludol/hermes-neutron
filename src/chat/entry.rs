@@ -3,6 +3,7 @@
 use super::{Buttons, ChatView, boxed, card, code, column, user_message};
 use crate::{
     ago::{moment, time_of_day, user_zone},
+    drawings::{self, Drawn},
     find::Searched,
     highlight::{self, Colors},
     lazy::{Heights, LazyColumn},
@@ -55,7 +56,7 @@ pub struct Reply {
 }
 
 pub enum ReplyPart {
-    Text { text: String, state: Entity<TextViewState>, colors: Rc<Colors> },
+    Text { text: String, state: Entity<TextViewState>, colors: Rc<Colors>, drawn: Rc<Drawn> },
     File(String),
     Remote(String),
 }
@@ -243,8 +244,8 @@ impl ChatView {
                     };
                     let is_text = |index: usize| matches!(parts[index], ReplyPart::Text { .. });
                     let block = match &parts[index] {
-                        ReplyPart::Text { state, colors, .. } => {
-                            reply_text(state, colors, theme, window, cx).into_any_element()
+                        ReplyPart::Text { state, colors, drawn, .. } => {
+                            reply_text(state, colors, drawn, theme, window, cx).into_any_element()
                         }
                         ReplyPart::File(path) => file(path, false),
                         ReplyPart::Remote(url) => file(url, true),
@@ -438,7 +439,7 @@ impl ChatView {
         key: u64,
         text: &str,
         theme: Theme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // The newest line, which moves while Hermes thinks.
@@ -457,7 +458,7 @@ impl ChatView {
                         .border_color(theme.border)
                         .text_color(theme.muted)
                         .child(
-                            TextView::markdown(("thought", key), text.trim().to_owned())
+                            drawings::markdown(format!("thought-{key}").into(), text.trim(), window, cx)
                                 .style(theme.markdown(theme.muted, window)),
                         ),
                 )
@@ -550,8 +551,10 @@ pub(super) fn texts_with_state(title: Stateful<Div>, name: Option<Div>, state: O
 pub(super) fn text_column(reply: &Reply, theme: Theme) -> LazyColumn {
     let parts = Rc::clone(&reply.parts);
     LazyColumn::new(reply.heights.clone(), move |index, window, cx| {
-        let ReplyPart::Text { state, colors, .. } = &parts[index] else { return div().into_any_element() };
-        let text = reply_text(state, colors, theme, window, cx);
+        let ReplyPart::Text { state, colors, drawn, .. } = &parts[index] else {
+            return div().into_any_element();
+        };
+        let text = reply_text(state, colors, drawn, theme, window, cx);
         // As much as between the paragraphs of one text.
         div().w_full().when(index > 0, |it| it.pt(rems(0.75))).child(text).into_any_element()
     })
@@ -561,6 +564,7 @@ pub(super) fn text_column(reply: &Reply, theme: Theme) -> LazyColumn {
 pub fn reply_text(
     state: &Entity<TextViewState>,
     colors: &Colors,
+    drawn: &Drawn,
     theme: Theme,
     window: &Window,
     cx: &gpui::App,
@@ -568,14 +572,21 @@ pub fn reply_text(
     TextView::new(state)
         .style(theme.markdown(theme.text, window).with_code_block(code_block_with_button()))
         .shared_code_block_highlighter(colors.painter(cx))
-        .code_block_actions(|block, _, _| code_block_button(Clipboard::new("copy").value(block.code())))
+        .code_block_actions(|block, _, cx| {
+            let copy = Clipboard::new("copy").value(block.code());
+            let buttons = div().flex().items_center().children(drawings::code_button(block, cx));
+            code_block_button(buttons.child(copy))
+        })
+        .markdown_extensions(drawn.extensions(cx))
 }
 
 impl Reply {
     /// Whether some of it is still formatted in the background.
     pub(super) fn is_parsing(&self, cx: &gpui::App) -> bool {
-        let is_parsing =
-            |part: &ReplyPart| matches!(part, ReplyPart::Text { state, .. } if state.read(cx).is_parsing());
+        let is_parsing = |part: &ReplyPart| match part {
+            ReplyPart::Text { state, drawn, .. } => state.read(cx).is_parsing() || drawn.is_waiting(),
+            _ => false,
+        };
         self.parts.iter().any(is_parsing)
     }
 
@@ -599,22 +610,25 @@ impl Reply {
         let mut heights = self.heights.borrow_mut();
         heights.resize(parts.len());
         let parts = parts.into_iter().enumerate().map(|(index, part)| match (part, old.get(index)) {
-            (Part::Text(text), Some(ReplyPart::Text { text: old, state, colors })) => {
+            (Part::Text(text), Some(ReplyPart::Text { text: old, state, colors, drawn })) => {
                 if text != *old {
+                    let text = drawn.prepare(&text, cx);
                     state.update(cx, |state, cx| state.set_text(&text, cx));
                     heights.forget(index);
                 }
-                ReplyPart::Text { text, state: state.clone(), colors: colors.clone() }
+                ReplyPart::Text { text, state: state.clone(), colors: colors.clone(), drawn: drawn.clone() }
             }
             (part, _) => {
                 heights.forget(index);
                 match part {
                     Part::Text(text) => {
-                        let state = cx.new(|cx| TextViewState::markdown(&text, cx));
+                        let drawn = Rc::new(Drawn::default());
+                        let shown = drawn.prepare(&text, cx);
+                        let state = cx.new(|cx| TextViewState::markdown(&shown, cx));
                         // Long code is formatted in the background, and then has another height.
                         cx.observe(&state, |_, _, cx| cx.notify()).detach();
                         let colors = Rc::new(Colors::new(&state));
-                        ReplyPart::Text { text, state, colors }
+                        ReplyPart::Text { text, state, colors, drawn }
                     }
                     Part::File(path) => ReplyPart::File(path),
                     Part::Remote(url) => ReplyPart::Remote(url),

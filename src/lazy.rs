@@ -1,5 +1,6 @@
 //! A column that only lays out the blocks in view, for replies that are much taller than the window.
 
+use crate::drawings;
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Display, Element, ElementId, FlexDirection, GlobalElementId,
     InspectorElementId, LayoutId, Pixels, Style, Window, point, px, relative, size,
@@ -80,6 +81,7 @@ impl LazyColumn {
         cx: &mut App,
     ) -> (AnyElement, Pixels) {
         let mut block = (self.render)(index, window, cx);
+        drawings::set_column(width);
         let space = size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
         let height = block.layout_as_root(space, window, cx).height;
         (block, height)
