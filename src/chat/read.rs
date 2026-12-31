@@ -135,6 +135,7 @@ impl ChatView {
             self.context_read(&snapshot, &page.rows, cx);
         }
         self.subscription = subscription.map(Arc::new);
+        self.connecting.looked();
         self.look_after(&snapshot, cx);
         if goes_on {
             return self.take_new(&snapshot, if missed.is_empty() { events } else { missed }, cx);
@@ -172,7 +173,7 @@ impl ChatView {
         for event in std::mem::take(&mut self.early) {
             if event.session_id == self.session_id && (event.seq > last_seq || event.is_uncounted()) {
                 self.remember(&event);
-                if self.hear_side(&event, cx) {
+                if self.hear_side(&event, cx) || self.hear_warning(&event, cx) {
                     continue;
                 }
                 self.follow_work(&event, cx);
@@ -193,6 +194,7 @@ impl ChatView {
             self.scroller.update(cx, |scroller, cx| scroller.reset(count, cx));
         }
         self.last_phase = self.phase();
+        self.follow_connecting();
         self.open_needed_box(cx);
         self.find_origin(cx);
         self.tick(cx);

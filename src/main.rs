@@ -62,6 +62,7 @@ mod todo;
 mod transcript;
 mod usage;
 mod voice;
+mod warnings;
 mod words;
 mod work;
 mod workspace;

@@ -1,6 +1,6 @@
 //! What Hermes asks the user, as its gateway sends it, and what an answer to an approval has.
 
-use super::{list, one_line, string};
+use super::{connection::Connection, list, one_line, string};
 use crate::{
     device,
     effect::{self, Fact},
@@ -48,6 +48,8 @@ pub enum PromptKind {
         /// It is to see the screen, and to use the mouse and the keyboard.
         is_screen: bool,
     },
+    /// Hermes wants to connect apps, or to install something.
+    Connection(Box<Connection>),
 }
 
 /// What Hermes wants to change in a file, or in several.
@@ -114,6 +116,25 @@ pub enum Secret {
 impl Prompt {
     pub fn is_command(&self) -> bool {
         matches!(self.kind, PromptKind::Command { .. })
+    }
+
+    pub fn connection(&self) -> Option<&Connection> {
+        match &self.kind {
+            PromptKind::Connection(connection) => Some(connection),
+            _ => None,
+        }
+    }
+
+    /// Whether Hermes waits for the user. It can also work on what the user agreed to.
+    pub fn needs_user(&self) -> bool {
+        self.connection().is_none_or(Connection::needs_user)
+    }
+
+    /// Reads what Hermes wants to connect. It is the same after the event as in the state of the chat.
+    pub(super) fn parse_connection(value: &Value) -> Option<Self> {
+        let (id, connection) = Connection::parse(value)?;
+        let kind = PromptKind::Connection(Box::new(connection));
+        Some(Self { id, generation: 0, kind, choices: Vec::new() })
     }
 
     /// Reads a request of the gateway, unless it is one that this app leaves to others.
