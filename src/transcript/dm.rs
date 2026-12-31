@@ -1,11 +1,12 @@
 //! Brings the messages between agents and their answers together. An agent sends a message with a tool, and Hermes tells
 //! the chat about the answer later, in a notice of its own.
 
-use super::{Item, Transcript, notice};
+use super::{Item, Transcript, notice, stored::news, string};
 use crate::{
     dm::{self, Asked, End, Letter},
     routines::saved::Call,
 };
+use serde_json::Value;
 use std::collections::HashMap;
 
 /// The notice about processes that ended and may have an answer, as one line like any other notice.
@@ -17,6 +18,15 @@ pub struct Ended {
     ends: Vec<End>,
     /// All of it stands with the messages that it answers.
     pub is_matched: bool,
+    /// The keys of the entries of these messages, once that is so.
+    pub messages: Vec<u64>,
+}
+
+impl Ended {
+    /// Whether it is about the same processes. All else can differ once the chat is read again.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.ends == other.ends
+    }
 }
 
 /// What Hermes wrote for its model, as what it really is. Without a known form, it stays the `item` about it.
@@ -30,7 +40,17 @@ pub(super) fn of_hermes(item: Item, text: &str) -> Item {
         _ => return item,
     };
     let Some(ends) = dm::ends(text).filter(|ends| ends.iter().any(End::is_answer)) else { return item };
-    Item::Ended(Box::new(Ended { line: line.clone(), whole: whole.clone(), ends, is_matched: false }))
+    let (line, whole) = (line.clone(), whole.clone());
+    Item::Ended(Box::new(Ended { line, whole, ends, is_matched: false, messages: Vec::new() }))
+}
+
+/// A stored row of the user about which Hermes says nothing at all, although it wrote it: exactly its notice about
+/// processes that ended. What a person wrote has the name under which it was sent.
+pub(super) fn unnamed_notice(row: &Value, text: &str) -> Option<Item> {
+    let known = &row["display_metadata"];
+    let is_unnamed = known.is_null() || known.as_object().is_some_and(serde_json::Map::is_empty);
+    let is_notice = is_unnamed && string(row, "role") == "user" && dm::ends(text).is_some();
+    is_notice.then(|| of_hermes(news(text), text))
 }
 
 impl Transcript {
@@ -54,6 +74,7 @@ impl Transcript {
             }
             let ends = ended.ends.clone();
             let mut is_matched = true;
+            let mut messages = Vec::new();
             for end in ends {
                 let place = match asked.get(&end.process).map(Vec::as_slice) {
                     Some([place]) => *place,
@@ -64,15 +85,16 @@ impl Transcript {
                 };
                 let Some(message) = self.entries[place].item.asked_mut() else { continue };
                 let before = message.clone();
-                is_matched &= message.take(&end.output);
+                is_matched &= message.take(&end);
                 if *message != before {
                     changed.push(place);
                 }
+                messages.push(self.entries[place].key);
             }
             if let Item::Ended(ended) = &mut self.entries[index].item
                 && is_matched
             {
-                ended.is_matched = true;
+                (ended.is_matched, ended.messages) = (true, messages);
                 changed.push(index);
             }
         }
@@ -174,13 +196,13 @@ mod tests {
     use crate::{
         dm::{
             State,
-            tests::{ack, args, notice as ended, replied},
+            tests::{ack, args, notice as ended, peer_notice, replied},
         },
         random,
         transcript::tests::{event, items, reply},
     };
     use proptest::prelude::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     /// What Hermes stores of a message to `garden`.
     fn sent(id: &str) -> Value {
@@ -257,6 +279,62 @@ mod tests {
         assert_eq!((states(&chat), matched(&chat)), (vec![Some(State::Answered(1, 1))], vec![false]));
     }
 
+    const DONE: &str = "completed normally (exit code 0)";
+
+    /// How the app stores what nobody says anything about.
+    fn unnamed(text: &str) -> Value {
+        json!({"role": "user", "text": text})
+    }
+
+    #[test]
+    fn a_reply_in_plain_words_goes_to_its_message() {
+        let row = unnamed(&peer_notice("p1", DONE, "Yes, it arrived.\n"));
+        let one = chat(&[("c1", "p1")], std::slice::from_ref(&row));
+        assert_eq!((states(&one), matched(&one)), (vec![Some(State::Answered(1, 1))], vec![true]));
+        assert_eq!(one.entries()[0].item.asked().unwrap().answers()[0].text, "Yes, it arrived.");
+        let Item::Ended(ended) = &one.entries()[1].item else { panic!() };
+        assert_eq!(ended.messages, [one.entries()[0].key]);
+        let failed = unnamed(&peer_notice("p1", "exited (exit code 1)", "Peer 'shed': No route"));
+        assert_eq!(states(&chat(&[("c1", "p1")], &[failed])), [Some(State::Answered(0, 1))]);
+        // No message is for it, or two are.
+        for asked in [&[("c1", "p2")][..], &[("c1", "p1"), ("c2", "p1")], &[]] {
+            let chat = chat(asked, std::slice::from_ref(&row));
+            assert_eq!(
+                (states(&chat), matched(&chat)),
+                (vec![Some(State::Waiting); asked.len()], vec![false])
+            );
+        }
+    }
+
+    #[test]
+    fn a_notice_without_a_name_is_not_the_users() {
+        let build = ended("p1", "Built").replace("python dm_delivery.py --run", "make");
+        let is_users = |row: Value| {
+            let chat = chat(&[], &[row]);
+            let is_question = chat.last_question().is_some();
+            assert_eq!(is_question, chat.count_questions() == 1);
+            is_question
+        };
+        for text in [&build, &peer_notice("p1", DONE, "Yes"), &format!("{build}\n")] {
+            assert!(!is_users(unnamed(text)), "{text}");
+            assert!(!is_users(json!({"role": "user", "text": text, "display_metadata": {}})));
+            // A person has pasted it.
+            let known = json!({"submission_id": "a"});
+            assert!(is_users(json!({"role": "user", "text": text, "display_metadata": known})), "{text}");
+            assert!(
+                is_users(unnamed(&format!("Look:\n{text}"))) && is_users(unnamed(&format!("{text}\nWhy?")))
+            );
+        }
+        // It looks the same while it is live.
+        let start = |id: Value| {
+            let mut chat = Transcript::default();
+            chat.apply(&event("message.start", json!({"user_text": build, "user_submission_id": id})));
+            items(&chat)
+        };
+        assert_eq!(start(Value::Null), items(&chat(&[], &[unnamed(&build)])));
+        assert_eq!(start(json!("a")), [Item::Said(build.clone())]);
+    }
+
     #[test]
     fn a_late_answer_changes_the_row() {
         let mut chat = chat(&[("c1", "p1")], &[]);
@@ -320,7 +398,7 @@ mod tests {
             "[IMPORTANT: Background process ", "p2 completed (exit code 0).\n", "Command: ", "\nOutput:\n", "Reply from @"]),
             is_told: bool) {
             prop_assume!(!text.trim().is_empty());
-            let row = if is_told { told(&text) } else { json!({"role": "user", "text": text}) };
+            let row = if is_told { told(&text) } else { unnamed(&text) };
             let chat = chat(&[("c1", "p1")], &[row]);
             prop_assert_eq!(states(&chat), vec![Some(State::Waiting)]);
             prop_assert!(!matched(&chat).contains(&true));

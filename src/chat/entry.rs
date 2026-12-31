@@ -69,9 +69,7 @@ pub(super) struct Question {
 impl ChatView {
     /// The next entry below this one that is drawn. Its space depends on what is above it.
     pub(super) fn below(&self, index: usize, cx: &gpui::App) -> Option<usize> {
-        let shows_steps = Preferences::of(cx).shows_steps;
-        let mut entries = self.transcript.entries().iter().enumerate().skip(index + 1);
-        entries.find(|(_, entry)| is_shown(&entry.item, shows_steps)).map(|(index, _)| index)
+        (index + 1..self.transcript.entries().len()).find(|index| self.is_shown(*index, cx))
     }
 
     /// Starts to format the replies that are seen first. Long ones are formatted in the background, and
@@ -183,7 +181,7 @@ impl ChatView {
         let place = self.boxed(index, cx);
         let is_hidden = place.is_some_and(|(place, is_folded)| is_folded && index > place.head);
         let is_narrow = self.sizes.width.is_some_and(|it| it < NARROW.to_pixels(window.rem_size()));
-        if is_hidden || !is_shown(&entry.item, shows_steps) {
+        if is_hidden || !self.is_shown(index, cx) {
             let older = if index == 0 { self.older_failure(theme, cx) } else { None };
             return column().children(older).into_any_element();
         }
@@ -266,6 +264,9 @@ impl ChatView {
                 let content = content.when(has_box, |it| it.gap_2());
                 content.children(row).children(saved).children(handed).children(asked).into_any_element()
             }
+            Item::Ended(_) if let Some((_, is_folded)) = place => {
+                self.came_back(index, !is_folded, boxed::padding(is_narrow), theme, window, cx)
+            }
             Item::Notice(_) | Item::News { .. } | Item::Ended(_) => {
                 let (line, whole) = match &entry.item {
                     Item::News { line, whole } => (line, whole),
@@ -279,7 +280,9 @@ impl ChatView {
             }
             Item::Letter(letter) => {
                 let letter = letter.clone();
-                self.letter(key, &letter, theme, cx).into_any_element()
+                let head = self.head(index, boxed::padding(is_narrow), cx);
+                let is_open = place.is_some_and(|(_, is_folded)| !is_folded);
+                self.letter(key, &letter, is_open, head, theme, cx)
             }
             Item::Task(notice) => {
                 let head = self.head(index, boxed::padding(is_narrow), cx);
@@ -301,11 +304,14 @@ impl ChatView {
         let entries = self.transcript.entries();
         let is_line = |item: &Item| is_step(item) && item.saved().is_none();
         let is_line_here = is_line(&entries[index].item);
-        let above = entries[..index].iter().rposition(|entry| is_shown(&entry.item, shows_steps));
+        let above = (0..index).rfind(|index| self.is_shown(*index, cx));
         let is_in_box = place.is_some_and(|(place, _)| index != place.first);
-        let is_after_box = !is_in_box && above.is_some_and(|above| self.boxed(above, cx).is_some());
+        let box_above = above.and_then(|above| self.boxed(above, cx)).filter(|_| !is_in_box);
+        let is_after_box = box_above.is_some();
+        let is_after_frame = box_above.is_some_and(|it| self.is_framed(it));
         let is_after_line = above.is_some_and(|above| is_line(&entries[above].item)) && !is_after_box;
-        let is_question = entries[index].item.is_message();
+        let frame = place.filter(|place| self.is_framed(*place));
+        let is_question = entries[index].item.is_message() && place.is_none();
         let is_asked_open = match &entries[index].item {
             Item::Tool(tool) => self.open_asked.contains(tool.id()),
             _ => false,
@@ -313,7 +319,7 @@ impl ChatView {
         let is_unfolded = self.expanded.contains(&key) || self.tasks.is_unfolded(key) || is_asked_open;
         let has_row = match &entries[index].item {
             Item::Assistant(_) => self.transcript.is_last_text(index),
-            Item::Letter(_) => true,
+            Item::Letter(_) => frame.is_some(),
             _ => false,
         };
         let actions = has_row.then(|| self.answer_row(index, key, theme, cx));
@@ -325,12 +331,15 @@ impl ChatView {
             }
             false => content,
         };
-        if let Some((place, is_folded)) = place {
+        if let Some((place, is_folded)) = frame {
             let is_head = index <= place.head;
             let is_last = index == if is_folded { place.head } else { place.last };
             let space = boxed::padding(is_narrow);
             let content = match is_head {
-                true => div().py_1().child(content),
+                true => {
+                    let actions = actions.map(|it| it.px(space));
+                    div().group("answer").py_1().child(content).children(actions)
+                }
                 false => div()
                     .group("answer")
                     .px(space)
@@ -358,7 +367,7 @@ impl ChatView {
             .when(actions.is_some(), |it| it.pb_1())
             // Each question starts a new part of the chat.
             .when(is_question && !is_after_line, |it| it.pt_3())
-            .when(!is_question && is_after_box, |it| it.pt_2())
+            .when(!is_question && is_after_frame, |it| it.pt_2())
             // A row with a box below it is still one of the list, but not a box without its row.
             .when((!is_step(&entries[index].item) || !shows_steps && !is_line_here) && is_after_line, |it| {
                 it.pt_3()

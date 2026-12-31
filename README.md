@@ -12,17 +12,30 @@ This is an unofficial client. It is not made or endorsed by Nous Research.
 
 Because I am pissed off by slow and buggy Electron web apps.
 
-And because I use maybe 10% of the features of the Hermes desktop app. I don't need the other 90%, and I don't want to pay for them with lag and bugs.
+And because I used maybe 10% of the features of the Hermes desktop app, and didn't want to pay for the rest with lag and bugs.
 
-So this is the 10% that I use, with no browser inside. It is written in Rust with [GPUI](https://github.com/zed-industries/gpui), the UI framework of the Zed editor, which draws on the GPU.
+It began as that 10%. By now it does nearly all that I do with Hermes every day, still with no browser inside. It is written in Rust with [GPUI](https://github.com/zed-industries/gpui), the UI framework of the Zed editor, which draws on the GPU.
 
 ## What it can do
 
+- **Your agents as a team.** Each one has a permanent chat and a photo, and can be pinned to the bar at the left. Tell one to coordinate, and see whom it asked and what came back.
+- **A calm chat.** What agents say to each other, and the news about tasks that ended, are one line each until you click.
+- **Tasks on the kanban board**, followed live in the chat that handed them out.
+- **Go back to any message** that you wrote, and run the chat again from there.
+- **Several machines and several chats side by side**, with groups, routines, one inbox, a terminal and your usage.
+
+In detail:
+
 | | |
 |---|---|
-| **Agents** | The one permanent chat of each agent on a page of its own, with its photo, the last message and what it does now, from all machines. Pin agents to the bar at the left. Start over with an agent: its chat moves to the archived chats. See in a chat what an agent asked the others and what they answered (needs Hermes 1.1.2) |
-| **Chats** | Write, queue, edit and retry messages, go back to an earlier one and run the chat again from there, reply to a certain one, copy a whole message, see when each was written, change the last waiting message or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages. Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings. Answer questions and permissions, and see the change of a file before you allow it (needs Hermes 1.1.2). Several chats side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
-| **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. See each task that the chat hands out on the kanban board as a row that says how it is now, and how it ended, with its result, files and comments one click away. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
+| **Agents** | The one permanent chat of each agent on a page of its own, with its photo, the last message and what it does now, from all machines. Pin agents to the bar at the left. Start over with an agent: its chat moves to the archived chats (needs Hermes 1.1.2) |
+| **Agents among themselves** | See whom an agent asked, what it wrote, whether there is an answer yet, and the answer, also from an agent on another machine. A message from another agent and the reply to it are one line until you click, and open by themselves only if they need you |
+| **Kanban tasks** | See each task that a chat hands out as a row that says how it is now. When it ends, the notice and what Hermes says about it are one box, closed until you click. The whole result, files, comments, the tasks before it and the chat that worked on it are one click away |
+| **Chats** | Several side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
+| **Messages** | Write, queue, edit and retry them, reply to a certain one, copy a whole one, and see when each was written. Go back to an earlier one and run the chat again from there. Change the last waiting message, or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages |
+| **Files and voice** | Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
+| **Questions and permissions** | Answer them in the chat, and see the change of a file before you allow it (needs Hermes 1.1.2) |
+| **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
 | **Groups** | Talk with agents of several machines, also of those without a public address that Hermes has saved (needs Hermes 1.1.2), `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
@@ -37,8 +50,8 @@ As of Hermes 1.1.1. Both talk to the same Hermes, so you can use them side by si
 
 | | Here | Only in the official app |
 |---|---|---|
-| **Agents** | Their permanent chats, pins, and what they write to each other | Making and changing agents, their photos, and sections for them |
-| **Chats** | Nearly all | Branching a chat, tasks in the background, suggested messages, undoing changes of files |
+| **Agents** | Their permanent chats, pins, starting over, and what they write to each other | Making and changing agents, their photos, and sections for them |
+| **Chats** | Nearly all | Branching a chat, asking for another answer to the same message, tasks in the background, suggested messages, undoing changes of files |
 | **Groups** | Nearly all | Choosing who leads and how agents are asked. Agents of other machines can't be added or removed later in either app |
 | **Inbox and routines** | All that I use | |
 | **Usage** | Tokens, prices, plans, OpenRouter | Billing of Nous |

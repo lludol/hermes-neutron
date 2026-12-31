@@ -46,6 +46,15 @@ impl Letter {
             text: text.to_owned(),
         })
     }
+
+    pub fn line(&self) -> &str {
+        first_line(&self.text)
+    }
+}
+
+/// The first line of a text that has something on it.
+pub fn first_line(text: &str) -> &str {
+    text.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default()
 }
 
 /// What came back from one agent.
@@ -148,7 +157,7 @@ impl Asked {
 
     /// The first line of the message.
     pub fn line(&self) -> &str {
-        self.message.lines().map(str::trim).find(|line| !line.is_empty()).unwrap_or_default()
+        first_line(&self.message)
     }
 
     /// What isn't known is missing.
@@ -170,8 +179,8 @@ impl Asked {
     }
 
     /// Takes the answer from what the process wrote. Returns whether it could be read.
-    pub fn take(&mut self, output: &str) -> bool {
-        let Some(mut answers) = answers(output) else { return false };
+    pub fn take(&mut self, end: &End) -> bool {
+        let Some(mut answers) = end.answers() else { return false };
         answers.extend(self.failed.iter().cloned());
         self.answers = Some(answers);
         true
@@ -194,8 +203,8 @@ fn handle(text: &str) -> String {
     text.trim_start_matches('@').trim().to_owned()
 }
 
-/// Reads what the process wrote that waited: `bots/dm_delivery.py`, `bots/dm_coordination.py`, and for another machine
-/// the plain words of `_wait_reply_main`. Hermes says so if it has cut the start of it, and then nothing is certain.
+/// Reads what the process wrote that waited: `bots/dm_delivery.py`, `bots/dm_coordination.py`, and the words of
+/// `_wait_reply_main` for an agent that the official app reaches. Hermes says so if it has cut the start of it, and then nothing is certain.
 fn answers(output: &str) -> Option<Vec<Answer>> {
     let output = output.trim();
     if let Ok(said) = serde_json::from_str::<Value>(output) {
@@ -238,17 +247,55 @@ fn answer(said: &Value) -> Option<Answer> {
     }
 }
 
+/// Whether a command brings a message to another machine and waits there for the reply: `_delivery_command` in
+/// `bots/dm_delivery.py`, with `hermes peer dm` as the way.
+fn is_peer(command: &str) -> bool {
+    let Some((runner, rest)) = command.split_once(" --run-delivery ") else { return false };
+    let Some((before, target)) = rest.trim_end().rsplit_once(" peer dm ") else { return false };
+    // The path is in quotes if it has spaces.
+    let is_runner = runner.trim_end_matches('\'').ends_with("/dm_delivery.py");
+    let has_target = !target.is_empty() && !target.contains(char::is_whitespace);
+    is_runner && has_target && format!(" {before}").contains(" stdin ")
+}
+
+/// What `hermes peer dm` wrote. If it worked, that is the reply in plain words, whatever these look like, unless it says
+/// that none comes: `_peer_dm` in `hermes_cli/subcommands/peer.py`.
+fn peer_answers(code: i64, output: &str) -> Option<Vec<Answer>> {
+    let output = output.trim();
+    let one =
+        |text: &str, is_reply| Some(vec![Answer { to: String::new(), text: text.to_owned(), is_reply }]);
+    if code != 0 {
+        // The runner itself says as JSON why it failed.
+        let known = answers(output).filter(|all| all.iter().all(|it| !it.is_reply));
+        return known
+            .or_else(|| one(if output.is_empty() { "It ended without a reply." } else { output }, false));
+    }
+    let is_queued = output.starts_with("Peer '")
+        && output.contains("' has its Bot Chat open, so the message went into that chat (session ")
+        && output.ends_with("The reply cannot come back on this call. Do NOT resend.");
+    if output.is_empty() { None } else { one(output, !is_queued && output != "(no reply)") }
+}
+
 /// The end of a process in the background, as Hermes tells the chat that started it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct End {
     pub process: String,
     pub output: String,
+    /// The exit code, if it asked an agent on another machine.
+    peer: Option<i64>,
 }
 
 impl End {
     /// Whether it can be the answer to a message, by its form. Any command can say the same.
     pub fn is_answer(&self) -> bool {
-        answers(&self.output).is_some()
+        self.answers().is_some()
+    }
+
+    fn answers(&self) -> Option<Vec<Answer>> {
+        match self.peer {
+            Some(code) => peer_answers(code, &self.output),
+            None => answers(&self.output),
+        }
     }
 }
 
@@ -285,7 +332,8 @@ pub fn ends(text: &str) -> Option<Vec<End>> {
 fn end(text: &str) -> Option<End> {
     let (head, rest) = text.strip_prefix(ONE)?.strip_suffix(']')?.split_once('\n')?;
     let (process, how) = head.split_once(' ')?;
-    if process.is_empty() || !how.contains(" (exit code ") || !how.ends_with(").") {
+    let (_, code) = how.strip_suffix(").")?.rsplit_once(" (exit code ")?;
+    if process.is_empty() {
         return None;
     }
     // Who started it can be before the command.
@@ -293,8 +341,11 @@ fn end(text: &str) -> Option<End> {
         Some(command) => command,
         None => rest.split_once('\n')?.1.strip_prefix("Command: ")?,
     };
-    let output = command.split_once("\nOutput:\n")?.1;
-    Some(End { process: process.to_owned(), output: output.to_owned() })
+    let (command, output) = command.split_once("\nOutput:\n")?;
+    // A signal can stand behind the code.
+    let code = code.split(',').next().and_then(|code| code.parse().ok());
+    let peer = code.filter(|_| is_peer(command));
+    Some(End { process: process.to_owned(), output: output.to_owned(), peer })
 }
 
 #[cfg(test)]
@@ -323,6 +374,20 @@ pub mod tests {
             "[IMPORTANT: Background process {process} completed normally (exit code 0).\n\
              Command: python dm_delivery.py --run\nOutput:\n{output}]"
         )
+    }
+
+    /// The same for an agent on another machine. `how` is how it ended, with the exit code.
+    pub fn peer_notice(process: &str, how: &str, output: &str) -> String {
+        format!(
+            "[IMPORTANT: Background process {process} {how}.\nCommand: /opt/hermes/.venv/bin/python \
+             /opt/hermes/bots/dm_delivery.py --run-delivery --author '{{\"id\":\"bot:0123/garden\",\"name\":\"garden\",\"is_bot\":true}}' \
+             stdin /tmp/dm-x.txt /opt/hermes/.venv/bin/hermes -p default peer dm shed-server\nOutput:\n{output}]"
+        )
+    }
+
+    /// What a process has written that ended well.
+    fn wrote(output: &str) -> End {
+        End { process: "p".into(), output: output.into(), peer: None }
     }
 
     fn asked(target: &str) -> Asked {
@@ -408,7 +473,7 @@ pub mod tests {
     fn reads_what_came_back() {
         let after = |target: &str, ack: Value, output: &str| {
             let mut asked = asked(target).answered(&ack).unwrap();
-            assert!(asked.take(output), "{output}");
+            assert!(asked.take(&wrote(output)), "{output}");
             (asked.state().unwrap(), asked.answers().iter().map(|it| it.text.clone()).collect::<Vec<_>>())
         };
         assert_eq!(
@@ -447,6 +512,51 @@ pub mod tests {
     }
 
     #[test]
+    fn reads_the_plain_words_of_another_machine() {
+        const OK: &str = "completed normally (exit code 0)";
+        let read = |text: &str| {
+            let ends = ends(text).unwrap();
+            let answers = ends[0].answers()?;
+            assert_eq!(answers.len(), 1);
+            Some((answers[0].text.clone(), answers[0].is_reply))
+        };
+        let after = |how: &str, output: &str| read(&peer_notice("p1", how, output));
+        let is = |text: &str, is_reply| Some((text.to_owned(), is_reply));
+        assert_eq!(after(OK, "Yes, it arrived.\n"), is("Yes, it arrived.", true));
+        // It can look like anything.
+        for text in
+            [r#"{"status": "failed", "error": "No"}"#, "[]", "Delivery to @a failed: No", "One]\n\ntwo"]
+        {
+            assert_eq!(after(OK, text), is(text, true));
+        }
+        assert_eq!(after(OK, " \n"), None);
+        assert_eq!(after(OK, "(no reply)\n"), is("(no reply)", false));
+        let queued = "Peer 'shed' has its Bot Chat open, so the message went into that chat (session s1) and is \
+            answered there. The reply cannot come back on this call. Do NOT resend.";
+        assert_eq!(after(OK, queued), is(queued, false));
+        // It failed, also if the words could be a reply.
+        let failed = "exited (exit code 1)";
+        assert_eq!(after(failed, "Peer 'shed': No route"), is("Peer 'shed': No route", false));
+        assert_eq!(after(failed, &replied("Yes")).map(|it| it.1), Some(false));
+        assert_eq!(after(failed, r#"{"error": "No authority", "reason": "x"}"#), is("No authority", false));
+        let killed = "terminated by Hermes (exit code -15, SIGTERM)";
+        assert_eq!(after(killed, ""), is("It ended without a reply.", false));
+        assert_eq!(after("marked lost (exit code ?)", "Yes"), None);
+        // Another command says nothing about a reply.
+        let text = peer_notice("p1", OK, "Yes");
+        for (part, other) in [
+            ("dm_delivery.py", "delivery.py"),
+            (" --run-delivery", " --wait-reply"),
+            (" peer dm ", " peer run "),
+            (" peer dm shed-server", ""),
+            (" stdin ", " query-file "),
+            ("shed-server", "shed-server && ls"),
+        ] {
+            assert_eq!(read(&text.replace(part, other)), None, "{other}");
+        }
+    }
+
+    #[test]
     fn what_is_cut_or_strange_is_no_answer() {
         let cut = format!(
             "...(first 90 characters cut — process(action=\"log\", session_id=\"p\") has the full output)\n{}",
@@ -465,7 +575,7 @@ pub mod tests {
         ];
         for output in strange {
             let mut asked = asked("garden").answered(&ack("p")).unwrap();
-            assert!(!asked.take(output), "{output}");
+            assert!(!asked.take(&wrote(output)), "{output}");
             assert_eq!(asked.state(), Some(State::Waiting));
         }
     }
@@ -508,7 +618,8 @@ pub mod tests {
         #[test]
         fn any_text_can_be_read(text in random::text(&["Message from 🤖 ", " (@", "garden", "): ", "[no reply needed] ",
             ONE, "p1 completed (exit code 0).\n", "Command: ", "\nOutput:\n", "]\n\n", "[IMPORTANT: 2 background \
-            processes completed. ", "Reply from @", "...(first "])) {
+            processes completed. ", "Reply from @", "...(first ",
+            "/dm_delivery.py --run-delivery ", " stdin ", " peer dm "])) {
             if let Some(letter) = Letter::parse(&text) {
                 // Only the signature and the mark are left out.
                 prop_assert!(text.trim_end().ends_with(&letter.text));
@@ -517,6 +628,7 @@ pub mod tests {
             }
             for end in ends(&text).unwrap_or_default() {
                 prop_assert!(text.contains(&end.output) && text.contains(&end.process));
+                end.answers();
             }
             answers(&text);
         }
@@ -531,6 +643,18 @@ pub mod tests {
             } else if !name.contains(" (@") {
                 let letter = letter.unwrap();
                 prop_assert_eq!((letter.name, letter.handle, &*letter.text), (name, handle, whole));
+            }
+        }
+
+        #[test]
+        fn a_plain_reply_is_whole(output in random::text(&["]", "\nOutput:\n", "Command: ", "]\n\n", "{\"error\": \"x\"}", "Peer '"]), code in 0..3i64) {
+            let text = peer_notice("p1", &format!("exited (exit code {code})"), &output);
+            let answers = ends(&text).unwrap()[0].answers();
+            let whole = output.trim();
+            if code == 0 {
+                prop_assert_eq!(answers.as_ref().map(|it| &*it[0].text), Some(whole).filter(|it| !it.is_empty()));
+            } else {
+                prop_assert!(answers.unwrap().iter().all(|it| !it.is_reply));
             }
         }
 
