@@ -3304,6 +3304,7 @@ dependencies = [
  "ttf-parser",
  "unicode-normalization",
  "ureq",
+ "url",
  "uuid",
 ]
 
