@@ -1,5 +1,7 @@
 // A fake Hermes with made-up chats, for the screenshots. It only answers what they need.
 // Run it with `bun screenshots/hermes.js`, and sign in to http://127.0.0.1:18700 as "demo" with "demo".
+import { crc32, deflateSync } from "node:zlib";
+
 const now = () => Date.now() / 1000;
 const MINUTE = 60, HOUR = 60 * MINUTE, DAY = 24 * HOUR;
 
@@ -7,7 +9,7 @@ const PINNED = ["Ideas for the garden", "Review the pricing page"];
 
 // Title, profile, age, tag, and what Hermes does in it.
 const CHATS = [
-  ["Speed up the search page", "work", 2 * MINUTE, "doing"],
+  ["Faster search", "work", 2 * MINUTE, "doing"],
   ["Weekly report draft", "work", 4 * MINUTE, "doing", "working"],
   ["Book the train to Lisbon", "personal", 9 * MINUTE, "waiting", "waiting"],
   ["Compare electric bikes", "research", 25 * MINUTE],
@@ -34,7 +36,7 @@ const CHATS = [
 
 // Name, profile, folder, and the chats in it.
 const PROJECTS = [
-  ["Shop", "work", "/srv/shop", ["Speed up the search page", "Review the pricing page", "Fix the flaky login test"]],
+  ["Shop", "work", "/srv/shop", ["Faster search", "Review the pricing page", "Fix the flaky login test"]],
   ["Home server", "server", "/srv/home", ["Clean up old Docker images", "Why is the nightly backup slow?", "Renew the TLS certificates",
     "Watch disk space on the NAS"]],
   ["Blog", "work", "/srv/blog", ["Move the blog to static files"]],
@@ -64,14 +66,13 @@ const tool = (name, context, output) =>
   ({ role: "tool", name, context, args: {}, tool_call_id: context, content: JSON.stringify({ output, exit_code: 0 }) });
 const reply = text => ({ role: "assistant", text, row_kind: "message" });
 const ROWS = [
-  user("The search page takes two seconds to load. Can you find out why?"),
+  user("Why does the search page take two seconds?"),
   thought("The page asks the database once for each result."),
-  tool("search_files", "load_author in src/", "src/search.rs:41"),
   tool("terminal", "cargo bench search", "search  2.1 s"),
-  reply(`It asks the database for the author of **each result**, so 200 results are 201 questions. One question for all of them is enough:
+  reply(`It asks the database for the author of **each result**, so 200 results are 201 questions. One is enough:
 
 \`\`\`rust
-let ids = results.iter().map(|it| it.author_id).collect();
+let ids = author_ids(&results);
 let authors = db.authors(ids).await?;
 \`\`\``),
   user("Nice, do it. And show me the difference."),
@@ -86,10 +87,66 @@ let authors = db.authors(ids).await?;
 | Time to load | 2.1 s | 64 ms |`),
 ];
 
+// A face as a PNG of 128 by 128 pixels: hair, two eyes and a smile on a plain color.
+const face = (back, hair) => {
+  const size = 128, lines = Buffer.alloc(size * (1 + size * 3));
+  const within = (x, y, cx, cy, r) => (x - cx) ** 2 + (y - cy) ** 2 <= r * r;
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const isDark = within(x, y, 49, 68, 6) || within(x, y, 79, 68, 6) || (y > 86 && within(x, y, 64, 78, 20) && !within(x, y, 64, 74, 20));
+      const color = isDark ? 0x2b2b33 : within(x, y, 64, 72, 40) ? (y < 52 ? hair : 0xf1c9a5) : within(x, y, 64, 64, 50) ? hair : back;
+      lines.writeUIntBE(color, y * (1 + size * 3) + 1 + x * 3, 3);
+    }
+  }
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]), out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(crc32(body), body.length + 4);
+    return out;
+  };
+  // 8 bits for each of red, green and blue.
+  const head = Buffer.from([0, 0, 0, size, 0, 0, 0, size, 8, 2, 0, 0, 0]);
+  const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", deflateSync(lines)),
+    chunk("IEND", Buffer.alloc(0))]);
+  return `data:image/png;base64,${png.toString("base64")}`;
+};
+
+// The agents: profile, name, the age of the last message in their permanent chat, that message, and their face.
+const AGENTS = [
+  ["personal", "Juno", MINUTE, "Ready for Monday.", face(0x3d7a68, 0x5a3825)],
+  ["work", "Moss", 12 * MINUTE, "64 ms, and all tests pass.", face(0xc9803a, 0x26262c)],
+  ["research", "Wren", 3 * HOUR, "I saved two new papers.", face(0x6658a6, 0xd9b36a)],
+].map(([profile, name, age, preview, photo]) => ({ profile, name, age, preview, photo, chat: `bot-${profile}` }));
+
+// What the one who coordinates was told and did.
+const asked = { target: "work", message: "Time the search and test it." };
+const TALK = [
+  { ...user("Message from 🤖 Wren (@research): I saved two new papers."), at: 3 * HOUR },
+  { ...reply("Thanks, I'll show them to the user later."), at: 3 * HOUR },
+  { ...user("We show the new search on Monday. Is it ready?"), at: 8 * MINUTE },
+  { role: "tool", name: "message_agent", context: asked.target, args: asked, labels: [], tool_call_id: "ask-1", at: 7 * MINUTE,
+    content: JSON.stringify({ status: "queued", delivery_id: "d-1", to: "@work", process_id: "proc_1", reply_delivery: "notification" }) },
+  { ...reply("I asked Moss to check it. I'll tell you what comes back."), at: 7 * MINUTE },
+  { ...user(`[IMPORTANT: Background process proc_1 completed normally (exit code 0).
+Command: /srv/hermes/venv/bin/python /srv/hermes/bots/dm_delivery.py --run-delivery live /tmp/dm
+Output:
+${JSON.stringify({ outcome: "@work answered.", status: "settled", delivery_id: "d-1",
+    reply: "The page loads in **64 ms** now, and all tests pass. The login test failed once last week, so I keep an eye on it." })}]`),
+    display_kind: "process_complete", display_metadata: { display_text: "Background Process Finished: dm_delivery.py" }, at: 2 * MINUTE },
+  { ...reply(`Yes, it is ready for Monday.
+
+- **Speed:** the page loads in 64 ms, down from 2.1 s.
+- **Tests:** all of them pass.
+- **To watch:** the login test failed once last week. Moss keeps an eye on it.
+
+Shall I write a short note for the team?`), at: MINUTE },
+].map(({ at, ...row }, index) => ({ ...row, row_id: index + 1, timestamp: now() - at }));
+
 // A group whose tab is behind that of the chat.
 const MEMBERS = ["work", "research", "personal"].map(profile =>
   ({ member_id: profile, profile, handle: profile, target: { kind: "local", profile } }));
-const GROUP = { room_id: "demo-group", name: "Release of the shop", profile: "work", members: MEMBERS, authority_gateway_id: "demo",
+const GROUP = { room_id: "demo-group", name: "Shop release", profile: "work", members: MEMBERS, authority_gateway_id: "demo",
   authority_epoch: 1, revision: 1, created_at: now() - DAY, updated_at: now() - HOUR, disbanded_at: null, latest_seq: 0 };
 
 const MODEL = { model: "claude-sonnet-5-6", provider: "anthropic" };
@@ -102,9 +159,15 @@ const methods = {
   "session.resume": ({ session_id }) => ({ ...state, session_id, subscription_id: session_id }),
   "session.detach": () => ({}),
   "session.transcript": ({ session_id }) =>
-    ({ session_id, rows: session_id === CHATS[0].id ? ROWS : [], next_cursor: null }),
+    ({ session_id, rows: session_id === CHATS[0].id ? ROWS : session_id === AGENTS[0].chat ? TALK : [], next_cursor: null }),
   "session.active_list": ({ profile }) => ({ sessions: CHATS.filter(chat => chat.profile === profile)
     .map(({ id, status }) => ({ id, session_key: id, status })) }),
+  "profiles.list": () => ({ profiles: AGENTS.map(({ profile, name, age, preview, chat }) => ({ name: profile, display_name: name,
+    has_avatar: true, canonical_session: { id: chat, resolved_id: chat, preview, last_active: now() - age } })) }),
+  "profiles.get_asset": ({ name }) => {
+    const { photo } = AGENTS.find(agent => agent.profile === name);
+    return { found: true, mime: "image/png", size: photo.length, data: photo };
+  },
   "projects.list": ({ profile }) => ({ active_id: null, projects: PROJECTS.filter(project => project[1] === profile)
     .map(([name, , path]) => ({ id: name, slug: name, name, primary_path: path, archived: false, folders: [{ path }] })) }),
   "inbox.list": ({ profile }) => {
