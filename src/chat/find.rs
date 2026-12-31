@@ -66,7 +66,7 @@ impl Searched for ChatView {
     }
 
     fn scroll_to(&mut self, place: ListOffset, cx: &mut Context<Self>) {
-        self.open_box(place.item_ix, cx);
+        self.reveal(place.item_ix, cx);
         self.scroller.update(cx, |scroller, cx| scroller.scroll_to_offset(place, cx));
     }
 

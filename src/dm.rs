@@ -13,6 +13,9 @@ use std::iter;
 /// What Hermes puts after the signature if nobody waits for an answer: `NO_REPLY_MARKER` in `bots/roster_probe.py`.
 const NO_REPLY: &str = "[no reply needed] ";
 
+/// What is after the handle if a routine sent the message. Then an empty line comes, and the text.
+const BY_ROUTINE: &str = "), sent by a routine, nobody reads your reply here:";
+
 /// A message that another agent wrote.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Letter {
@@ -21,21 +24,27 @@ pub struct Letter {
     /// What to write to it with. One of another machine can have that behind an `@`.
     pub handle: String,
     pub text: String,
+    /// A routine sent it, and nobody reads the reply there. So what the agent writes is for the user.
+    pub is_from_routine: bool,
 }
 
 impl Letter {
-    /// Reads `Message from 🤖 NAME (@handle): `, which Hermes puts before the message. The name can have brackets too.
+    /// Reads `Message from 🤖 NAME (@handle): `, which Hermes puts before the message, or the longer line of a routine. The
+    /// name can have brackets too.
     pub fn parse(text: &str) -> Option<Self> {
         let signed = text.trim_start().strip_prefix("Message from 🤖 ")?;
         let line = signed.lines().next()?;
-        let (name, handle, end) = line.match_indices(" (@").find_map(|(place, mark)| {
+        let has_space = signed[line.len()..].starts_with("\n\n");
+        let (name, handle, end, is_from_routine) = line.match_indices(" (@").find_map(|(place, mark)| {
             let start = place + mark.len();
-            let length =
-                line[start..].find("): ").or_else(|| line[start..].strip_suffix("):").map(str::len))?;
+            let rest = &line[start..];
+            let of_routine = rest.strip_suffix(BY_ROUTINE).filter(|_| has_space).map(str::len);
+            let length = rest.find("): ").or_else(|| rest.strip_suffix("):").map(str::len)).or(of_routine)?;
             let handle = &line[start..start + length];
             let is_handle = |it: char| it.is_ascii_alphanumeric() || matches!(it, '_' | '-' | '@');
             let is_right = !handle.is_empty() && handle.chars().all(is_handle);
-            is_right.then_some((&line[..place], handle, start + length + "):".len()))
+            let end = if of_routine == Some(length) { line.len() } else { start + length + "):".len() };
+            is_right.then_some((&line[..place], handle, end, of_routine == Some(length)))
         })?;
         let text = signed[end..].trim_start_matches(' ');
         let text = text.strip_prefix(NO_REPLY).unwrap_or(text).trim();
@@ -44,6 +53,7 @@ impl Letter {
             name: name.trim().to_owned(),
             handle: handle.to_owned(),
             text: text.to_owned(),
+            is_from_routine,
         })
     }
 
@@ -425,6 +435,50 @@ pub mod tests {
     }
 
     #[test]
+    fn reads_a_message_that_a_routine_sent() {
+        let letter =
+            |text: &str| Letter::parse(text).map(|it| (it.name, it.handle, it.text, it.is_from_routine));
+        let is = |name: &str, handle: &str, text: &str, is_from_routine: bool| {
+            Some((name.into(), handle.into(), text.into(), is_from_routine))
+        };
+        let head = "Message from 🤖 Moss (@garden), sent by a routine, nobody reads your reply here:";
+        assert_eq!(letter(&format!("{head}\n\nHi\n\nyou")), is("Moss", "garden", "Hi\n\nyou", true));
+        let far = format!("Message from 🤖 A (@b c) (@hermes@shed-2{BY_ROUTINE}\n\nHi");
+        assert_eq!(letter(&far), is("A (@b c)", "hermes@shed-2", "Hi", true));
+        // It has no mark for a missing reply, so this is what the agent wrote.
+        assert_eq!(
+            letter(&format!("{head}\n\n[no reply needed] Hi")),
+            is("Moss", "garden", "[no reply needed] Hi", true)
+        );
+        // An agent can write the same words itself, and then waits for the reply.
+        assert_eq!(
+            letter(
+                "Message from 🤖 Moss (@garden): It was sent by a routine, nobody reads your reply here:\n\nHi"
+            ),
+            is("Moss", "garden", "It was sent by a routine, nobody reads your reply here:\n\nHi", false)
+        );
+        for text in [
+            head.to_owned(),
+            format!("{head}\n\n"),
+            format!("{head} Hi"),
+            format!("{head}\nHi"),
+            format!("{head}\n \nHi"),
+            format!("{head} \n\nHi"),
+            format!("I got: {head}\n\nHi"),
+            format!("{}\n\nHi", head.replace("nobody", "somebody")),
+            format!("{}\n\nHi", head.replace("), sent", ") sent")),
+            format!("{}\n\nHi", head.replace(", nobody", ",\nnobody")),
+            format!("{}\n\nHi", head.replace("@garden", "@")),
+            format!("{}\n\nHi", head.replace("@garden", "@a b")),
+            format!("{}\n\nHi", head.replace("Moss", "")),
+            format!("{}\n\nHi", head.replace("🤖 ", "")),
+            format!("{}\n\nHi", head.replace("here:", "here.")),
+        ] {
+            assert_eq!(letter(&text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn reads_whom_an_agent_asked() {
         let one = asked(" @Garden, kitchen,garden,, ");
         assert_eq!(
@@ -616,14 +670,15 @@ pub mod tests {
 
     proptest! {
         #[test]
-        fn any_text_can_be_read(text in random::text(&["Message from 🤖 ", " (@", "garden", "): ", "[no reply needed] ",
+        fn any_text_can_be_read(text in random::text(&["Message from 🤖 ", " (@", "garden", "): ", BY_ROUTINE, "\n\n", "[no reply needed] ",
             ONE, "p1 completed (exit code 0).\n", "Command: ", "\nOutput:\n", "]\n\n", "[IMPORTANT: 2 background \
             processes completed. ", "Reply from @", "...(first ",
             "/dm_delivery.py --run-delivery ", " stdin ", " peer dm "])) {
             if let Some(letter) = Letter::parse(&text) {
                 // Only the signature and the mark are left out.
                 prop_assert!(text.trim_end().ends_with(&letter.text));
-                let signature = format!("{} (@{}):", letter.name, letter.handle);
+                let end = if letter.is_from_routine { BY_ROUTINE } else { "):" };
+                let signature = format!("{} (@{}{end}", letter.name, letter.handle);
                 prop_assert!(text.contains(&signature));
             }
             for end in ends(&text).unwrap_or_default() {
@@ -631,6 +686,14 @@ pub mod tests {
                 end.answers();
             }
             answers(&text);
+        }
+
+        #[test]
+        fn a_message_of_a_routine_is_whole(name in "[A-Za-zé🌿 (]{0,12}", handle in "[A-Za-z0-9_-]{1,8}", body in random::text(&["): ", " (@x): ", BY_ROUTINE, "\n\n"])) {
+            let name = format!("M{name}s");
+            let letter = Letter::parse(&format!("Message from 🤖 {name} (@{handle}{BY_ROUTINE}\n\n{body}"));
+            let is = |text: &str| Letter { name, handle, text: text.to_owned(), is_from_routine: true };
+            prop_assert_eq!(letter, Some(body.trim()).filter(|it| !it.is_empty()).map(is));
         }
 
         #[test]

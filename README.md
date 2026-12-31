@@ -19,7 +19,7 @@ It began as that 10%. By now it does nearly all that I do with Hermes every day,
 ## What it can do
 
 - **Your agents as a team.** Each one has a permanent chat and a photo, and can be pinned to the bar at the left. Tell one to coordinate, and see whom it asked and what came back.
-- **A calm chat.** What agents say to each other, and the news about tasks that ended, are one line each until you click.
+- **A calm chat.** What agents say to each other is one line until you click. What they write to you, such as after a task has ended, is there to read.
 - **Tasks on the kanban board**, followed live in the chat that handed them out.
 - **Go back to any message** that you wrote, and run the chat again from there.
 - **Several machines and several chats side by side**, with groups, routines, one inbox, a terminal and your usage.
@@ -29,8 +29,8 @@ In detail:
 | | |
 |---|---|
 | **Agents** | The one permanent chat of each agent on a page of its own, with its photo, the last message and what it does now, from all machines. Pin agents to the bar at the left. Start over with an agent: its chat moves to the archived chats (needs Hermes 1.1.2) |
-| **Agents among themselves** | See whom an agent asked, what it wrote, whether there is an answer yet, and the answer, also from an agent on another machine. A message from another agent and the reply to it are one line until you click, and open by themselves only if they need you |
-| **Kanban tasks** | See each task that a chat hands out as a row that says how it is now. When it ends, the notice and what Hermes says about it are one box, closed until you click. The whole result, files, comments, the tasks before it and the chat that worked on it are one click away |
+| **Agents among themselves** | See whom an agent asked, what it wrote, whether there is an answer yet, and the answer, also from an agent on another machine. A message from another agent and the reply to it are one line until you click, and open by themselves only if they need you. If a routine sent the message, you see the reply at once, since it is for you |
+| **Kanban tasks** | See each task that a chat hands out as a row that says how it is now. When it ends, the notice and what Hermes says about it are one box, which a click folds. The whole result, files, comments, the tasks before it and the chat that worked on it are one click away |
 | **Chats** | Several side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **Diagrams and formulas** | Mermaid diagrams are drawn in the colors of the app, also while Hermes writes and in groups. Click one to see it large, or show its code. Formulas in LaTeX are drawn between the words or on a line of their own, and notes, tips and warnings are colored boxes |
 | **Messages** | Write, queue, edit and retry them, reply to a certain one, copy a whole one, and see when each was written. The pointer on a link shows where it really leads. Go back to an earlier one and run the chat again from there. Change the last waiting message, or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. One quiet line says what Hermes learned after a turn, or that the model changed. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages |
