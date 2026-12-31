@@ -29,19 +29,44 @@ printf demo | gnome-keyring-daemon --unlock --components=secrets --foreground >/
 python3 "$here/portal.py" "$2" &
 bun "$here/hermes.js" &
 sleep 1.5
-"$here/../target/release/hermes-neutron" 2>/dev/null &
+app="$here/../target/release/hermes-neutron"
+
+# The first launch takes over the machine of .env, and makes its id. The files below need it.
+"$app" 2>/dev/null &
+first=$!
+settings=$XDG_CONFIG_HOME/hermes-neutron state=$XDG_STATE_HOME/hermes-neutron
+for _ in $(seq 100); do
+    [ -s "$settings/machines.json" ] && break
+    sleep 0.1
+done
+machine=$(grep -oE '"id": *"[^"]+"' "$settings/machines.json" | cut -d '"' -f 4)
+kill "$first"
+wait "$first" || true
+
+# A narrow list, so that two tiles have room. Two agents are pinned. At the left the chat of the agent that
+# coordinates, and at the right an ordinary chat, with a group in a tab behind it.
+mkdir -p "$state"
+echo 290 >"$state/sidebar-width"
+printf '[{"machine":"%s","profile":"personal","name":"Juno"},{"machine":"%s","profile":"work","name":"Moss"}]' \
+    "$machine" "$machine" >"$state/pinned-agents.json"
+agent='{"is_permanent":true,"key":{"machine":"'$machine'","profile":"personal","id":"bot-personal"},"title":"Juno"}'
+group='{"room":{"machine":"'$machine'","profile":"work","id":"demo-group"},"title":"Shop release"}'
+chat='{"key":{"machine":"'$machine'","profile":"work","id":"demo-0"},"title":"Faster search"}'
+printf '{"root":{"Tile":{"id":1,"tabs":[%s,%s],"active":0}},"active":1,"next_id":1}' "$agent" "$chat" >"$state/layout.json"
+left='{"Tile":{"id":1,"tabs":['$agent'],"active":0}}'
+right='{"Tile":{"id":2,"tabs":['$group','$chat'],"active":1}}'
+printf '{"root":{"Split":{"id":3,"axis":"Horizontal","children":[[0.5,%s],[0.5,%s]]}},"active":1,"next_id":3}' \
+    "$left" "$right" >"$state/layout-groups.json"
+
+"$app" 2>/dev/null &
 window=$(xdotool search --sync --onlyvisible --class hermes-neutron | head -n 1)
 xdotool windowmove "$window" 0 0 windowsize "$window" 2400 1600
-sleep 2
-# The page of the groups, its only group, and the chats again.
-for place in "46 156" "400 128" "46 60"; do
-    # shellcheck disable=SC2086
-    xdotool mousemove $place sleep 0.2 click 1
-    sleep 1
-done
-# The second chat below the two pinned ones and the three projects. The first one just got something new.
-xdotool mousemove 400 718 click 1
+# Without the focus, nothing counts as read.
+xdotool windowfocus "$window"
 sleep 3
+# The page of the agents.
+xdotool mousemove 46 250 click 1
+sleep 2
 # The empty part of the rail, where nothing shows up. The pointer of this screen gets no further than 1279, 1023.
 xdotool mousemove 46 900
 sleep 1
