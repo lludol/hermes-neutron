@@ -1,9 +1,12 @@
-//! The box around a notice about a task and the turn that it started. The list draws one entry at a time, so each entry
-//! draws its own part of the frame. The box is folded to its head, the notices, until the user or a need opens it.
+//! The box around a notice about a task, or a message of another agent, and the turn that it started. The list draws one
+//! entry at a time, so each entry draws its own part of the frame. The box is folded to its head, the notices or one line
+//! about the message, until the user or a need opens it.
+//!
+//! The answer of another agent is such a line too, with nothing but itself in its box, if the message that it answers is
+//! folded away.
 
 use super::{ChatKey, ChatView, entry::is_shown};
 use crate::{
-    kanban::Notice,
     preferences::Preferences,
     theme::Theme,
     transcript::{Entry, Item, Need},
@@ -18,9 +21,9 @@ const BEYOND: Rems = rems(1.);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Place {
     pub first: usize,
-    /// The last notice, which names the box.
+    /// The last notice or the message, which names the box.
     pub head: usize,
-    /// The first entry below the notices that is drawn.
+    /// The first entry below the head that is drawn.
     pub answer: Option<usize>,
     /// The last entry that is drawn, unless the box is folded.
     pub last: usize,
@@ -28,16 +31,18 @@ pub(super) struct Place {
     end: usize,
 }
 
-/// Finds the box of an entry, if it is in one. Notices that nothing stands between share a box.
+/// Finds the box of an entry, if it is in one. Notices that nothing stands between share a box, and messages of agents
+/// never do.
 fn place(entries: &[Entry], index: usize, is_shown: impl Fn(&Item) -> bool) -> Option<Place> {
     let is_task = |index: usize| matches!(entries[index].item, Item::Task(_));
+    let is_head = |index: usize| is_task(index) || matches!(entries[index].item, Item::Letter(_));
     let is_start = |index: usize| {
         let Entry { item, is_start, .. } = &entries[index];
         *is_start || item.is_message() || matches!(item, Item::News { .. } | Item::Ended(_))
     };
-    let own = (0..=index).rev().find(|it| is_task(*it) || is_start(*it)).filter(|it| is_task(*it))?;
+    let own = (0..=index).rev().find(|it| is_head(*it) || is_start(*it)).filter(|it| is_head(*it))?;
     let mut found = Place { first: own, head: own, answer: None, last: own, end: entries.len() };
-    for index in (0..own).rev() {
+    for index in (0..own).rev().take_while(|_| is_task(own)) {
         if is_task(index) {
             found.first = index;
         } else if is_start(index) || is_shown(&entries[index].item) {
@@ -45,9 +50,9 @@ fn place(entries: &[Entry], index: usize, is_shown: impl Fn(&Item) -> bool) -> O
         }
     }
     for (index, entry) in entries.iter().enumerate().skip(own + 1) {
-        if is_task(index) && found.answer.is_none() {
+        if is_task(own) && is_task(index) && found.answer.is_none() {
             (found.head, found.last) = (index, index);
-        } else if is_task(index) || is_start(index) {
+        } else if is_head(index) || is_start(index) {
             found.end = index;
             break;
         } else if is_shown(&entry.item) {
@@ -72,10 +77,10 @@ pub(super) struct Head {
 /// A box that was opened, or that the user closed although it needed them. All others are closed.
 #[derive(Clone)]
 struct Fold {
-    /// The entry of its last notice, if that is loaded.
+    /// The entry of its head, if that is loaded.
     key: Option<u64>,
     row: Option<i64>,
-    notice: Notice,
+    head: Item,
     /// What the user closed it in spite of. It is open if this is missing.
     closed: Option<Need>,
 }
@@ -130,9 +135,8 @@ impl Folds {
 
     fn set(&mut self, entry: &Entry, closed: Option<Need>) {
         self.0.retain(|fold| fold.key != Some(entry.key));
-        if let Item::Task(notice) = &entry.item {
-            let notice = (**notice).clone();
-            self.0.push(Fold { key: Some(entry.key), row: entry.row, notice, closed });
+        if matches!(entry.item, Item::Task(_) | Item::Letter(_) | Item::Ended(_)) {
+            self.0.push(Fold { key: Some(entry.key), row: entry.row, head: entry.item.clone(), closed });
         }
     }
 
@@ -141,13 +145,16 @@ impl Folds {
         self.0.iter_mut().for_each(|fold| fold.key = None);
     }
 
-    /// Finds the notices among the entries. What came live gets the number of its row only now.
+    /// Finds the heads among the entries. What came live gets the number of its row only now.
     pub(super) fn find(&mut self, entries: &[Entry]) {
         for index in 0..self.0.len() {
             let fold = &self.0[index];
             let is_same = |entry: &&Entry| {
-                let is_notice = matches!(&entry.item, Item::Task(notice) if **notice == fold.notice);
-                is_notice && (fold.row.is_none() || fold.row == entry.row) && self.get(entry.key).is_none()
+                let is_head = match (&entry.item, &fold.head) {
+                    (Item::Ended(ended), Item::Ended(known)) => ended.is_same(known),
+                    (item, head) => item == head,
+                };
+                is_head && (fold.row.is_none() || fold.row == entry.row) && self.get(entry.key).is_none()
             };
             if fold.key.is_none()
                 && let Some(entry) = entries.iter().rev().find(is_same)
@@ -163,9 +170,41 @@ impl ChatView {
     pub(super) fn boxed(&self, index: usize, cx: &App) -> Option<(Place, bool)> {
         let shows_steps = Preferences::of(cx).shows_steps;
         let entries = self.transcript.entries();
+        if matches!(entries[index].item, Item::Ended(_)) {
+            let place = Place { first: index, head: index, answer: None, last: index, end: index + 1 };
+            let is_line = self.folded_messages(index, cx).next().is_some();
+            return is_line.then(|| (place, !self.folds.is_open(entries[index].key)));
+        }
         let place = place(entries, index, |item| is_shown(item, shows_steps))?;
-        let is_folded = place.answer.is_some() && !self.folds.is_open(entries[place.head].key);
-        Some((place, is_folded))
+        // Of a message of another agent, only one line shows, also without an answer.
+        let can_fold = place.answer.is_some() || matches!(entries[place.head].item, Item::Letter(_));
+        Some((place, can_fold && !self.folds.is_open(entries[place.head].key)))
+    }
+
+    /// The messages to other agents whose answers the notice at `index` has, as far as nobody sees these messages because
+    /// they are folded away with the message of an agent.
+    pub(super) fn folded_messages(&self, index: usize, cx: &App) -> impl Iterator<Item = usize> {
+        let entries = self.transcript.entries();
+        let keys = match &entries[index].item {
+            Item::Ended(ended) => &*ended.messages,
+            _ => &[],
+        };
+        let places = keys.iter().filter_map(|key| entries.iter().position(|entry| entry.key == *key));
+        places.filter(move |place| {
+            let found = self.boxed(*place, cx);
+            found.is_some_and(|(it, is_folded)| is_folded && matches!(entries[it.head].item, Item::Letter(_)))
+        })
+    }
+
+    /// Whether there is something of an entry, unless its box is folded.
+    pub(super) fn is_shown(&self, index: usize, cx: &App) -> bool {
+        let item = &self.transcript.entries()[index].item;
+        is_shown(item, Preferences::of(cx).shows_steps) || self.folded_messages(index, cx).next().is_some()
+    }
+
+    /// Whether an entry stands in a frame. A line about agents has none.
+    pub(super) fn is_framed(&self, (place, is_folded): (Place, bool)) -> bool {
+        !is_folded || matches!(self.transcript.entries()[place.head].item, Item::Task(_))
     }
 
     /// Opens the box that an entry is in. It stays so once it has an answer, if there is none yet.
@@ -181,6 +220,8 @@ impl ChatView {
     /// Opens the box of the last turn if that needs the user, unless they closed it in spite of that.
     pub(super) fn open_needed_box(&mut self, cx: &mut Context<Self>) {
         if let Some((index, need)) = self.transcript.need()
+            // Nothing of the turn is in the line about an answer.
+            && !matches!(self.transcript.entries()[index].item, Item::Ended(_))
             && let Some((place, _)) = self.boxed(index, cx)
             && self.folds.opens_for(self.transcript.entries()[place.head].key, &need)
         {
@@ -188,7 +229,7 @@ impl ChatView {
         }
     }
 
-    /// Opens or closes the box that a notice is in, for the user.
+    /// Opens or closes the box that a notice or a message of an agent is in, for the user.
     pub(super) fn toggle_box(&mut self, key: u64, cx: &mut Context<Self>) {
         let index = self.transcript.entries().iter().position(|entry| entry.key == key);
         let Some((place, is_folded)) = index.and_then(|index| self.boxed(index, cx)) else { return };
@@ -219,7 +260,21 @@ impl ChatView {
 
     fn box_folded(&mut self, place: Place, cx: &mut Context<Self>) {
         self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(place.head..place.end, cx));
+        self.remeasure_answers(place, cx);
         self.redraw(cx);
+    }
+
+    /// The answers to messages in this box are lines of their own only while it is folded.
+    fn remeasure_answers(&self, place: Place, cx: &mut Context<Self>) {
+        let entries = self.transcript.entries();
+        let keys: Vec<_> = entries[place.first..place.end].iter().map(|entry| entry.key).collect();
+        let is_answer =
+            |item: &Item| matches!(item, Item::Ended(it) if it.messages.iter().any(|key| keys.contains(key)));
+        let answers = entries[place.end..].iter().filter(|entry| is_answer(&entry.item));
+        let answers: Vec<_> = answers.map(|entry| entry.key).collect();
+        if !answers.is_empty() {
+            self.remeasure_all(&answers, cx);
+        }
     }
 
     /// All of the box that an entry is in has another height now.
@@ -227,20 +282,19 @@ impl ChatView {
         let place = (index < self.transcript.entries().len()).then(|| self.boxed(index, cx)).flatten();
         if let Some((place, _)) = place {
             self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(place.first..place.end, cx));
+            self.remeasure_answers(place, cx);
         }
     }
 
     /// The end of a box is higher than its middle. So the entry above one that came, changed or went is measured again.
     pub(super) fn remeasure_box_above(&self, index: usize, cx: &mut Context<Self>) {
-        let shows_steps = Preferences::of(cx).shows_steps;
-        let above =
-            self.transcript.entries().iter().take(index).rposition(|it| is_shown(&it.item, shows_steps));
+        let above = (0..index.min(self.transcript.entries().len())).rfind(|it| self.is_shown(*it, cx));
         if let Some(above) = above.filter(|above| self.boxed(*above, cx).is_some()) {
             self.scroller.update(cx, |scroller, cx| scroller.remeasure_items(above..above + 1, cx));
         }
     }
 
-    /// How the notice at `index` is drawn. If a box has several, the last one names it, and says whether Hermes works.
+    /// How the notice or the message at `index` is drawn. If a box has several, the last one names it, and says whether Hermes works.
     pub(super) fn head(&self, index: usize, space: Rems, cx: &App) -> Head {
         let Some((place, is_folded)) = self.boxed(index, cx) else {
             return Head { is_open: None, is_working: false, space };
@@ -380,9 +434,99 @@ mod tests {
         // It isn't even listed.
         assert_eq!(drawn(&chat(&[task("One"), reply("Yes"), reply("Something else")]), true), "|Ha.");
         let letter = user("Message from 🤖 Moss (@moss): Is it dry?");
-        assert_eq!(drawn(&chat(&[task("One"), reply("Yes"), letter, reply("Yes")]), true), "|Ha..");
+        assert_eq!(drawn(&chat(&[task("One"), reply("Yes"), letter, reply("Yes")]), true), "|Ha|Ha");
         let news = json!({"role": "user", "text": "[A command ended]", "display_kind": "process_complete"});
         assert_eq!(drawn(&chat(&[task("One"), reply("Yes"), news, reply("Yes")]), true), "|Ha..");
+    }
+
+    fn letter(text: &str) -> Value {
+        user(&format!("Message from 🤖 Moss (@moss): {text}"))
+    }
+
+    #[test]
+    fn a_message_of_an_agent_has_the_turn_that_it_started() {
+        let rows = [
+            user("Hi"),
+            reply("Yes"),
+            letter("Dry?"),
+            tool(),
+            reply("Yes"),
+            user("Ok"),
+            tool(),
+            reply("Good"),
+        ];
+        assert_eq!(drawn(&chat(&rows), true), "..|Haa...");
+        // Each one is on its own, also without an answer, and apart from the notices.
+        assert_eq!(drawn(&chat(&[letter("One"), letter("Two"), reply("Yes")]), true), "|H|Ha");
+        assert_eq!(drawn(&chat(&[task("One"), letter("Two"), task("Two"), reply("Yes")]), true), "|H|H|Ha");
+        // What another turn wrote, or the user added, isn't in it.
+        let steer = json!({"role": "user", "text": "And red?", "display_kind": "steer"});
+        assert_eq!(drawn(&chat(&[letter("One"), tool(), steer, reply("Yes")]), true), "|Ha..");
+        assert_eq!(drawn(&chat(&[letter("One"), reply("Yes"), reply("Something else")]), true), "|Ha.");
+        let ended = user(&crate::dm::tests::notice("p1", "Built"));
+        assert_eq!(drawn(&chat(&[letter("One"), reply("Yes"), ended, reply("It is built")]), true), "|Ha..");
+        let failed = json!({"role": "assistant", "text": "It failed.", "display_kind": "failed_turn", "display_metadata": {"error": "No"}});
+        assert_eq!(drawn(&chat(&[letter("One"), failed, user("Hi")]), true), "|Ha.");
+        let mut older = chat(&[tool(), reply("Done")]);
+        older.prepend(&[letter("One"), reply("Look")]);
+        assert_eq!(drawn(&older, true), "|Haaa");
+    }
+
+    #[test]
+    fn a_live_message_of_an_agent_opens_only_for_a_need() {
+        let mut folds = Folds::default();
+        let mut open = chat(&[user("Hi"), reply("Yes")]);
+        let text = "Message from 🤖 Moss (@moss): Dry?";
+        live(&mut open, "message.start", json!({"user_text": text, "user_submission_id": "x"}));
+        writes(&mut open, "t", "I look");
+        assert_eq!((drawn(&open, true), open.works_on_last()), ("..|Ha".into(), true));
+        assert!(opened(&mut folds, &open).is_empty());
+        asks(&mut open, "p");
+        assert_eq!(opened(&mut folds, &open), [2]);
+        open.settle(&"p".into());
+        ends(&mut open, "It is");
+        // It stays open when the chat is read again, and only this one.
+        open.replace(&[
+            user("Hi"),
+            reply("Yes"),
+            letter("Wet?"),
+            reply("No"),
+            letter("Dry?"),
+            reply("It is"),
+        ]);
+        folds.forget_keys();
+        folds.find(open.entries());
+        assert_eq!(opened(&mut folds, &open), [4]);
+        // The app joins while that turn runs.
+        let mut open = chat(&[user("Hi"), letter("Dry?")]);
+        let start = Event {
+            kind: "message.start".into(),
+            payload: json!({"user_text": text, "user_submission_id": "x"}),
+            ..Event::default()
+        };
+        let writes = Event {
+            kind: "message.delta".into(),
+            payload: json!({"turn_id": "t", "segment": 1, "offset": 0, "text": "It"}),
+            ..Event::default()
+        };
+        open.join(&json!({"running": true, "pending": []}), &[start, writes], None);
+        assert_eq!((drawn(&open, true), open.works_on_last()), (".|Ha".into(), true));
+    }
+
+    #[test]
+    fn an_opened_answer_stays_open_when_the_chat_is_read_again() {
+        let ended = |process: &str| {
+            user(&crate::dm::tests::peer_notice(process, "completed normally (exit code 0)", "Yes"))
+        };
+        let rows = [ended("p1"), reply("Good"), ended("p2")];
+        let (mut folds, mut open) = (Folds::default(), chat(&rows));
+        folds.open(&open.entries()[0]);
+        open.replace(&rows);
+        folds.forget_keys();
+        folds.find(open.entries());
+        assert_eq!(opened(&mut folds, &open), [0]);
+        folds.close(&open.entries()[0], None);
+        assert!(folds.0.is_empty());
     }
 
     #[test]
@@ -616,15 +760,16 @@ mod tests {
 
     proptest! {
         /// Whatever comes in whatever order: all entries of a box name the same one, it has no gaps, begins with a
-        /// notice, and has nothing of the user.
+        /// notice or the message of an agent, and has nothing of the user.
         #[test]
-        fn boxes_are_whole(kinds in prop::collection::vec(0..8, 0..24), split in 0..24usize, shows_steps: bool) {
+        fn boxes_are_whole(kinds in prop::collection::vec(0..10, 0..24), split in 0..24usize, shows_steps: bool) {
             let rows = kinds.iter().map(|kind| match kind {
                 0 => user("Hi"),
                 1 | 2 => task("One"),
                 3 => tool(),
                 4 => json!({"role": "user", "text": "And red?", "display_kind": "steer"}),
                 5 => json!({"role": "user", "text": "Setup", "display_kind": "hidden"}),
+                6 | 7 => letter("Dry?"),
                 _ => reply("Yes"),
             });
             let rows = rows.collect::<Vec<_>>();
@@ -634,12 +779,14 @@ mod tests {
             let entries = open.entries();
             let is_seen = |item: &Item| is_shown(item, shows_steps);
             for index in 0..entries.len() {
-                let is_task = matches!(entries[index].item, Item::Task(_));
+                let is_letter = |index: usize| matches!(entries[index].item, Item::Letter(_));
                 let Some(found) = place(entries, index, is_seen) else {
-                    prop_assert!(!is_task);
+                    prop_assert!(!is_letter(index) && !matches!(entries[index].item, Item::Task(_)));
                     continue;
                 };
-                prop_assert!((found.first..found.end).contains(&index) && !entries[index].item.is_message());
+                prop_assert!((found.first..found.end).contains(&index));
+                prop_assert!(!entries[index].item.is_message() || is_letter(index) && index == found.first);
+                prop_assert!(!is_letter(found.first) || found.head == found.first);
                 prop_assert!(found.first <= found.head && found.head <= found.last && found.last < found.end);
                 prop_assert_eq!(found.answer.is_none(), found.last == found.head);
                 for other in found.first..found.end {

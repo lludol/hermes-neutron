@@ -472,9 +472,9 @@ impl Transcript {
         for event in &events[start..] {
             turn.apply(event);
         }
-        // What is open belongs to a notice only if that surely began this turn. Its message may not be stored yet.
-        let is_task = |entry: &&Entry| matches!(entry.item, Item::Task(_));
-        let last = self.entries.iter().rev().find(|entry| entry.is_start).filter(is_task);
+        // What is open belongs to a notice or a letter only if that surely began this turn. Its message may not be stored yet.
+        let has_box = |entry: &&Entry| matches!(entry.item, Item::Task(_) | Item::Letter(_));
+        let last = self.entries.iter().rev().find(|entry| entry.is_start).filter(has_box);
         self.begins = last.is_none_or(|last| turn.entries.first().is_none_or(|it| it.item != last.item));
         let known: HashSet<String> = self
             .entries

@@ -1,8 +1,11 @@
 //! Turns the stored rows of a chat into its entries, and finds out what they say about a turn that failed.
 
 use super::{
-    Entry, Item, Tool, ToolState, Transcript, dm::of_hermes, has_failed, list, one_line, plain, prompted,
-    routine::Calls, string,
+    Entry, Item, Tool, ToolState, Transcript,
+    dm::{of_hermes, unnamed_notice},
+    has_failed, list, one_line, plain, prompted,
+    routine::Calls,
+    string,
 };
 use crate::{
     dm::Letter,
@@ -334,7 +337,8 @@ pub(super) fn live_message(start: &Value) -> Option<Vec<Item>> {
     if is_late || !string(start, "display_text").is_empty() {
         return None;
     }
-    let known = json!({"submission_id": start["user_submission_id"]});
+    let id = Some(&start["user_submission_id"]).filter(|id| !id.is_null());
+    let known = id.map(|id| json!({"submission_id": id}));
     let row = json!({"role": "user", "text": with_files(string(start, "user_text"), start), "display_metadata": known});
     Some(items_of(&row).into_iter().map(said).collect()).filter(|items: &Vec<_>| !items.is_empty())
 }
@@ -367,7 +371,11 @@ fn items_of(row: &Value) -> Vec<Item> {
         return vec![Item::Notice("Earlier messages were summarized".into())];
     }
     match string(row, "display_kind") {
-        "" => {}
+        "" => {
+            if let Some(notice) = unnamed_notice(row, &text) {
+                return vec![notice];
+            }
+        }
         "hidden" => return Vec::new(),
         // What the user added while Hermes worked.
         "steer" if !text.is_empty() => return vec![Item::User(text)],
