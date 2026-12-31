@@ -171,7 +171,7 @@ impl ChatView {
             .ok();
         });
         self.marked = Some((key, timer));
-        self.open_box(item_ix, cx);
+        self.reveal(item_ix, cx);
         self.scroller.update(cx, |scroller, cx| {
             scroller.scroll_to_offset(ListOffset { item_ix, offset_in_item: px(0.) }, cx);
         });

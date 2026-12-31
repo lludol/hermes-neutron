@@ -12,13 +12,19 @@ use crate::{
     dm::{Answer, Asked, Letter, State, first_line},
     drawings,
     ids::ProfileId,
-    theme::{Theme, loader, subagent_icon, title_tooltip},
+    theme::{Theme, beside_text, loader, subagent_icon, title_tooltip},
 };
 use gpui::{
     AnyElement, App, Context, Div, FontWeight, HighlightStyle, Hsla, Rems, SharedString, StyledText, Window,
     div, prelude::*, rems,
 };
-use gpui_kit::{base::TextView, component::Sizable};
+use gpui_kit::{
+    base::TextView,
+    component::{
+        Icon, IconName, Sizable,
+        button::{Button, ButtonVariants},
+    },
+};
 use std::ops::Range;
 
 /// The most text of the tooltip of a line, in characters.
@@ -227,10 +233,47 @@ impl ChatView {
         if !self.replies.contains_key(&key) {
             self.format(key, &letter.text, cx);
         }
-        let line = Named::new("", &[other], "");
-        let row = self.talk_line(key, sign, line, None, theme, cx).px(head.space - rems(0.5));
-        let text = self.replies.get(&key).map(|reply| text_column(reply, theme));
-        div().child(row).child(div().px(head.space).pt_2().pb_1().children(text)).into_any_element()
+        let shows_text = !letter.is_from_routine || self.folds.shows_text(key);
+        let row = if letter.is_from_routine {
+            self.routine_line(key, sign, (&other, letter), head.is_open, theme, cx)
+        } else {
+            self.talk_line(key, sign, Named::new("", &[other], ""), None, theme, cx)
+        };
+        let text = self.replies.get(&key).filter(|_| shows_text).map(|reply| text_column(reply, theme));
+        let text = text.map(|text| div().px(head.space).pt_2().pb_1().child(text));
+        div().child(row.px(head.space - rems(0.5))).children(text).into_any_element()
+    }
+
+    /// The head of the open box of a message from a routine. It works like that of a notice about a task: a click folds the
+    /// answer, and the button at the end shows all of the message, as the click does if there is no answer.
+    fn routine_line(
+        &self,
+        key: u64,
+        sign: AnyElement,
+        (other, letter): (&Other, &Letter),
+        is_open: Option<bool>,
+        theme: Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let after = if self.folds.shows_text(key) { "" } else { &format!(": {}", letter.line()) };
+        let more: String = letter.text.chars().take(MAX_TOOLTIP).collect();
+        let line = Named::new("", std::slice::from_ref(other), after).draw(more.into());
+        let row =
+            step_row(("talk", key), sign, [div().flex().flex_1().min_w_0().child(line)], is_open, theme);
+        // Without an answer, it has no chevron, but still shows the message.
+        let row = row.when(is_open.is_none(), |it| it.cursor_pointer().hover(|style| style.bg(theme.hover)));
+        let row = row.flex_1().min_w_0().text_color(theme.muted);
+        let row = row.on_click(cx.listener(move |this, _, _, cx| match is_open {
+            Some(_) => this.toggle_box(key, cx),
+            None => this.toggle_letter(key, cx),
+        }));
+        let button = Button::new(("whole-letter", key))
+            .xsmall()
+            .ghost()
+            .icon(Icon::new(IconName::Info).text_color(theme.muted))
+            .tooltip("Whole message")
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_letter(key, cx)));
+        div().flex().items_center().gap_1().child(row).child(beside_text().child(button))
     }
 
     /// What came back for messages that are folded away: one line about it, or all of it in a box.

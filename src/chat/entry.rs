@@ -330,7 +330,7 @@ impl ChatView {
         let is_unfolded = self.expanded.contains(&key) || self.tasks.is_unfolded(key) || is_asked_open;
         let has_row = match &entries[index].item {
             Item::Assistant(_) => self.transcript.is_last_text(index),
-            Item::Letter(_) => frame.is_some(),
+            Item::Letter(_) => frame.is_some() && self.shows_letter(index),
             _ => false,
         };
         let actions = has_row.then(|| self.answer_row(index, key, theme, cx));
@@ -349,7 +349,15 @@ impl ChatView {
             let content = match is_head {
                 true => {
                     let actions = actions.map(|it| it.px(space));
-                    div().group("answer").py_1().child(content).children(actions)
+                    let head = div().group("answer").py_1().child(content).children(actions);
+                    // The space above the answer is here, so that the answer stays in its place if an older page brings
+                    // the head of its box.
+                    let answer = place.answer.filter(|_| index == place.head && !is_folded);
+                    let space = answer.map(|answer| {
+                        let height = if is_line(&entries[answer].item) { rems(0.5) } else { rems(0.75) };
+                        div().h(height).border_t_1().border_color(theme.border)
+                    });
+                    div().child(head).children(space)
                 }
                 false => div()
                     .group("answer")
@@ -357,8 +365,7 @@ impl ChatView {
                     .when(!is_line_here && actions.is_none(), |it| it.pb_3())
                     .when(is_line_here && (is_unfolded || is_last), |it| it.pb_2())
                     .when(actions.is_some(), |it| it.pb_1())
-                    .when(!is_line_here && is_after_line, |it| it.pt_3())
-                    .when(place.answer == Some(index), |it| if is_line_here { it.pt_2() } else { it.pt_3() })
+                    .when(!is_line_here && is_after_line && place.answer != Some(index), |it| it.pt_3())
                     .child(content)
                     .children(actions),
             };
