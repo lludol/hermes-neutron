@@ -112,6 +112,10 @@ pub fn voice_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/volume-2.svg"))
 }
 
+pub fn video_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/video.svg"))
+}
+
 /// For a command in the background. It stands still, since a server can run forever.
 pub fn terminal_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/terminal.svg"))

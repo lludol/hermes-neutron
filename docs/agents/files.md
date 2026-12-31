@@ -31,6 +31,14 @@ Read this before you change files in messages, or what is opened, saved or delet
 - After “Save”, a program can still have the copy open and write to its old place. So its name and its folder are kept for it, for as long as an opened file stays. If a file comes back, it is newer than the saved one: “Open” opens it, “Save” is there again and gives it a name of its own, and it counts as edited.
 - What the user attached is his own file, and is never recorded, moved or deleted: `RemoteFile::own`.
 
+## A sound
+
+- The box of a sound has “Play”, which becomes “Stop”, first in its row: `src/files/sound.rs`. It plays with the program that reading aloud uses, and only for what that reads (`refs::is_sound`): not `m4a`. Without the program, there is no “Play”.
+- It takes the one copy, as “Open” does, and counts as opening it. While it is downloaded for this, “Stop” ends the download. The program gets the file open, so “Save” can move it while it plays.
+- There is one sound in the app, also with the microphone and the voice: `voice::take_for_sound`. It ends with the tab of its chat or group, and with the app.
+- The time is shown with the length only where the header says it (`src/files/length.rs`). It is never guessed.
+- A video has no “Play”: only the sign of a video on “Open”.
+
 ## The menu of a file
 
 - A right click on a picture or on the box of a file has one menu, in chats and groups alike: `src/files/menu.rs`. `entries` decides what is in it: what can never work isn't there, and what can't be done just now is disabled. A chat and a group only say what they know of the file (`Facts`), and do what was chosen.

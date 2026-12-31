@@ -406,6 +406,15 @@ pub fn is_image(path: &str) -> bool {
     matches!(extension(path).as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
 }
 
+/// A sound that the programs which play here may know. They read nothing in an `m4a`.
+pub fn is_sound(path: &str) -> bool {
+    matches!(extension(path).as_str(), "mp3" | "wav" | "ogg" | "opus" | "flac")
+}
+
+pub fn is_video(path: &str) -> bool {
+    matches!(extension(path).as_str(), "mp4" | "webm" | "mov" | "mkv" | "avi")
+}
+
 /// Documents and media, which only show something when they are opened. Everything else might run.
 pub fn can_open(path: &str) -> bool {
     #[rustfmt::skip]
@@ -690,6 +699,10 @@ mod tests {
 
     #[test]
     fn opens_only_documents() {
+        assert!(["a.mp3", "b.WAV", "c.ogg", "d.opus", "e.flac"].into_iter().all(is_sound));
+        assert!(!["a.m4a", "b.mp4", "c.txt", "mp3", "d.mp3.sh"].into_iter().any(is_sound));
+        assert!(["a.mp4", "b.MOV", "c.webm", "d.mkv", "e.avi"].into_iter().all(is_video));
+        assert!(!["a.mp3", "b.png"].into_iter().any(is_video));
         assert!(["/a/b.PDF", "c.jpg", "d.docx"].into_iter().all(can_open));
         assert!(!["a.sh", "b.desktop", "c.exe", "d", "e.pdf.js", ".pdf/x"].into_iter().any(can_open));
         assert_eq!((name("/a/b.txt"), name(r"C:\x\y.z"), name("/")), ("b.txt", "y.z", "file"));
