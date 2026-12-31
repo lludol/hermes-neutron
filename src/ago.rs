@@ -99,6 +99,11 @@ pub fn day_and_month(date: Date) -> String {
     format!("{} {}", date.day(), &MONTHS[date.month() as usize - 1][..3])
 }
 
+/// A day with its year, such as `3 Feb 2026`.
+pub fn day_and_year(date: Date) -> String {
+    format!("{} {}", day_and_month(date), date.year())
+}
+
 /// A day beside others, such as `Today` or `3 Feb`.
 pub fn short_day(date: Date, today: Date) -> String {
     if date == today { "Today".into() } else { day_and_month(date) }
@@ -176,6 +181,7 @@ mod tests {
         is("2027-02-09T08:00:00Z", "9 Feb 2027 at 09:00");
 
         let today = Date::constant(2026, 3, 1);
+        assert_eq!(day_and_year(today), "1 Mar 2026");
         let days = [today, Date::constant(2026, 2, 28), Date::constant(2026, 2, 27)];
         assert_eq!(days.map(|date| day(date, today)), ["Today", "Yesterday", "Fri 27 Feb"]);
 

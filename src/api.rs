@@ -173,11 +173,20 @@ pub const HAS_NEWS: &str = "has_news";
 /// What the gateway says to a change of a chat, or why it refuses.
 pub type Change = Result<(), String>;
 
-struct Version {
+/// What a chat was like when somebody looked at it. A change that is made with it is refused once that is over.
+#[derive(Clone)]
+pub struct Version {
     /// Names the change, so that the gateway makes it only once.
     request: String,
     revision: u64,
     generation: Option<u64>,
+}
+
+#[cfg(test)]
+impl Version {
+    pub fn any() -> Self {
+        Self { request: "request".into(), revision: 1, generation: None }
+    }
 }
 
 fn chat_url(gateway: &str, chat: &ChatId) -> String {
@@ -214,7 +223,7 @@ fn is_marked(answer: Value) -> Change {
     answer.get("unread").map(drop).ok_or_else(|| "not_found".into())
 }
 
-fn is_outdated(refusal: &str) -> bool {
+pub fn is_outdated(refusal: &str) -> bool {
     matches!(refusal, "revision_conflict" | "stale_generation")
 }
 
@@ -441,6 +450,25 @@ impl Client {
         Ok(self.change(profile, chat, change)?.map(drop))
     }
 
+    /// Takes a chat out of the list if it is still as it was at `version`. It asks only once, so that the caller can look
+    /// again before the next try.
+    pub fn archive_at(
+        &self,
+        profile: &ProfileId,
+        chat: &ChatId,
+        version: &Version,
+    ) -> Result<Change, ureq::Error> {
+        let change = json!({"archived": true, "pinned": false});
+        Ok(self.change_at(profile, chat, change, version)?.map(drop))
+    }
+
+    /// The name of a chat, which is empty if it has none.
+    pub fn title(&self, profile: &ProfileId, chat: &ChatId) -> Result<String, ureq::Error> {
+        let request = self.agent.get(chat_url(&self.url, chat)).query("profile", &**profile);
+        let details: Value = request.call()?.body_mut().read_json()?;
+        Ok(details["title"].as_str().unwrap_or_default().to_owned())
+    }
+
     /// Keeps a chat above the others, or not any more. The official app shows the same pins.
     pub fn pin(&self, profile: &ProfileId, chat: &ChatId, is_pinned: bool) -> Result<Change, ureq::Error> {
         Ok(self.change(profile, chat, json!({"pinned": is_pinned}))?.map(drop))
@@ -531,22 +559,31 @@ impl Client {
             if !check()? {
                 return Ok(Err(HAS_NEWS.into()));
             }
-            let mut body = change.clone();
-            body["profile"] = (**profile).into();
-            body["request_id"] = version.request.into();
-            body["expected_revision"] = version.revision.into();
-            if let Some(generation) = version.generation {
-                body["expected_generation"] = generation.into();
-            }
-            let request = self.agent.patch(chat_url(&self.url, chat));
-            let answer = request.config().http_status_as_error(false).build().send_json(body)?;
             tries += 1;
-            match outcome(answer)? {
+            match self.change_at(profile, chat, change.clone(), &version)? {
                 // The chat changed meanwhile, which doesn't matter here.
                 Err(refusal) if is_outdated(&refusal) && tries < 3 => {}
                 outcome => return Ok(outcome),
             }
         }
+    }
+
+    /// Changes a chat once, if it is still as it was at `version`.
+    fn change_at(
+        &self,
+        profile: &ProfileId,
+        chat: &ChatId,
+        mut change: Value,
+        version: &Version,
+    ) -> Result<Result<Value, String>, ureq::Error> {
+        change["profile"] = (**profile).into();
+        change["request_id"] = version.request.as_str().into();
+        change["expected_revision"] = version.revision.into();
+        if let Some(generation) = version.generation {
+            change["expected_generation"] = generation.into();
+        }
+        let request = self.agent.patch(chat_url(&self.url, chat));
+        outcome(request.config().http_status_as_error(false).build().send_json(change)?)
     }
 
     /// Deletes a chat for good. It is refused if the chat changes at the same time.
@@ -602,7 +639,11 @@ impl Client {
     }
 
     /// The version of a chat that a change is for.
-    fn version(&self, profile: &ProfileId, chat: &ChatId) -> Result<Result<Version, String>, ureq::Error> {
+    pub fn version(
+        &self,
+        profile: &ProfileId,
+        chat: &ChatId,
+    ) -> Result<Result<Version, String>, ureq::Error> {
         let url = format!("{}/mutation-snapshot", chat_url(&self.url, chat));
         let request = self.agent.get(url).query("profile", &**profile);
         let answer = outcome(request.config().http_status_as_error(false).build().call()?)?;

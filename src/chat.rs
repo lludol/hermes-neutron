@@ -667,6 +667,17 @@ impl ChatView {
         self.gateway.is_some()
     }
 
+    /// Hermes is archiving the chat, so nothing can be sent to it, and it keeps its id.
+    pub fn hold(&mut self, is_held: bool, cx: &mut Context<Self>) {
+        self.is_preparing = is_held;
+        cx.notify();
+    }
+
+    /// Whether files are being read that go with the next message.
+    pub fn is_attaching(&self) -> bool {
+        self.attaching > 0
+    }
+
     /// Whether what the user wrote is on its way, and would be lost with the app.
     pub fn is_sending(&self) -> bool {
         self.sending > 0 || self.follow.is_sending() || self.is_starting_goal()

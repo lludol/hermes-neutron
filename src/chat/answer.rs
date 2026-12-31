@@ -82,6 +82,13 @@ impl Unsent {
         is_empty && !has_more && self.side.is_empty() && self.corrections.is_empty()
     }
 
+    /// What belongs to the user's next message in any chat, and what only makes sense in the chat where it was.
+    pub fn split(self) -> (Self, Self) {
+        let Self { title, text, answers, attachments, quote: _, side, corrections, goal, said } = self;
+        let words = Self { title: title.clone(), text, attachments, said, ..Self::default() };
+        (words, Self { title, answers, side, corrections, goal, ..Self::default() })
+    }
+
     /// The title of the chat, if something that the user said there is only in this.
     pub fn title_if_said(&self) -> Option<SharedString> {
         self.said.as_ref().map(|_| self.title.clone())
@@ -463,6 +470,18 @@ impl ChatView {
         Unsent { title, text, answers, attachments: files, quote, side, corrections, goal, said }
     }
 
+    /// Files of an earlier message that go with the next one.
+    pub fn take_kept_files(&mut self) -> Vec<Kept> {
+        std::mem::take(&mut self.kept)
+    }
+
+    /// The user goes on with what was written in another chat, and with these files.
+    pub fn go_on_with(&mut self, files: Vec<Kept>, window: &mut Window, cx: &mut Context<Self>) {
+        self.kept = files;
+        let text = self.composer.read(cx).value().to_string();
+        self.write(text, window, cx);
+    }
+
     /// Whether the user wrote or added something here that Hermes doesn't have for sure.
     pub fn has_unsent(&self, cx: &gpui::App) -> bool {
         let answers = &self.answer_box;
@@ -562,6 +581,33 @@ mod tests {
         assert_eq!(next(Some(&"a".into()), Some(&"a".into()), false), Step::Stay, "while the user types");
         assert_eq!(next(Some(&"a".into()), None, true), Step::End);
         assert_eq!(next(Some(&"a".into()), Some(&"b".into()), true), Step::Take, "the next question");
+    }
+
+    #[test]
+    fn a_draft_leaves_its_chat_without_what_belongs_there() {
+        let file = Attachment {
+            key: "k".into(),
+            name: "plan.txt".into(),
+            bytes: Default::default(),
+            image_type: None,
+            picture: None,
+            path: None,
+        };
+        let goal = Some((Kind::Goal, "Sort the shed".to_owned()));
+        let draft = Unsent {
+            text: "Bring the ladder".into(),
+            answers: "Yes".into(),
+            attachments: vec![file],
+            goal,
+            ..Unsent::default()
+        };
+        let (words, rest) = draft.split();
+        assert_eq!((&*words.text, &*words.attachments[0].name), ("Bring the ladder", "plan.txt"));
+        assert!(words.answers.is_empty() && words.goal.is_none());
+        assert_eq!((&*rest.answers, rest.goal.unwrap().1.as_str()), ("Yes", "Sort the shed"));
+        assert!(rest.text.is_empty() && rest.attachments.is_empty(), "nothing is in two places");
+        let (words, rest) = Unsent::default().split();
+        assert!(words.is_empty() && rest.is_empty());
     }
 
     #[test]
