@@ -220,6 +220,7 @@ impl ChatView {
                 (card_title("Hermes asks for permission"), Some(content), buttons)
             }
             PromptKind::Schedule { .. } => return self.schedule_card(prompt, theme, window, cx),
+            PromptKind::Connection(it) => return self.connection_card(&prompt.id, it, theme, window, cx),
             PromptKind::Question { text, is_multiple } => {
                 let is_multiple = *is_multiple;
                 // The next question has other ids, so that it gets no click that was meant for this one.

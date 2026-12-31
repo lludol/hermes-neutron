@@ -32,9 +32,9 @@ In detail:
 | **Agents among themselves** | See whom an agent asked, what it wrote, whether there is an answer yet, and the answer, also from an agent on another machine. A message from another agent and the reply to it are one line until you click, and open by themselves only if they need you |
 | **Kanban tasks** | See each task that a chat hands out as a row that says how it is now. When it ends, the notice and what Hermes says about it are one box, closed until you click. The whole result, files, comments, the tasks before it and the chat that worked on it are one click away |
 | **Chats** | Several side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
-| **Messages** | Write, queue, edit and retry them, reply to a certain one, copy a whole one, and see when each was written. Go back to an earlier one and run the chat again from there. Change the last waiting message, or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages |
+| **Messages** | Write, queue, edit and retry them, reply to a certain one, copy a whole one, and see when each was written. Go back to an earlier one and run the chat again from there. Change the last waiting message, or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. One quiet line says what Hermes learned after a turn, or that the model changed. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages |
 | **Files and voice** | Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
-| **Questions and permissions** | Answer them in the chat, and see the change of a file before you allow it (needs Hermes 1.1.2) |
+| **Questions and permissions** | Answer them in the chat, and see the change of a file before you allow it (needs Hermes 1.1.2). Connect an app in your browser, or allow Hermes to set up an MCP server, a plugin or a skill, when it asks for it: you see before what it runs or where it comes from. What Hermes warns of, such as a full disk, is one line above the message box |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
 | **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
 | **Groups** | Talk with agents of several machines, also of those without a public address that Hermes has saved (needs Hermes 1.1.2), `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
@@ -57,7 +57,7 @@ As of Hermes 1.1.1. Both talk to the same Hermes, so you can use them side by si
 | **Usage** | Tokens, prices, plans, OpenRouter | Billing of Nous |
 | **Your computer** | Commands and the screen, allowed for each chat | A saved permission for each agent |
 | **Voice** | Dictating and reading aloud | Live voice chat |
-| **Setting up Hermes** | Machines and default models | Skills, tools, plugins, connected apps, MCP servers, API keys, passwords, profiles, memory, messengers, signing in to other providers than Anthropic |
+| **Setting up Hermes** | Machines and default models | Skills, tools, plugins, connected apps and MCP servers, apart from what Hermes asks for in a chat, API keys, passwords, profiles, memory, messengers, signing in to other providers than Anthropic |
 | **Terminal** | A shell on the machine of Hermes, only after a click | Agents can read it. A terminal on your own computer |
 | **Other parts** | | Browser preview, projects (this app only shows them), pets |
 
@@ -79,6 +79,9 @@ Everything that was planned works. What is left waits for something else, or is 
 - A row for the first message in the chat of a worker of the kanban board, which looks like the notice about the end of a task.
 - Branch a chat from a message (`session.branch`).
 - Ask for another answer to the same message.
+- Previews and widgets of Hermes (event `preview.open`, `::preview`). Until then, such a line in an answer is the box of its file.
+- A list of the files that a turn changed.
+- Emoji reactions, and cards of plugins (events `message.reaction` and `plugin.card`).
 
 #### Not planned
 
@@ -101,10 +104,10 @@ Whole areas that the app doesn't have, compared by the names in the API only:
 |---|---|
 | Skills and tools | `skills.*`, `tools.*`, `toolsets.list` |
 | Plugins | `plugins.*` |
-| Connected apps and MCP servers | `connectors.*`, `mcp.*` |
+| Connected apps and MCP servers | `connectors.*`, `mcp.*` (the app only answers when Hermes asks for one in a chat) |
 | API keys and saved passwords | `model.save_key`, `vault.*` (the app only answers when Hermes asks for one) |
 | Making and changing profiles | `profiles.*` (the app only shows the agents) |
-| Memory, and what Hermes learned | `learning.*` |
+| Memory, and all that Hermes learned | `learning.*` (the app only shows the line after a turn) |
 | Messengers and webhooks | event `platforms.changed`, and pages of the official app |
 | Browser preview | `preview.*`, `browser.manage` |
 | Changing projects | `projects.*` (the app only shows them) |
@@ -184,6 +187,8 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `session.context_breakdown`, event `session.usage` | How full the context of a chat is, and what fills it. The first one is asked while its popup is open, and once in the background if the number isn't known |
 | `session.mutate` | Compressing a chat, only after a click on “Compress now”. This has a connection of its own, since Hermes answers nothing else on it meanwhile |
 | `approval.respond`, `clarify.respond` | Permissions, with the change of a file (`file_diff`), new routines that Hermes suggests, and questions |
+| `connection.respond`, `connectors.operation.status`, `connectors.operation.wake`, events `connection.request` and `connection.update` | Connecting an app and setting up a server, a plugin or a skill, when Hermes asks for it (`pending_connection` in `session.resume`). An answer goes out once for each click. The second one looks what became of it, and the third one says that you are back from the browser |
+| Events `review.summary`, `notification.show` and `notification.clear` | What Hermes learned after a turn, and its warnings |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `/api/host-terminal` | A terminal: what you type, what the shell writes, and its size. A socket of its own for each one, which also ends the shell when you close the tab or the app |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |

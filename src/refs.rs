@@ -18,7 +18,7 @@ pub enum Part {
 /// Splits a reply of Hermes. While it `is_open`, more text may come, so a path that isn't complete yet is
 /// left out.
 pub fn split_reply(text: &str, is_open: bool) -> Vec<Part> {
-    if !text.contains("MEDIA:") && !text.contains("![") {
+    if !["MEDIA:", "![", PREVIEW].iter().any(|it| text.contains(it)) {
         return vec![Part::Text(text.to_owned())];
     }
     let mut parts = Parts::default();
@@ -26,8 +26,11 @@ pub fn split_reply(text: &str, is_open: bool) -> Vec<Part> {
     for line in text.split_inclusive('\n') {
         if fence.covers(line) {
             parts.text(line);
-        } else if let Some(part) = lone_image(line) {
+        } else if let Some(part) = lone_image(line).or_else(|| preview(line)) {
             parts.0.push(part);
+        } else if is_open && !line.ends_with('\n') && line.trim_start().starts_with(PREVIEW) {
+            // The rest of it is still to come.
+            parts.text("");
         } else {
             split_line(line, is_open && !line.ends_with('\n'), &mut parts);
         }
@@ -198,6 +201,16 @@ fn lone_image(line: &str) -> Option<Part> {
     }
     let path = target.strip_prefix("file://").unwrap_or(target);
     is_absolute(path).then(|| Part::File(path.to_owned()))
+}
+
+/// How a line starts with which Hermes shows a page of its own in the official app.
+const PREVIEW: &str = "::preview{";
+
+/// The file of such a line, which is a box here.
+fn preview(line: &str) -> Option<Part> {
+    let value = line.trim().strip_prefix(PREVIEW)?.strip_suffix('}')?.trim().strip_prefix("file=")?;
+    let (path, after) = quoted(value)?;
+    (after.is_empty() && is_absolute(path)).then(|| Part::File(path.to_owned()))
 }
 
 /// Splits a message of the user into the paths of its files and its own words.
@@ -686,6 +699,22 @@ mod tests {
         let own = format!("{}\n{}\n\nHi\nyou", image_reference("a/b c.png"), file_reference("d.txt"));
         assert_eq!(split_message(&own), (vec!["a/b c.png".into(), "d.txt".into()], "Hi\nyou".into()));
         assert_eq!(summary(&own), "b c.png d.txt Hi you");
+    }
+
+    #[test]
+    fn a_preview_is_the_box_of_its_file() {
+        let file = |path: &str| Part::File(path.into());
+        let text = |text: &str| Part::Text(text.into());
+        let page = "Here:\n\n::preview{file=\"/srv/my page.html\"}\n\nDone.";
+        assert_eq!(split_reply(page, false), [text("Here:\n\n"), file("/srv/my page.html"), text("\nDone.")]);
+        // It comes letter by letter.
+        assert_eq!(split_reply("Here:\n\n::preview{file=\"/srv/my", true), [text("Here:\n\n")]);
+        // Where it is, or what it means, isn't known.
+        for unknown in ["::preview{file=\"page.html\"}", "::preview{id=1}", "a ::preview{file=\"/a.html\"}"] {
+            assert_eq!(split_reply(unknown, false), [text(unknown)]);
+        }
+        let code = "```\n::preview{file=\"/a.html\"}\n```";
+        assert_eq!(split_reply(code, false), [text(code)]);
     }
 
     #[test]

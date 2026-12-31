@@ -5,15 +5,16 @@ use crate::{
     chat::cards::{card_button, card_buttons},
     ids::RequestId,
     theme::Theme,
-    transcript::Secret,
+    transcript::{Field, Secret},
 };
-use gpui::{Context, Entity, EventEmitter, SharedString, Window, div, prelude::*};
+use gpui::{App, Context, Entity, EventEmitter, SharedString, Window, div, prelude::*};
 use gpui_kit::component::{
     Disableable, Sizable,
     button::ButtonVariants,
     input::{Input, InputEvent, InputState},
 };
 use serde_json::json;
+use std::collections::BTreeMap;
 
 /// The user's answer. It is empty if the user doesn't want to give one.
 pub struct SecretEvent(pub String);
@@ -81,6 +82,75 @@ impl Fields {
             let values: Vec<_> = self.inputs.iter().map(|input| input.read(cx).value()).collect();
             cx.emit(SecretEvent(answer(&self.secret, &values)));
         }
+    }
+}
+
+/// The fields for what an app or a server needs, such as its key. They stand among what a card says about it, whose buttons
+/// send the values.
+pub struct Values {
+    fields: Vec<(Field, Entity<InputState>)>,
+}
+
+impl Values {
+    pub fn new(fields: &[Field], window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let fields = fields.iter().map(|field| {
+            let default = field.default.clone();
+            let input = cx.new(|cx| {
+                let input =
+                    InputState::new(window, cx).placeholder(field.name.clone()).masked(field.is_secret);
+                input.default_value(default)
+            });
+            cx.subscribe(&input, |_, _, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            })
+            .detach();
+            (field.clone(), input)
+        });
+        let fields = fields.collect();
+        Self { fields }
+    }
+
+    pub fn is_for(&self, fields: &[Field]) -> bool {
+        self.fields.iter().map(|(field, _)| field).eq(fields)
+    }
+
+    /// Whether nothing is missing that Hermes needs.
+    pub fn is_complete(&self, cx: &App) -> bool {
+        let is_there = |input: &Entity<InputState>| !input.read(cx).value().trim().is_empty();
+        self.fields.iter().all(|(field, input)| !field.is_required || is_there(input))
+    }
+
+    /// What the user typed, by the names of the fields. What is empty isn't sent.
+    pub fn read(&self, cx: &App) -> BTreeMap<String, String> {
+        let values = self.fields.iter().map(|(field, input)| (field.name.clone(), input.read(cx).value()));
+        let values = values.filter(|(_, value)| !value.trim().is_empty());
+        values.map(|(name, value)| (name, value.to_string())).collect()
+    }
+}
+
+impl Render for Values {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = Theme::of(cx);
+        let fields = self.fields.iter().map(|(field, input)| {
+            let label = if field.text.is_empty() { field.name.clone() } else { field.text.clone() };
+            let label = if field.is_required { label } else { format!("{label} (optional)") };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().text_xs().text_color(theme.muted).child(label))
+                .child(Input::new(input).small().when(field.is_secret, Input::mask_toggle))
+        });
+        let fields = fields.collect::<Vec<_>>();
+        let hint = "Hermes saves this on its machine. Its model doesn't see it.";
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .children(fields)
+            .child(div().text_xs().text_color(theme.muted).child(hint))
     }
 }
 

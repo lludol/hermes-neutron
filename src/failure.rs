@@ -279,9 +279,14 @@ pub fn reset(at: f64, now: f64, zone: &TimeZone) -> String {
 
 /// Whether a browser can open it safely. Hermes only passes on what the provider wrote.
 fn is_web_page(url: &str) -> bool {
+    web_host(url).is_some()
+}
+
+/// The site of an address, if a browser can open that safely.
+pub fn web_host(url: &str) -> Option<&str> {
     let host = url.strip_prefix("https://").and_then(|rest| rest.split(['/', '?', '#']).next());
     let is_plain = !url.contains(|it: char| it.is_whitespace() || it.is_control() || it == '\\');
-    is_plain && host.is_some_and(|host| !host.is_empty() && !host.contains('@'))
+    host.filter(|host| is_plain && !host.is_empty() && !host.contains('@'))
 }
 
 fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {

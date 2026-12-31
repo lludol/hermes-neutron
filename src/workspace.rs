@@ -51,6 +51,7 @@ use crate::{
     transcript::{Event, REQUEST},
     usage::Usage,
     voice::Dictates,
+    warnings::Warnings,
     work::{self, Counts, Overviews},
 };
 use anyhow::Result;
@@ -972,6 +973,12 @@ impl Workspace {
         let key_of = |chat: &Entity<ChatView>| chat.read(cx).key.clone();
         let in_view = tiles.in_view().iter().filter_map(Tab::chat).map(key_of).collect();
         let on_screen = self.on_screen(cx).filter_map(Tab::chat).map(key_of).collect();
+        let active = tiles.active().and_then(Tab::chat);
+        let shown = tiles.in_view();
+        let shown =
+            active.into_iter().chain(shown.iter().filter_map(Tab::chat).filter(|it| Some(*it) != active));
+        let places = shown.map(|chat| chat.read(cx).place()).collect();
+        Warnings::of(cx).update(cx, |warnings, cx| warnings.set_in_view(places, cx));
         self.mark_rooms(room, cx);
         self.mark_routines(cx);
         let key = chat;

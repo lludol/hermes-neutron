@@ -18,11 +18,11 @@ pub struct Fact {
 }
 
 impl Fact {
-    fn new(label: &'static str, text: impl Into<String>) -> Self {
+    pub fn new(label: &'static str, text: impl Into<String>) -> Self {
         Self { label, text: text.into(), is_warning: false }
     }
 
-    fn warning(label: &'static str, text: impl Into<String>) -> Self {
+    pub fn warning(label: &'static str, text: impl Into<String>) -> Self {
         Self { is_warning: true, ..Self::new(label, text) }
     }
 }

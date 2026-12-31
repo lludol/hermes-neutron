@@ -9,6 +9,7 @@ Read this before you change files in messages, or what is opened, saved or delet
 - Enter takes what is in the list and never sends. Right after typing, it waits a moment for the answer of Hermes: `FileList` in `src/chat/files_at.rs`.
 - The list never covers a card above the message box. A card closes it at once, and there is none while one is there. For the moment that a card takes no click, Enter and Tab do nothing, since they were meant for the list.
 - Hermes stores what it read behind the words of the user. `refs::authored` cuts it off, so that a message is always shown, changed and sent again as it was written.
+- A line `::preview{file="…"}` in an answer is the box of that file, as a `MEDIA:` line is, if its path is absolute: `split_reply` in `src/refs.rs`. The app shows no page of Hermes itself.
 
 ## Files that are opened and saved
 
