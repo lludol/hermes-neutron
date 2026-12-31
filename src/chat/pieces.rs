@@ -112,7 +112,7 @@ pub fn marked_code(
 /// Where the buttons of a message of the user are.
 pub enum Buttons {
     Beside(Div),
-    /// Beside the last message, which can have four: Edit, Send again, Reply and Copy.
+    /// Beside the last message, which can have four: Edit, Restore checkpoint, Reply and Copy.
     Last(Div),
     /// Below it, in a tile that has no space for them beside its words.
     Below(Div),

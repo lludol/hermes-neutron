@@ -38,9 +38,18 @@ impl ChatView {
         self.origin.is_instruction(&self.transcript, self.older.is_some())
     }
 
-    /// Asks Hermes about it, unless it doesn't matter for this chat.
+    /// Whether the message at `index` is surely not what a routine says.
+    pub(super) fn is_of_user(&self, index: usize) -> bool {
+        self.origin == Origin::Chat || self.older.is_some() || !self.transcript.is_first_question(index)
+    }
+
+    /// Asks Hermes about it, unless it doesn't matter for this chat, or not yet.
     pub(super) fn find_origin(&mut self, cx: &mut Context<Self>) {
-        let Some(session) = self.session.clone().filter(|_| self.is_instruction().is_none()) else { return };
+        let is_needed = self.is_instruction().is_none()
+            || self.origin == Origin::Unknown
+                && self.older.is_none()
+                && self.transcript.count_questions() > 0;
+        let Some(session) = self.session.clone().filter(|_| is_needed) else { return };
         let (profile, id) = (self.key.profile.clone(), self.session_id.clone());
         let asking = cx.background_spawn(async move { session.run(|client| client.is_run(&profile, &id)) });
         self.finding = Some(cx.spawn(async move |this, cx| {
@@ -84,6 +93,13 @@ mod tests {
         let whole = chat(&[user("Check the shop"), reply(), user("And yesterday?")]);
         assert_eq!(Origin::Run.is_instruction(&whole, false), Some(false));
         assert_eq!(Origin::Unknown.is_instruction(&whole, false), Some(false));
+    }
+
+    #[test]
+    fn knows_the_first_message() {
+        let whole = chat(&[reply(), user("Check the shop"), reply(), user("And yesterday?")]);
+        let is_first = |index| whole.is_first_question(index);
+        assert!(is_first(1) && !is_first(3));
     }
 
     #[test]

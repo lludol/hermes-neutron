@@ -18,7 +18,7 @@ use std::{collections::HashMap, sync::Arc};
 const PAGE: usize = 60;
 
 /// The same while the whole chat is searched. Hermes gives no more.
-const LARGE_PAGE: usize = 500;
+pub(super) const LARGE_PAGE: usize = 500;
 
 /// What is read when a chat opens.
 struct Opened {

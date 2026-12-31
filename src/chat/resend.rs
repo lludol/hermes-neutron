@@ -36,6 +36,10 @@ pub struct Resend {
     pub title: SharedString,
     /// The earlier message, by its row.
     pub row: i64,
+    /// The last row that the chat had when Hermes was asked. The new message comes after it, so the same words before
+    /// that are another message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last: Option<i64>,
     /// If the earlier message only waits in the queue. Then `row` says nothing, and Hermes changes it in one step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<Waiting>,
@@ -131,10 +135,15 @@ impl Resend {
                 // Each Hermes that can change it says so, and the same words can be in an earlier message.
                 continue;
             }
+            if transcript::is_summary(row) {
+                // The messages that Hermes kept beside it are shown before it, although they have higher numbers.
+                continue;
+            }
             // The calls of tools have no number.
             match row["row_id"].as_i64() {
                 Some(id) if id == self.row => return Some(Found::Old),
                 Some(id) if id < self.row => return Some(Found::Neither),
+                Some(id) if self.last.is_some_and(|last| id <= last) => continue,
                 _ => {}
             }
             // An older Hermes doesn't say what the app called a message, and another app may have sent the same.
@@ -352,6 +361,7 @@ mod tests {
             chat,
             title: "Roof".into(),
             row: ROW,
+            last: None,
             waiting: None,
             revision: Some(7),
             message,
@@ -403,6 +413,29 @@ mod tests {
         // Rows before it are there, and it isn't.
         assert_eq!(it.look(&[user(20, "Hi"), reply(21), user(80, "From my phone")]), Some(Found::Neither));
         assert_eq!(it.look(&[reply(21)]), Some(Found::Neither));
+    }
+
+    #[test]
+    fn the_same_words_before_it_went_out_are_another_message() {
+        let rows = [user(20, "Hi"), user(ROW, "Go on"), reply(41), user(42, "Go on"), reply(43)];
+        let it = Resend { last: Some(43), ..resend("Go on") };
+        assert_eq!(it.look(&rows), Some(Found::Old), "all of them are still there");
+        assert_eq!(it.look(&rows[3..]), None);
+        assert_eq!(it.look(&rows[..1]), Some(Found::Neither));
+        assert_eq!(it.look(&[user(20, "Hi"), user(44, "Go on")]), Some(Found::New));
+        // A copy of an earlier version doesn't have it.
+        let saved = serde_json::to_string(&resend("Go on")).unwrap();
+        assert!(!saved.contains("last"));
+        assert_eq!(serde_json::from_str::<Resend>(&saved).unwrap().last, None);
+    }
+
+    #[test]
+    fn the_summary_of_a_compressed_chat_is_no_older_message() {
+        let summary =
+            json!({"role": "system", "row_kind": "compaction", "row_id": 30, "text": "They talked."});
+        let it = resend("Read it");
+        assert_eq!(it.look(&[user(20, "Hi"), user(ROW, "Read it"), summary.clone()]), Some(Found::Old));
+        assert_eq!(it.look(&[user(20, "Hi"), summary]), Some(Found::Neither));
     }
 
     #[test]
@@ -536,19 +569,23 @@ mod tests {
             Late,
             Never,
         }
-        for (forgets, takes) in [Step::AtOnce, Step::Late, Step::Never]
-            .into_iter()
-            .flat_map(|it| [Step::AtOnce, Step::Late, Step::Never].map(|other| (it, other)))
-        {
-            let mut disk = Some(serde_json::to_string(&resend("Read it")).unwrap());
+        let steps = [Step::AtOnce, Step::Late, Step::Never];
+        let all = steps.into_iter().flat_map(|it| steps.map(|other| (it, other)));
+        // The user can also go back to a message that has others after it, one of them with the same words.
+        for ((forgets, takes), is_middle) in all.flat_map(|it| [(it, false), (it, true)]) {
             let mut hermes = vec![user(20, "Hi"), user(ROW, "Read it")];
+            if is_middle {
+                hermes.extend([reply(41), user(42, "Read it"), reply(43)]);
+            }
+            let last = is_middle.then_some(43);
+            let mut disk = Some(serde_json::to_string(&Resend { last, ..resend("Read it") }).unwrap());
             let mut revision = 7;
             let mut is_sent = false;
             for time in 0..4 {
                 // Hermes works on what it got, at once or before the chat is read for the second time.
                 let is_now = |step| step == Step::AtOnce || step == Step::Late && time == 1;
                 if is_now(forgets) && hermes.iter().any(|row| row["row_id"] == ROW) {
-                    hermes.pop();
+                    hermes.truncate(1);
                     revision += 1;
                 }
                 if is_sent && is_now(takes) && !hermes.iter().any(|row| row["row_id"] == 80) {
@@ -570,7 +607,7 @@ mod tests {
                 }
                 disk = (!is_done).then(|| serde_json::to_string(&copy).unwrap());
             }
-            let count = hermes.iter().filter(|row| row["text"] == "Read it").count();
+            let count = hermes.iter().filter(|row| row["row_id"] == ROW || row["row_id"] == 80).count();
             assert!(count + usize::from(disk.is_some()) >= 1 && count <= 1, "{forgets:?} {takes:?}");
         }
     }

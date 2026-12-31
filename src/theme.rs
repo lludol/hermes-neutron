@@ -98,6 +98,11 @@ pub fn retry_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/rotate-ccw.svg"))
 }
 
+/// Goes back to an earlier message.
+pub fn restore_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/undo.svg"))
+}
+
 pub fn stop_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/stop.svg"))
 }
