@@ -171,16 +171,6 @@ pub fn usage_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/chart-column.svg"))
 }
 
-/// Hides the answer in a box.
-pub fn fold_icon() -> Icon {
-    Icon::default().data(include_bytes!("../assets/chevrons-down-up.svg"))
-}
-
-/// Shows it again.
-pub fn unfold_icon() -> Icon {
-    Icon::default().data(include_bytes!("../assets/chevrons-up-down.svg"))
-}
-
 /// A question that isn't a message of the chat.
 pub fn side_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/message-circle-question.svg"))
