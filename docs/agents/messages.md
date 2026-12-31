@@ -50,7 +50,9 @@ Read this before you change what the chat shows for a message or a notice, also 
 - A click on what a message answers goes there only if that message is loaded and it is surely the right one, by its row, or by its words if only one message has them. Otherwise the line takes no click.
 - A question on the side and a command are never a reply: [side.md](side.md), [commands.md](commands.md).
 - Escape ends the change of a message first, and only then takes away what the next one answers. It never touches the words.
-- “Copy” is beside “Reply”, and also where that isn't offered. It copies only what was written: an answer as its Markdown, a message of the user without the lines of its files, and never a name, a time or a quote.
+- An answer and a message of an agent have one row below them: Reply, the time, Copy, and reading it aloud (`answer_row` in `src/chat/entry.rs`). It shows under the pointer, and its place is always there. Of the texts of one turn, only the last has it (`Transcript::is_last_text`). A message of the user has its time and its buttons at its left, and “Copy message” in the menu of a right click.
+- “Copy” is also there where “Reply” isn't offered. It copies only what was written: an answer as its Markdown, a message of the user without the lines of its files, and never a name, a time or a quote.
+- The time is that of the stored row, or of now for what comes live: `Transcript::time_of`. A time that isn't known isn't shown.
 
 ## The to-do list
 

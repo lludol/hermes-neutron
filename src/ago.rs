@@ -58,6 +58,30 @@ pub fn date_and_time(time: DateTime) -> String {
     format!("{} {month} {} at {clock}", time.day(), time.year())
 }
 
+/// The time of day of a point in time, such as `22:41`.
+pub fn time_of_day(time: Timestamp, user: &TimeZone) -> String {
+    let time = time.to_zoned_datetime(user.clone());
+    clock(time.hour() as usize, time.minute() as usize)
+}
+
+/// All about when something was: `3 min ago · Wednesday, 30 December 2026 at 22:41`.
+pub fn moment(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
+    // The gateway's clock can be a little ahead of ours.
+    let minutes = (now.as_second() - time.as_second()).max(0) / 60;
+    let ago = match minutes {
+        0 => "Just now".into(),
+        1..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} h ago", minutes / 60),
+        1440..2880 => "1 day ago".into(),
+        _ => format!("{} days ago", minutes / 1440),
+    };
+    let date = time.to_zoned_datetime(user.clone()).date();
+    let weekday = WEEKDAYS[date.weekday().to_sunday_zero_offset() as usize];
+    let month = MONTHS[date.month() as usize - 1];
+    let clock = time_of_day(time, user);
+    format!("{ago} · {weekday}, {} {month} {} at {clock}", date.day(), date.year())
+}
+
 /// A point in time for a person, such as `Today at 14:00` or `Mon 3 Feb at 09:00`.
 pub fn when(time: Timestamp, now: Timestamp, user: &TimeZone) -> String {
     let [time, now] = [time, now].map(|it| it.to_zoned_datetime(user.clone()).datetime());
@@ -166,6 +190,22 @@ mod tests {
         assert_eq!(after(86399.), "23h");
         assert_eq!(after(86400.), "1d");
         assert_eq!(after(400. * 86400.), "400d");
+    }
+
+    #[test]
+    fn says_all_about_a_moment() {
+        let at = |time: &str| time.parse::<Timestamp>().unwrap();
+        let (berlin, then) = (TimeZone::get("Europe/Berlin").unwrap(), at("2026-12-30T21:41:10Z"));
+        assert_eq!(time_of_day(then, &berlin), "22:41");
+        assert_eq!(
+            moment(then, at("2026-12-30T21:44:20Z"), &berlin),
+            "3 min ago · Wednesday, 30 December 2026 at 22:41"
+        );
+        let ago = |now: &str| moment(then, at(now), &berlin).split(" · ").next().unwrap().to_owned();
+        let times = ["30T21:00:00Z", "30T21:42:00Z", "30T23:41:10Z", "31T21:41:10Z"];
+        let texts = times.map(|time| ago(&format!("2026-12-{time}")));
+        assert_eq!(texts, ["Just now", "Just now", "2 h ago", "1 day ago"]);
+        assert_eq!(ago("2027-01-02T21:41:10Z"), "3 days ago");
     }
 
     #[test]
