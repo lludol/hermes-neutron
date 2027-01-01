@@ -157,7 +157,15 @@ impl Item {
 
     /// Whether it is a line about what happened.
     pub fn is_notice(&self) -> bool {
-        matches!(self, Self::Notice(_) | Self::News { .. } | Self::Task(_) | Self::Ended(_))
+        matches!(
+            self,
+            Self::Notice(_) | Self::News { .. } | Self::Task(_) | Self::Ended(_) | Self::Continued(_)
+        )
+    }
+
+    /// Whether it stands alone, and neither begins a turn nor belongs to one.
+    pub fn is_alone(&self) -> bool {
+        matches!(self, Self::Continued(_))
     }
 
     /// The message to other agents that was sent here. As long as the answer of the tool isn't known, Hermes can still

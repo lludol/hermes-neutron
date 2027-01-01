@@ -21,7 +21,8 @@ impl Transcript {
             return false;
         }
         // What came of something in the background can stand in the middle of a turn, and is no part of it.
-        let later = self.entries[index + 1..].iter().filter(|entry| !self.is_result(entry));
+        let is_part = |entry: &&Entry| !self.is_result(entry) && !entry.item.is_alone();
+        let later = self.entries[index + 1..].iter().filter(is_part);
         let mut turn = later.take_while(|entry| !entry.is_start);
         turn.all(|entry| matches!(entry.item, Item::Tool(_) | Item::Thinking(_)))
     }

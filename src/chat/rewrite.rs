@@ -592,6 +592,11 @@ impl ChatView {
                 let given = AdmissionId::new(receipt["admission_id"].as_str().unwrap_or_default());
                 self.transcript.accepted(id, &given)
             }
+            // Only the answer got lost, and the rows here never have the message.
+            Err(_) if self.transcript.is_elsewhere(id) => {
+                Resends::end(&self.key, id, cx);
+                Vec::new()
+            }
             // The next rows say what is true, and until then it isn't clear.
             Err(error) => {
                 let text = format!("Your message may not have been sent. {}", reason(&error));
