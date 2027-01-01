@@ -34,6 +34,9 @@ pub(super) struct Place {
 /// `gateway/session_queue_batch.py` joins it with nothing, and `queued_controls` lets nobody push it into a turn. So no
 /// two of them share a box, and neither do messages of agents.
 fn place(entries: &[Entry], index: usize, is_shown: impl Fn(&Item) -> bool) -> Option<Place> {
+    if entries[index].item.is_alone() {
+        return None;
+    }
     let is_head = |index: usize| matches!(entries[index].item, Item::Task(_) | Item::Letter(_));
     let is_start = |index: usize| {
         let Entry { item, is_start, .. } = &entries[index];
@@ -45,7 +48,7 @@ fn place(entries: &[Entry], index: usize, is_shown: impl Fn(&Item) -> bool) -> O
         if is_head(index) || is_start(index) {
             found.end = index;
             break;
-        } else if is_shown(&entry.item) {
+        } else if is_shown(&entry.item) && !entry.item.is_alone() {
             found.answer.get_or_insert(index);
             found.last = index;
         }
@@ -427,6 +430,17 @@ mod tests {
             None => ".".into(),
         };
         (0..entries.len()).map(sign).collect()
+    }
+
+    /// Where Hermes goes on is neither folded away nor the end of a box.
+    #[test]
+    fn a_line_about_another_chat_is_in_no_box() {
+        let line = json!({"role": "user", "text": "Goes on", "display_kind": "internal_notification",
+            "display_metadata": {"continued_session_id": "new"}});
+        let rows = [task("One"), reply("Done"), line.clone(), user("Hi"), line.clone()];
+        assert_eq!(drawn(&chat(&rows), true), "|Ha...");
+        assert_eq!(drawn(&chat(&[task("One"), line.clone(), tool(), reply("Done")]), true), "|H.aa");
+        assert_eq!(drawn(&chat(&[task("One"), line, task("Two")]), true), "|H.|H");
     }
 
     #[test]

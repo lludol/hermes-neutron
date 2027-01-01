@@ -2,6 +2,7 @@
 
 use super::{
     BackgroundResult, Entry, Item, Tool, ToolState, Transcript,
+    continued::pointer,
     dm::{of_hermes, unnamed_notice},
     has_failed, list, one_line, plain, prompted,
     routine::Calls,
@@ -40,6 +41,7 @@ impl Transcript {
             _ => None,
         });
         self.read_stored(rows);
+        self.read_moved(rows);
         let mut calls = Calls { known: self.known_calls(), refused: self.refused.clone(), question: None };
         let failed = self.entries.drain(..).rev().find_map(|entry| match entry.item {
             Item::Failure(failure) => Some(failure),
@@ -131,7 +133,7 @@ impl Transcript {
             entry
         };
         let mut entries: Vec<_> = reader.read(row).into_iter().map(&mut entry).collect();
-        if let Some(first) = entries.first_mut() {
+        if let Some(first) = entries.first_mut().filter(|entry| !entry.item.is_alone()) {
             first.is_start = std::mem::take(&mut reader.begins);
             // Hermes only wrote it down, such as in an archived chat, and no turn began.
             if matches!(first.item, Item::Task(_))
@@ -150,7 +152,7 @@ impl Transcript {
         let mut calls = Calls::default();
         let older = rows.iter().flat_map(|row| self.entries_of(row, &mut reader, &mut calls));
         let older: Vec<_> = older.collect();
-        if let Some(first) = self.entries.first_mut() {
+        if let Some(first) = self.entries.iter_mut().find(|entry| !entry.item.is_alone()) {
             first.is_start |= reader.begins;
         }
         // Those that a page began with, whose question is only here now.
@@ -176,7 +178,7 @@ fn is_note(kind: &str) -> bool {
 
 /// Whether Hermes began a turn with this row.
 pub(super) fn begins_turn(row: &Value) -> bool {
-    string(row, "role") == "user" && !is_note(string(row, "display_kind"))
+    string(row, "role") == "user" && !is_note(string(row, "display_kind")) && pointer(row).is_none()
 }
 
 /// What the message in this row answers, if the user replied to one message.
@@ -186,7 +188,8 @@ pub fn quote(row: &Value) -> Option<Quote> {
 
 /// The time of the last message of the user among stored rows.
 pub fn last_user_message(rows: &[Value]) -> Option<f64> {
-    rows.iter().rev().find(|row| string(row, "role") == "user")?["timestamp"].as_f64()
+    let is_message = |row: &&Value| string(row, "role") == "user" && pointer(row).is_none();
+    rows.iter().rev().find(is_message)?["timestamp"].as_f64()
 }
 
 /// The last message of the user among stored rows, with the gateway's number for it. There is none if another agent
@@ -276,6 +279,10 @@ struct Reader {
 
 impl Reader {
     fn read(&mut self, row: &Value) -> Vec<Item> {
+        if pointer(row).is_some() {
+            // It says nothing about the turns around it.
+            return items_of(row);
+        }
         let (role, kind) = (string(row, "role"), string(row, "display_kind"));
         self.begins |= match role {
             _ if string(row, "row_kind") == "compaction" => true,
@@ -423,6 +430,7 @@ fn items_of(row: &Value) -> Vec<Item> {
         // What the user added while Hermes worked.
         "steer" if !text.is_empty() => return vec![Item::User(text)],
         "skill_invocation" if !text.is_empty() => return vec![Item::Said(text)],
+        "internal_notification" if let Some(chat) = pointer(row) => return vec![Item::Continued(chat)],
         // Hermes says of these too that a person wrote them, since the goal is in the words of one.
         "internal_notification" if goal::is_own_turn(string(&row["display_metadata"], "submission_id")) => {
             return vec![news(&text)];

@@ -148,6 +148,8 @@ impl ChatView {
                         }
                         return this.changed(changes, cx);
                     }
+                    // Only the answer got lost.
+                    Err(_) if this.transcript.is_elsewhere(&submission) => return,
                     Err(error) if error.is::<NotStarted>() => {
                         format!("{} didn't start. {error}", name(&text))
                     }

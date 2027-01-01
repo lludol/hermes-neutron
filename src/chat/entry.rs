@@ -1,11 +1,12 @@
 //! Draws the entries of the chat, and formats the replies before they are drawn, so that the messages don't jump.
 
-use super::{Buttons, ChatView, boxed, card, code, column, user_message};
+use super::{Buttons, ChatEvent, ChatKey, ChatRef, ChatView, boxed, card, code, column, user_message};
 use crate::{
     ago::{moment, time_of_day, user_zone},
     drawings::{self, Drawn},
     find::Searched,
     highlight::{self, Colors},
+    ids::ChatId,
     lazy::{Heights, LazyColumn},
     preferences::Preferences,
     refs::{self, Part},
@@ -22,7 +23,7 @@ use gpui::{
 };
 use gpui_kit::{
     base::{TextView, TextViewState},
-    component::{Icon, IconName, Sizable, clipboard::Clipboard},
+    component::{Icon, IconName, Sizable, button::Button, clipboard::Clipboard},
 };
 use jiff::Timestamp;
 use std::{
@@ -289,6 +290,7 @@ impl ChatView {
                 let line = row.tooltip(title_tooltip(whole.clone().into())).child(line.clone());
                 div().flex().justify_center().child(line).into_any_element()
             }
+            Item::Continued(id) => self.continued(key, id, theme, cx),
             Item::Letter(letter) => {
                 let letter = letter.clone();
                 let head = self.head(index, boxed::padding(is_narrow), cx);
@@ -395,6 +397,21 @@ impl ChatView {
             .child(content)
             .children(actions)
             .into_any_element()
+    }
+
+    /// The line about the chat that Hermes goes on in. It opens only with a click.
+    fn continued(&self, key: u64, id: &ChatId, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        const LINE: &str = "Hermes goes on in a new chat";
+        // The list has its own title, once the chat is there.
+        let chat = ChatRef { key: ChatKey { id: id.clone(), ..self.key.clone() }, title: self.title.clone() };
+        let button = Button::new(("continued", key)).xsmall().outline().label("Open");
+        let button = button.on_click(cx.listener(move |_, _, _, cx| {
+            cx.emit(ChatEvent::OpenChat(chat.clone()));
+        }));
+        let line = div().id(("notice", key)).min_w_0().truncate().text_xs().text_color(theme.muted);
+        let line = line.tooltip(title_tooltip(LINE.into())).child(LINE);
+        let row = div().flex().items_center().justify_center().gap_2().child(line);
+        row.child(beside_text().child(button)).into_any_element()
     }
 
     /// When a message was written, with more about that in its tooltip.

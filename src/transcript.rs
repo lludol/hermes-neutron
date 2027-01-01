@@ -2,6 +2,7 @@
 //! It knows nothing of the UI or of the connection.
 
 mod connection;
+mod continued;
 mod dm;
 mod edited;
 mod learned;
@@ -25,6 +26,7 @@ use crate::{
     routines::saved::Call,
 };
 pub use connection::{Action, Answer, Connection, Field, Kind, State, Step, Target, answer, go_on};
+use continued::{Moved, next_chat};
 pub use dm::Ended;
 use dm::of_hermes;
 use edited::Edited;
@@ -129,6 +131,8 @@ pub enum Item {
     Task(Box<Notice>),
     /// Processes in the background have ended, of which some can have brought the answers of other agents.
     Ended(Box<Ended>),
+    /// Hermes goes on in this chat, and the message before it is there.
+    Continued(ChatId),
     Error(String),
     /// A provider refused the sign-in that Hermes has for it.
     Refused {
@@ -294,6 +298,8 @@ pub struct Transcript {
     dropped: HashSet<String>,
     /// What the messages answer that this app has sent, since the queue of Hermes doesn't say it.
     quotes: HashMap<SubmissionId, Quote>,
+    /// The messages that Hermes took to another chat.
+    moved: Moved,
     /// The notices about tasks that have no answer for another reason than that the agent had nothing to say.
     pub unsure: Vec<Unsure>,
     /// The key of the notice whose turn may be the running one, which the app joined without seeing its start.
@@ -919,7 +925,7 @@ impl Transcript {
             "message.complete" if event.generation.is_none() && payload["outcome"].is_string() => {
                 self.cancelled(&AdmissionId::new(string(payload, "admission_id")))
             }
-            "message.complete" => self.complete(payload),
+            "message.complete" => self.complete(payload, event.message.as_ref()),
             // Mostly funny words, which this app has no use for.
             "thinking.delta" => {
                 match wait(string(payload, "text")) {
@@ -1093,9 +1099,11 @@ impl Transcript {
         })
     }
 
-    /// Whether the user sees the message that an app sent under this name: in the queue, or as the last one.
+    /// Whether the user sees the message that an app sent under this name, in the queue or as the last one, or where it
+    /// went.
     pub fn has(&self, submission: &SubmissionId) -> bool {
-        self.queued.iter().any(|it| it.submission == *submission) || self.has_asked(submission)
+        let is_waiting = self.queued.iter().any(|it| it.submission == *submission);
+        is_waiting || self.has_asked(submission) || self.is_elsewhere(submission)
     }
 
     /// Whether the last message is the one that an app sent under this name.
@@ -1287,11 +1295,13 @@ impl Transcript {
         }
     }
 
-    fn complete(&mut self, payload: &Value) -> Vec<Change> {
+    fn complete(&mut self, payload: &Value, message: Option<&AdmissionId>) -> Vec<Change> {
         let text = string(payload, "text").to_owned();
         let mut changes = Vec::new();
         let status = string(payload, "status");
-        if status != "error" && !payload["response_previewed"].as_bool().unwrap_or(false) {
+        if let Some(chat) = next_chat(payload) {
+            changes = self.go_on_in(chat, message);
+        } else if status != "error" && !payload["response_previewed"].as_bool().unwrap_or(false) {
             changes = self.settle_reply(Default::default(), &text);
         }
         self.name_rows(&payload["persisted_turn"]);

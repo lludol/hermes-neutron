@@ -175,6 +175,10 @@ impl Transcript {
     /// The gateway has the message, and calls it `id`.
     pub fn accepted(&mut self, submission: &SubmissionId, id: &AdmissionId) -> Vec<Change> {
         if let Some(index) = self.queued.iter().position(|it| it.submission == *submission) {
+            if self.has_moved(id) {
+                self.queued.remove(index);
+                return Vec::new();
+            }
             self.queued[index].id = Some(id.clone());
             if self.turn.as_ref() == Some(id)
                 && let Some(queued) = self.queued.remove(index)
@@ -419,6 +423,9 @@ impl Transcript {
 
     /// Takes back a message that the gateway didn't accept.
     pub fn send_failed(&mut self, submission: &SubmissionId, error: String) -> Vec<Change> {
+        if self.is_elsewhere(submission) {
+            return Vec::new();
+        }
         if let Some(index) = self.queued.iter().rposition(|it| it.submission == *submission) {
             self.queued.remove(index);
         } else if self.phase == Phase::Sending {
