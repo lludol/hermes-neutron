@@ -643,8 +643,9 @@ mod tests {
         ])) {
             // Only the signs around a formula and before a dollar may differ.
             let bare = |text: &str| {
-                let text = ["[/math]", "[/inline]"].iter().fold(text.to_owned(), |text, tag| text.replace(tag, ""));
-                random::letters(&text).replace(['\\', '$', '(', ')', '[', ']', '>'], "")
+                // The tags go last, since a sign can share a bracket with one.
+                let text = random::letters(text).replace(['\\', '$', '(', ')', '[', ']', '>'], "");
+                text.replace("/math", "").replace("/inline", "")
             };
             prop_assert_eq!(bare(&prepared(&text)), bare(&text));
         }
