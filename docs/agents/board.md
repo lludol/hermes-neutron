@@ -2,7 +2,7 @@
 
 Read this before you change the page “Kanban”. What it shows of one task is drawn by the code of the chat: [messages.md](messages.md).
 
-- The page only shows. Nothing on it changes a task, and it sends nothing but questions.
+- One thing here changes a task: the answer to one that is blocked, in its panel. It is the same field as in a chat, with the same code, and its rules are in [messages.md](messages.md), “The chat of a worker”. Apart from that, the page only shows, and sends nothing but questions.
 - It is a page of its own, as the usage is: [settings.md](settings.md). Its icon is in the rail only if a connected Hermes has the plugin, and has neither a number nor a dot. An open page stays when the plugin is turned off, and says so.
 
 ## What is asked, and when

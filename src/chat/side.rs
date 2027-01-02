@@ -266,7 +266,7 @@ impl ChatView {
     }
 
     pub(super) fn can_ask_aside(&self) -> bool {
-        self.offers_side() && self.is_live()
+        self.offers_side() && self.is_live() && !self.is_closed()
     }
 
     /// Asks once what is in the field.

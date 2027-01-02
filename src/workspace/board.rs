@@ -16,6 +16,7 @@ impl Workspace {
             KanbanEvent::Refresh => self.wake_all(),
             KanbanEvent::Closed => self.leave_page(window, cx, |this, cx| this.show_kanban(false, cx)),
             KanbanEvent::OpenChat(chat) => self.open(chat, window, cx),
+            KanbanEvent::AskAboutTask(task) => self.ask_about_task(task, None, window, cx),
         }
     }
 

@@ -314,7 +314,7 @@ impl ChatView {
     }
 
     /// Fills the box, with the cursor at the end.
-    fn write(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn write(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |composer, cx| {
             let end = text.len();
             composer.set_value(text, window, cx);

@@ -305,13 +305,14 @@ impl ChatView {
                 }
                 None => None,
             };
-        let model = model.map(|button| button.outline().disabled(!is_ready));
-        let retry = shown.retry.map(|is_ready| {
+        let is_closed = self.is_closed();
+        let model = model.filter(|_| !is_closed).map(|button| button.outline().disabled(!is_ready));
+        let retry = shown.retry.filter(|_| !is_closed).map(|is_ready| {
             let button = card_button("retry-turn", "Retry").disabled(!is_ready);
             let button = if is_about_money { button.outline() } else { button.primary() };
             button.on_click(cx.listener(|this, _, window, cx| this.retry_failed(window, cx)))
         });
-        let go_on = shown.can_continue.map(|is_ready| {
+        let go_on = shown.can_continue.filter(|_| !is_closed).map(|is_ready| {
             let button = card_button("continue", "Continue").disabled(!is_ready);
             let button = if is_about_money { button.outline() } else { button.primary() };
             button.on_click(cx.listener(|this, _, window, cx| this.go_on(window, cx)))

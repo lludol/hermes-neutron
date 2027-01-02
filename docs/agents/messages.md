@@ -1,6 +1,6 @@
 # Messages, the queue and the to-do list
 
-Read this before you change what the chat shows for a message or a notice, also about a task on the kanban board, the queue, a reply to one message, or the to-do list.
+Read this before you change what the chat shows for a message or a notice, also about a task on the kanban board, the chat of its worker, the queue, a reply to one message, or the to-do list.
 
 ## Messages and the queue
 
@@ -36,6 +36,17 @@ Read this before you change what the chat shows for a message or a notice, also 
 - After a 403 or 404, the row has no state, and only a click asks again. Any other failure changes nothing.
 - The board belongs to all profiles, so the request names none.
 - When the height of the box changes, the chat stays where it is, and doesn't follow its end.
+
+## The chat of a worker
+
+- Hermes takes a message there only while the task runs in this chat. After that, it accepts one, and refuses its turn with `stale_kanban_claim` before anybody reads it (`bind_worker_context`, 1.1.2 and 1.1.3). So there is then a bar instead of the message box, and nothing else sends anything either: `ChatView::is_closed` in `src/chat/worker.rs`. What begins something new in a chat has to ask it.
+- It is such a chat if Hermes says that its source is `kanban`. The task is in its first message (`task_of`), and the board is the one whose task had this chat as a worker, which the event `owner_admitted` proves. If one of these isn't known, the chat is like any other.
+- How the task is, is asked when the chat is read, when it comes into view, after a turn and after an answer.
+- A person answers on the card, as in the official app: a comment, and then the state `ready`, which makes Hermes start a worker with a chat of its own. `src/kanban/answer.rs` has both steps and asks nothing itself, so it has tests. `src/chat/task_answer.rs` is the field for it, here, in the box of a task and in the panel of the board. There is one `TaskAnswer` for each task, so all places show the same words, and no second click sends a comment again.
+- If the answer to a comment got lost, the comments of the task are read before anything is sent again. Words that were there before don't count. If only the second step fails, “Try again” does only that one.
+- After an answer, the app asks 8 times within two minutes whether there is a new worker, and only while a place for the answer is drawn. This is an exception to “Hermes is asked when it says that something changed”.
+- The words are in `src/drafts.rs`, and so on the disk, until Hermes has them as a comment. Those that go to a new chat are there too, until they are sent: `ask_about_task` in `src/workspace/tasks.rs`. The title of the task comes from anywhere, so no `@` of it goes into that message, which would name a file.
+- The card about a lost turn says here that nobody read the message: `unread_card`. It moves the message and those that wait behind it, and only once the disk has them, Hermes is asked to forget them. A turn that Hermes began itself has the card of any other chat.
 - An older page can bring the head of a box whose answer is read already. So the line and the space above an answer belong to the head, and nothing of the answer moves up or down.
 
 ## Reading a chat while Hermes works

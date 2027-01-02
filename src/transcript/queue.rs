@@ -106,6 +106,11 @@ impl Queued {
         }
     }
 
+    /// Whether a person wrote it.
+    pub fn is_of_user(&self) -> bool {
+        matches!(self.item, Item::User(_) | Item::Said(_)) && !self.submission.starts_with("kanban:")
+    }
+
     /// Whether it can be a reply to one message. Hermes only says that by what it lets nobody do with it.
     pub(super) fn may_have_quote(&self) -> bool {
         self.is_listed && self.has_controls && self.can_replace && !self.can_push
@@ -157,21 +162,49 @@ pub struct Lost {
     pub is_held: bool,
     /// Why it couldn't be dismissed.
     pub error: Option<String>,
+    /// What the app that sent its message calls that.
+    pub submission: SubmissionId,
+    /// What the user wrote, if Hermes still says it.
+    pub words: Option<String>,
+    /// Hermes began it itself, such as the work on a task.
+    pub is_automatic: bool,
 }
 
 impl Lost {
     fn parse(row: &Value) -> Self {
         let generation = row["execution_generation"].as_u64();
+        let (submission, text) = (string(row, "input_id"), string(row, "text").trim());
+        let is_automatic = is_automatic(row);
         Self {
             id: AdmissionId::new(string(row, "admission_id")),
             generation,
             is_held: generation.is_none() || !row["detached_hold"].is_null(),
             error: None,
+            submission: SubmissionId::new(submission),
+            words: (!is_automatic && !text.is_empty()).then(|| text.to_owned()),
+            is_automatic,
         }
     }
 }
 
+/// Whether Hermes sent this message itself. Its first words to a worker don't say so, but have a name of their own.
+fn is_automatic(row: &Value) -> bool {
+    let id = string(row, "input_id");
+    row["automation"] == true || id.starts_with("kanban:") || goal::is_own_turn(id)
+}
+
 impl Transcript {
+    /// What the user wrote and a chat without readers will never read, in its order: the message of the lost turn, and
+    /// those behind it. The first is missing if nobody knows its words any more.
+    pub fn unread(&self) -> Vec<(SubmissionId, String)> {
+        let Some(lost) = &self.lost else { return Vec::new() };
+        let first = lost.words.as_deref().or_else(|| self.asked_text(&lost.submission));
+        let first = first.map(|words| (lost.submission.clone(), words.to_owned()));
+        let others = self.queued.iter().filter(|it| it.is_of_user());
+        let others = others.map(|it| (it.submission.clone(), it.raw.clone()));
+        first.into_iter().chain(others).filter(|(_, words)| !words.trim().is_empty()).collect()
+    }
+
     /// The gateway has the message, and calls it `id`.
     pub fn accepted(&mut self, submission: &SubmissionId, id: &AdmissionId) -> Vec<Change> {
         if let Some(index) = self.queued.iter().position(|it| it.submission == *submission) {
@@ -892,7 +925,15 @@ mod tests {
         let pending = json!([waiting("old", "terminal"), lost("one", Some(3)), lost("two", Some(4))]);
         chat.join(&json!({"execution_generation": 9, "pending": pending}), &[], None);
         // It has the turn's own generation, and not the one of the chat.
-        let one = Lost { id: "id-one".into(), generation: Some(3), is_held: false, error: None };
+        let one = Lost {
+            id: "id-one".into(),
+            generation: Some(3),
+            is_held: false,
+            error: None,
+            submission: "one".into(),
+            words: Some("one".into()),
+            is_automatic: false,
+        };
         assert_eq!((chat.generation, chat.lost.as_ref()), (Some(9), Some(&one)));
         assert!(chat.queued.is_empty());
         // News about something else leaves it as it is.
@@ -913,6 +954,55 @@ mod tests {
         chat.apply(&info(json!([lost("four", Some(6))])));
         chat.join(&json!({"running": false}), &[], None);
         assert_eq!(chat.lost, None);
+    }
+
+    #[test]
+    fn knows_whose_words_a_lost_turn_had() {
+        let lost = |input: &str, text: Value, automation: bool| {
+            let mut row = lost("one", Some(3));
+            (row["input_id"], row["text"], row["automation"]) = (input.into(), text, automation.into());
+            let mut chat = Transcript::default();
+            chat.apply(&info(json!([row])));
+            let lost = chat.lost.unwrap();
+            (lost.words, lost.is_automatic)
+        };
+        assert_eq!(lost("a", "Clay, please.\n".into(), false), (Some("Clay, please.".into()), false));
+        assert_eq!(lost("a", Value::Null, false), (None, false));
+        // What Hermes says to a worker or to itself isn't from the user.
+        assert_eq!(lost("kanban:t_1:2", "work kanban task t_1".into(), false), (None, true));
+        assert_eq!(lost("a", "[kanban] Task t_1 completed.".into(), true), (None, true));
+        assert_eq!(lost("[\"loop-tick\",1]", "Look again".into(), false), (None, true));
+    }
+
+    #[test]
+    fn keeps_all_that_nobody_read_in_its_order() {
+        let unread = |chat: &Transcript| {
+            let words = chat.unread().into_iter().map(|(id, words)| (id.to_string(), words));
+            words.collect::<Vec<_>>()
+        };
+        let mine = |name: &str| (name.to_owned(), name.to_owned());
+        let mut chat = Transcript::default();
+        chat.apply(&info(json!([waiting("two", "queued")])));
+        assert_eq!(unread(&chat), [], "it only waits");
+
+        let notice =
+            json!({"admission_id": "id-k", "input_id": "kanban:t_1:2", "status": "queued", "text": "work"});
+        let rows =
+            json!([lost("one", Some(3)), waiting("two", "queued"), notice, waiting("three", "queued")]);
+        chat.apply(&info(rows));
+        assert_eq!(unread(&chat), ["one", "two", "three"].map(mine));
+
+        // Hermes doesn't say the words of the first one.
+        let mut bare = lost("one", Some(3));
+        bare["text"] = Value::Null;
+        let mut chat = Transcript::default();
+        chat.apply(&info(json!([bare])));
+        assert_eq!(unread(&chat), []);
+        // This app knows them if it sent them itself.
+        let mut chat = sending();
+        chat.apply(&event("message.start", json!({"user_submission_id": "one", "user_text": "one"})));
+        chat.apply(&info(json!([bare])));
+        assert_eq!(unread(&chat), [mine("one")]);
     }
 
     #[test]

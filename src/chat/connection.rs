@@ -185,7 +185,7 @@ impl ChatView {
     fn takes_click(&self, id: &RequestId, seq: u64) -> bool {
         let is_open = self.connection().is_some_and(|(open, it)| open == id && it.seq == seq);
         let is_read = self.connecting.shown.is_some_and(|(shown, at)| shown == seq && at.elapsed() >= LOOK);
-        is_open && is_read && self.is_ready()
+        is_open && is_read && self.is_at_rest()
     }
 
     fn open_link(&mut self, id: &RequestId, seq: u64, name: &str, cx: &mut Context<Self>) {
@@ -329,7 +329,7 @@ impl ChatView {
             let note = "Hermes asks for more than this app can show. Here you can only go on without that.";
             content = content.child(div().text_color(theme.warning).child(note));
         }
-        let is_held = !self.is_ready() || self.connecting.sent.holds(None, seq);
+        let is_held = !self.is_at_rest() || self.connecting.sent.holds(None, seq);
         let key = id.clone();
         let go_on = card_button(SharedString::from(format!("go-on-{id}")), "Continue")
             .map(|it| if connection.is_suggestion() { it.primary() } else { it.outline() })
@@ -376,7 +376,7 @@ impl ChatView {
         let icon = |name: IconName| Icon::new(name).xsmall();
         let step = target.step();
         let is_opened = self.connecting.opened.contains(&target.name);
-        let is_held = !self.is_ready() || self.connecting.sent.holds(Some(&target.name), seq);
+        let is_held = !self.is_at_rest() || self.connecting.sent.holds(Some(&target.name), seq);
         let has_failed = matches!(target.state, Some(State::Failed | State::Expired));
         // Where the user can do something, the buttons say so.
         let state = match (&step, target.state) {

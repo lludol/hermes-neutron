@@ -12,6 +12,7 @@ mod rooms;
 mod routines;
 mod sign_ins;
 mod start_over;
+mod tasks;
 mod terminals;
 mod usage;
 
@@ -31,6 +32,7 @@ use crate::{
     },
     config::{self, Machine},
     device::{self, Route},
+    drafts::Drafts,
     files::{self, Copies},
     find::Searched,
     gateway::{self, Gateway, Offer},
@@ -781,6 +783,7 @@ impl Workspace {
                 self.kept.retain(|chat| chat.read(cx).key.machine != *id);
                 self.ahead.retain(|ahead| ahead.key.machine != *id);
                 self.drafts.retain(|key, _| key.machine != *id);
+                Drafts::forget(id, cx);
                 Resends::retain(cx, |copy| copy.chat.machine != *id);
                 self.sidebar.update(cx, |sidebar, cx| sidebar.remove_machine(id, cx));
                 self.agents.update(cx, |agents, cx| agents.remove_machine(id, cx));
@@ -997,6 +1000,7 @@ impl Workspace {
             active.into_iter().chain(shown.iter().filter_map(Tab::chat).filter(|it| Some(*it) != active));
         let places = shown.map(|chat| chat.read(cx).place()).collect();
         Warnings::of(cx).update(cx, |warnings, cx| warnings.set_in_view(places, cx));
+        self.look_at_workers(cx);
         self.mark_rooms(room, cx);
         self.mark_routines(cx);
         let key = chat;
@@ -1375,6 +1379,9 @@ impl Workspace {
             if let Some(draft) = draft {
                 chat.set_unsent(draft, window, cx);
             }
+            if !chat.is_permanent() {
+                chat.restore_task(window, cx);
+            }
             match connection {
                 Some((gateway, session)) => chat.connected(gateway, session, cx),
                 None => chat.disconnected(problem, cx),
@@ -1404,6 +1411,7 @@ impl Workspace {
                 }
                 ChatEvent::OpenRoutine(routine) => return this.open_routine(routine, window, cx),
                 ChatEvent::OpenChat(chat) => return this.open(chat, window, cx),
+                ChatEvent::AskAboutTask(task) => return this.ask_about_task(task, Some(chat), window, cx),
                 ChatEvent::RoutinesChanged => {
                     let machine = chat.read(cx).key.machine.clone();
                     return this.routines.update(cx, |routines, cx| routines.routines_changed(&machine, cx));

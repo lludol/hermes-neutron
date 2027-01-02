@@ -36,10 +36,12 @@ mod send;
 mod side;
 mod sign_in;
 mod space;
+pub mod task_answer;
 mod todo;
 mod voice;
 mod waiting;
 mod warning;
+mod worker;
 
 use crate::{
     agents::{AgentKey, Faces, Talk},
@@ -106,6 +108,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use task_answer::TaskAnswer;
 
 /// A small button is this high, and as wide if it has only an icon.
 const BUTTON: Rems = rems(1.5);
@@ -182,6 +185,8 @@ pub enum ChatEvent {
     OpenRoutine(RoutineRef),
     /// The user wants to see the chat that worked on a task.
     OpenChat(ChatRef),
+    /// The user wants a new chat about this task, with what is written here.
+    AskAboutTask(Entity<TaskAnswer>),
     /// The user undid a routine here, which Hermes doesn't announce for each profile.
     RoutinesChanged,
     /// The user typed a command for something outside of the chat.
@@ -301,6 +306,8 @@ pub struct ChatView {
     open_asked: HashSet<String>,
     /// What is known of the tasks among them.
     tasks: kanban::Tasks,
+    /// The task that the chat was made for.
+    worker: worker::Worker,
     /// The boxes around notices and their answers that show only the notices.
     folds: boxed::Folds,
     scroller: Entity<MessageScrollerState>,
@@ -424,6 +431,7 @@ impl ChatView {
         cx.observe(&composer, |this, _, cx| {
             this.look_for_file(false, cx);
             this.look_for_command(false, cx);
+            this.keep_task(cx);
         })
         .detach();
         let scroller = cx.new(|cx| MessageScrollerState::new(0, cx));
@@ -533,6 +541,7 @@ impl ChatView {
             expanded: HashSet::new(),
             open_asked: HashSet::new(),
             tasks: kanban::Tasks::default(),
+            worker: worker::Worker::new(cx),
             folds,
             scroller,
             messages,
@@ -672,6 +681,9 @@ impl ChatView {
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.has_bar() {
+            return self.focus_bar(window, cx);
+        }
         match &self.fields {
             Some(fields) => fields.update(cx, |fields, cx| fields.focus(window, cx)),
             None => self.composer.update(cx, |composer, cx| composer.focus(window, cx)),
@@ -848,6 +860,7 @@ impl ChatView {
         let was_idle = phase == Phase::Idle;
         let was_stopping = self.is_stopping;
         let mut has_failed = false;
+        let mut has_ended = false;
         let provider = self.model.current.as_ref().map(|it| it.provider.clone());
         let id = self.session_id.clone();
         for event in events.iter().filter(|event| event.session_id == id) {
@@ -880,6 +893,7 @@ impl ChatView {
                 }
             }
             is_ours = true;
+            has_ended |= event.kind == "message.complete";
             has_failed |= event.kind == "error" || event.payload["status"] == "error";
             changes.extend(self.transcript.apply(event));
             if event.kind == "message.start"
@@ -903,7 +917,11 @@ impl ChatView {
         if self.turn_changed(phase) {
             self.read_work(cx);
         }
-        if !was_idle && self.transcript.phase == Phase::Idle {
+        let is_idle = self.transcript.phase == Phase::Idle;
+        if has_ended || !was_idle && is_idle {
+            self.ask_standing(true, cx);
+        }
+        if !was_idle && is_idle {
             self.ask_limits(Why::Turn, cx);
         } else if self.model.current.as_ref().map(|it| &it.provider) != provider.as_ref() {
             self.ask_limits(Why::Chosen, cx);
@@ -1028,7 +1046,13 @@ impl ChatView {
         !self.attachments.is_empty() || !self.kept.is_empty()
     }
 
+    /// Whether a message can go out.
     fn is_ready(&self) -> bool {
+        self.is_at_rest() && !self.is_closed()
+    }
+
+    /// Whether the chat does nothing of its own right now.
+    fn is_at_rest(&self) -> bool {
         self.is_live() && !self.is_preparing && self.attaching == 0 && !self.context.is_compressing()
     }
 
@@ -1041,7 +1065,8 @@ impl ChatView {
         let text = self.composer.read(cx).value().trim().to_owned();
         let question = self.answered_question().cloned();
         let has_more = if question.is_some() { !self.picks.is_empty() } else { self.has_files() };
-        if !self.is_ready() || self.is_box_unsure() || (text.is_empty() && !has_more) {
+        let can_send = self.is_ready() || question.is_some() && self.is_at_rest();
+        if !can_send || self.is_box_unsure() || (text.is_empty() && !has_more) {
             return;
         }
         if question.is_some() && (self.answering.is_some() || !self.has_read_question(window, cx)) {
@@ -1130,6 +1155,9 @@ impl ChatView {
 
     fn attach(&mut self, read: Read, cx: &mut Context<Self>) {
         let is_changing = self.is_changing_queued();
+        if self.is_closed() {
+            return;
+        }
         if self.answer_box.is_open() || is_changing {
             let why = if is_changing { waiting::NO_FILES } else { answer::NO_FILES };
             self.attach_error = Some(why.into());
@@ -1445,7 +1473,7 @@ impl ChatView {
                 .disabled(
                     is_empty
                         || missing.is_some()
-                        || !self.is_ready()
+                        || !(self.is_ready() || is_question && self.is_at_rest())
                         || is_changing && !self.can_save_queued(),
                 )
                 .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
@@ -1489,6 +1517,7 @@ impl Render for ChatView {
         self.restore_edit(window, cx);
         self.follow_queued_edit();
         self.insert_dictated(window, cx);
+        self.follow_bar(window, cx);
         self.asked = self.transcript.prompts.first().map(|prompt| Look::of(card_id(prompt), window, cx));
         self.follow_card(window, cx);
         self.follow_saved(window, cx);
@@ -1544,7 +1573,8 @@ impl Render for ChatView {
         ];
         let problems = problems.into_iter().flatten().cloned();
         let problems = problems.map(|text| div().px_2().text_xs().text_color(theme.error).child(text));
-        let takes_files = !self.answer_box.is_open() && !self.is_changing_queued();
+        let has_bar = self.has_bar();
+        let takes_files = !self.answer_box.is_open() && !self.is_changing_queued() && !self.is_closed();
         let cards = [
             self.failure(theme, cx).map(IntoElement::into_any_element),
             self.prompt(theme, window, cx),
@@ -1574,18 +1604,21 @@ impl Render for ChatView {
             self.composer.update(cx, |composer, cx| composer.set_auto_grow(1, share.rows, cx));
         }
         let queue_height = self.queue_height(window, cx);
-        let has_line = !share.is_tight && self.sizes.has_limits(wants, queue_height, window.rem_size());
+        let has_line =
+            !has_bar && !share.is_tight && self.sizes.has_limits(wants, queue_height, window.rem_size());
         let limits = (!share.is_tight).then(|| self.limits_line(has_line, theme, window, cx));
         let goals = self.goal_lines(theme, window, cx);
+        let bar = has_bar.then(|| self.bar(theme, cx));
         let below = [
             self.activity(theme, window, cx),
             self.command_line(theme).map(IntoElement::into_any_element),
             self.todo_line(wants, queue_height, theme, window, cx),
             queue,
         ];
-        let extras = self.extras(share, theme, window, cx);
+        let extras = if has_bar { None } else { self.extras(share, theme, window, cx) };
         let has_extras = extras.is_some();
         let (above, extras) = match share.is_tight {
+            _ if has_bar => (Vec::new(), None),
             true => {
                 // As wide as in the message box, so that it is as high there.
                 let place = |it: AnyElement| div().px(rems(0.5)).mx(px(1.)).child(it).into_any_element();
@@ -1608,7 +1641,9 @@ impl Render for ChatView {
                 false => style,
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                this.attach(from_paths(paths.paths().to_vec()), cx);
+                if !this.is_closed() {
+                    this.attach(from_paths(paths.paths().to_vec()), cx);
+                }
                 this.focus(window, cx);
             }))
             .children(self.finder_bar(theme, cx))
@@ -1634,7 +1669,14 @@ impl Render for ChatView {
                                 .children(self.warning_line(theme, cx))
                                 .children(self.command_note(theme))
                                 .children(goals)
-                                .child(self.composer(extras, share.is_tight, theme, window, cx)),
+                                .child(match bar {
+                                    Some(bar) => bar,
+                                    None => {
+                                        let composer =
+                                            self.composer(extras, share.is_tight, theme, window, cx);
+                                        composer.into_any_element()
+                                    }
+                                }),
                         ),
                     )
                     .children(limits.map(|limits| column().flex_none().child(limits))),

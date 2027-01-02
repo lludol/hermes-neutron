@@ -26,7 +26,7 @@ use std::ops::Range;
 
 impl ChatView {
     /// Tells Hermes that the user has seen the lost turn, so that it goes on with what waits.
-    fn dismiss_lost(&mut self, lost: &Lost, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_lost(&mut self, lost: &Lost, cx: &mut Context<Self>) {
         let Some(gateway) = self.gateway.clone() else { return };
         self.is_dismissing = true;
         if let Some(lost) = &mut self.transcript.lost {
@@ -164,7 +164,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let prompt = self.transcript.prompts.first()?;
-        let is_busy = self.answering.is_some() || !self.is_ready();
+        let is_busy = self.answering.is_some() || !self.is_at_rest();
         let mut buttons = card_buttons();
         let (title, content, answers) = match &prompt.kind {
             PromptKind::Secret(secret) => {
@@ -282,6 +282,9 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let lost = self.transcript.lost.clone()?;
+        if let Some(card) = self.unread_card(&lost, window, theme, cx) {
+            return Some(card);
+        }
         let id = SharedString::from(format!("lost-{}-{}", lost.id, lost.is_held));
         let (color, most) = (theme.highlight, rems(20.));
         if lost.is_held {
@@ -296,7 +299,7 @@ impl ChatView {
         let error = lost.error.clone();
         let button = card_button("dismiss-lost", "Dismiss")
             .primary()
-            .disabled(self.is_dismissing || !self.is_ready())
+            .disabled(self.is_dismissing || !self.is_at_rest())
             .on_click(cx.listener(move |this, _, _, cx| this.dismiss_lost(&lost, cx)));
         let title = card_title("Hermes may not have finished the last answer");
         let content = div()

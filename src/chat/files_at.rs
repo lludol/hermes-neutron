@@ -232,6 +232,7 @@ impl ChatView {
     /// message can get no new files, and a chat that isn't begun has no folder yet.
     fn can_list_files(&self) -> bool {
         self.is_live()
+            && !self.is_closed()
             && !self.key.is_new()
             && !self.is_preparing
             && !self.answer_box.is_open()

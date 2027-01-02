@@ -254,7 +254,7 @@ impl ChatView {
         Some(
             button
                 .tooltip("Let this chat use your computer")
-                .disabled(!self.is_ready())
+                .disabled(!self.is_at_rest())
                 .on_click(cx.listener(|this, _, window, cx| this.ask_for_access(window, cx))),
         )
     }

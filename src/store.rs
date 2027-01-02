@@ -7,6 +7,7 @@ use crate::{
         resend::{Bytes, Resend},
     },
     config::Machine,
+    drafts::Draft,
     groups,
     ids::ProfileId,
     layout::Layout,
@@ -414,6 +415,15 @@ pub fn save_copies(
 ) -> impl Future<Output = Saved> {
     // A path that JSON can't have must not take the others with it.
     keep(file, move || copies.iter().filter_map(|it| serde_json::to_value(it).ok()).collect::<Vec<_>>())
+}
+
+/// What the user wrote about tasks and didn't send. What can't be read of it is kept in a file of its own.
+pub fn drafts() -> Vec<Draft> {
+    state_file("drafts.json").map(|file| copies(&file).0).unwrap_or_default()
+}
+
+pub fn save_drafts(drafts: Vec<Draft>) -> impl Future<Output = Saved> + use<> {
+    keep(state_file("drafts.json"), move || drafts)
 }
 
 /// The names of the folders that the app has made for these copies. The version before them doesn't know this file, and

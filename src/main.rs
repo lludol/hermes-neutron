@@ -11,6 +11,7 @@ mod config;
 mod context;
 mod device;
 mod dm;
+mod drafts;
 mod drawings;
 mod effect;
 mod failure;
@@ -100,6 +101,7 @@ fn main() {
                 return cx.activate(true);
             }
             chat::resend::Resends::init(cx);
+            drafts::Drafts::init(cx);
             files::Copies::init(cx);
             files::Copies::keep_clean(cx);
             workspace::bind_keys(cx);
@@ -109,6 +111,7 @@ fn main() {
                 voice::end_all();
                 terminal::end_all();
                 files::Copies::of(cx).finish();
+                drop(drafts::Drafts::save(cx));
                 store::finish()
             })
             .detach();

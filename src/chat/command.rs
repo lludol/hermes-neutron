@@ -212,6 +212,7 @@ impl ChatView {
     /// Whether the text in the box can be a command. An answer or the change of a message is only text.
     fn can_command(&self) -> bool {
         self.is_live()
+            && !self.is_closed()
             && !self.is_preparing
             && !self.answer_box.is_open()
             && self.editing.is_none()

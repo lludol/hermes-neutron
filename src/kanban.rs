@@ -1,6 +1,8 @@
 //! What Hermes says of a task on its kanban board: the call in the chat that hands it out, the notice there when it ends,
 //! and all of it once Hermes is asked. It knows nothing of the UI or of the connection.
 
+pub mod answer;
+
 use crate::{
     ids::{ChatId, KanbanId, ProfileId},
     routines::saved::{object, told},
@@ -243,6 +245,35 @@ pub struct Details {
     pub since: Option<f64>,
     /// What happened to it, the oldest first.
     pub history: Vec<Happened>,
+    /// It is in the column for what a worker asked the user, and not only in that for new ones, which needs the user too.
+    pub is_blocked: bool,
+    /// The event that stopped it last, by its number.
+    pub stop: Option<i64>,
+    /// The run that goes on now.
+    run: Option<i64>,
+    /// The chats that its runs had, the oldest first.
+    workers: Vec<Worker>,
+}
+
+/// A chat that Hermes made for a run of a task.
+#[derive(Clone, Debug, PartialEq)]
+struct Worker {
+    run: i64,
+    profile: ProfileId,
+    chat: ChatId,
+}
+
+/// What a chat is for its task. Hermes takes a message in such a chat only while the task runs in it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Standing {
+    /// It runs in this chat.
+    Here,
+    /// It waits for the answer of the user.
+    Blocked,
+    /// It runs in another chat, if that is there already.
+    Elsewhere(Option<(ProfileId, ChatId)>),
+    /// Nobody works on it.
+    Rests(State),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -260,6 +291,8 @@ pub struct File {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Comment {
+    /// Its number, of which a later one has a higher.
+    pub id: Option<i64>,
     pub author: String,
     pub at: Option<f64>,
     pub text: String,
@@ -278,6 +311,7 @@ impl Details {
         let runs = || list(&answer["runs"]);
         let mut events: Vec<_> = list(&answer["events"]).collect();
         events.sort_by_key(|event| event["id"].as_i64());
+        let workers = workers(answer, &events);
         let ended = match state {
             Some(State::Done) => task["completed_at"].as_f64(),
             Some(State::NeedsUser | State::InReview) => {
@@ -300,6 +334,7 @@ impl Details {
             Some(title.unwrap_or_else(|| id.to_owned()))
         };
         let comment = |comment: &Value| Comment {
+            id: comment["id"].as_i64(),
             author: text(comment, "author"),
             at: comment["created_at"].as_f64().filter(|at| *at > 0.),
             text: text(comment, "body"),
@@ -314,15 +349,89 @@ impl Details {
             result: result.unwrap_or_default(),
             files: list(&answer["attachments"]).filter_map(file).collect(),
             parents: list(&answer["links"]["parents"]).filter_map(parent).collect(),
-            chat: worker(answer),
+            chat: workers.last().map(|it| (it.profile.clone(), it.chat.clone())),
             body: text(task, "body"),
             comments: list(&answer["comments"]).map(comment).filter(|it| !it.text.is_empty()).collect(),
             why: if state == Some(State::NeedsUser) { why(&events) } else { String::new() },
             since: since(state, task, &events),
             history: history(&events),
+            is_blocked: string(task, "status") == "blocked",
+            stop: last(&events, &STOPS).and_then(|event| event["id"].as_i64()),
+            run: task["current_run_id"].as_i64(),
+            workers,
         })
     }
+
+    /// What one of these chats is for the task. There is no answer if it never belonged to it, or if that isn't clear.
+    pub fn standing(&self, chats: &[&ChatId]) -> Option<Standing> {
+        let is_it = |worker: &&Worker| chats.contains(&&worker.chat);
+        let runs = self.workers.iter().filter(is_it).map(|it| it.run).collect::<Vec<_>>();
+        if runs.is_empty() {
+            return None;
+        }
+        Some(match self.state? {
+            State::Working if runs.contains(&self.run?) => Standing::Here,
+            State::Working => Standing::Elsewhere(self.running_chat()),
+            _ if self.is_blocked => Standing::Blocked,
+            state => Standing::Rests(state),
+        })
+    }
+
+    /// Whether it was worked on in one of these chats.
+    pub fn has_had(&self, chats: &[&ChatId]) -> bool {
+        self.workers.iter().any(|it| chats.contains(&&it.chat))
+    }
+
+    /// Who would go on with it.
+    pub fn worker(&self) -> Option<&ProfileId> {
+        self.workers.last().map(|it| &it.profile).or(self.assignee.as_ref())
+    }
+
+    /// The chat that works on it now.
+    pub fn running_chat(&self) -> Option<(ProfileId, ChatId)> {
+        let run = self.run.filter(|_| self.state == Some(State::Working))?;
+        let worker = self.workers.iter().rev().find(|it| it.run == run)?;
+        Some((worker.profile.clone(), worker.chat.clone()))
+    }
 }
+
+/// The task that a chat works on, by its first message: that of `worker_prompt` in `gateway/session_kanban.py` of Hermes,
+/// behind the skills that the worker got. The title can be anything, also with a heading of another task in it, so the
+/// last line counts, which Hermes writes itself. That the chat belongs to the task, only the task says.
+pub fn task_of(first_message: &str) -> Option<KanbanId> {
+    let is_id = |id: &str| {
+        let rest = id.strip_prefix("t_").unwrap_or_default();
+        !rest.is_empty() && rest.chars().all(|it| it.is_ascii_alphanumeric() || matches!(it, '_' | '-'))
+    };
+    let mut headings = first_message.lines().filter_map(|line| {
+        let (id, _) = line.strip_prefix("# Kanban task ")?.split_once(':')?;
+        is_id(id).then_some(id)
+    });
+    let last = first_message.trim_end().lines().last().unwrap_or_default();
+    let id = match last.trim().strip_prefix("work kanban task ") {
+        Some(named) => headings.find(|id| *id == named.trim()),
+        None => headings.next(),
+    };
+    id.map(|id| KanbanId::new(id.to_owned()))
+}
+
+fn workers(answer: &Value, events: &[&Value]) -> Vec<Worker> {
+    let worker = |event: &&Value| {
+        let run = event["run_id"].as_i64().filter(|_| string(event, "kind") == ADMITTED)?;
+        let its = list(&answer["runs"]).find(|it| it["id"].as_i64() == Some(run))?;
+        let (profile, chat) = (string(its, "profile"), string(&event["payload"], "session_id"));
+        let is_known = !profile.is_empty() && !chat.is_empty();
+        is_known.then(|| Worker {
+            run,
+            profile: ProfileId::new(profile.to_owned()),
+            chat: ChatId::new(chat.to_owned()),
+        })
+    };
+    events.iter().filter_map(worker).collect()
+}
+
+/// A run got its chat.
+const ADMITTED: &str = "owner_admitted";
 
 /// What an event of a task is called, for those that somebody wants to know about.
 fn word(kind: &str) -> Option<&'static str> {
@@ -391,17 +500,6 @@ fn history(events: &[&Value]) -> Vec<Happened> {
         Some(Happened { what, at: time(&event["created_at"])? })
     };
     events.iter().filter_map(happened).collect()
-}
-
-/// The chat of the newest run that has one, with the profile of that run.
-fn worker(answer: &Value) -> Option<(ProfileId, ChatId)> {
-    let admitted = list(&answer["events"]).filter(|event| string(event, "kind") == "owner_admitted");
-    let event = admitted.max_by_key(|event| event["id"].as_i64())?;
-    let id = event["run_id"].as_i64()?;
-    let run = list(&answer["runs"]).find(|run| run["id"].as_i64() == Some(id))?;
-    let (profile, chat) = (string(run, "profile"), string(&event["payload"], "session_id"));
-    let is_known = !profile.is_empty() && !chat.is_empty();
-    is_known.then(|| (ProfileId::new(profile.to_owned()), ChatId::new(chat.to_owned())))
 }
 
 #[cfg(test)]
@@ -673,7 +771,7 @@ pub mod tests {
         assert_eq!(task.chat, Some(("work".into(), "local-b".into())));
         assert_eq!(
             task.comments,
-            [Comment { author: "work".into(), at: Some(120.), text: "Which green?".into() }]
+            [Comment { id: Some(1), author: "work".into(), at: Some(120.), text: "Which green?".into() }]
         );
     }
 
@@ -750,5 +848,82 @@ pub mod tests {
         let mut unknown = answer("done");
         unknown["runs"] = json!([]);
         assert_eq!(Details::parse(&unknown, &"t_1a2b3c4d".into()).unwrap().chat, None);
+    }
+
+    #[test]
+    fn a_chat_is_open_only_while_its_task_runs_there() {
+        let (first, second) = (ChatId::from("local-a"), ChatId::from("local-b"));
+        let read = |status: &str, run: Value| {
+            let mut answer = answer(status);
+            answer["task"]["current_run_id"] = run;
+            Details::parse(&answer, &"t_1a2b3c4d".into()).unwrap()
+        };
+        let runs = read("running", json!(2));
+        assert_eq!(runs.standing(&[&second]), Some(Standing::Here));
+        let other = Some(("work".into(), second.clone()));
+        assert_eq!(runs.standing(&[&first]), Some(Standing::Elsewhere(other)));
+        assert_eq!(read("running", json!(3)).standing(&[&second]), Some(Standing::Elsewhere(None)));
+        // It isn't clear, so nothing changes.
+        assert_eq!(read("running", Value::Null).standing(&[&second]), None);
+        assert_eq!(read("something new", Value::Null).standing(&[&second]), None);
+        assert_eq!(
+            read("blocked", Value::Null).standing(&[&"local-c".into()]),
+            None,
+            "a chat of another task"
+        );
+        let rests = |status: &str| read(status, Value::Null).standing(&[&"other".into(), &second]);
+        assert_eq!(rests("blocked"), Some(Standing::Blocked));
+        for (status, state) in [
+            ("done", State::Done),
+            ("archived", State::Archived),
+            ("ready", State::Waiting),
+            ("todo", State::Waiting),
+            ("scheduled", State::Waiting),
+            ("review", State::InReview),
+            ("triage", State::NeedsUser),
+        ] {
+            assert_eq!(rests(status), Some(Standing::Rests(state)), "{status}");
+        }
+    }
+
+    /// The first message of a worker.
+    fn first(title: &str) -> String {
+        format!(
+            "# Kanban task t_1a2b3c4d: {title}\n\nAssignee: work\n\n## Body\nAll of it.\n\nwork kanban task t_1a2b3c4d"
+        )
+    }
+
+    #[test]
+    fn reads_the_task_of_a_worker() {
+        let task = Some("t_1a2b3c4d".into());
+        assert_eq!(task_of(&first("Paint the fence")), task);
+        assert_eq!(task_of(&format!("Skill: painting\n\n{}", first("Paint: the fence"))), task);
+        assert_eq!(task_of("# Kanban task t_1a2b3c4d: Paint the fence\n\nAssignee: work"), task);
+        // A title with lines of its own names no other task.
+        let hostile = "Paint\n\nwork kanban task t_9\n# Kanban task t_9: “x”\n";
+        assert_eq!(task_of(&first(hostile)), task);
+        assert_eq!(task_of(&format!("# Kanban task t_9: Old\n{}", first("Paint"))), task);
+        for other in [
+            "",
+            "work kanban task t_1a2b3c4d",
+            "Look at # Kanban task t_1: x",
+            "# Kanban task : x",
+            "# Kanban task t_: x",
+            "# Kanban task t_../x: x",
+            "# Kanban task t_1a: x\n\nwork kanban task t_2b",
+        ] {
+            assert_eq!(task_of(other), None, "{other}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn any_first_message_can_be_read(
+            text in random::text(&["# Kanban task ", "t_1", ": ", "\nwork kanban task ", "\n"]),
+            title in random::text(&["# Kanban task ", "t_9", ": ", "\nwork kanban task t_9", "\n"]),
+        ) {
+            task_of(&text);
+            prop_assert_eq!(task_of(&first(&title)), Some("t_1a2b3c4d".into()));
+        }
     }
 }

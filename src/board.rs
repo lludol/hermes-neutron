@@ -1,5 +1,5 @@
 //! The page of the kanban boards: what the agents are working on, in columns, and all about one task beside them. It
-//! only shows, and changes nothing.
+//! only shows, but the user can answer a blocked task there: `src/chat/task_answer.rs`.
 //!
 //! Hermes is asked only while the page is in view. Then a socket says when something happened, and the board is read
 //! again.
@@ -18,12 +18,12 @@ use self::{
 };
 use crate::{
     api::Session,
-    chat::ChatRef,
+    chat::{ChatRef, task_answer::TaskAnswer},
     ids::{KanbanId, ProfileId},
 };
 use async_channel::Receiver;
 use futures::{FutureExt, select_biased};
-use gpui::{Context, EventEmitter, FocusHandle, Pixels, SharedString, Task, Window, prelude::*, px};
+use gpui::{Context, Entity, EventEmitter, FocusHandle, Pixels, SharedString, Task, Window, prelude::*, px};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -43,6 +43,8 @@ pub enum KanbanEvent {
     Refresh,
     Closed,
     OpenChat(ChatRef),
+    /// The user wants a new chat about this task, with the answer that is written here.
+    AskAboutTask(Entity<TaskAnswer>),
 }
 
 /// A machine, also while it isn't connected.
