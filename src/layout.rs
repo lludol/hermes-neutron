@@ -88,6 +88,31 @@ impl<T> Node<T> {
         }
     }
 
+    /// The parts of the whole width that a tile and its row have. A tile without others beside it is its own row.
+    fn widths(&self, id: TileId) -> Option<(f32, f32)> {
+        let split = match self {
+            Node::Tile(tile) => return (tile.id == id).then_some((1., 1.)),
+            Node::Split(split) => split,
+        };
+        split.children.iter().find_map(|(share, child)| {
+            let (tile, row) = child.widths(id)?;
+            Some(match (split.axis, child) {
+                (Axis::Vertical, _) => (tile, row),
+                (Axis::Horizontal, Node::Tile(_)) => (*share, 1.),
+                (Axis::Horizontal, Node::Split(_)) => (share * tile, share * row),
+            })
+        })
+    }
+
+    /// The split that a tile is a part of.
+    fn row_mut(&mut self, id: TileId) -> Option<&mut Split<T>> {
+        let Node::Split(split) = self else { return None };
+        if split.children.iter().any(|(_, child)| matches!(child, Node::Tile(tile) if tile.id == id)) {
+            return Some(split);
+        }
+        split.children.iter_mut().find_map(|(_, child)| child.row_mut(id))
+    }
+
     fn split_mut(&mut self, id: u64) -> Option<&mut Split<T>> {
         let Node::Split(split) = self else { return None };
         if split.id == id {
@@ -206,6 +231,15 @@ impl<T: PartialEq> Layout<T> {
         self.tile(self.active)?.shown()
     }
 
+    pub fn tile_of(&self, tab: &T) -> Option<TileId> {
+        self.position(tab).map(|(tile, _)| tile)
+    }
+
+    /// The parts of the whole width that a tile and its row have.
+    pub fn widths(&self, tile: TileId) -> (f32, f32) {
+        self.root.widths(tile).unwrap_or((1., 1.))
+    }
+
     fn position(&self, tab: &T) -> Option<(TileId, usize)> {
         self.tiles().into_iter().find_map(|tile| Some((tile.id, tile.tabs.iter().position(|it| it == tab)?)))
     }
@@ -310,6 +344,24 @@ impl<T: PartialEq> Layout<T> {
         if let Some((source, from)) = source.filter(|(source, _)| *source != target) {
             self.remove(source, from);
         }
+    }
+
+    /// Opens a tab in a new tile at the right of the active one, which gets this share of the row. All others in the row
+    /// make space for it by the same part, so closing it leaves them as they were.
+    pub fn add_beside(&mut self, tab: T, share: f32) {
+        let old = self.active;
+        self.place(tab, old, Place::Side(Side::Right));
+        let new = self.active;
+        let Some(row) = self.root.row_mut(new).filter(|_| new != old) else { return };
+        let is_new = |node: &Node<T>| matches!(node, Node::Tile(tile) if tile.id == new);
+        let Some(index) = row.children.iter().position(|(_, child)| is_new(child)).filter(|it| *it > 0)
+        else {
+            return;
+        };
+        // It took its space from the old one alone.
+        row.children[index - 1].0 += row.children[index].0;
+        row.children.iter_mut().for_each(|(it, _)| *it *= 1. - share);
+        row.children[index].0 = share;
     }
 
     pub fn close(&mut self, tab: &T) {
@@ -540,6 +592,45 @@ mod tests {
         layout.resize(id, 0, 0.5, 0.6);
         layout.resize(id, 1, 0.5, 0.1);
         assert!((share(&layout) - 0.9).abs() < 1e-5);
+    }
+
+    fn shares(layout: &Layout<char>) -> Vec<f32> {
+        let Node::Split(split) = &layout.root else { return vec![1.] };
+        split.children.iter().map(|it| (it.0 * 100.).round() / 100.).collect()
+    }
+
+    #[test]
+    fn what_opens_again_has_its_width_and_moves_no_other_border() {
+        let mut layout = row("abc");
+        let Node::Split(Split { id, .. }) = layout.root else { panic!() };
+        layout.resize(id, 0, 0.2, 0.1);
+        layout.close(&'c');
+        let before = shares(&layout);
+        layout.show(&'a');
+        for _ in 0..3 {
+            layout.add_beside('p', 0.4);
+            assert_eq!(draw(&layout), "[a|p!|b]");
+            assert_eq!(shares(&layout)[1], 0.4);
+            layout.close(&'p');
+            assert_eq!((draw(&layout), shares(&layout)), ("[a!|b]".into(), before.clone()));
+        }
+        // An only tab gets a row of its own.
+        let mut layout = row("a");
+        layout.add_beside('p', 0.7);
+        assert_eq!((draw(&layout), shares(&layout)), ("[a|p!]".into(), vec![0.3, 0.7]));
+    }
+
+    #[test]
+    fn knows_how_wide_a_tile_is() {
+        let mut layout = row("ab");
+        let widths = |layout: &Layout<char>, tab| layout.widths(tile_of(layout, tab));
+        assert_eq!((widths(&row("a"), 'a'), widths(&layout, 'a')), ((1., 1.), (0.5, 1.)));
+        // One below the other has all of the width, and a row in a column has the one of the column.
+        put(&mut layout, 'c', Place::Side(Side::Bottom), 'b');
+        assert_eq!(widths(&layout, 'c'), (0.5, 0.5));
+        put(&mut layout, 'd', Place::Side(Side::Right), 'c');
+        assert_eq!(draw(&layout), "[a|[b/[c|d!]]]");
+        assert_eq!((widths(&layout, 'd'), widths(&layout, 'b')), ((0.25, 0.5), (0.5, 0.5)));
     }
 
     #[test]

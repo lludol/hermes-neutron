@@ -1,13 +1,14 @@
-# The page of the kanban board
+# The kanban board
 
-Read this before you change the page “Kanban”. What it shows of one task is drawn by the code of the chat: [messages.md](messages.md).
+Read this before you change the tab “Kanban”. What it shows of one task is drawn by the code of the chat: [messages.md](messages.md).
 
-- The page only shows. Nothing on it changes a task, and it sends nothing but questions.
-- It is a page of its own, as the usage is: [settings.md](settings.md). Its icon is in the rail only if a connected Hermes has the plugin, and has neither a number nor a dot. An open page stays when the plugin is turned off, and says so.
+- The board only shows. Nothing on it changes a task, and it sends nothing but questions.
+- It is a tab, as the usage is: [usage.md](usage.md) has the rules for both. Its icon is in the rail if a connected Hermes has the plugin, or while its tab is open, and has neither a number nor a dot. An open tab stays when the plugin is turned off or while no Hermes with it is connected, and says so in one sentence: `instead` in `src/board/machine.rs`. That there is no board is said only if all machines are known.
+- “Open chat” in the details never puts the chat in front of the board if there is another tile, or space for one: `take_from_behind` in `src/tiles/pages.rs`.
 
 ## What is asked, and when
 
-- Nothing is asked while the page isn't in view. The one exception is whether Hermes has boards at all, for the icon: once after connecting, and after no answer again, each time after a longer pause. What the page shows is read when it opens.
+- Nothing is asked while the board isn't in view: behind another tab, behind one with the full width, or behind the settings. The one exception is whether Hermes has boards at all, for the icon: once after connecting, and after no answer again, each time after a longer pause. What it shows is read when it comes into view. The choices, the open task and the place in the list stay until then.
 - While it is in view, the socket `/events` says that something changed, and then the board and the open task are read again, at most every 2 seconds (`PACE`). What it says is never used for a card, only its cursor: the board is the one truth.
 - If there is no socket, the board is read every 15 seconds (`PAUSE`), but only in a window in use. This is an exception to “Hermes is asked when it says that something changed”. A lost socket is tried again after longer and longer pauses.
 - The ticket of the socket is for the plugin, and works once: `Client::kanban_ticket`. It goes into the header `Sec-WebSocket-Protocol`, and never into the address, a log or an error.
@@ -30,5 +31,5 @@ Read this before you change the page “Kanban”. What it shows of one task is 
 
 ## How it looks
 
-- `Shape` in `src/board/page.rs` decides by the width, measured in the size of the text: four columns, with the panel beside them, or one list with all columns below each other, or the panel alone with a way back.
+- `Shape` in `src/board/page.rs` decides by the width of the tile, measured in the size of the text: four columns, with the panel beside them, or one list with all columns below each other, or the panel alone with a way back.
 - `TaskView` in `src/chat/kanban.rs` is what the chat and the panel share. Why a task is blocked, since when, and what happened are shown in the panel only. Don't make a second copy.

@@ -241,9 +241,13 @@ pub fn instead(machines: &[Machine]) -> Option<Instead> {
     }
     let error = machines.iter().filter(|it| it.source.session.is_some()).find_map(|it| it.error.as_ref());
     let is_connected = machines.iter().any(|it| it.source.session.is_some());
+    // They can have a board, which isn't known yet.
+    let away = machines.iter().filter(|it| it.source.session.is_none() && it.has_board != Some(false));
+    let away = away.map(|it| &*it.source.name).collect::<Vec<_>>().join(", ");
     Some(Instead::Sentence(match error {
         Some(why) => format!("The kanban board can't be read. {why}"),
         None if !is_connected => "There is no connection to Hermes.".into(),
+        None if !away.is_empty() => format!("There is no connection to {away}."),
         None => "This Hermes has no kanban board.".into(),
     }))
 }
@@ -317,7 +321,14 @@ mod tests {
         assert_eq!(instead(std::slice::from_ref(&home)), Some(Instead::Loading));
         assert_eq!(home.take_boards(Said::No), Next::Stop);
         assert_eq!((home.has_board, home.note()), (Some(false), None));
-        assert_eq!(sentence(&[home]), "This Hermes has no kanban board.");
+        // The other machine can have one.
+        let mut server = machine("Server");
+        server.source.session = None;
+        assert_eq!(sentence(std::slice::from_ref(&server)), "There is no connection to Hermes.");
+        let mut both = [home, server];
+        assert_eq!(sentence(&both), "There is no connection to Server.");
+        both[1].has_board = Some(false);
+        assert_eq!(sentence(&both), "This Hermes has no kanban board.");
     }
 
     #[test]

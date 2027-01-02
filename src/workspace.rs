@@ -1,11 +1,11 @@
 //! The window's content: the rail, the list of chats or of something else, what is open or the settings, and a live
-//! connection to each machine. The pages of the usage and of the kanban
-//! boards have all beside the rail.
+//! connection to each machine.
 
 mod agents;
 mod announce;
 mod board;
 mod closing;
+mod pages;
 mod rail;
 mod renew;
 mod rooms;
@@ -50,7 +50,7 @@ use crate::{
     sign_ins::{SignIns, notices as sign_in_notices},
     store, terminal,
     theme::{self, Theme},
-    tiles::{AgentTab, Tab, TabRef, Tiles, TilesEvent},
+    tiles::{AgentTab, PageKind, PageTab, Tab, TabRef, Tiles, TilesEvent},
     transcript::{Event, REQUEST},
     usage::Usage,
     voice::Dictates,
@@ -193,10 +193,6 @@ pub struct Workspace {
     settings: Option<Entity<SettingsView>>,
     /// The page of the settings that was open last.
     settings_page: settings::Page,
-    /// The page of the usage is shown instead of the list and the tiles.
-    is_in_usage: bool,
-    /// The same for the page of the kanban boards.
-    is_in_kanban: bool,
     /// The default models in the settings, where a change goes on if they are closed.
     defaults: Entity<Defaults>,
     /// Why the machines can't be saved or read.
@@ -354,8 +350,6 @@ impl Workspace {
             drawn: Vec::new(),
             settings: None,
             settings_page: settings::Page::default(),
-            is_in_usage: false,
-            is_in_kanban: false,
             defaults,
             problem: None,
             is_file_broken: false,
@@ -415,14 +409,27 @@ impl Workspace {
         if window.has_active_dialog(cx) || self.hosts.is_empty() {
             return;
         }
-        let active = self.tiles.read(cx).active().cloned();
-        let was_covered = self.is_covered();
+        let mut active = self.tiles.read(cx).active().cloned();
+        let (was_covered, was_in_settings) = (self.is_covered(cx), self.settings.is_some());
         self.close_settings(cx);
+        // What they are for is in the chat that the user has beside the kanban board or the usage.
+        let is_for_chat =
+            matches!(shortcut, Shortcut::NewChat | Shortcut::Find | Shortcut::AskAside | Shortcut::Dictate);
+        if is_for_chat && matches!(active, Some(Tab::Kanban(_) | Tab::Usage(_))) {
+            active = self.tiles.read(cx).beside_page().cloned();
+            // A terminal would get what the user types next.
+            let has_chat = matches!(active, Some(Tab::Chat(_) | Tab::Room(_)));
+            if let Some(tab) = active.as_ref().filter(|_| has_chat && !matches!(shortcut, Shortcut::NewChat))
+            {
+                self.tiles.update(cx, |tiles, cx| tiles.show(tab, window, cx));
+            }
+        }
+        let is_back = was_in_settings || was_covered && is_for_chat;
         match (shortcut, active) {
             (Shortcut::NewChat, active) => {
-                let current = active.map(|tab| {
-                    let (machine, profile, _) = tab.key(cx);
-                    (machine.clone(), profile.clone())
+                let current = active.and_then(|tab| {
+                    let (machine, profile, _) = tab.key(cx)?;
+                    Some((machine.clone(), profile.clone()))
                 });
                 // A group can be open without its machine.
                 let current = current.filter(|(machine, _)| self.host(machine).is_some());
@@ -438,8 +445,8 @@ impl Workspace {
             (Shortcut::Find, Some(Tab::Room(room))) => {
                 room.update(cx, |room, cx| room.open_finder(window, cx));
             }
-            // Another page was in front of the chat.
-            (_, Some(tab)) if was_covered => {
+            // The settings were in front of the chat, or the kanban board or the usage.
+            (_, Some(tab)) if is_back => {
                 self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
             }
             (Shortcut::AskAside, Some(Tab::Chat(chat))) => {
@@ -458,10 +465,7 @@ impl Workspace {
             (Shortcut::Go { is_before }, Some(_)) => {
                 self.tiles.update(cx, |tiles, cx| tiles.go(is_before, window, cx));
             }
-            (Shortcut::Find, Some(Tab::Routine(_) | Tab::Terminal(_)))
-            | (Shortcut::AskAside, Some(Tab::Room(_) | Tab::Routine(_) | Tab::Terminal(_)))
-            | (Shortcut::Dictate, Some(Tab::Routine(_) | Tab::Terminal(_)))
-            | (_, None) => {}
+            (Shortcut::Find | Shortcut::AskAside | Shortcut::Dictate, Some(_)) | (_, None) => {}
         }
     }
 
@@ -495,7 +499,9 @@ impl Workspace {
     fn restore_chats(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(layout) = store::layout() else { return };
         let layout = layout.filter_map(|tab: TabRef| {
-            self.host(tab.key().0)?;
+            if let Some((machine, ..)) = tab.key() {
+                self.host(machine)?;
+            }
             Some(match tab {
                 TabRef::Chat(chat) => Tab::Chat(self.new_chat(chat, None, window, cx)),
                 TabRef::Agent(AgentTab { chat, .. }) => {
@@ -504,6 +510,7 @@ impl Workspace {
                 }
                 TabRef::Room(room) => Tab::Room(self.new_room(room, window, cx)),
                 TabRef::Routine(routine) => Tab::Routine(self.routine(&routine, window, cx)),
+                TabRef::Page(PageTab { page }) => self.page_tab(page),
             })
         });
         self.tiles = cx.new(|_| Tiles::new(layout, self.sidebar.downgrade()));
@@ -667,7 +674,7 @@ impl Workspace {
         let (key, title) = (chat.key.clone(), chat.title().clone());
         match wish {
             Wish::NewChat => _ = self.open_new(key.machine, key.profile, window, cx),
-            Wish::Usage => self.show_usage(true, cx),
+            Wish::Usage => self.show_page(PageKind::Usage, window, cx),
             Wish::Rename(name) => {
                 let chat = ChatRef { key, title };
                 self.sidebar.update(cx, |sidebar, cx| sidebar.rename(chat, name, window, cx));
@@ -690,6 +697,11 @@ impl Workspace {
             TilesEvent::Closed(Tab::Room(room)) => self.leave_room(room, cx),
             TilesEvent::Closed(Tab::Routine(routine)) => self.leave_routine(routine, cx),
             TilesEvent::Closed(Tab::Terminal(terminal)) => terminal.update(cx, |it, cx| it.leave(cx)),
+            TilesEvent::Closed(Tab::Kanban(_)) => self.count(cx),
+            TilesEvent::Closed(Tab::Usage(usage)) => {
+                usage.update(cx, |usage, _| usage.closed());
+                self.count(cx);
+            }
             // A message that is on its way still has a place to come back to if it fails, and so has an answer on the side.
             TilesEvent::Closed(Tab::Chat(chat))
                 if !chat.read(cx).can_be_kept()
@@ -719,6 +731,8 @@ impl Workspace {
                 let routine = self.routine(routine, window, cx);
                 self.tiles.update(cx, |tiles, cx| tiles.place(routine.into(), *tile, *place, window, cx));
             }
+            // They are in no list.
+            TilesEvent::Dropped(TabRef::Page(_), ..) => {}
             TilesEvent::Dropped(TabRef::Agent(AgentTab { chat, .. }) | TabRef::Chat(chat), tile, place) => {
                 self.inbox.update(cx, |inbox, _| inbox.read_item(&chat.key));
                 let open = self.find(&chat.key, cx);
@@ -832,19 +846,15 @@ impl Workspace {
         let page = if needs_user { settings::Page::Machines } else { self.settings_page };
         let settings = cx.new(|cx| SettingsView::new(page, is_first, defaults, window, cx));
         cx.subscribe_in(&settings, window, Self::settings_event).detach();
-        self.show_usage(false, cx);
-        self.show_kanban(false, cx);
         self.settings = Some(settings);
         self.update_settings(cx);
         self.update_list(cx);
         cx.notify();
     }
 
-    /// Shows the list and the tiles again, in place of the settings or another page.
+    /// Shows the list and the tiles again, in place of the settings.
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = None;
-        self.show_usage(false, cx);
-        self.show_kanban(false, cx);
         self.update_list(cx);
         cx.notify();
     }
@@ -912,7 +922,7 @@ impl Workspace {
         self.saving = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SAVE_DELAY).await;
             let layout = this.read_with(cx, |this, cx| {
-                this.tiles.read(cx).layout().clone().filter_map(|tab| match tab {
+                this.tiles.read(cx).layout().clone().filter_map(|tab| match &tab {
                     Tab::Room(room) => Some(TabRef::Room(room.read(cx).to_ref())),
                     Tab::Routine(routine) => {
                         let saved = routine.read(cx).to_ref();
@@ -928,6 +938,8 @@ impl Workspace {
                     }
                     // A shell opens only with a click, and never with the app.
                     Tab::Terminal(_) => None,
+                    Tab::Kanban(_) => Some(TabRef::Page(PageTab { page: PageKind::Kanban })),
+                    Tab::Usage(_) => Some(TabRef::Page(PageTab { page: PageKind::Usage })),
                 })
             });
             if let Ok(layout) = layout {
@@ -948,13 +960,13 @@ impl Workspace {
         let is_active = window.is_window_active();
         self.agents.update(cx, |agents, _| agents.set_active(is_active));
         let mut drawn = Vec::new();
-        if window.is_window_active() && !self.is_covered() && !window.has_active_dialog(cx) {
+        if window.is_window_active() && !self.is_covered(cx) && !window.has_active_dialog(cx) {
             drawn = self.tiles.read(cx).in_view();
             drawn.retain(|tab| match tab {
                 Tab::Chat(chat) => chat.read(cx).shows_newest(cx),
                 Tab::Room(room) => room.read(cx).is_live(),
                 // Nothing in them counts as read or unread.
-                Tab::Routine(_) | Tab::Terminal(_) => false,
+                Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) => false,
             });
         }
         if self.drawn != drawn {
@@ -968,10 +980,10 @@ impl Workspace {
         if !window.is_window_active() {
             return;
         }
-        if self.is_in_usage {
+        if self.sees_page(PageKind::Usage, cx) {
             self.usage.update(cx, |usage, cx| usage.ask_limits(Why::Time, cx));
         }
-        if !self.is_covered() {
+        if !self.is_covered(cx) {
             let in_view = self.tiles.read(cx).in_view();
             for chat in in_view.iter().filter_map(Tab::chat) {
                 chat.update(cx, |chat, cx| chat.ask_limits(Why::Time, cx));
@@ -986,7 +998,7 @@ impl Workspace {
         let (chat, room) = match tiles.active() {
             Some(Tab::Chat(chat)) => (Some(chat.read(cx).key.clone()), None),
             Some(Tab::Room(room)) => (None, Some(room.read(cx).key.clone())),
-            Some(Tab::Routine(_) | Tab::Terminal(_)) | None => (None, None),
+            Some(Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_)) | None => (None, None),
         };
         let key_of = |chat: &Entity<ChatView>| chat.read(cx).key.clone();
         let in_view = tiles.in_view().iter().filter_map(Tab::chat).map(key_of).collect();
@@ -999,6 +1011,7 @@ impl Workspace {
         Warnings::of(cx).update(cx, |warnings, cx| warnings.set_in_view(places, cx));
         self.mark_rooms(room, cx);
         self.mark_routines(cx);
+        self.update_list(cx);
         let key = chat;
         self.inbox.update(cx, |inbox, cx| inbox.select(key.clone(), cx));
         self.sidebar.update(cx, |sidebar, cx| {
@@ -1461,7 +1474,7 @@ impl Workspace {
     }
 
     fn is_in_view(&self, chat: &Entity<ChatView>, cx: &App) -> bool {
-        !self.is_covered() && self.tiles.read(cx).in_view().iter().any(|tab| tab.chat() == Some(chat))
+        !self.is_covered(cx) && self.tiles.read(cx).in_view().iter().any(|tab| tab.chat() == Some(chat))
     }
 
     /// Shows a notification. The lock screen may show it, so one of a chat or a group says nothing of what Hermes
@@ -1482,7 +1495,13 @@ impl Workspace {
             return;
         }
         let is_notified = |chat: &&Entity<ChatView>| tag(chat.read(cx).key.parts()) == *notified;
-        let open = self.tiles.read(cx).layout().tabs().find(|tab| tag(tab.key(cx)) == *notified).cloned();
+        let open = self
+            .tiles
+            .read(cx)
+            .layout()
+            .tabs()
+            .find(|tab| tab.key(cx).is_some_and(|key| tag(key) == *notified))
+            .cloned();
         if let Some(tab) = open {
             self.tiles.update(cx, |tiles, cx| tiles.show(&tab, window, cx));
         } else if let Some(chat) = self.kept.iter().find(is_notified) {
@@ -1837,7 +1856,7 @@ impl Render for Workspace {
         self.look(window, cx);
         let theme = Theme::of(cx);
         let is_resizing = self.sidebar.read(cx).is_resizing();
-        let list = self.listed().map(|section| self.list(section, theme, window, cx));
+        let list = self.listed(cx).map(|section| self.list(section, theme, window, cx));
         div()
             .size_full()
             .flex()
@@ -1861,8 +1880,6 @@ impl Render for Workspace {
             .children(list)
             .child(div().flex_1().min_w_0().h_full().map(|side| match &self.settings {
                 Some(settings) => side.child(settings.clone()),
-                None if self.is_in_usage => side.child(self.usage.clone()),
-                None if self.is_in_kanban => side.child(self.kanban.clone()),
                 None => side.child(self.tiles.clone()),
             }))
     }

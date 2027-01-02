@@ -1,4 +1,4 @@
-//! The page of the kanban boards: what the agents are working on, in columns, and all about one task beside them. It
+//! The tab with the kanban boards: what the agents are working on, in columns, and all about one task beside them. It
 //! only shows, and changes nothing.
 //!
 //! Hermes is asked only while the page is in view. Then a socket says when something happened, and the board is read
@@ -20,6 +20,7 @@ use crate::{
     api::Session,
     chat::ChatRef,
     ids::{KanbanId, ProfileId},
+    page::Space,
 };
 use async_channel::Receiver;
 use futures::{FutureExt, select_biased};
@@ -41,7 +42,8 @@ const TICK: Duration = Duration::from_secs(30);
 pub enum KanbanEvent {
     /// The user wants everything to be tried again now.
     Refresh,
-    Closed,
+    /// The user wants it over the list and the other tiles, or back beside them.
+    Full,
     OpenChat(ChatRef),
 }
 
@@ -75,6 +77,8 @@ pub struct Kanban {
     measured_with: Pixels,
     ticking: Task<()>,
     focus: FocusHandle,
+    /// The tile that it is drawn in next.
+    space: Space,
 }
 
 impl EventEmitter<KanbanEvent> for Kanban {}
@@ -103,12 +107,18 @@ impl Kanban {
             measured_with: px(0.),
             ticking: Task::ready(()),
             focus: cx.focus_handle(),
+            space: Space::default(),
         };
         this.arrange(cx);
         this
     }
 
-    /// Whether any Hermes that is connected has a board. An open page stays, and says what is missing.
+    /// Takes over its tile, which comes with each frame.
+    pub fn set_space(&mut self, space: Space) {
+        self.space = space;
+    }
+
+    /// Whether any Hermes that is connected has a board. An open tab stays, and says what is missing.
     pub fn is_available(&self, is_open: bool) -> bool {
         let has_board = |it: &Machine| it.has_board == Some(true) && it.source.session.is_some();
         is_open || self.machines.iter().any(has_board)
@@ -156,7 +166,7 @@ impl Kanban {
         cx.notify();
     }
 
-    /// Takes over whether the user sees the page.
+    /// Takes over whether the user sees it: its tab is shown in its tile, and nothing covers it.
     pub fn set_in_view(&mut self, is_in_view: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.is_in_view, is_in_view) == is_in_view {
             return;

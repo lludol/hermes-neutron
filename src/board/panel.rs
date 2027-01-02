@@ -130,6 +130,8 @@ impl TaskView for Kanban {
     }
 }
 
+const BACK: &str = "Back to the board";
+
 impl Kanban {
     /// Shows all about a task, in place of the one before.
     pub(super) fn open_task(
@@ -175,10 +177,13 @@ impl Kanban {
         cx.notify();
     }
 
-    pub(super) fn close_task(&mut self, cx: &mut Context<Self>) {
-        if self.open.take().is_some() {
+    /// Returns whether one was open.
+    pub(super) fn close_task(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_open = self.open.take().is_some();
+        if was_open {
             cx.notify();
         }
+        was_open
     }
 
     pub(super) fn set_panel_in_view(&mut self, is_in_view: bool, cx: &mut Context<Self>) {
@@ -268,10 +273,10 @@ impl Kanban {
                 .child(status_dot(super::page::color(card.column, theme)))
                 .child(div().child(card.word.clone().unwrap_or(card.column.label().into())))
         });
-        let close = cx.listener(|this, _: &gpui::ClickEvent, _, cx| this.close_task(cx));
+        let close = cx.listener(|this, _: &gpui::ClickEvent, _, cx| _ = this.close_task(cx));
         let back = Button::new("back").ghost().small().icon(IconName::ArrowLeft);
-        let back =
-            back.label("Back to the board").on_click(cx.listener(|this, _, _, cx| this.close_task(cx)));
+        let back = if self.is_tight() { back.tooltip(BACK) } else { back.label(BACK) };
+        let back = back.on_click(cx.listener(|this, _, _, cx| _ = this.close_task(cx)));
         let shut = Button::new("close-task").ghost().small().icon(IconName::Close).tooltip("Close (Escape)");
         let head = div()
             .flex()

@@ -113,7 +113,7 @@ impl Workspace {
 
     fn pinned_agent(&self, pin: &Pinned, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let agents = self.agents.read(cx);
-        let is_active = !self.is_covered() && agents.selected() == Some(&pin.key);
+        let is_active = !self.is_covered(cx) && agents.selected() == Some(&pin.key);
         let has_menu = agents.has_menu(&pin.key);
         let dot = pin.has_dot.then(|| {
             let dot = status_dot(if pin.needs_user { theme.warning } else { theme.success });
@@ -184,7 +184,7 @@ impl Workspace {
         self.agents.read(cx).agent(agent).map_or(Talk::Unknown, |agent| agent.talk.clone())
     }
 
-    pub(super) fn is_listing_agents(&self) -> bool {
-        self.listed() == Some(Section::Agents)
+    pub(super) fn is_listing_agents(&self, cx: &App) -> bool {
+        self.listed(cx) == Some(Section::Agents)
     }
 }

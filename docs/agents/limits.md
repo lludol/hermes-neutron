@@ -1,6 +1,6 @@
 # Limits of a plan
 
-Read this before you change the limits of a plan, also on the page of the usage.
+Read this before you change the limits of a plan, also in the usage.
 
 - The status line below the message box says how much of the plan is used, for the model of the chat: each limit as its name, a small bar (`bar` in `src/theme.rs`), the number and a time, with an upright line between two of them: `src/chat/limits.rs`. At the end of the same line is the context of the chat: [context.md](context.md).
 - The time says how long the limit still has (“2h 40m left”, “until Friday”), or, if it is all used, when it is back (“back in 2h 40m”, “back Friday”): `ago::left` and `ago::back`. Without a reset there is none.
@@ -10,5 +10,5 @@ Read this before you change the limits of a plan, also on the page of the usage.
 - Hermes sends 1 % of Anthropic as 100. So a 100 of Anthropic counts only if what came before proves it, and is “Not known” otherwise: never in the line, never red. `trusted` in `src/limits.rs` is the only place for this.
 - Several accounts never have an average. The line has the numbers of the one with the most left, and says “1 of 3 accounts”.
 - A limit for some models, such as “Opus week”, is in the line only if the words of its name say that the model of the chat belongs to it. There is no list of families. All others are in the tooltip.
-- From 75 % the name, the number and the bar have the color `error`: `limits::color`. The number that is shown decides. The tooltip and the page of the usage go by it too. Before that, the bar is `muted` on `border`, the number `text`, and the rest `faint`.
-- Only `src/limits.rs` asks Hermes, once for each profile and for all chats and the page of the usage together, and never more often than every two minutes, since Hermes asks the providers no sooner: when a chat opens or gets another model, after a turn, and every five minutes while the window is in use. Hermes answers with what it has and reads in the background, so a second question follows after five seconds. While the page of the usage covers the chats, only the page asks from time to time, for all its profiles together (`Limits::want_all`). It asks a profile that never had any limits three times at most, and then only after a click on “Refresh”.
+- From 75 % the name, the number and the bar have the color `error`: `limits::color`. The number that is shown decides. The tooltip and the usage go by it too. Before that, the bar is `muted` on `border`, the number `text`, and the rest `faint`.
+- Only `src/limits.rs` asks Hermes, once for each profile and for all chats and the usage together, and never more often than every two minutes, since Hermes asks the providers no sooner: when a chat opens or gets another model, after a turn, and every five minutes while the window is in use. Hermes answers with what it has and reads in the background, so a second question follows after five seconds. While the usage covers the chats, only the page asks from time to time, for all its profiles together (`Limits::want_all`). It asks a profile that never had any limits three times at most, and then only after a click on “Refresh”.

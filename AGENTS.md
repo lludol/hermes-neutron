@@ -43,10 +43,10 @@ The rules of a part are in a file of its own. Read it before you change somethin
 | `src/agents.rs`, `src/agents/`, `src/dm.rs`, `src/chat/dm.rs`, `src/transcript/dm.rs`, `src/sidebar/permanent.rs`, `src/workspace/agents.rs`, `src/workspace/start_over.rs` | [agents.md](docs/agents/agents.md) | the page of the agents, their one permanent chat, the pinned photos, or what agents write to each other |
 | `src/inbox.rs`, `src/inbox/`, `src/workspace/rail.rs`, `src/workspace/announce.rs` | [inbox.md](docs/agents/inbox.md) | the rail, the inbox, notifications, or what deletes results |
 | `src/routine.rs`, `src/routine/`, `src/routines.rs`, `src/routines/`, `src/chat/run.rs`, `src/chat/saved.rs`, `src/chat/schedule.rs`, `src/transcript/routine.rs`, `src/workspace/routines.rs` | [routines.md](docs/agents/routines.md) | routines, their runs, their form or their schedules |
-| `src/board.rs`, `src/board/`, `src/workspace/board.rs`, `src/kanban.rs`, `src/chat/kanban.rs` | [board.md](docs/agents/board.md) | the page of the kanban board, or the details of a task, which the chat shows too |
-| `src/usage.rs`, `src/usage/`, `src/workspace/usage.rs` | [usage.md](docs/agents/usage.md) | the page of the usage |
-| `src/settings.rs`, `src/settings/`, `src/page.rs` | [settings.md](docs/agents/settings.md) | the settings, their pages, or a page of its own beside the rail |
-| `src/limits.rs`, `src/chat/limits.rs`, `src/usage/plans.rs` | [limits.md](docs/agents/limits.md) | the limits of a plan, also on the page of the usage |
+| `src/board.rs`, `src/board/`, `src/workspace/board.rs`, `src/kanban.rs`, `src/chat/kanban.rs` | [board.md](docs/agents/board.md) | the kanban board, or the details of a task, which the chat shows too |
+| `src/usage.rs`, `src/usage/`, `src/workspace/usage.rs`, `src/tiles/pages.rs`, `src/workspace/pages.rs`, `src/page.rs` | [usage.md](docs/agents/usage.md) | the usage, or where it and the kanban board open as tabs, and their full width |
+| `src/settings.rs`, `src/settings/`, `src/page.rs` | [settings.md](docs/agents/settings.md) | the settings, or their pages |
+| `src/limits.rs`, `src/chat/limits.rs`, `src/usage/plans.rs` | [limits.md](docs/agents/limits.md) | the limits of a plan, also in the usage |
 | `src/steps.rs`, `src/chat/follow.rs`, `src/work.rs`, `src/chat/background.rs` | [subagents.md](docs/agents/subagents.md) | what runs in the background, or following and correcting a subagent |
 | `src/context.rs`, `src/chat/context.rs`, `src/chat/limits.rs` | [context.md](docs/agents/context.md) | how full the context of a chat is, or compressing a chat |
 | `src/side.rs`, `src/chat/side.rs` | [side.md](docs/agents/side.md) | questions on the side, while Hermes works |

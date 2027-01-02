@@ -241,7 +241,7 @@ impl Workspace {
             }
         }
         let open = self.tiles.read(cx).chats();
-        let may_focus = !self.is_covered() && !window.has_active_dialog(cx);
+        let may_focus = !self.is_covered(cx) && !window.has_active_dialog(cx);
         for chat in views.into_iter().filter(|chat| open.contains(chat)) {
             let key = ChatKey { id: ChatId::default(), ..old.clone() };
             let new = ChatRef { key, title: name.clone() };

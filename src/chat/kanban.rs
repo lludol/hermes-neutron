@@ -709,7 +709,10 @@ fn facts(
 ) -> Div {
     let state = state.map(|state| {
         let took = task.and_then(|task| task.took).map(|took| format!(" after {}", elapsed(took)));
-        div().text_color(color(state, theme)).child(state.name().to_owned() + &took.unwrap_or_default())
+        div()
+            .max_w_full()
+            .text_color(color(state, theme))
+            .child(state.name().to_owned() + &took.unwrap_or_default())
     });
     let assignee = task.map_or(row.assignee, |task| task.assignee.as_ref());
     let from = task.map(|task| &task.from).filter(|from| !from.is_empty());
@@ -733,7 +736,7 @@ fn facts(
 fn since(task: &Details) -> Option<Div> {
     let at = at(task.since?)?;
     let is_over = matches!(task.state, Some(State::Done | State::Archived));
-    Some(div().child(if is_over { at } else { format!("Since: {at}") }))
+    Some(div().max_w_full().child(if is_over { at } else { format!("Since: {at}") }))
 }
 
 /// A time of Hermes for a person.

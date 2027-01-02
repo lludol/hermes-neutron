@@ -12,7 +12,7 @@ use crate::{
     layout::Layout,
     preferences::Preferences,
     seen::Seen,
-    tiles::{TabRef, restore},
+    tiles::{PageWidths, TabRef, restore, with_one_of_each},
 };
 use anyhow::{Context, Error, Result};
 use futures::channel::oneshot;
@@ -104,19 +104,41 @@ pub fn save_preferences(preferences: Preferences) {
 
 /// The arrangement of the open chats. The app can do without it, and so without its errors.
 pub fn layout() -> Option<Layout<TabRef>> {
-    let chats: Layout<ChatRef> = read(&state_file("layout.json")?).ok()??;
-    let whole = |name| state_file(name).and_then(|file| read(&file).ok().flatten());
+    read_layout(&state_folder()?)
+}
+
+fn read_layout(folder: &Path) -> Option<Layout<TabRef>> {
+    let chats: Layout<ChatRef> = read(&folder.join("layout.json")).ok()??;
+    let whole = |name| read(&folder.join(name)).ok().flatten();
     let chats = chats.filter_map(|chat| Some(TabRef::Chat(chat)));
     let with_groups = restore(chats, whole("layout-groups.json"), TabRef::is_chat);
-    Some(restore(with_groups, whole("layout-routines.json"), |tab| !tab.is_routine()))
+    let with_routines = restore(with_groups, whole("layout-routines.json"), |tab| !tab.is_routine());
+    let with_pages = restore(with_routines, whole("layout-pages.json"), |tab| !tab.is_page());
+    Some(with_one_of_each(with_pages))
 }
 
 pub fn save_layout(layout: Layout<TabRef>) {
-    // A version that doesn't know groups or routines would lose all tabs if there was one in its file.
-    save(state_file("layout-routines.json"), layout.clone());
+    write_layout(state_folder(), layout);
+}
+
+fn write_layout(folder: Option<PathBuf>, layout: Layout<TabRef>) {
+    let file = |name| folder.as_ref().map(|folder| folder.join(name));
+    // A version that doesn't know groups, routines or pages would lose all tabs if there was one in its file.
+    save(file("layout-pages.json"), layout.clone());
+    let layout = layout.filter_map(|tab| (!tab.is_page()).then_some(tab));
+    save(file("layout-routines.json"), layout.clone());
     let layout = layout.filter_map(|tab| (!tab.is_routine()).then_some(tab));
-    save(state_file("layout-groups.json"), layout.clone());
-    save(state_file("layout.json"), layout.filter_map(TabRef::into_chat));
+    save(file("layout-groups.json"), layout.clone());
+    save(file("layout.json"), layout.filter_map(TabRef::into_chat));
+}
+
+/// How wide the kanban board and the usage were when they were closed.
+pub fn page_widths() -> PageWidths {
+    state_file("page-widths.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+}
+
+pub fn save_page_widths(widths: PageWidths) {
+    save(state_file("page-widths.json"), widths);
 }
 
 /// When the user last saw which chat.
@@ -451,7 +473,11 @@ fn config_file(name: &str) -> Option<PathBuf> {
 }
 
 fn state_file(name: &str) -> Option<PathBuf> {
-    Some(folder("XDG_STATE_HOME", ".local/state")?.join(name))
+    Some(state_folder()?.join(name))
+}
+
+fn state_folder() -> Option<PathBuf> {
+    folder("XDG_STATE_HOME", ".local/state")
 }
 
 fn folder(variable: &str, default: &str) -> Option<PathBuf> {
@@ -543,6 +569,79 @@ mod tests {
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
         fs::write(&file, "not json").unwrap();
         assert!(read::<Vec<u8>>(&file).is_err());
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    fn tab(text: &str) -> TabRef {
+        let (kind, id) = text.split_once(':').unwrap();
+        let key = serde_json::json!({"machine": "m", "profile": "default", "id": id});
+        serde_json::from_value(match kind {
+            "page" => serde_json::json!({"page": id}),
+            "chat" => serde_json::json!({"key": key, "title": "A chat"}),
+            _ => serde_json::json!({kind: key, "title": "Another"}),
+        })
+        .unwrap()
+    }
+
+    fn tabs(layout: &Option<Layout<TabRef>>) -> Vec<TabRef> {
+        layout.iter().flat_map(|layout| layout.tabs().cloned()).collect()
+    }
+
+    /// The kanban board and the usage are in a file of their own, and what earlier versions read is as it was.
+    #[test]
+    fn the_board_and_the_usage_are_there_again_in_their_place() {
+        let folder = env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let save = |layout: &Layout<TabRef>| {
+            write_layout(Some(folder.clone()), layout.clone());
+            futures::executor::block_on(finish());
+        };
+        let text = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
+        let mut whole = Layout::default();
+        ["chat:1", "room:a", "routine:r"].iter().for_each(|it| whole.add(tab(it)));
+        whole.add_beside(tab("page:kanban"), 0.6);
+        whole.add(tab("page:usage"));
+        // As it is after a start, which gives new numbers to the tiles.
+        let whole = whole.filter_map(Some);
+        save(&whole);
+        assert_eq!(read_layout(&folder), Some(whole.clone()));
+        for name in ["layout.json", "layout-groups.json", "layout-routines.json"] {
+            assert!(!text(name).contains("page"), "{name}");
+        }
+        // An earlier version ran meanwhile, and opened a chat. It knows nothing of the last file.
+        let mut earlier = Layout::default();
+        ["chat:1", "room:a", "routine:r", "chat:2"].iter().for_each(|it| earlier.add(tab(it)));
+        let newest = text("layout-pages.json");
+        save(&earlier);
+        fs::write(folder.join("layout-pages.json"), &newest).unwrap();
+        let read = read_layout(&folder);
+        let all = ["chat:1", "room:a", "routine:r", "chat:2"].map(tab);
+        assert!(all.iter().all(|it| tabs(&read).contains(it)), "{read:?}");
+        assert_eq!(tabs(&read).iter().filter(|it| it.is_page()).count(), 2);
+        assert_eq!(read.unwrap().shown(), Some(&tab("chat:2")));
+        // The first start after the update has no such file, and one that is broken, or of a later version, takes nothing
+        // else with it.
+        let later = newest.replace("usage", "something new");
+        for content in [None, Some("{\"root\": {\"half"), Some(&*later)] {
+            fs::remove_file(folder.join("layout-pages.json")).ok();
+            if let Some(content) = content {
+                fs::write(folder.join("layout-pages.json"), content).unwrap();
+            }
+            assert_eq!(tabs(&read_layout(&folder)), all, "{content:?}");
+        }
+        // There is one of each, whatever the file says.
+        let mut twice = Layout::default();
+        ["page:kanban", "chat:1", "page:kanban"].iter().for_each(|it| twice.add(tab(it)));
+        save(&twice);
+        assert_eq!(tabs(&read_layout(&folder)), ["page:kanban", "chat:1"].map(tab));
+        // Only the board was open, so for an earlier version nothing was.
+        let mut alone = Layout::default();
+        alone.add(tab("page:kanban"));
+        save(&alone);
+        assert_eq!(tabs(&read_layout(&folder)), [tab("page:kanban")]);
+        assert_eq!(
+            super::read::<Layout<ChatRef>>(&folder.join("layout.json")).unwrap().unwrap().tabs().count(),
+            0
+        );
         fs::remove_dir_all(folder).unwrap();
     }
 

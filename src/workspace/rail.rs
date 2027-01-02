@@ -6,8 +6,9 @@ use crate::{
     theme::{
         RAIL_WIDTH, Theme, chats_icon, groups_icon, kanban_icon, routines_icon, subagent_icon, usage_icon,
     },
+    tiles::PageKind,
 };
-use gpui::{Context, Div, SharedString, Stateful, Window, div, prelude::*, rems};
+use gpui::{App, Context, Div, SharedString, Stateful, Window, div, prelude::*, px, rems};
 use gpui_kit::component::{Icon, IconName, WindowExt, tooltip::Tooltip};
 
 /// What can be in the place of the list. A new one needs an icon here, its view in `Workspace::list`, and a
@@ -43,7 +44,7 @@ impl Section {
     }
 }
 
-/// The section whose list is there. A page of its own, such as the settings, has its place too.
+/// The section whose list is there. The settings have its place too, and so has a tile with the full width.
 fn listed(section: Section, is_covered: bool) -> Option<Section> {
     (!is_covered).then_some(section)
 }
@@ -94,8 +95,8 @@ impl Workspace {
             groups: has_groups.then(|| groups.unread()),
             inbox: has_inbox.then(|| inbox.unread()),
             has_routines: self.routines.read(cx).is_available(self.section == Section::Routines),
-            has_usage: self.usage.read(cx).is_available(self.is_in_usage),
-            has_kanban: self.kanban.read(cx).is_available(self.is_in_kanban),
+            has_usage: self.usage.read(cx).is_available(self.is_page_open(PageKind::Usage, cx)),
+            has_kanban: self.kanban.read(cx).is_available(self.is_page_open(PageKind::Kanban, cx)),
         };
         if let Some(settings) = &self.settings {
             // The switch for notifications is only there with an inbox.
@@ -106,9 +107,6 @@ impl Workspace {
             self.unread = unread;
             cx.notify();
         }
-        if self.is_in_usage && !unread.has_usage {
-            self.show_usage(false, cx);
-        }
         if !self.sections().iter().any(|(section, _)| *section == self.section) {
             self.section = Section::Chats;
             self.update_list(cx);
@@ -116,9 +114,9 @@ impl Workspace {
         }
     }
 
-    /// Whether a page of its own is in front of the list and the tiles.
-    pub(super) fn is_covered(&self) -> bool {
-        self.settings.is_some() || self.is_in_usage || self.is_in_kanban
+    /// Whether the settings are in front of the list and the tiles, or one tile in front of all else.
+    pub(super) fn is_covered(&self, cx: &App) -> bool {
+        self.settings.is_some() || self.tiles.read(cx).is_full()
     }
 
     pub(super) fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -126,6 +124,7 @@ impl Workspace {
         // The first machine has to be added before anything else.
         if !self.hosts.is_empty() {
             self.close_settings(cx);
+            self.tiles.update(cx, |tiles, cx| tiles.leave_full(cx));
         }
         // The section that the user left may be gone.
         self.count(cx);
@@ -133,8 +132,8 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Does what the user chose to leave the settings or another page. If that brought the tabs back, the shown one gets
-    /// the cursor, as when the user changes tabs. Only for what the user does with that aim: a page that goes for
+    /// Does what the user chose to leave the settings or the full width. If that brought the tabs back, the shown one gets
+    /// the cursor, as when the user changes tabs. Only for what the user does with that aim: settings that go for
     /// another reason must not give the cursor to a shell.
     pub(super) fn leave_page(
         &mut self,
@@ -142,27 +141,29 @@ impl Workspace {
         cx: &mut Context<Self>,
         leave: impl FnOnce(&mut Self, &mut Context<Self>),
     ) {
-        let was_covered = self.is_covered();
+        let was_covered = self.is_covered(cx);
         leave(self, cx);
-        if was_covered && !self.is_covered() && !window.has_active_dialog(cx) {
+        if was_covered && self.settings.is_none() && !window.has_active_dialog(cx) {
             self.tiles.update(cx, |tiles, cx| tiles.focus_shown(window, cx));
         }
     }
 
-    pub(super) fn listed(&self) -> Option<Section> {
-        listed(self.section, self.is_covered())
+    pub(super) fn listed(&self, cx: &App) -> Option<Section> {
+        listed(self.section, self.is_covered(cx))
     }
 
-    /// Tells the routines and the agents whether their list is there, since they only ask for what the user can see.
+    /// Tells the routines and the agents whether their list is there, and the kanban board and the usage whether they are
+    /// in view, since they only ask for what the user can see.
     pub(super) fn update_list(&self, cx: &mut Context<Self>) {
-        let is_in_view = self.listed() == Some(Section::Routines);
+        let is_in_view = self.listed(cx) == Some(Section::Routines);
         self.routines.update(cx, |routines, cx| routines.set_in_view(is_in_view, cx));
-        let is_listed = self.is_listing_agents();
+        let is_listed = self.is_listing_agents(cx);
         self.agents.update(cx, |agents, _| agents.set_listed(is_listed));
+        self.update_pages(cx);
     }
 
     pub(super) fn rail(&self, theme: Theme, cx: &mut Context<Self>) -> Div {
-        let (is_in_settings, is_covered) = (self.settings.is_some(), self.is_covered());
+        let (is_in_settings, is_covered) = (self.settings.is_some(), self.is_covered(cx));
         let sections = self.sections().into_iter().map(|(section, count)| {
             let is_active = self.section == section && !is_covered;
             item(section.label(), section.icon(), count, is_active, theme).on_click(cx.listener(
@@ -172,26 +173,17 @@ impl Workspace {
             ))
         });
         let sections: Vec<_> = sections.collect();
-        // It is a page of its own, without a list.
-        let usage = self.unread.has_usage.then(|| {
-            let is_open = self.is_in_usage;
-            item("Usage", usage_icon(), 0, is_open, theme).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.leave_page(window, cx, |this, cx| this.show_usage(!is_open, cx));
-                },
-            ))
+        // They are tabs, and no lists.
+        let pages = [
+            (PageKind::Kanban, kanban_icon(), self.unread.has_kanban),
+            (PageKind::Usage, usage_icon(), self.unread.has_usage),
+        ];
+        let pages = pages.into_iter().filter(|(.., is_there)| *is_there).map(|(page, icon, _)| {
+            item(page.title(), icon, 0, false, theme)
+                .children(self.is_page_open(page, cx).then(|| open_mark(theme)))
+                .on_click(cx.listener(move |this, _, window, cx| this.click_page(page, window, cx)))
         });
-        let kanban = self.unread.has_kanban.then(|| {
-            let is_open = self.is_in_kanban;
-            item("Kanban", kanban_icon(), 0, is_open, theme).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    this.leave_page(window, cx, |this, cx| this.show_kanban(!is_open, cx));
-                    if !is_open {
-                        this.kanban.update(cx, |kanban, cx| kanban.focus(window, cx));
-                    }
-                },
-            ))
-        });
+        let pages: Vec<_> = pages.collect();
         let settings = Icon::new(IconName::Settings);
         let settings = item("Settings", settings, 0, is_in_settings, theme).on_click(cx.listener(
             |this, _, window, cx| match this.settings {
@@ -214,11 +206,16 @@ impl Workspace {
             .bg(theme.panel)
             .children(self.pinned_agents(theme, cx))
             .children(sections)
-            .children(kanban)
-            .children(usage)
+            .children(pages)
             .child(div().flex_1())
             .child(settings)
     }
+}
+
+/// The line below an icon whose tab is open. The list that is shown has a color behind its icon instead.
+fn open_mark(theme: Theme) -> Div {
+    let line = div().w(rems(1.125)).h(px(2.)).bg(theme.accent);
+    div().absolute().bottom_0().left_0().right_0().flex().justify_center().child(line)
 }
 
 fn item(label: &'static str, icon: Icon, count: usize, is_active: bool, theme: Theme) -> Stateful<Div> {
@@ -271,7 +268,7 @@ mod tests {
     use super::{Section, listed, short};
 
     #[test]
-    fn a_page_of_its_own_has_no_list() {
+    fn what_covers_the_tiles_covers_the_list() {
         assert_eq!(listed(Section::Inbox, false), Some(Section::Inbox));
         assert_eq!(listed(Section::Inbox, true), None);
     }

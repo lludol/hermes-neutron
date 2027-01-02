@@ -13,7 +13,7 @@ use crate::{
 };
 use gpui::{Context, Div, SharedString, Stateful, div, prelude::*, relative, rems};
 use gpui_kit::component::{
-    Sizable,
+    IconName, Sizable,
     button::{Button, ButtonVariants},
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -112,8 +112,8 @@ impl Plans {
 }
 
 impl Usage {
-    /// The button for limits and money that came after the page.
-    pub(super) fn limits_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+    /// The button for limits and money that came after the page. Without space it has only an icon.
+    pub(super) fn limits_button(&self, is_small: bool, cx: &mut Context<Self>) -> Option<Button> {
         let has_bills = self.bills.waiting.is_some() && (self.provider.is_none() || self.is_openrouter());
         let (label, about) = match (self.plans.is_waiting(self.provider.as_ref()), has_bills) {
             (true, false) => ("Show limits", "Show the new limits of your plans"),
@@ -121,7 +121,8 @@ impl Usage {
             (true, true) => ("Show more", "Show the limits of your plans, and what you spent"),
             (false, false) => return None,
         };
-        let button = Button::new("show-limits").ghost().small().label(label).tooltip(about);
+        let button = Button::new("show-limits").ghost().small().tooltip(about);
+        let button = if is_small { button.icon(IconName::Eye) } else { button.label(label) };
         Some(button.on_click(cx.listener(|this, _, _, cx| this.show_waiting(cx))))
     }
 

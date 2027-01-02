@@ -1,7 +1,7 @@
 //! What the user really pays at OpenRouter, which is paid for each use. Hermes only estimates a price, which can differ a
 //! lot, but its command `usage` asks OpenRouter itself.
 //!
-//! The command starts a program on the machine. So it runs only while the page is open, for one profile of a machine
+//! The command starts a program on the machine. So it runs only while the page is in view, for one profile of a machine
 //! after the other. What it says is for a whole key, and several profiles can have the same one.
 
 use super::{

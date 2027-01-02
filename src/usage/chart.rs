@@ -194,8 +194,10 @@ impl Usage {
         let (since, since_below) = if is_narrow { (None, since) } else { (since, None) };
         let head = div()
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap_4()
+            .gap_x_4()
+            .gap_y_2()
             .child(heading("By day"))
             .child(beside.flex_1())
             .children(since)
