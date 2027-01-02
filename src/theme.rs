@@ -1299,9 +1299,9 @@ mod tests {
     #[test]
     fn profiles_keep_their_hue_if_they_can() {
         let of = |names: &[&'static str]| hues_apart(names.iter().copied());
-        let names = ["work", "default", "research", "ludolerus", "coach", "work"];
+        let names = ["work", "default", "research", "blog", "writer", "work"];
         let hues = of(&names);
-        for name in ["default", "ludolerus", "coach", "work"] {
+        for name in ["default", "blog", "writer", "work"] {
             assert_eq!(hues[name], profile_hue(name), "{name}");
         }
         assert!(distance(hues["work"], hues["research"]) >= 1. / 8., "{hues:?}");
