@@ -4,6 +4,7 @@
 use super::{
     Kanban, KanbanEvent,
     cards::{Card, Column},
+    list::View,
 };
 use crate::{
     api::Session,
@@ -149,7 +150,12 @@ impl TaskView for Kanban {
 }
 
 impl TaskPanel for Kanban {
-    const BACK: &'static str = "Back to the board";
+    fn back(&self) -> &'static str {
+        match self.view {
+            View::List => "Back to the list",
+            View::Board => "Back to the board",
+        }
+    }
 
     fn open(&self) -> Option<&Open> {
         self.open.as_ref()
@@ -199,7 +205,7 @@ impl Kanban {
 /// A view that shows all about one task at a time.
 pub trait TaskPanel: TaskView {
     /// What the button says that leads back from a task.
-    const BACK: &'static str;
+    fn back(&self) -> &'static str;
 
     fn open(&self) -> Option<&Open>;
 
@@ -393,8 +399,9 @@ pub trait TaskPanel: TaskView {
             div().flex().flex_none().items_center().gap_2().child(status_dot(color)).child(div().child(label))
         });
         let close = cx.listener(|this, _: &gpui::ClickEvent, _, cx| _ = this.close_task(cx));
+        let words = self.back();
         let back = Button::new("back").ghost().small().icon(IconName::ArrowLeft);
-        let back = if self.is_tight() { back.tooltip(Self::BACK) } else { back.label(Self::BACK) };
+        let back = if self.is_tight() { back.tooltip(words) } else { back.label(words) };
         let back = back.on_click(cx.listener(|this, _, _, cx| _ = this.close_task(cx)));
         let shut = Button::new("close-task").ghost().small().icon(IconName::Close).tooltip("Close (Escape)");
         let head = div()

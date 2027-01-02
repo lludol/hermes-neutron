@@ -458,7 +458,9 @@ impl TaskView for Today {
 }
 
 impl TaskPanel for Today {
-    const BACK: &'static str = "Back";
+    fn back(&self) -> &'static str {
+        "Back"
+    }
 
     fn open(&self) -> Option<&Open> {
         self.open.as_ref()
