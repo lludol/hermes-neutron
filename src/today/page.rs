@@ -32,9 +32,15 @@ const WIDTH: f32 = 44.;
 /// What a row has at its sides for the color under the pointer, in rems. So much closer to the edge is the list.
 const AROUND: f32 = 0.5;
 
-/// The least that is left of a long title, and the most that a category and an agent take, in rems.
+/// The least that is left of a long title, and the most that a category and an agent take, in rems. In a narrow tile, a
+/// category takes only a part of the space that it shares with the title.
 const LEAST_TITLE: f32 = 5.;
 const MOST_PILL: f32 = 9.;
+const PART_OF_PILL: f32 = 0.4;
+
+/// From this width of the tile on, in rems, a line has the agent, and a box has all about its state in one line. Below it,
+/// the words need the space.
+const WITH_AGENT: f32 = 23.;
 const MOST_AGENT: f32 = 8.;
 
 /// A title with more letters than this can be cut.
@@ -66,11 +72,11 @@ pub(super) fn pill(name: &SharedString, theme: Theme) -> Div {
 }
 
 /// The title with the category beside it. Where it is narrow, the title gives way first, but something of it is left.
-fn title(item: &Item, theme: Theme) -> Stateful<Div> {
-    let whole = match &item.tenant {
-        Some(tenant) => format!("{} · {tenant}", item.card.title).into(),
-        None => item.card.title.clone(),
-    };
+/// The tooltip has both whole, and the agent if the line `has_agent` not.
+fn title(item: &Item, has_agent: bool, theme: Theme) -> Stateful<Div> {
+    let agent = item.card.assignee.as_ref().filter(|_| !has_agent).map(|it| it.text());
+    let more = item.tenant.clone().into_iter().chain(agent);
+    let whole = more.fold(item.card.title.to_string(), |whole, more| format!("{whole} · {more}"));
     let title = div().truncate().child(item.card.title.clone());
     let title = match item.card.title.chars().count() > SHORT {
         true => title.flex_shrink(1000.).min_w(rems(LEAST_TITLE)),
@@ -84,8 +90,12 @@ fn title(item: &Item, theme: Theme) -> Stateful<Div> {
         .gap_2()
         .min_w_0()
         .child(title)
-        .children(item.tenant.as_ref().map(|tenant| pill(tenant, theme)))
-        .tooltip(title_tooltip(whole))
+        .children(
+            item.tenant.as_ref().map(|tenant| {
+                div().flex().min_w_0().max_w(relative(PART_OF_PILL)).child(pill(tenant, theme))
+            }),
+        )
+        .tooltip(title_tooltip(whole.into()))
 }
 
 /// A detail at the end of a line.
@@ -196,33 +206,36 @@ impl Today {
             };
             div().id("field").pt_1().on_click(|_, _, cx| cx.stop_propagation()).child(content)
         });
-        let end = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .pt_1()
-            .children(button)
-            .child(div().flex_1())
-            .children(place(item, theme))
-            .children(agent(item, theme));
+        // All of it is in one line, so that a few boxes leave space for what is below them.
+        let words = div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted).child(words);
+        let line = || div().flex().items_center().gap_2().min_w_0();
+        let (place, agent) = (place(item, theme), agent(item, theme));
+        let (state, end) = match self.space.width >= WITH_AGENT {
+            true => (line().child(words).children(place).children(agent).children(button), None),
+            false => {
+                let end =
+                    line().pt_1().children(button).child(div().flex_1()).children(place).children(agent);
+                (line().child(words), Some(end))
+            }
+        };
         let text = div()
             .flex()
             .flex_col()
             .flex_1()
             .min_w_0()
             .gap_1()
-            .child(title(item, theme))
-            .child(div().truncate().text_xs().text_color(theme.muted).child(words))
+            .child(title(item, true, theme))
+            .child(state)
             .children(reason)
             .children(field)
-            .child(end);
+            .children(end);
         let bell = sign(Icon::new(IconName::Bell).xsmall().text_color(theme.warning));
         let content = self
             .opens(item, Section::Needs, cx)
             .flex()
             .gap_2()
-            .p_3()
+            .px_3()
+            .py_2()
             .rounded_md()
             .border_1()
             .border_color(theme.warning)
@@ -246,20 +259,20 @@ impl Today {
     fn line(&self, item: &Arc<Item>, section: Section, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let now = self.kanban.read(cx).now_of(&item.key.machine);
         let since = item.time.zip(now).map(|(since, now)| ago(since, now));
+        let has_agent = self.space.width >= WITH_AGENT;
+        let has_agents = matches!(section, Section::Working | Section::Needs | Section::Triage);
+        let agent = agent(item, theme).filter(|_| has_agent);
         let first = div()
             .flex()
             .items_center()
             .gap_2()
             .min_w_0()
-            .child(title(item, theme))
+            .child(title(item, has_agent || !has_agents, theme))
             .children(place(item, theme));
         let (icon, lines) = match section {
             Section::Working | Section::Needs => {
                 let time = since.map(|since| detail(since, theme));
-                (
-                    sign(loader(12., theme.accent)).into_any_element(),
-                    first.children(agent(item, theme)).children(time),
-                )
+                (sign(loader(12., theme.accent)).into_any_element(), first.children(agent).children(time))
             }
             Section::Waiting => {
                 let words = (!item.words.is_empty()).then(|| {
@@ -274,7 +287,7 @@ impl Today {
                 let time = since.map(|since| if since == "now" { since } else { format!("{since} ago") });
                 let time = time.map(|time| detail(time, theme));
                 let icon = crate::theme::circle_icon().xsmall().text_color(theme.muted);
-                (sign(icon).into_any_element(), first.children(agent(item, theme)).children(time))
+                (sign(icon).into_any_element(), first.children(agent).children(time))
             }
             Section::Done => {
                 let at = item.time.and_then(|at| Timestamp::from_second(at as i64).ok());
