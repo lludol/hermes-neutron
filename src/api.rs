@@ -47,6 +47,9 @@ const HIDDEN_IN_ARCHIVE: &str = "acp,kanban,oneshot,subagent,tool";
 pub const NO_TASK: &str =
     "Hermes has no more about this task. It was deleted, or the kanban board is turned off.";
 
+/// How Hermes says that it doesn't have a chat.
+const NO_CHAT: &str = "Session not found";
+
 /// Files can be large, and connections slow.
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -480,6 +483,24 @@ impl Client {
         let request = self.agent.get(chat_url(&self.url, chat)).query("profile", &**profile);
         let details: Value = request.call()?.body_mut().read_json()?;
         Ok(details["title"].as_str().unwrap_or_default().to_owned())
+    }
+
+    /// The ids that a chat has had from this one on, up to the one that it has now, or nothing if Hermes doesn't have it.
+    pub fn lineage(&self, profile: &ProfileId, chat: &ChatId) -> Result<Option<Vec<ChatId>>, ureq::Error> {
+        let request = self.agent.get(format!("{}/latest-descendant", chat_url(&self.url, chat)));
+        let request = request.query("profile", &**profile).config().http_status_as_error(false).build();
+        let mut answer = request.call()?;
+        let status = answer.status();
+        let said: Value = answer.body_mut().read_json().unwrap_or_default();
+        if status.is_success() {
+            let ids = said["path"].as_array().into_iter().flatten().filter_map(Value::as_str);
+            return Ok(Some(ids.map(|id| ChatId::new(id.to_owned())).collect()));
+        }
+        // A Hermes that doesn't know the question says it with other words.
+        match said["detail"] == NO_CHAT {
+            true => Ok(None),
+            false => Err(ureq::Error::StatusCode(status.as_u16())),
+        }
     }
 
     /// Keeps a chat above the others, or not any more. The official app shows the same pins.
@@ -1118,6 +1139,33 @@ mod tests {
         assert!(read(500).unwrap().unwrap_err().contains("500"));
         // The app has to sign in again.
         assert!(matches!(read(401), Err(ureq::Error::StatusCode(401))));
+    }
+
+    #[test]
+    fn a_chat_is_gone_only_if_hermes_says_so() {
+        let chat = "a/1".into();
+        let path = json!({"requested_session_id": "a/1", "session_id": "c", "path": ["a/1", "b", "c"]});
+        let (client, server) = gateway(vec![(200, path)]);
+        assert_eq!(
+            client.lineage(&"p".into(), &chat).unwrap(),
+            Some(vec!["a/1".into(), "b".into(), "c".into()])
+        );
+        let requests = server.join().unwrap();
+        assert!(
+            requests[0].starts_with("GET /api/sessions/a%2F1/latest-descendant?profile=p "),
+            "{requests:?}"
+        );
+        let read = |status, detail| {
+            let (client, server) = gateway(vec![(status, json!({"detail": detail}))]);
+            let answer = client.lineage(&"p".into(), &chat);
+            server.join().unwrap();
+            answer
+        };
+        assert_eq!(read(404, NO_CHAT).unwrap(), None);
+        // This Hermes doesn't know the question, or can't answer it now.
+        for (status, detail) in [(404, "Not Found"), (500, "It broke"), (401, "Unauthorized")] {
+            assert!(read(status, detail).is_err());
+        }
     }
 
     #[test]

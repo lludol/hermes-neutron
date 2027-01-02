@@ -151,6 +151,10 @@ impl Sidebar {
 
     /// Whether the app is already starting over with an agent. There is nothing if that isn't possible, since the agent
     /// has no chat or its machine isn't connected.
+    pub(super) fn chat_of(&self, agent: &AgentKey) -> Option<ChatKey> {
+        self.permanent.of(agent).map(|row| row.key.clone())
+    }
+
     pub(super) fn can_start_over(&self, agent: &AgentKey) -> Option<bool> {
         let is_connected = |source: &Source| source.id == agent.machine && source.gateway.is_some();
         self.permanent.can_start_over(agent, self.sources.iter().any(is_connected), &self.leaving)

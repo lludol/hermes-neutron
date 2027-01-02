@@ -244,7 +244,7 @@ impl Render for SettingsView {
         let theme = Theme::of(cx);
         let has_menu = !self.machines.is_empty();
         let most = if has_menu { MENU + GAP + PAGE } else { PAGE };
-        let is_wide = page::width(most, window) >= NARROW;
+        let is_wide = page::width(most, page::beside_rail(window)) >= NARROW;
         let is_beside = has_menu && is_wide;
         let close = has_menu.then(|| {
             Button::new("close-settings")

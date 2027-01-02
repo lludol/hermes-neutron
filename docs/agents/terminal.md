@@ -10,7 +10,7 @@ It is `/api/host-terminal` of Hermes: a real shell with all rights of the user t
 - Hermes and its agents can't open, read or write a terminal. The request `terminal.read` stays without an answer, and nothing of a terminal goes to a chat.
 - The machine and the profile are chosen before it opens, and the title says both: “Home: Terminal 2 (work)”. The machine is left out if there is only one, and the profile if it is the default one. What a program wants as a title is ignored.
 - For a sign-in, the terminal opens empty. The app types nothing, reads nothing of what a login prints, and has no field for a code. The user copies the command with its button and pastes it. The line above that terminal only repeats the notice, and goes with it.
-- A terminal gets the cursor only by something that the user does with tabs, or by leaving the settings or the usage with a click of their own (`leave_page` in `src/workspace/rail.rs`), and never because another tab goes by itself, such as one of a chat that was deleted: `may_focus` in `src/tiles.rs`. The user may be typing elsewhere, and the shell would run the rest with Enter.
+- A terminal gets the cursor only by something that the user does with tabs, by closing the kanban board or the usage, or by leaving the settings with a click of their own (`leave_page` in `src/workspace/rail.rs`), and never because another tab goes by itself, such as one of a chat that was deleted: `may_focus` in `src/tiles.rs`. The user may be typing elsewhere, and the shell would run the rest with Enter.
 - A tab with a terminal is never saved: `save_chats` leaves it out, so earlier versions read the files with the arrangement as before.
 
 ## The connection

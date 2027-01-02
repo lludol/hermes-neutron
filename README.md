@@ -30,8 +30,9 @@ In detail:
 |---|---|
 | **Agents** | The one permanent chat of each agent on a page of its own, with its photo, the last message and what it does now, from all machines. Pin agents to the bar at the left. Start over with an agent: its chat moves to the archived chats (needs Hermes 1.1.2) |
 | **Agents among themselves** | See whom an agent asked, what it wrote, whether there is an answer yet, and the answer, also from an agent on another machine. A message from another agent and the reply to it are one line until you click, and open by themselves only if they need you. If a routine sent the message, you see the reply at once, since it is for you |
-| **Kanban tasks** | See each task that a chat hands out as a row that says how it is now. When it ends, the notice and what Hermes says about it are one box, which a click folds. The whole result, files, comments, the tasks before it and the chat that worked on it are one click away |
-| **Kanban board** | A page of its own, across the window beside the icons, with what your agents are doing on all machines: blocked, running, to do and done. It is live while you look at it. A click on a card shows the whole task beside the columns: why it is blocked, the result, files, comments and what happened, and opens the chat that worked on it. Choose an agent, a board or a machine. It only shows, and changes no task |
+| **Kanban tasks** | See each task that a chat hands out as a row that says how it is now. When it ends, the notice and what Hermes says about it are one box, which a click folds. The whole result, files, comments, the tasks before it and the chat that worked on it are one click away. If a task waits for you, answer it there, and it goes on. In the chat of its worker, the answer takes the place of the message box, since Hermes reads no messages there any more |
+| **Kanban board** | A tab beside your chats, or over the full width, with what your agents are doing on all machines: blocked, running, to do and done. See them as a list with one line for each task, or as a board with cards. It is live while you look at it. A click on a task shows the whole task: why it is blocked, the result, files, comments and what happened, and opens the chat that worked on it. Choose an agent, a board or a machine. You can answer a task that is blocked, and it goes on. Nothing else there changes a task |
+| **Today** | A tab beside a chat, from its menu: what needs you, what your agents work on, what waits, and what got done today, for this chat or for all. Everything that is blocked is always there, from all chats and machines, with the reason and a field for your answer. A click on a task shows all about it |
 | **Chats** | Several side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **Diagrams and formulas** | Mermaid diagrams are drawn in the colors of the app, also while Hermes writes and in groups. Click one to see it large, or show its code. Formulas in LaTeX are drawn between the words or on a line of their own, and notes, tips and warnings are colored boxes |
 | **Messages** | Write, queue, edit and retry them, reply to a certain one, copy a whole one, and see when each was written. The pointer on a link shows where it really leads. Go back to an earlier one and run the chat again from there. Change the last waiting message, or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. One quiet line says what Hermes learned after a turn, or that the model changed. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages |
@@ -43,7 +44,7 @@ In detail:
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. A reply to an earlier run goes on in a new chat (needs Hermes 1.1.3). See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
 | **Your computer** | Commands and the screen, only after you allow it |
 | **Terminal** | A shell on the machine of Hermes in a tab, beside your chats and without SSH, such as for `hermes auth add anthropic`. Choose the machine and the profile. Colors, programs with the whole screen, the mouse, long links with Ctrl+click, and the same shell again after a lost connection |
-| **Usage** | A page of its own, across the window beside the icons, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, on this page and below the message box |
+| **Usage** | A tab beside your chats, or over the full width, with cards for the tokens of this month or the last 7, 14, 30, 60 or 90 days, and what they would have cost at API prices, by day, model and profile, from all machines, also for one provider alone. A chart shows the price or the tokens of each day, divided by profile. What you really spent at OpenRouter, and the credits that are left. How much of your plans is used and when that resets, here and below the message box |
 | **Settings** | Four pages with a menu beside them: machines, chats, appearance and this computer. Several machines, the default model of each profile, three sets of colors, light and dark mode, fonts (also one of its own for the terminal) and text size, a button to read answers aloud (off at first), how long opened files are kept. A notice when Hermes can't renew the sign-in of Anthropic, OpenAI Codex or Nous any more, with the command that renews it and a terminal to paste it into (needs Hermes 1.1.0) |
 
 ### Compared with the official app
@@ -56,7 +57,7 @@ As of Hermes 1.1.1. Both talk to the same Hermes, so you can use them side by si
 | **Chats** | Nearly all | Branching a chat, asking for another answer to the same message, tasks in the background, suggested messages, undoing changes of files |
 | **Groups** | Nearly all | Choosing who leads and how agents are asked. Agents of other machines can't be added or removed later in either app |
 | **Inbox and routines** | All that I use | |
-| **Kanban board** | What is on it, live, from all machines | Changing tasks |
+| **Kanban board** | What is on it, live, from all machines, what of it belongs to a chat and got done today, and answering a task that is blocked | Making and moving tasks, and other changes |
 | **Usage** | Tokens, prices, plans, OpenRouter | Billing of Nous |
 | **Your computer** | Commands and the screen, allowed for each chat | A saved permission for each agent |
 | **Voice** | Dictating and reading aloud | Live voice chat |
@@ -79,7 +80,8 @@ Everything that was planned works. What is left waits for something else, or is 
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
 - After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
 - Making and changing agents, their photos, and sections for them (`profiles.create`, `profiles.set_asset`, `profiles.configure`).
-- Change tasks from the kanban board: answer, unblock, comment on and make them.
+- Change more of a task from the kanban board: comment on one that runs, move and make them.
+- After a new Hermes, check whether it still refuses messages in the chat of a worker whose task has ended (`stale_kanban_claim`, `bind_worker_context` in `gateway/session_kanban.py`). If not, such a chat can have its message box back: `src/chat/worker.rs`.
 - A row for the first message in the chat of a worker of the kanban board, which looks like the notice about the end of a task.
 - Branch a chat from a message (`session.branch`).
 - Ask for another answer to the same message.
@@ -134,6 +136,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/profiles/sessions` | The chats of all profiles, with the pinned and the archived ones |
 | `GET /api/sessions/search` | Finding chats by their messages |
 | `GET /api/sessions/{id}` | Whether an older chat was read in another app, whether a chat has news before it is marked as read, and whether it is a run of a routine |
+| `GET /api/sessions/{id}/latest-descendant` | Which ids a chat has had, since it gets a new one when it is compressed. Only for the chat of a tab “Today”, once after each connection, and whether that chat is gone |
 | `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat or a result in the inbox (needs Hermes 1.1.3 for a result), moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `GET /api/sessions` | Whether you replied to results of routines, before the app asks to delete them |
@@ -145,15 +148,16 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET`, `POST`, `PUT` and `DELETE /api/cron/jobs…`, `GET /api/cron/delivery-targets` | Your routines (cron jobs) and their runs: showing, making, changing, running, stopping, pausing and deleting them, undoing one that Hermes made in a chat (`undo_session`), and whether a new result failed, for its notification |
 | `GET /api/cron/blueprints`, `GET /api/skills` | The templates for a new routine, and the skills that one can use. Asked when its form opens, and when you open the list |
 | `GET /api/sessions/{id}/messages/around` | What Hermes answered when it changed a routine, handed out a task or wrote to another agent in a chat, which the stored messages leave out |
-| `GET /api/analytics/models`, `GET /api/analytics/usage` | The page of the usage: tokens, chats and API prices by model and by day, for each profile. Only asked while the page is open, apart from one question after connecting, whether Hermes has it |
-| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, choosing the model of a routine, and how much of its plans is used (`usage`, `plan_usage`). The page of the usage takes the names of the providers from it too |
+| `GET /api/analytics/models`, `GET /api/analytics/usage` | The usage: tokens, chats and API prices by model and by day, for each profile. Only asked while you see its tab, apart from one question after connecting, whether Hermes has it |
+| `GET /api/model/options`, `POST /api/model/set` | Showing and choosing the default model of each profile, choosing the model of a routine, and how much of its plans is used (`usage`, `plan_usage`). The usage takes the names of the providers from it too |
 | `GET /api/credentials/pool` | Which old sign-in for Anthropic a new one replaces, for the command that the app shows. Only asked when you open “How to renew”, and after “Check again” if it still doesn't work. Only the ids are kept |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `POST /api/webapp/socket-ticket?socket=host-terminal` | A ticket for one connection of a terminal, only after you opened one |
-| `POST /api/webapp/socket-ticket?socket=plugin&plugin=kanban` | A ticket for one connection to the events of a kanban board, only while you see its page |
+| `POST /api/webapp/socket-ticket?socket=plugin&plugin=kanban` | A ticket for one connection to the events of a kanban board, only while you see its tab or “Today” |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
-| `GET /api/plugins/kanban/tasks/{id}` | All about a task on the kanban board, when you unfold its row, or open its card on the page of the board. Also how a task is that a chat handed out, while you see its row: once, and every 30 seconds until it is done or needs you. Without that plugin, the app shows what the chat says |
-| `GET /api/plugins/kanban/boards`, `GET /api/plugins/kanban/board` | The page of the kanban board. Read when it opens, and again when something changed there, at most every 2 seconds. Without the WebSocket for that, every 15 seconds while you look at it. Nothing is asked while the page is closed, apart from one question after connecting, whether Hermes has boards |
+| `GET /api/plugins/kanban/tasks/{id}` | All about a task on the kanban board, when you unfold its row, or open its card on the board. Also how a task is that a chat handed out, while you see its row: once, and every 30 seconds until it is done or needs you. In the chat of a worker, how its task is, when you open or see it, after a turn, and a few times after your answer. For “Today”, once for each task that is blocked, new or just done, and for those that wait while you unfold them. Without that plugin, the app shows what the chat says |
+| `POST /api/plugins/kanban/tasks/{id}/comments`, `PATCH /api/plugins/kanban/tasks/{id}` | Your answer to a task that is blocked, and then giving the task back to the workers (`status: ready`). Only after you send one, once for each |
+| `GET /api/plugins/kanban/boards`, `GET /api/plugins/kanban/board` | The kanban board. Read when it comes into view, and again when something changed there, at most every 2 seconds. Without the WebSocket for that, every 15 seconds while you look at it. Nothing is asked while you don't see it, apart from one question after connecting, whether Hermes has boards, and one in the chat of a worker, on which of them its task is. “Today” reads all boards, at first with the whole cards (without `cards=compact`), and shares each later read with the board |
 
 | WebSocket | For |
 |---|---|
@@ -171,7 +175,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `session.transcript` with `subagent_id` | Looking whether a subagent has read a correction |
 | `session.control.read`, `session.control`, event `session.control.update` | Showing the goal, the loop and the heartbeat of a chat, and pausing, resuming and ending them |
 | `command.dispatch` | Only `/goal` and `/loop`, after a click on “Start” in the form: making a goal and setting its limit, or making a loop |
-| `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh”. And `hermes machines list --json`: which machines Hermes has saved, for the agents of a group. Only once when you open “New group” with several machines, or after “Connect again”. Only the ids are kept in memory, and no address or login |
+| `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while you see the usage, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh”. And `hermes machines list --json`: which machines Hermes has saved, for the agents of a group. Only once when you open “New group” with several machines, or after “Connect again”. Only the ids are kept in memory, and no address or login |
 | `projects.list` | The projects, and where a new chat in one starts |
 | `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread. Which runs failed, and whether archived ones leave the list, needs Hermes 1.1.3 |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, following them, searching in them, and looking whether somebody else changed the notes |
@@ -197,7 +201,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | Events `review.summary`, `notification.show` and `notification.clear` | What Hermes learned after a turn, and its warnings |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `/api/host-terminal` | A terminal: what you type, what the shell writes, and its size. A socket of its own for each one, which also ends the shell when you close the tab or the app |
-| `/api/plugins/kanban/events` | That something changed on a kanban board. A socket of its own for each machine, only while you see the page |
+| `/api/plugins/kanban/events` | That something changed on a kanban board. A socket of its own for each board that is shown, only while you see its tab or “Today” |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |
 
 </details>

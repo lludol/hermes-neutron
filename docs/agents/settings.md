@@ -1,11 +1,12 @@
 # Settings
 
-Read this before you change the settings, or a page of its own such as they and the usage are.
+Read this before you change the settings, or `src/page.rs`.
 
 ## A page of its own
 
-- It is in the place of the list and the tiles, with only the rail beside it. While it is there, neither a chat nor a list is in view: `Workspace::is_covered` and `Workspace::listed`. The list comes back as it was, also how far it was scrolled, so a list that can scroll keeps its scroll handle in its view.
-- Its bar and the space at its sides are in `src/page.rs`. The bar and the content have the same most that they can be wide, and are centered as one.
+- Only the settings are one. The kanban board and the usage are tabs: [usage.md](usage.md).
+- It is in the place of the list and the tiles, with only the rail beside it. While it is there, neither a chat nor a list is in view: `Workspace::is_covered` and `Workspace::listed`. The full width of the two tabs covers the list too. The list comes back as it was, also how far it was scrolled, so a list that can scroll keeps its scroll handle in its view.
+- Its bar and the space at its sides are in `src/page.rs`, which the two tabs use too. The bar and the content have the same most that they can be wide, and are centered as one.
 
 ## The pages of the settings
 

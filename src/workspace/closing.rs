@@ -243,7 +243,7 @@ impl Workspace {
     /// Asks before results of routines are deleted. The app looked first what there is to say, and the user can have
     /// gone on to something else since then.
     pub(super) fn ask_to_clean(&mut self, question: &Cleaning, window: &mut Window, cx: &mut Context<Self>) {
-        if self.section != Section::Inbox || self.is_covered() || window.has_active_dialog(cx) {
+        if self.section != Section::Inbox || self.is_covered(cx) || window.has_active_dialog(cx) {
             return;
         }
         let open = question.one().and_then(|item| self.find(&item.key, cx));

@@ -5,7 +5,7 @@ use crate::{
     agents::{AgentKey, Agents, AgentsEvent, Faces, Pinned, TITLE, Talk, add_pin_items},
     chat::{ChatKey, ChatRef, ChatView},
     ids::ChatId,
-    sidebar::{ROW_HEIGHT, add_start_over_item},
+    sidebar::{ROW_HEIGHT, add_start_over_item, add_today_item_of},
     theme::{Theme, around_dot, status_dot},
     transcript::Event,
 };
@@ -69,6 +69,7 @@ impl Workspace {
             let chat = chat.read(cx);
             has_changed |= before != (chat.key.clone(), chat.title().clone(), chat.is_permanent());
         }
+        self.update_todays(cx);
         if has_changed {
             self.tiles.update(cx, |_, cx| cx.notify());
             self.mark_active(cx);
@@ -113,7 +114,7 @@ impl Workspace {
 
     fn pinned_agent(&self, pin: &Pinned, theme: Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let agents = self.agents.read(cx);
-        let is_active = !self.is_covered() && agents.selected() == Some(&pin.key);
+        let is_active = !self.is_covered(cx) && agents.selected() == Some(&pin.key);
         let has_menu = agents.has_menu(&pin.key);
         let dot = pin.has_dot.then(|| {
             let dot = status_dot(if pin.needs_user { theme.warning } else { theme.success });
@@ -159,6 +160,7 @@ impl Workspace {
         .children(dot)
         .context_menu(move |menu, _, cx| {
             let menu = add_pin_items(menu, &entity, &key, true, cx);
+            let menu = add_today_item_of(menu, &sidebar, &key, cx);
             add_start_over_item(menu, &sidebar, &key, cx)
         })
     }
@@ -184,7 +186,7 @@ impl Workspace {
         self.agents.read(cx).agent(agent).map_or(Talk::Unknown, |agent| agent.talk.clone())
     }
 
-    pub(super) fn is_listing_agents(&self) -> bool {
-        self.listed() == Some(Section::Agents)
+    pub(super) fn is_listing_agents(&self, cx: &App) -> bool {
+        self.listed(cx) == Some(Section::Agents)
     }
 }

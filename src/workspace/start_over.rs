@@ -225,6 +225,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agents.update(cx, |agents, cx| agents.started_over(agent, cx));
+        for today in self.todays_of(old, cx) {
+            today.update(cx, |today, cx| today.lose_chat(cx));
+        }
         let mut files = Vec::new();
         let views = self.views_of(agent, cx);
         self.kept.retain(|chat| !views.contains(chat));
@@ -241,7 +244,7 @@ impl Workspace {
             }
         }
         let open = self.tiles.read(cx).chats();
-        let may_focus = !self.is_covered() && !window.has_active_dialog(cx);
+        let may_focus = !self.is_covered(cx) && !window.has_active_dialog(cx);
         for chat in views.into_iter().filter(|chat| open.contains(chat)) {
             let key = ChatKey { id: ChatId::default(), ..old.clone() };
             let new = ChatRef { key, title: name.clone() };

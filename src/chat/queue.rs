@@ -289,8 +289,10 @@ impl ChatView {
         let is_pushing = self.is_pushing(message);
         // While the user changes it, only that can happen to it.
         let is_edited = id.is_some() && self.edited_queued() == id.as_ref();
-        let can_cancel = self.is_ready() && id.is_some() && !is_cancelling && !is_pushing && !is_edited;
-        let edit = self.edit_queued_button(message, theme, cx);
+        let can_cancel = self.is_at_rest() && id.is_some() && !is_cancelling && !is_pushing && !is_edited;
+        // Nobody would read it, whatever it says.
+        let is_closed = self.is_closed();
+        let edit = if is_closed { None } else { self.edit_queued_button(message, theme, cx) };
         let push = if is_pushing {
             // It has the size of the button, so that the other one stays where it is.
             let sign = div().id(SharedString::from(format!("pushing-{submission}")));
@@ -300,7 +302,7 @@ impl ChatView {
             Some(sign.tooltip(move |window, cx| Tooltip::new(tooltip).build(window, cx)).into_any_element())
         } else {
             let why_not = message.why_not_pushed();
-            id.clone().zip(look).map(|(id, look)| {
+            id.clone().zip(look).filter(|_| !is_closed).map(|(id, look)| {
                 let button = Button::new(SharedString::from(format!("push-{submission}")))
                     .xsmall()
                     .ghost()

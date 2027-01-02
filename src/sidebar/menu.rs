@@ -69,6 +69,7 @@ pub fn add_chat_menu(
         let name = if known.is_named { chat.title.clone() } else { Default::default() };
         move |_, window, cx| ask_for_name(sidebar.clone(), chat.clone(), name.clone(), window, cx)
     });
+    let menu = add_today_item(menu, sidebar, &chat.key, cx);
     let menu = match (known.is_archived, known.is_pinned) {
         (true, _) => menu,
         (false, is_pinned) => {
@@ -116,6 +117,36 @@ pub fn add_start_over_item(
     menu.item(PopupMenuItem::new("Start over…").disabled(is_starting).on_click(move |_, _, cx| {
         sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::StartOver(agent.clone()))).ok();
     }))
+}
+
+/// Adds a way to see the tasks that a chat has handed out. There are none without a kanban board.
+pub fn add_today_item(
+    menu: PopupMenu,
+    sidebar: &WeakEntity<Sidebar>,
+    chat: &ChatKey,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let has_board = sidebar.read_with(cx, |this, _| this.boards.contains(&chat.machine)).unwrap_or_default();
+    if chat.is_new() || !has_board {
+        return menu;
+    }
+    let (sidebar, chat) = (sidebar.clone(), chat.clone());
+    menu.item(PopupMenuItem::new("Open Today").on_click(move |_, _, cx| {
+        sidebar.update(cx, |_, cx| cx.emit(SidebarEvent::Today(chat.clone()))).ok();
+    }))
+}
+
+/// The same for the one chat of an agent, if it has one.
+pub fn add_today_item_of(
+    menu: PopupMenu,
+    sidebar: &WeakEntity<Sidebar>,
+    agent: &AgentKey,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    match sidebar.read_with(cx, |this, _| this.chat_of(agent)) {
+        Ok(Some(chat)) => add_today_item(menu, sidebar, &chat, cx),
+        _ => menu,
+    }
 }
 
 /// Adds a way to copy the id that Hermes gives a chat. A new chat has none yet.

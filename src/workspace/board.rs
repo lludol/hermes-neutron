@@ -1,7 +1,11 @@
-//! The page of the kanban boards, which is in the place of the list and the tiles, and which machines it asks.
+//! The tab with the kanban boards: what it wants from the rest of the app, and which machines it asks.
 
 use super::Workspace;
-use crate::board::{Kanban, KanbanEvent, Source};
+use crate::{
+    board::{Kanban, KanbanEvent, Source},
+    chat::ChatRef,
+    tiles::PageKind,
+};
 use gpui::{Context, Entity, Window};
 
 impl Workspace {
@@ -14,26 +18,21 @@ impl Workspace {
     ) {
         match event {
             KanbanEvent::Refresh => self.wake_all(),
-            KanbanEvent::Closed => self.leave_page(window, cx, |this, cx| this.show_kanban(false, cx)),
-            KanbanEvent::OpenChat(chat) => self.open(chat, window, cx),
+            KanbanEvent::Full => self.toggle_full(PageKind::Kanban, window, cx),
+            KanbanEvent::OpenChat(chat) => self.open_from_page(chat, window, cx),
+            KanbanEvent::AskAboutTask(task) => self.ask_about_task(task, None, window, cx),
         }
     }
 
-    pub(super) fn show_kanban(&mut self, is_shown: bool, cx: &mut Context<Self>) {
-        if self.is_in_kanban == is_shown {
-            return;
+    /// Opens a chat that is named in the board or in Today, which stays in view, also if the chat is open behind it.
+    pub(super) fn open_from_page(&mut self, chat: &ChatRef, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.find(&chat.key, cx) {
+            self.tiles.update(cx, |tiles, cx| tiles.take_from_behind(&open.into(), window, cx));
         }
-        if is_shown {
-            self.settings = None;
-            self.show_usage(false, cx);
-        }
-        self.is_in_kanban = is_shown;
-        self.kanban.update(cx, |kanban, cx| kanban.set_in_view(is_shown, cx));
-        self.update_list(cx);
-        cx.notify();
+        self.open(chat, window, cx);
     }
 
-    /// Tells the page about all machines, also those without a connection, whose cards can be old.
+    /// Tells it about all machines, also those without a connection, whose cards can be old.
     pub(super) fn update_kanban(&self, cx: &mut Context<Self>) {
         let sidebar = self.sidebar.read(cx);
         let sources = self.hosts.iter().map(|host| Source {

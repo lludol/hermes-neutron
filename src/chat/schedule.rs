@@ -24,7 +24,7 @@ impl ChatView {
     ) -> Option<AnyElement> {
         let PromptKind::Schedule { text, is_edit, jobs } = &prompt.kind else { return None };
         let (is_edit, jobs) = (*is_edit, jobs.as_deref());
-        let is_busy = self.answering.is_some() || !self.is_ready();
+        let is_busy = self.answering.is_some() || !self.is_at_rest();
         // The next prompt has other ids, so that it gets no click that was meant for this one.
         let id = |name: &str| SharedString::from(format!("{name}-{}", prompt.id));
         let title = match (is_edit, jobs) {

@@ -1,26 +1,39 @@
-//! The open chats, groups and routines, as tabs in tiles that can be dragged, split and resized.
+//! The open chats, groups and routines, the kanban board and the usage, as tabs in tiles that can be dragged, split and
+//! resized.
+
+mod pages;
+
+pub use pages::{Click, PageKind, PageTab, PageWidths, TodayTab};
+
+use pages::{MayBePage, Pages};
 
 use crate::{
     agents::Faces,
     ask,
+    board::Kanban,
     chat::{ChatRef, ChatView, Parts, Status},
     groups::{add_group_menu, rooms::RoomRef},
     layout::{Layout, Node, Place, Side, Split, Tile, TileId},
+    page::{self, Space},
     room::RoomView,
     routine::RoutineView,
     routines::RoutineRef,
-    sidebar::{Sidebar, add_chat_menu, add_copies, add_read_item, add_start_over_item},
+    sidebar::{Sidebar, add_chat_menu, add_copies, add_read_item, add_start_over_item, add_today_item},
+    store,
     terminal::TerminalView,
     theme::{
-        BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, loader, monitor_icon, profile_dot,
-        profile_hue, routines_icon, terminal_icon, title_tooltip, voice_icon,
+        BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, kanban_icon, loader, monitor_icon,
+        profile_dot, profile_hue, routines_icon, terminal_icon, title_tooltip, todo_icon, usage_icon,
+        voice_icon,
     },
+    today::{Today, chat::OfChat},
+    usage::Usage,
     voice::{Dictates, ReadsAloud},
 };
 use gpui::{
     Along, Anchor, AnyElement, App, Axis, Context, CursorStyle, Div, DragMoveEvent, Empty, Entity, EntityId,
-    EventEmitter, MouseButton, Pixels, ScrollHandle, SharedString, WeakEntity, Window, div, prelude::*, px,
-    relative, rems,
+    EventEmitter, KeyDownEvent, MouseButton, Pixels, ScrollHandle, SharedString, WeakEntity, Window, div,
+    prelude::*, px, relative, rems,
 };
 use gpui_kit::{
     base::ElementExt,
@@ -47,6 +60,9 @@ pub enum Tab {
     Room(Entity<RoomView>),
     Routine(Entity<RoutineView>),
     Terminal(Entity<TerminalView>),
+    Kanban(Entity<Kanban>),
+    Usage(Entity<Usage>),
+    Today(Entity<Today>),
 }
 
 impl From<Entity<ChatView>> for Tab {
@@ -73,41 +89,68 @@ impl From<Entity<TerminalView>> for Tab {
     }
 }
 
+impl From<Entity<Kanban>> for Tab {
+    fn from(kanban: Entity<Kanban>) -> Self {
+        Self::Kanban(kanban)
+    }
+}
+
+impl From<Entity<Usage>> for Tab {
+    fn from(usage: Entity<Usage>) -> Self {
+        Self::Usage(usage)
+    }
+}
+
+impl From<Entity<Today>> for Tab {
+    fn from(today: Entity<Today>) -> Self {
+        Self::Today(today)
+    }
+}
+
 impl Tab {
     pub fn chat(&self) -> Option<&Entity<ChatView>> {
         match self {
             Self::Chat(chat) => Some(chat),
-            Self::Room(_) | Self::Routine(_) | Self::Terminal(_) => None,
+            _ => None,
         }
     }
 
     pub fn room(&self) -> Option<&Entity<RoomView>> {
         match self {
             Self::Room(room) => Some(room),
-            Self::Chat(_) | Self::Routine(_) | Self::Terminal(_) => None,
+            _ => None,
         }
     }
 
     pub fn routine(&self) -> Option<&Entity<RoutineView>> {
         match self {
             Self::Routine(routine) => Some(routine),
-            Self::Chat(_) | Self::Room(_) | Self::Terminal(_) => None,
+            _ => None,
         }
     }
 
     pub fn terminal(&self) -> Option<&Entity<TerminalView>> {
         match self {
             Self::Terminal(terminal) => Some(terminal),
-            Self::Chat(_) | Self::Room(_) | Self::Routine(_) => None,
+            _ => None,
         }
     }
 
-    pub fn key<'a>(&self, cx: &'a App) -> Parts<'a> {
+    pub fn today(&self) -> Option<&Entity<Today>> {
         match self {
-            Self::Chat(chat) => chat.read(cx).key.parts(),
-            Self::Room(room) => room.read(cx).key.parts(),
-            Self::Routine(routine) => routine.read(cx).key.parts(),
-            Self::Terminal(terminal) => terminal.read(cx).key.parts(),
+            Self::Today(today) => Some(today),
+            _ => None,
+        }
+    }
+
+    /// The kanban board and the usage are of all machines, so they have none. Today is about its chat, but isn't it.
+    pub fn key<'a>(&self, cx: &'a App) -> Option<Parts<'a>> {
+        match self {
+            Self::Chat(chat) => Some(chat.read(cx).key.parts()),
+            Self::Room(room) => Some(room.read(cx).key.parts()),
+            Self::Routine(routine) => Some(routine.read(cx).key.parts()),
+            Self::Terminal(terminal) => Some(terminal.read(cx).key.parts()),
+            Self::Kanban(_) | Self::Usage(_) | Self::Today(_) => None,
         }
     }
 
@@ -117,6 +160,9 @@ impl Tab {
             Self::Room(room) => room.read(cx).title().clone(),
             Self::Routine(routine) => routine.read(cx).title().clone(),
             Self::Terminal(terminal) => terminal.read(cx).title().clone(),
+            Self::Kanban(_) => PageKind::Kanban.title().into(),
+            Self::Usage(_) => PageKind::Usage.title().into(),
+            Self::Today(today) => today.read(cx).title(),
         }
     }
 
@@ -126,6 +172,7 @@ impl Tab {
             Self::Room(room) => room.read(cx).sign(cx),
             Self::Routine(routine) => routine.read(cx).status(),
             Self::Terminal(terminal) => terminal.read(cx).status(),
+            Self::Kanban(_) | Self::Usage(_) | Self::Today(_) => Status::Idle,
         }
     }
 
@@ -135,6 +182,9 @@ impl Tab {
             Self::Room(room) => room.entity_id(),
             Self::Routine(routine) => routine.entity_id(),
             Self::Terminal(terminal) => terminal.entity_id(),
+            Self::Kanban(kanban) => kanban.entity_id(),
+            Self::Usage(usage) => usage.entity_id(),
+            Self::Today(today) => today.entity_id(),
         }
     }
 
@@ -145,6 +195,9 @@ impl Tab {
             Self::Room(room) => room.clone().into_any_element(),
             Self::Routine(routine) => routine.clone().into_any_element(),
             Self::Terminal(terminal) => terminal.clone().into_any_element(),
+            Self::Kanban(kanban) => kanban.clone().into_any_element(),
+            Self::Usage(usage) => usage.clone().into_any_element(),
+            Self::Today(today) => today.clone().into_any_element(),
         };
         let view = div().size_full().child(view).on_mouse_down(MouseButton::Left, |_, window, cx| {
             // Buttons, links and inputs keep a press for themselves. Any other begins a selection of text.
@@ -161,14 +214,43 @@ impl Tab {
             Self::Room(room) => room.update(cx, |room, cx| room.focus(window, cx)),
             Self::Routine(routine) => routine.update(cx, |routine, cx| routine.focus(window, cx)),
             Self::Terminal(terminal) => terminal.update(cx, |terminal, cx| terminal.focus(window, cx)),
+            Self::Kanban(kanban) => kanban.update(cx, |kanban, cx| kanban.focus(window, cx)),
+            Self::Usage(usage) => usage.update(cx, |usage, cx| usage.focus(window, cx)),
+            Self::Today(today) => today.update(cx, |today, cx| today.focus(window, cx)),
+        }
+    }
+
+    /// Tells a page how much space it has, before it is drawn.
+    fn set_space(&self, space: Space, cx: &mut App) {
+        match self {
+            Self::Kanban(kanban) => kanban.update(cx, |kanban, _| kanban.set_space(space)),
+            Self::Usage(usage) => usage.update(cx, |usage, _| usage.set_space(space)),
+            Self::Today(today) => today.update(cx, |today, _| today.set_space(space)),
+            Self::Chat(_) | Self::Room(_) | Self::Routine(_) | Self::Terminal(_) => {}
+        }
+    }
+
+    /// Whether only the user gives it the cursor. The user may be typing elsewhere when a tab goes by itself, and the
+    /// shell of a terminal would get the rest, and run it with Enter. The kanban board and the usage would swallow it.
+    fn waits_for_user(&self) -> bool {
+        self.terminal().is_some() || self.page().is_some()
+    }
+}
+
+impl MayBePage for Tab {
+    fn page(&self) -> Option<PageKind> {
+        match self {
+            Self::Kanban(_) => Some(PageKind::Kanban),
+            Self::Usage(_) => Some(PageKind::Usage),
+            Self::Today(_) => Some(PageKind::Today),
+            Self::Chat(_) | Self::Room(_) | Self::Routine(_) | Self::Terminal(_) => None,
         }
     }
 }
 
-/// Whether a tab gets the cursor when it is shown. The user may be typing elsewhere when a tab goes by itself, and the shell
-/// of a terminal would get the rest, and run it with Enter.
-fn may_focus(is_terminal: bool, is_user: bool) -> bool {
-    is_user || !is_terminal
+/// Whether a tab gets the cursor when it is shown.
+fn may_focus(waits_for_user: bool, is_user: bool) -> bool {
+    is_user || !waits_for_user
 }
 
 /// Marks nothing in the input with the cursor any more, or it would be what gets copied, and not the text that
@@ -185,8 +267,10 @@ fn unselect_input(window: &mut Window, cx: &mut App) {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TabRef {
+    Today(TodayTab),
     Room(RoomRef),
     Routine(RoutineRef),
+    Page(PageTab),
     Agent(AgentTab),
     Chat(ChatRef),
 }
@@ -207,11 +291,12 @@ impl AgentTab {
 }
 
 impl TabRef {
-    pub fn key(&self) -> Parts<'_> {
+    pub fn key(&self) -> Option<Parts<'_>> {
         match self {
-            Self::Agent(AgentTab { chat, .. }) | Self::Chat(chat) => chat.key.parts(),
-            Self::Room(room) => room.room.parts(),
-            Self::Routine(routine) => routine.routine.parts(),
+            Self::Agent(AgentTab { chat, .. }) | Self::Chat(chat) => Some(chat.key.parts()),
+            Self::Room(room) => Some(room.room.parts()),
+            Self::Routine(routine) => Some(routine.routine.parts()),
+            Self::Page(_) | Self::Today(_) => None,
         }
     }
 
@@ -223,10 +308,18 @@ impl TabRef {
         matches!(self, Self::Routine(_))
     }
 
+    pub fn is_page(&self) -> bool {
+        matches!(self, Self::Page(_))
+    }
+
+    pub fn is_today(&self) -> bool {
+        matches!(self, Self::Today(_))
+    }
+
     pub fn into_chat(self) -> Option<ChatRef> {
         match self {
             Self::Agent(AgentTab { chat, .. }) | Self::Chat(chat) => Some(chat),
-            Self::Room(_) | Self::Routine(_) => None,
+            Self::Room(_) | Self::Routine(_) | Self::Page(_) | Self::Today(_) => None,
         }
     }
 }
@@ -249,6 +342,26 @@ pub fn restore(
         layout.show(&shown);
     }
     layout
+}
+
+/// The same without a second kanban board or usage, or a second Today for a chat, which only a wrong file can have.
+pub fn with_one_of_each(layout: Layout<TabRef>) -> Layout<TabRef> {
+    let (mut pages, mut chats) = (Vec::new(), Vec::<OfChat>::new());
+    layout.filter_map(|tab| {
+        if let TabRef::Page(PageTab { page }) = &tab {
+            if pages.contains(page) {
+                return None;
+            }
+            pages.push(*page);
+        }
+        if let TabRef::Today(TodayTab { today }) = &tab {
+            if chats.iter().any(|it| it.is_same(today)) {
+                return None;
+            }
+            chats.push(today.clone());
+        }
+        Some(tab)
+    })
 }
 
 /// What the user drags: a tab, or something from a list.
@@ -305,13 +418,15 @@ pub struct Tiles {
     target: Option<(TileId, Place)>,
     /// How far the tabs of each tile are scrolled.
     scrolls: HashMap<TileId, ScrollHandle>,
+    pages: Pages,
 }
 
 impl EventEmitter<TilesEvent> for Tiles {}
 
 impl Tiles {
     pub fn new(layout: Layout<Tab>, sidebar: WeakEntity<Sidebar>) -> Self {
-        let mut this = Self { layout, sidebar, menu: None, target: None, scrolls: HashMap::new() };
+        let pages = Pages::new(&layout, store::page_widths());
+        let mut this = Self { layout, sidebar, menu: None, target: None, scrolls: HashMap::new(), pages };
         this.reveal_tabs();
         this
     }
@@ -345,6 +460,10 @@ impl Tiles {
         self.layout.tabs().filter_map(Tab::terminal).cloned().collect()
     }
 
+    pub fn todays(&self) -> Vec<Entity<Today>> {
+        self.layout.tabs().filter_map(Tab::today).cloned().collect()
+    }
+
     /// What is shown in the active tile.
     pub fn active(&self) -> Option<&Tab> {
         self.layout.shown()
@@ -352,7 +471,7 @@ impl Tiles {
 
     /// What is in view, one for each tile.
     pub fn in_view(&self) -> Vec<Tab> {
-        self.layout.tiles().into_iter().filter_map(|tile| tile.shown().cloned()).collect()
+        self.pages.in_view(&self.layout)
     }
 
     /// Shows an open tab, and puts the cursor in it.
@@ -380,8 +499,13 @@ impl Tiles {
         }
     }
 
-    /// Opens something in a new tab of the active tile. It takes the place of a new chat that is still empty.
+    /// Opens something in a new tab of the active tile. It takes the place of a new chat that is still empty, and never
+    /// that of the kanban board or the usage if there is another one.
     pub fn open(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        let whole = self.whole(window, cx);
+        if self.pages.keep_in_view(&mut self.layout, &tab, whole) {
+            return self.changed(window, cx);
+        }
         if !self.active().and_then(Tab::chat).is_some_and(|active| active.read(cx).is_blank(cx)) {
             self.layout.add(tab);
         } else if let Some(old) = self.layout.replace(tab) {
@@ -392,7 +516,10 @@ impl Tiles {
 
     /// The same, but it takes the place of nothing.
     pub fn add(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
-        self.layout.add(tab);
+        let whole = self.whole(window, cx);
+        if !self.pages.keep_in_view(&mut self.layout, &tab, whole) {
+            self.layout.add(tab);
+        }
         self.changed(window, cx);
     }
 
@@ -444,7 +571,10 @@ impl Tiles {
     fn close_now(&mut self, tab: &Tab, window: &mut Window, cx: &mut Context<Self>) {
         // It may be gone since the question.
         if self.layout.tabs().any(|it| it == tab) {
-            self.layout.close(tab);
+            match tab.page() {
+                Some(page) => self.close_page(tab, page, window, cx),
+                None => self.layout.close(tab),
+            }
             self.changed(window, cx);
             cx.emit(TilesEvent::Closed(tab.clone()));
         }
@@ -479,8 +609,9 @@ impl Tiles {
 
     fn changed_by(&mut self, is_user: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.target = None;
+        self.pages.arranged(&self.layout);
         self.reveal_tabs();
-        if let Some(tab) = self.layout.shown().filter(|tab| may_focus(tab.terminal().is_some(), is_user)) {
+        if let Some(tab) = self.layout.shown().filter(|tab| may_focus(tab.waits_for_user(), is_user)) {
             tab.focus(window, cx);
         }
         cx.emit(TilesEvent::Changed);
@@ -491,6 +622,7 @@ impl Tiles {
     fn activate(&mut self, tile: TileId, cx: &mut Context<Self>) {
         if self.layout.active() != tile {
             self.layout.activate(tile);
+            self.pages.arranged(&self.layout);
             cx.emit(TilesEvent::Changed);
             cx.notify();
         }
@@ -558,14 +690,15 @@ impl Tiles {
         cx.notify();
     }
 
-    fn node(&self, node: &Node<Tab>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    /// The `width` is in rems, here and below.
+    fn node(&self, node: &Node<Tab>, width: f32, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         match node {
-            Node::Tile(tile) => self.tile(tile, theme, cx),
-            Node::Split(split) => self.split(split, theme, cx),
+            Node::Tile(tile) => self.tile(tile, width, theme, cx),
+            Node::Split(split) => self.split(split, width, theme, cx),
         }
     }
 
-    fn split(&self, split: &Split<Tab>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn split(&self, split: &Split<Tab>, width: f32, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         let (id, axis) = (split.id, split.axis);
         let is_row = axis == Axis::Horizontal;
         let mut content = div()
@@ -578,7 +711,7 @@ impl Tiles {
         let mut position = 0.;
         let mut borders = Vec::new();
         for (index, (share, child)) in split.children.iter().enumerate() {
-            let child = self.node(child, theme, cx);
+            let child = self.node(child, if is_row { width * share } else { width }, theme, cx);
             let part = div().flex_none().overflow_hidden().border_color(theme.border).child(child);
             content = content.child(if is_row {
                 part.h_full().w(relative(*share)).when(index > 0, |part| part.border_l_1())
@@ -616,7 +749,10 @@ impl Tiles {
         }
     }
 
-    fn tile(&self, tile: &Tile<Tab>, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn tile(&self, tile: &Tile<Tab>, width: f32, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(tab) = tile.shown() {
+            tab.set_space(Space { width, is_full: self.is_full() }, cx);
+        }
         let id = tile.id;
         let is_active = self.layout.active() == id;
         let count = tile.tabs.len();
@@ -686,7 +822,7 @@ impl Tiles {
     /// Opens the menu of the chat or group that is shown. The tabs scroll, and this stays.
     fn menu_button(&self, tab: &Tab, theme: Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
         let menu = tab_menu(tab, &self.sidebar, false)?;
-        let is_new = tab.key(cx).2.is_empty();
+        let is_new = tab.key(cx).is_some_and(|key| key.2.is_empty());
         let tooltip = match tab {
             Tab::Room(_) => "Rename and delete",
             Tab::Chat(chat) if chat.read(cx).is_permanent() => "Save and more",
@@ -722,7 +858,7 @@ impl Tiles {
         let (id, tab) = (tile.id, &tile.tabs[index]);
         let is_shown = tile.active == index;
         let (title, status) = (tab.title(cx), tab.status(cx));
-        let color = theme.tag(profile_hue(tab.key(cx).1));
+        let color = tab.key(cx).map(|key| theme.tag(profile_hue(key.1)));
         let icon = match status {
             Status::Working => loader(12., theme.accent).into_any_element(),
             Status::Waiting => {
@@ -739,19 +875,30 @@ impl Tiles {
             Status::Idle if tab.terminal().is_some() => {
                 terminal_icon().xsmall().text_color(theme.muted).into_any_element()
             }
-            Status::Idle => match tab.chat().and_then(|chat| chat.read(cx).agent()) {
-                Some(agent) => Faces::draw(&agent, &title, rems(1.125), theme, cx).into_any_element(),
-                None => profile_dot(color).into_any_element(),
+            Status::Idle => match (tab.chat().and_then(|chat| chat.read(cx).agent()), color, tab.page()) {
+                (Some(agent), ..) => Faces::draw(&agent, &title, rems(1.125), theme, cx).into_any_element(),
+                (None, Some(color), _) => profile_dot(color).into_any_element(),
+                (None, None, Some(PageKind::Kanban)) => {
+                    kanban_icon().xsmall().text_color(theme.muted).into_any_element()
+                }
+                (None, None, Some(PageKind::Today)) => {
+                    todo_icon().xsmall().text_color(theme.muted).into_any_element()
+                }
+                (None, None, _) => usage_icon().xsmall().text_color(theme.muted).into_any_element(),
             },
         };
         let (is_listening, is_speaking) = match tab {
             Tab::Chat(chat) => (chat.read(cx).is_listening(), chat.read(cx).is_reading_aloud()),
             Tab::Room(room) => (room.read(cx).is_listening(), room.read(cx).is_reading_aloud()),
-            Tab::Routine(_) | Tab::Terminal(_) => (false, false),
+            Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) | Tab::Today(_) => {
+                (false, false)
+            }
         };
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet.
-        let menu = tab_menu(tab, &self.sidebar, true).filter(|_| !tab.key(cx).2.is_empty());
+        let menu = tab_menu(tab, &self.sidebar, true)
+            .filter(|_| tab.key(cx).is_some_and(|key| !key.2.is_empty()))
+            .or_else(|| tab.page().map(|_| self.page_menu(tab, cx)));
         let (shown, middle, closed, id_of_menu) = (tab.clone(), tab.clone(), tab.clone(), tab.id());
         div()
             .id(("tab", tab.id()))
@@ -872,7 +1019,7 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
                 add_group_menu(menu, &groups, &named, cx)
             }));
         }
-        Tab::Routine(_) | Tab::Terminal(_) => return None,
+        Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) | Tab::Today(_) => return None,
     };
     Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
@@ -881,6 +1028,7 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
         let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
         let menu = match agent {
             Some(agent) => {
+                let menu = add_today_item(menu, &sidebar, &named.key, cx);
                 let menu = add_copies(menu, &sidebar, &named, cx);
                 add_start_over_item(menu, &sidebar, &agent, cx)
             }
@@ -910,10 +1058,20 @@ fn drop_area(place: Place, theme: Theme) -> impl IntoElement {
 }
 
 impl Render for Tiles {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
-        let content = self.node(&self.layout.root, theme, cx);
-        div().size_full().child(content)
+        let full = self.layout.tile(self.layout.active()).filter(|_| self.is_full());
+        let content = match full {
+            Some(tile) => self.tile(tile, page::beside_rail(window), theme, cx),
+            None => self.node(&self.layout.root, self.whole(window, cx), theme, cx),
+        };
+        div().size_full().child(content).when(full.is_some(), |tiles| {
+            tiles.on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    this.leave_full(cx);
+                }
+            }))
+        })
     }
 }
 
@@ -924,6 +1082,7 @@ mod tests {
 
     #[test]
     fn a_terminal_takes_the_cursor_only_from_the_user() {
+        // So does the kanban board, and so does the usage.
         assert!(may_focus(true, true));
         assert!(!may_focus(true, false), "what is typed elsewhere would go to its shell");
         assert!(may_focus(false, true) && may_focus(false, false));

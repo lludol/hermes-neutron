@@ -1,54 +1,79 @@
-//! How the page of the kanban boards looks. It has its own width, up to `WIDTH`, as the page of the usage.
+//! How the kanban boards look. What stands beside what goes by the width of their tile, up to `WIDTH`, as in the usage.
 
 use super::{
-    Kanban, KanbanEvent,
+    Kanban, KanbanEvent, TaskPanel,
     cards::{self, Column, Placed, Row},
+    list::{View, start},
     machine::{Instead, Machine, instead},
 };
 use crate::{
     chat::kanban::profile,
     page,
-    theme::{Theme, loader, status_dot, title_tooltip},
-    usage::warning,
+    theme::{Theme, button_text, loader, status_dot, title_tooltip},
+    usage::{segments, warning},
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, KeyDownEvent, Render, SharedString, Window, div, list,
     prelude::*, px, rems,
 };
 use gpui_kit::component::{
-    IconName, Sizable,
+    IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
 use std::sync::Arc;
 
-/// The most that the page takes of the window, the space between its parts, and the least width of a column, in rems.
+/// The most that the page takes of its tile, the space between its parts, and the least width of a column, in rems.
 const WIDTH: f32 = 110.;
 const GAP: f32 = 1.;
 const LEAST_COLUMN: f32 = 11.;
 
-/// Below this width, the choices have a line of their own below the bar.
-const WIDE: f32 = 56.;
+/// The most that the name of a choice takes, the least that it has in the bar, and what the rest of the bar needs. If all
+/// don't fit into the bar, the choices have a line of their own below it.
+const CHOICE: f32 = 14.;
+const LEAST_CHOICE: f32 = 11.;
+const REST: f32 = 15.;
+
+/// From this width on, the bar has space for a word about the connection.
+const WITH_STATUS: f32 = 14.;
+
+/// Below this width, the profile of a card and its time don't fit beside each other.
+const TIGHT: f32 = 12.;
 
 /// How much of the page the panel has.
 const PANEL: f32 = 0.4;
+
+/// The least width of the list beside the panel, in rems.
+const LEAST_LIST: f32 = 32.;
 
 /// What is beside each other.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Shape {
     Columns,
-    /// The columns below each other, in one list.
+    /// The columns below each other, in one list of cards or of lines.
     List,
-    /// The columns with the panel at their side.
+    /// The columns or the list with the panel at their side.
     Both,
     /// Only the panel, since there is no space for the columns too.
     Panel,
 }
 
-fn shape(width: f32, is_open: bool) -> Shape {
+/// What the panel leaves of this width.
+fn beside_panel(width: f32) -> f32 {
+    width * (1. - PANEL) - GAP
+}
+
+fn shape(view: View, width: f32, is_open: bool) -> Shape {
+    if view == View::List {
+        return match is_open {
+            true if beside_panel(width) >= LEAST_LIST => Shape::Both,
+            true => Shape::Panel,
+            false => Shape::List,
+        };
+    }
     let has_space = |width: f32| width >= LEAST_COLUMN * 4. + GAP * 3.;
     match is_open {
-        true if has_space(width * (1. - PANEL) - GAP) => Shape::Both,
+        true if has_space(beside_panel(width)) => Shape::Both,
         true => Shape::Panel,
         false if has_space(width) => Shape::Columns,
         false => Shape::List,
@@ -65,13 +90,17 @@ pub(super) fn color(column: Column, theme: Theme) -> Hsla {
 }
 
 fn head(column: Column, count: usize, theme: Theme) -> Div {
+    head_with(status_dot(color(column, theme)), column, count, theme)
+}
+
+fn head_with(sign: impl IntoElement, column: Column, count: usize, theme: Theme) -> Div {
     div()
         .flex()
         .flex_none()
         .items_center()
         .gap_2()
         .pb_2()
-        .child(status_dot(color(column, theme)))
+        .child(sign)
         .child(div().font_weight(FontWeight::SEMIBOLD).child(column.label()))
         .child(div().text_color(theme.muted).child(count.to_string()))
 }
@@ -83,11 +112,13 @@ fn choices<T: Clone + PartialEq + 'static>(
     chosen: T,
     all: Vec<(SharedString, T)>,
     choose: fn(&mut Kanban, T, &mut Context<Kanban>),
+    width: f32,
     cx: &mut Context<Kanban>,
 ) -> AnyElement {
     let label = all.iter().find(|(_, it)| *it == chosen).map(|(name, _)| name.clone()).unwrap_or_default();
-    let label = div().min_w_0().truncate().child(label);
-    let button = Button::new(id).outline().small().max_w(rems(14.)).child(label).dropdown_caret(true);
+    let label = button_text(label);
+    let button =
+        Button::new(id).outline().small().max_w(rems(width.min(CHOICE))).child(label).dropdown_caret(true);
     let this = cx.weak_entity();
     let menu = button.tooltip(about).dropdown_menu(move |menu, _, _| {
         all.iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (name, choice)| {
@@ -109,8 +140,12 @@ impl Kanban {
         (count > 1).then(|| machine.source.name.clone())
     }
 
+    pub(super) fn has_tight_cards(&self) -> bool {
+        page::width(WIDTH, self.space.width) < TIGHT
+    }
+
     /// The agent, the board of each machine that has several, and the machine. What gives no choice isn't there.
-    fn choices(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn choices(&self, width: f32, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut agents = cards::agents(&self.shown());
         // It stays, also where it has no tasks any more.
         agents.extend(self.agent.clone());
@@ -119,7 +154,7 @@ impl Kanban {
         let mut buttons = Vec::new();
         if agents.len() > 1 {
             let chosen = self.agent.clone();
-            buttons.push(choices("agent", "Choose an agent", chosen, agents, Self::choose_agent, cx));
+            buttons.push(choices("agent", "Choose an agent", chosen, agents, Self::choose_agent, width, cx));
         }
         let is_shown = |it: &&Machine| self.machine.as_ref().is_none_or(|id| it.source.id == *id);
         for machine in self.machines.iter().filter(is_shown).filter(|it| it.boards.list.len() > 1) {
@@ -133,7 +168,15 @@ impl Kanban {
                 this.choose_board(&id, slug, cx);
             };
             let button_id = SharedString::from(format!("board-{id}"));
-            buttons.push(choices(button_id, "Choose a board", (id.clone(), machine.slug()), all, choose, cx));
+            buttons.push(choices(
+                button_id,
+                "Choose a board",
+                (id.clone(), machine.slug()),
+                all,
+                choose,
+                width,
+                cx,
+            ));
         }
         let with_tasks = self
             .machines
@@ -143,7 +186,15 @@ impl Kanban {
         let machines: Vec<_> = std::iter::once(("All machines".into(), None)).chain(machines).collect();
         if machines.len() > 2 || self.machine.is_some() {
             let chosen = self.machine.clone();
-            buttons.push(choices("machine", "Choose a machine", chosen, machines, Self::choose_machine, cx));
+            buttons.push(choices(
+                "machine",
+                "Choose a machine",
+                chosen,
+                machines,
+                Self::choose_machine,
+                width,
+                cx,
+            ));
         }
         buttons
     }
@@ -155,17 +206,33 @@ impl Kanban {
             true => Some("Loading…"),
             false => is_live.then_some("Live"),
         };
+        let width = page::width(WIDTH, self.space.width);
         let refresh = Button::new("refresh").ghost().small().icon(IconName::RefreshCw).tooltip("Refresh");
-        let close = Button::new("close").ghost().small().icon(IconName::Close).tooltip("Close the board");
-        let status =
-            div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).children(status);
+        let full = page::full_button(self.space);
+        // Where only the panel is there either way, it would change nothing that can be seen.
+        let changes = View::ALL.iter().any(|view| shape(*view, width, self.open.is_some()) != Shape::Panel);
+        let views = View::ALL.map(|view| {
+            let button = Button::new(view.label()).ghost().small().label(view.label());
+            button
+                .selected(self.view == view)
+                .on_click(cx.listener(move |this, _, _, cx| this.choose_view(view, cx)))
+        });
+        let status_place = div().flex_1().min_w_0().truncate().text_xs().text_color(theme.muted);
+        let status = status_place.children(status.filter(|_| width >= WITH_STATUS));
         let content = div()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Kanban"))
             .child(status)
-            .child(div().flex().items_center().gap_2().children(choices))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(changes.then(|| segments(views, theme)))
+                    .children(choices),
+            )
             .child(refresh.on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
-            .child(close.on_click(cx.listener(|_, _, _, cx| cx.emit(KanbanEvent::Closed))));
-        page::bar(content, WIDTH, theme)
+            .child(full.on_click(cx.listener(|_, _, _, cx| cx.emit(KanbanEvent::Full))));
+        // It is one with its tab.
+        page::bar(content, WIDTH, theme).bg(theme.background)
     }
 
     fn card_row(&self, placed: &Placed, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
@@ -186,8 +253,9 @@ impl Kanban {
             .chain(card.assignee.as_ref().map(|it| profile(it, theme).into_any_element()));
         let last = div()
             .flex()
+            .when(self.has_tight_cards(), |it| it.flex_wrap())
             .items_center()
-            .gap_2()
+            .gap_x_2()
             .text_xs()
             .children(names)
             .child(div().flex_1())
@@ -228,6 +296,24 @@ impl Kanban {
         div().w_full().pb_2().child(card).into_any_element()
     }
 
+    /// The same as `row` in the list, where a task is a line.
+    fn row_of_list(&self, row: &Row, is_first: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
+        let width = page::width(WIDTH, self.space.width);
+        let width = if self.open.is_some() { beside_panel(width) } else { width };
+        let below_head = || div().flex().gap_2().px_2().child(start(None::<Div>));
+        match row {
+            Row::Head(column, count) => {
+                let dot = start(Some(status_dot(color(*column, theme))));
+                let head = head_with(dot, *column, *count, theme).px_2().pb_1();
+                head.when(!is_first, |it| it.pt_4()).into_any_element()
+            }
+            Row::Card(placed) => self.line_row(placed, width, theme, cx),
+            Row::Nothing(_) | Row::Older(_) => {
+                below_head().child(self.row(row, is_first, theme, cx)).into_any_element()
+            }
+        }
+    }
+
     fn row(&self, row: &Row, is_first: bool, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
         match row {
             Row::Head(column, count) => {
@@ -251,6 +337,9 @@ impl Kanban {
         };
         let state = place.map_or(&self.all, |index| &self.columns[index]).state.clone();
         let draw = cx.processor(move |this, index: usize, _, cx| match of(this, index) {
+            Some(row) if place.is_none() && this.view == View::List => {
+                this.row_of_list(&row, index == 0, theme, cx)
+            }
             Some(row) => this.row(&row, index == 0, theme, cx),
             None => div().into_any_element(),
         });
@@ -300,11 +389,15 @@ impl Render for Kanban {
         if std::mem::replace(&mut self.measured_with, window.rem_size()) != window.rem_size() {
             self.columns.iter().chain([&self.all]).for_each(|it| it.state.remeasure());
         }
-        let width = page::width(WIDTH, window);
-        let is_wide = width >= WIDE;
-        let shape = shape(width, self.open.is_some());
+        let width = page::width(WIDTH, self.space.width);
+        let shape = shape(self.view, width, self.open.is_some());
         // They are for the cards.
-        let choices = if shape == Shape::Panel { Vec::new() } else { self.choices(cx) };
+        let mut choices = if shape == Shape::Panel { Vec::new() } else { self.choices(width, cx) };
+        let count = choices.len() as f32;
+        let is_wide = width >= LEAST_CHOICE * count + REST;
+        if is_wide && width < CHOICE * count + REST {
+            choices = self.choices((width - REST) / count, cx);
+        }
         let (in_bar, below) = if is_wide { (choices, Vec::new()) } else { (Vec::new(), choices) };
         let below = (!below.is_empty()).then(|| div().flex().flex_none().flex_wrap().gap_2().children(below));
         let notes = match instead(&self.machines) {
@@ -315,11 +408,11 @@ impl Render for Kanban {
         let columns = match shape {
             Shape::Panel => None,
             _ if let Some(instead) = self.instead(theme) => Some(instead),
-            Shape::List => {
+            _ if shape == Shape::List || self.view == View::List => {
                 let list = self.list(None, theme, cx);
                 Some(div().flex().flex_col().size_full().child(list).into_any_element())
             }
-            Shape::Columns | Shape::Both => Some(self.beside(theme, cx).into_any_element()),
+            _ => Some(self.beside(theme, cx).into_any_element()),
         };
         let panel = self.panel(shape == Shape::Panel, theme, cx).map(|panel| {
             let place = div().h_full().min_w_0().pb(rems(page::SIDE));
@@ -352,8 +445,10 @@ impl Render for Kanban {
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
-                    this.close_task(cx);
+                let is_escape = event.keystroke.key == "escape" && !event.keystroke.modifiers.modified();
+                if is_escape && this.close_task(cx) {
+                    // Only the next one leaves the full width.
+                    cx.stop_propagation();
                 }
             }))
             .child(self.header(in_bar, theme, cx))
@@ -368,8 +463,17 @@ mod tests {
     #[test]
     fn the_shape_goes_by_the_space() {
         // The widths of the page at 3440, 1720, 1200 and 600 pixels with text of 14 pixels, and at 1200 with 20.
-        let shapes = [110., 110., 80.2, 37.3, 54.5].map(|width| (shape(width, false), shape(width, true)));
+        let shapes = [110., 110., 80.2, 37.3, 54.5]
+            .map(|width| (shape(View::Board, width, false), shape(View::Board, width, true)));
         let (wide, narrow) = ((Shape::Columns, Shape::Both), (Shape::List, Shape::Panel));
         assert_eq!(shapes, [wide, wide, wide, narrow, (Shape::Columns, Shape::Panel)]);
+    }
+
+    #[test]
+    fn a_list_needs_less_space_than_the_columns() {
+        let shapes = [110., 80.2, 54.5, 45., 12.5]
+            .map(|width| (shape(View::List, width, false), shape(View::List, width, true)));
+        let (wide, narrow) = ((Shape::List, Shape::Both), (Shape::List, Shape::Panel));
+        assert_eq!(shapes, [wide, wide, narrow, narrow, narrow]);
     }
 }

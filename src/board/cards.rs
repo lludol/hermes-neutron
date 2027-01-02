@@ -4,6 +4,7 @@
 use crate::{
     ago::ago,
     ids::{KanbanId, ProfileId},
+    kanban::facts::Facts,
     quote,
     transcript::{list, one_line, string},
 };
@@ -18,6 +19,7 @@ use std::{
 /// The most characters of a title, and of a word for a state that the app doesn't know. The panel has the whole title.
 const MOST_TITLE: usize = 300;
 const MOST_WORD: usize = 24;
+const MOST_TENANT: usize = 100;
 
 /// How many cards of “Done” are listed at first, and how many more with each click.
 pub const PAGE: usize = 20;
@@ -79,7 +81,7 @@ fn cut(text: &str, most: usize) -> String {
 }
 
 /// The start of a text in one line, without the signs of Markdown.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     // Only the start is shown, and a text can have any length.
     let lines = text.lines().map(str::trim).filter(|line| !line.is_empty()).take(8);
     let lines = lines.map(|line| {
@@ -174,10 +176,56 @@ impl Card {
     }
 }
 
+/// How much of the text of a task a small card has.
+const SMALL_BODY: usize = 200;
+
+/// What a card says besides what the page shows of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Brief {
+    pub card: Arc<Card>,
+    /// The column of Hermes.
+    pub status: String,
+    /// What blocked it last. It stays when the task goes on.
+    pub kind: String,
+    /// What the task belongs to.
+    pub tenant: Option<SharedString>,
+    pub made_at: Option<f64>,
+    /// Since when it runs now, and not when it ran first.
+    pub runs_since: Option<f64>,
+    /// Other tasks have to be done before.
+    pub has_before: bool,
+    /// What its last run said, or the start of it.
+    pub result: String,
+    /// Only a whole card has them.
+    pub facts: Option<Facts>,
+}
+
+impl Brief {
+    fn new(card: Arc<Card>, task: &Value, column: &str) -> Self {
+        let text = |key: &str| string(task, key).trim();
+        let time = |key: &str| task[key].as_f64().filter(|at| at.is_finite() && *at > 0.);
+        let status = if text("status").is_empty() { column } else { text("status") };
+        let tenant = cut(&one_line(text("tenant")), MOST_TENANT);
+        Self {
+            card,
+            status: status.to_owned(),
+            kind: text("block_kind").to_owned(),
+            tenant: (!tenant.is_empty()).then(|| tenant.into()),
+            made_at: time("created_at"),
+            runs_since: time("current_run_started_at"),
+            has_before: task["link_counts"]["parents"].as_u64().is_some_and(|count| count > 0),
+            result: text("latest_summary").to_owned(),
+            facts: Facts::parse(task),
+        }
+    }
+}
+
 /// The answer of `/board`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Board {
     pub cards: Vec<Arc<Card>>,
+    /// The same cards for the tab Today.
+    pub briefs: Vec<Brief>,
     /// The last thing that happened before. What comes after it, the socket tells.
     pub cursor: Option<i64>,
     /// The clock of the machine.
@@ -185,6 +233,25 @@ pub struct Board {
 }
 
 impl Board {
+    /// Reads whole cards that were asked for instead of the small ones. The page shows the same of both.
+    pub fn parse_whole(mut answer: Value) -> Option<Self> {
+        let mut facts = HashMap::new();
+        let columns = answer["columns"].as_array_mut().into_iter().flatten();
+        for task in columns.filter_map(|column| column["tasks"].as_array_mut()).flatten() {
+            if let (Some(its), Some(id)) = (Facts::parse(task), task["id"].as_str()) {
+                facts.insert(KanbanId::new(id.trim().to_owned()), its);
+                let body: String = string(task, "body").trim().chars().take(SMALL_BODY).collect();
+                task["body"] = body.into();
+                task["completed_at"] = Value::Null;
+            }
+        }
+        let mut board = Self::parse(&answer)?;
+        for brief in &mut board.briefs {
+            brief.facts = facts.remove(&brief.card.id);
+        }
+        Some(board)
+    }
+
     /// Reads the small cards, and also the whole tasks of a Hermes that doesn't know small ones. `None` if it isn't a
     /// board.
     pub fn parse(answer: &Value) -> Option<Self> {
@@ -192,11 +259,13 @@ impl Board {
         let mut seen = HashSet::new();
         let cards = columns.iter().flat_map(|column| {
             let name = string(column, "name");
-            list(&column["tasks"]).filter_map(move |task| Card::parse(task, name))
+            list(&column["tasks"]).filter_map(move |task| Some((Card::parse(task, name)?, task, name)))
         });
-        let cards = cards.filter(|card| seen.insert(card.id.clone())).map(Arc::new).collect();
+        let cards = cards.filter(|(card, ..)| seen.insert(card.id.clone()));
+        let briefs: Vec<_> = cards.map(|(card, task, name)| Brief::new(Arc::new(card), task, name)).collect();
         Some(Self {
-            cards,
+            cards: briefs.iter().map(|it| it.card.clone()).collect(),
+            briefs,
             cursor: answer["latest_event_id"].as_i64().filter(|it| *it >= 0),
             now: answer["now"].as_f64().filter(|it| *it > 0.),
         })
@@ -271,15 +340,27 @@ pub enum Row {
     Older(usize),
 }
 
+/// A row of a list that keeps its place when the list changes.
+pub trait Keyed: PartialEq {
+    type Key<'a>: Eq + Hash
+    where
+        Self: 'a;
+
+    /// What stays the same if the row says something else.
+    fn key(&self) -> Self::Key<'_>;
+}
+
 #[derive(PartialEq, Eq, Hash)]
-enum Key<'a> {
+pub enum Key<'a> {
     Head(Column),
     Card(&'a str, &'a str),
     Nothing(Column),
     Older,
 }
 
-impl Row {
+impl Keyed for Row {
+    type Key<'a> = Key<'a>;
+
     fn key(&self) -> Key<'_> {
         match self {
             Self::Head(column, _) => Key::Head(*column),
@@ -329,7 +410,7 @@ fn longest_way(places: &[usize]) -> Vec<usize> {
 }
 
 /// How the one list becomes the other, with as few rows as possible taken out, since the list keeps its place by them.
-pub fn steps(old: &[Row], new: &[Row]) -> Vec<Step> {
+pub fn steps<R: Keyed>(old: &[R], new: &[R]) -> Vec<Step> {
     let places: HashMap<_, _> = new.iter().enumerate().map(|(index, row)| (row.key(), index)).collect();
     let both: Vec<_> =
         old.iter().enumerate().filter_map(|(index, row)| Some((index, *places.get(&row.key())?))).collect();
@@ -358,26 +439,26 @@ pub fn listed(listed: usize, before: &[Row], cards: &[Placed]) -> usize {
 }
 
 /// Rows with the place to which the user has scrolled.
-pub struct Rows {
-    pub rows: Vec<Row>,
+pub struct Rows<R = Row> {
+    pub rows: Vec<R>,
     pub state: ListState,
 }
 
-impl Default for Rows {
+impl<R> Default for Rows<R> {
     fn default() -> Self {
         // A list scrolls only as far as its rows were measured.
         Self { rows: Vec::new(), state: ListState::new(0, ListAlignment::Top, px(1000.)) }
     }
 }
 
-impl Rows {
+impl<R: Keyed> Rows<R> {
     pub fn is_scrolled(&self) -> bool {
         let top = self.state.logical_scroll_top();
         top.item_ix > 0 || top.offset_in_item > px(0.)
     }
 
     /// Takes over other rows. What the user looks at stays where it is.
-    pub fn set(&mut self, rows: Vec<Row>) {
+    pub fn set(&mut self, rows: Vec<R>) {
         let steps = steps(&self.rows, &rows);
         if steps.is_empty() {
             return;
@@ -588,6 +669,21 @@ mod tests {
         assert_eq!((some.len(), &some[0], &some[3]), (4, &Row::Head(Column::Done, 5), &Row::Older(3)));
         let all = [("m".into(), cards("1 2 3", Column::ToDo))];
         assert_eq!(rows(Column::ToDo, column(Column::ToDo, &all), 1, false).len(), 3);
+    }
+
+    /// The list has the rows of `rows` with the heads, and the board those without.
+    #[test]
+    fn both_views_have_the_same_tasks() {
+        let all: Vec<_> = Column::ALL
+            .into_iter()
+            .flat_map(|place| ["a", "b"].map(|name| (name.into(), cards("1 2 3 4 5", place))))
+            .collect();
+        for place in Column::ALL {
+            let [list, board] = [true, false].map(|has_head| rows(place, column(place, &all), 7, has_head));
+            assert_eq!(list[0], Row::Head(place, 10));
+            assert_eq!(list[1..], board);
+            assert_eq!(board.last() == Some(&Row::Older(3)), place == Column::Done);
+        }
     }
 
     #[test]

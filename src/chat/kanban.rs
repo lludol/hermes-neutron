@@ -7,6 +7,7 @@ use super::{
     boxed::Head,
     elapsed,
     entry::{MAX_FORMATTING, step_row, text_column, texts_with_state},
+    task_answer::{AnswerPlace, TaskAnswer},
 };
 use crate::{
     agents::{AgentKey, Faces},
@@ -16,7 +17,7 @@ use crate::{
     files::Files,
     highlight,
     ids::{KanbanId, ProfileId},
-    kanban::{Comment, Details, Handed, Notice, Row, State},
+    kanban::{Comment, Details, Handed, Notice, Row, State, answer},
     refs::{self, Part},
     theme::{
         Theme, beside_text, clock_icon, icon_slot, loader, pencil_icon, profile_hue, retry_icon, selectable,
@@ -118,6 +119,8 @@ pub struct Unfolded {
     /// What the task is, once the user wants to see it.
     pub body: Option<Reply>,
     pub comments: Option<Vec<Reply>>,
+    /// Where the user answers the task.
+    pub place: Option<Entity<AnswerPlace>>,
 }
 
 /// A part of the box that is closed at first.
@@ -346,6 +349,7 @@ impl ChatView {
                     }
                 }
                 if let Some(key) = this.tasks.answered(request, answer, result) {
+                    this.update_place(key, &id, cx);
                     this.box_changed(key, cx);
                 }
                 // The rows have the height that they had, and the next one can be asked about.
@@ -364,6 +368,51 @@ impl ChatView {
         row.body = row.body.take().and(task).map(|task| formatted(&task.body, cx));
         row.comments = row.comments.take().and(task).map(|task| comments(task, cx));
         row.answer = Some(answer);
+        if let Some(id) = row.place.as_ref().map(|it| it.read(cx).answer().read(cx).id().clone()) {
+            self.update_place(key, &id, cx);
+        }
+        self.box_changed(key, cx);
+    }
+
+    /// Gives the box of a row the place where the user answers the task, and tells that how the task is now.
+    fn update_place(&mut self, key: u64, id: &KanbanId, cx: &mut Context<Self>) {
+        let Some(row) = self.tasks.unfolded.get(&key) else { return };
+        let (Some(Ok(task)), Some(session)) = (&row.answer, self.session.clone()) else { return };
+        let task = (**task).clone();
+        let known = row.place.as_ref().map(|it| it.read(cx).answer().clone());
+        let answer = known.clone().unwrap_or_else(|| {
+            let item = self.transcript.entries().iter().find(|entry| entry.key == key).map(|it| &it.item);
+            let board = item.and_then(Item::task).map(|row| row.board.to_owned()).unwrap_or_default();
+            TaskAnswer::of(&self.key.machine, answer::Place { id: id.clone(), board }, cx)
+        });
+        answer.update(cx, |answer, cx| {
+            answer.set_session(session);
+            answer.learn(task, cx);
+        });
+        if known.is_some() {
+            return;
+        }
+        let place = self.place_for(answer.clone(), false, cx);
+        cx.observe(&answer, move |this, answer, cx| this.answer_changed(key, &answer, cx)).detach();
+        if let Some(row) = self.tasks.unfolded.get_mut(&key) {
+            row.place = Some(place);
+        }
+    }
+
+    /// The place to answer a task has another height, or the task itself is another than the box says.
+    fn answer_changed(&mut self, key: u64, answer: &Entity<TaskAnswer>, cx: &mut Context<Self>) {
+        let Some(row) = self.tasks.unfolded.get(&key).filter(|it| it.place.is_some()) else { return };
+        let task = answer.read(cx).task().cloned();
+        let is_news = task.as_ref().is_some_and(|new| !matches!(&row.answer, Some(Ok(old)) if **old == *new));
+        if let Some(task) = task.filter(|_| is_news) {
+            let id = answer.read(cx).id().clone();
+            if let Some(known) = self.tasks.known.get_mut(&id) {
+                // The row says it too.
+                known.asked_at = None;
+            }
+            let result = formatted(&task.result, cx);
+            self.renew_task(key, Ok(Box::new(task)), Some(result), cx);
+        }
         self.box_changed(key, cx);
     }
 
@@ -555,6 +604,7 @@ pub trait TaskView: Sized + 'static {
             _ => None,
         };
         let since = task.filter(|_| Self::IS_PANEL).and_then(since);
+        let place = unfolded.place.clone().filter(|it| it.read(cx).is_needed(cx));
         div()
             .flex()
             .flex_col()
@@ -563,6 +613,7 @@ pub trait TaskView: Sized + 'static {
             .child(facts(key, row, state, task, since, theme))
             .children(why)
             .children(result)
+            .children(place)
             .children(task.map(|task| self.task_rest(key, task, unfolded, theme, cx)).into_iter().flatten())
             .children(note)
     }
@@ -709,7 +760,10 @@ fn facts(
 ) -> Div {
     let state = state.map(|state| {
         let took = task.and_then(|task| task.took).map(|took| format!(" after {}", elapsed(took)));
-        div().text_color(color(state, theme)).child(state.name().to_owned() + &took.unwrap_or_default())
+        div()
+            .max_w_full()
+            .text_color(color(state, theme))
+            .child(state.name().to_owned() + &took.unwrap_or_default())
     });
     let assignee = task.map_or(row.assignee, |task| task.assignee.as_ref());
     let from = task.map(|task| &task.from).filter(|from| !from.is_empty());
@@ -733,7 +787,7 @@ fn facts(
 fn since(task: &Details) -> Option<Div> {
     let at = at(task.since?)?;
     let is_over = matches!(task.state, Some(State::Done | State::Archived));
-    Some(div().child(if is_over { at } else { format!("Since: {at}") }))
+    Some(div().max_w_full().child(if is_over { at } else { format!("Since: {at}") }))
 }
 
 /// A time of Hermes for a person.

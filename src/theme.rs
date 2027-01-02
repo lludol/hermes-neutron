@@ -311,18 +311,7 @@ impl Render for LinkTooltip {
 /// Shows where a link in Markdown really leads. GPUI Kit asks for it as soon as the pointer is on the link, so it
 /// waits as long as GPUI does for all other tooltips, and nothing flashes while the user moves over a text.
 pub fn link_tooltip(url: &SharedString, window: &mut Window, cx: &mut App) -> AnyView {
-    let (address, host) = (whole_address(url), hidden_host(url));
-    let shown = Tooltip::element(move |window, cx| {
-        let lines = (window.viewport_size().height / (window.rem_size() * 1.5)) as usize;
-        // The host has space below also if the address is longer than the window.
-        let lines = lines.saturating_sub(if host.is_some() { 8 } else { 2 }).max(1);
-        let host = host.as_ref().map(|host| format!("Leads to {host}"));
-        div()
-            .max_w(rems(26.25))
-            .child(div().line_clamp(lines).text_ellipsis().child(address.clone()))
-            .children(host.map(|host| div().text_color(Theme::of(cx).warning).child(host)))
-    })
-    .build(window, cx);
+    let shown = address_tooltip(url.clone())(window, cx);
     let tooltip = cx.new(|cx| {
         cx.spawn(async move |this: WeakEntity<LinkTooltip>, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
@@ -336,6 +325,24 @@ pub fn link_tooltip(url: &SharedString, window: &mut Window, cx: &mut App) -> An
         LinkTooltip { shown, is_due: false }
     });
     tooltip.into()
+}
+
+/// The same for what isn't Markdown, where GPUI waits by itself.
+pub fn address_tooltip(url: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        let (address, host) = (whole_address(&url), hidden_host(&url));
+        Tooltip::element(move |window, cx| {
+            let lines = (window.viewport_size().height / (window.rem_size() * 1.5)) as usize;
+            // The host has space below also if the address is longer than the window.
+            let lines = lines.saturating_sub(if host.is_some() { 8 } else { 2 }).max(1);
+            let host = host.as_ref().map(|host| format!("Leads to {host}"));
+            div()
+                .max_w(rems(26.25))
+                .child(div().line_clamp(lines).text_ellipsis().child(address.clone()))
+                .children(host.map(|host| div().text_color(Theme::of(cx).warning).child(host)))
+        })
+        .build(window, cx)
+    }
 }
 
 /// An address with everything that could hide a part of it.
@@ -458,18 +465,39 @@ impl Styled for BesideText {
 
 impl RenderOnce for BesideText {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let style = window.text_style();
-        let size = style.font_size.to_pixels(window.rem_size());
-        let text = window.text_system();
-        let font = text.resolve_font(&style.font());
-        let shift = letters_below_middle(
-            text.ascent(font, size),
-            text.descent(font, size),
-            text.cap_height(font, size),
-            text.x_height(font, size),
-        );
-        self.0.relative().top(shift)
+        self.0.relative().top(shift_of_letters(window, |_, small| small))
     }
+}
+
+/// The words on a button that has a frame and other signs, such as the arrow of a list. The middle of the frame is fixed,
+/// so it is the letters that have to move: their capitals are in the middle. Too long ones are cut off.
+pub fn button_text(text: impl Into<SharedString>) -> impl IntoElement {
+    ButtonText(text.into())
+}
+
+#[derive(IntoElement)]
+struct ButtonText(SharedString);
+
+impl RenderOnce for ButtonText {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .min_w_0()
+            .truncate()
+            .relative()
+            .top(-shift_of_letters(window, |capital, _| capital))
+            .child(self.0)
+    }
+}
+
+/// The same as `letters_below_middle`, for the text that is drawn now. `second` chooses which letters count besides the
+/// capitals, from the height of the capitals and of the small ones.
+fn shift_of_letters(window: &Window, second: fn(Pixels, Pixels) -> Pixels) -> Pixels {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let text = window.text_system();
+    let font = text.resolve_font(&style.font());
+    let (capital, small) = (text.cap_height(font, size), text.x_height(font, size));
+    letters_below_middle(text.ascent(font, size), text.descent(font, size), capital, second(capital, small))
 }
 
 /// How far the middle of the letters is below the middle of their line. The middle of the letters is between
@@ -1278,9 +1306,9 @@ mod tests {
     #[test]
     fn profiles_keep_their_hue_if_they_can() {
         let of = |names: &[&'static str]| hues_apart(names.iter().copied());
-        let names = ["work", "default", "research", "ludolerus", "coach", "work"];
+        let names = ["work", "default", "research", "blog", "writer", "work"];
         let hues = of(&names);
-        for name in ["default", "ludolerus", "coach", "work"] {
+        for name in ["default", "blog", "writer", "work"] {
             assert_eq!(hues[name], profile_hue(name), "{name}");
         }
         assert!(distance(hues["work"], hues["research"]) >= 1. / 8., "{hues:?}");
@@ -1462,6 +1490,9 @@ mod tests {
         assert_eq!(middle(13., 3., 10., 7.), 0.75);
         // Some systems count what is below the letters as negative.
         assert_eq!(middle(13., -3., 10., 7.), 0.75);
+        // The capitals alone.
+        assert_eq!(middle(13., 3., 10., 10.), 0.);
+        assert_eq!(middle(14., 2., 10., 10.), 1.);
         // Nothing moves if the font doesn't say how high its letters are.
         assert_eq!(middle(13., 3., 0., 7.), 0.);
         assert_eq!(middle(13., 3., 10., 0.), 0.);

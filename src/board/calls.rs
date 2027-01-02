@@ -4,7 +4,9 @@ use super::cards::{Board, Boards};
 use crate::{
     api::{Request, Session, escape},
     aside::About,
+    ids::KanbanId,
     routines::calls::{Answer, refusal, send},
+    transcript::{list, string},
 };
 use async_channel::Sender;
 use async_io::Timer;
@@ -65,7 +67,12 @@ pub async fn boards(session: &Session) -> Said<Boards> {
 }
 
 pub async fn board(session: &Session, slug: &str) -> Said<Board> {
-    read_board(ask(session, board_request(slug)).await)
+    read_board(ask(session, board_request(slug)).await, |answer| Board::parse(&answer))
+}
+
+/// Reads all about each task, which is several times as much.
+pub async fn whole_board(session: &Session, slug: &str) -> Said<Board> {
+    read_board(ask(session, whole_request(slug)).await, Board::parse_whole)
 }
 
 fn board_request(slug: &str) -> Request {
@@ -73,9 +80,14 @@ fn board_request(slug: &str) -> Request {
     request(format!("/api/plugins/kanban/board?cards=compact{of}"))
 }
 
-fn read_board(answer: Answer) -> Said<Board> {
+fn whole_request(slug: &str) -> Request {
+    let of = if slug.is_empty() { String::new() } else { format!("?board={}", escape(slug)) };
+    request(format!("/api/plugins/kanban/board{of}"))
+}
+
+fn read_board(answer: Answer, parse: fn(Value) -> Option<Board>) -> Said<Board> {
     match answer {
-        Answer::Said(200, answer) => Board::parse(&answer).map_or(Said::Failed(UNREADABLE.into()), Said::Yes),
+        Answer::Said(200, answer) => parse(answer).map_or(Said::Failed(UNREADABLE.into()), Said::Yes),
         answer => refused(answer),
     }
 }
@@ -96,6 +108,8 @@ pub enum Told {
     Open,
     /// Something happened, and this was the last of it.
     News(Option<i64>),
+    /// Something happened to these tasks that their small cards may not say. News come right after it.
+    Changed(Vec<KanbanId>),
 }
 
 /// Why there is no socket any more.
@@ -151,6 +165,26 @@ fn read(text: &str) -> Option<Told> {
     has_events.then(|| Told::News(message["cursor"].as_i64().filter(|it| *it >= 0)))
 }
 
+/// What a small card doesn't tell apart from before, such as a second question of an agent.
+const SILENT: [&str; 8] = [
+    "blocked",
+    "block_loop_detected",
+    "gave_up",
+    "completed",
+    "scheduled",
+    "linked",
+    "unlinked",
+    "parent_reopened",
+];
+
+/// The tasks of a message to which something like this happened.
+fn changed(text: &str) -> Vec<KanbanId> {
+    let message: Value = serde_json::from_str(text).unwrap_or_default();
+    let events = list(&message["events"]).filter(|event| SILENT.contains(&string(event, "kind")));
+    let tasks = events.map(|event| string(event, "task_id")).filter(|id| !id.is_empty());
+    tasks.map(|id| KanbanId::new(id.to_owned())).collect()
+}
+
 /// Tells what happens on a board after `cursor`, until the connection ends or nobody listens any more.
 pub async fn follow(session: Session, slug: String, cursor: Option<i64>, tell: Sender<Told>) -> End {
     match dial(&session, query(&slug, cursor)).await {
@@ -180,6 +214,10 @@ async fn listen(mut socket: Socket, tell: Sender<Told>) -> End {
         last_heard = Instant::now();
         match message {
             Some(Ok(Message::Text(text))) => {
+                let tasks = changed(&text);
+                if !tasks.is_empty() && tell.try_send(Told::Changed(tasks)).is_err() {
+                    return End::Lost;
+                }
                 if read(&text).is_some_and(|told| tell.try_send(told).is_err()) {
                     return End::Lost;
                 }
@@ -213,12 +251,15 @@ mod tests {
         assert_eq!(board_request("a&b").path, "/api/plugins/kanban/board?cards=compact&board=a%26b");
         // Without a name, Hermes takes the board that is in use.
         assert_eq!(board_request("").path, "/api/plugins/kanban/board?cards=compact");
+        assert_eq!(whole_request("a&b").path, "/api/plugins/kanban/board?board=a%26b");
+        assert_eq!(whole_request("").path, "/api/plugins/kanban/board");
         assert_eq!(query("garden", Some(7)), "board=garden&since=7");
         assert_eq!((query("", None), query("a b", None)), (String::new(), "board=a%20b".into()));
     }
 
     #[test]
     fn knows_a_hermes_without_the_plugin() {
+        let read_board = |answer| super::read_board(answer, |it| Board::parse(&it));
         let said = |status| read_board(Answer::Said(status, json!({"detail": "No"})));
         for status in [302, 400, 403, 404, 405] {
             assert_eq!(said(status), Said::No, "{status}");
@@ -244,6 +285,14 @@ mod tests {
         for wrong in ["", "{", "[]", "7", "{\"events\": 7}"] {
             assert_eq!(read(wrong), None, "{wrong}");
         }
+    }
+
+    #[test]
+    fn tells_which_tasks_ask_something_else_now() {
+        let events = json!({"events": [{"task_id": "t_1", "kind": "blocked"}, {"task_id": "t_2", "kind": "heartbeat"},
+            {"kind": "blocked"}, 7, {"task_id": "t_3", "kind": "completed"}], "cursor": 9});
+        assert_eq!(changed(&events.to_string()), ["t_1".into(), "t_3".into()]);
+        assert!(changed("{").is_empty() && changed("[]").is_empty());
     }
 
     /// Connects to a machine that does `act`, and listens until it ends.
@@ -306,6 +355,7 @@ mod tests {
         #[test]
         fn random_messages_never_panic(text in random::text(&["{\"events\":[", "{}", "],\"cursor\":", "9", "}"])) {
             read(&text);
+            changed(&text);
         }
     }
 }

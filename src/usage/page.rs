@@ -1,6 +1,6 @@
-//! How the page of the usage looks.
+//! How the usage looks.
 //!
-//! It has its own width, up to `WIDTH`. What stands beside what goes by the space, which is the window without the rail.
+//! What stands beside what goes by the width of its tile, up to `WIDTH`.
 
 use super::{
     Usage, UsageEvent,
@@ -16,13 +16,11 @@ use crate::{
     routine::heading,
     settings::card,
     theme::{
-        NUMBER_HEIGHT, Theme, beside_text, icon_slot, main_number, placeholder, profile_dot, title_tooltip,
+        NUMBER_HEIGHT, Theme, beside_text, button_text, icon_slot, main_number, placeholder, profile_dot,
+        title_tooltip,
     },
 };
-use gpui::{
-    AnyElement, App, Context, Div, FontWeight, Hsla, SharedString, Stateful, Window, div, prelude::*, px,
-    rems,
-};
+use gpui::{AnyElement, App, Context, Div, Hsla, SharedString, Stateful, Window, div, prelude::*, px, rems};
 use gpui_kit::component::{
     Icon, IconName, Selectable, Sizable,
     button::{Button, ButtonVariants},
@@ -31,13 +29,19 @@ use gpui_kit::component::{
 };
 use jiff::civil::Date;
 
-/// The most that the page takes of the window, and the space between the cards, in rems.
+/// The most that the page takes of its tile, and the space between the cards, in rems.
 const WIDTH: f32 = 110.;
 const GAP: f32 = 1.;
 
 /// From these widths on, there are three and two cards beside each other below the chart.
 const WIDE: f32 = 90.;
 const MEDIUM: f32 = 60.;
+
+/// From this width on, the choices are in the bar.
+const CHOICES: f32 = 44.;
+
+/// Below this width, the periods don't fit beside each other, nor do two numbers with a card each.
+const TIGHT: f32 = 18.;
 
 /// How many models are listed before the user wants all.
 const MODELS: usize = 8;
@@ -159,7 +163,7 @@ pub(super) fn titled(title: &'static str, about: &'static str, theme: Theme) -> 
 }
 
 /// Buttons of which one is chosen, as one control.
-pub(super) fn segments(buttons: impl IntoIterator<Item = Button>, theme: Theme) -> Div {
+pub fn segments(buttons: impl IntoIterator<Item = Button>, theme: Theme) -> Div {
     let frame = div().flex().flex_none().gap_0p5().p_0p5().rounded_md();
     frame.border_1().border_color(theme.border).bg(theme.background).children(buttons)
 }
@@ -229,7 +233,8 @@ fn split(total: &Use, has_any: bool, theme: Theme) -> Div {
         let value = if has_any { short(*tokens) } else { "…".into() };
         let value = div().text_color(theme.text).child(value);
         let dot = profile_dot(theme.accent.opacity(*shade));
-        div().flex().flex_none().items_center().gap_1p5().child(dot).child(*name).child(value)
+        let name = div().min_w_0().truncate().child(*name);
+        div().flex().flex_none().max_w_full().items_center().gap_1p5().child(dot).child(name).child(value)
     });
     let legend = small(theme).flex().flex_wrap().gap_x_4().gap_y_1().children(legend);
     div().flex().flex_col().gap_2().child(line.children(segments)).child(legend)
@@ -342,22 +347,56 @@ impl Usage {
         let is_asking = self.is_openrouter() && self.is_asking_openrouter();
         let status = status.or_else(|| is_asking.then(|| "Asking OpenRouter…".into()));
         let refresh = Button::new("refresh").ghost().small().icon(IconName::RefreshCw).tooltip("Refresh");
-        let close = Button::new("close").ghost().small().icon(IconName::Close).tooltip("Close the usage");
+        let full = page::full_button(self.space);
         let status =
             div().flex_1().min_w_0().truncate().pl_1().text_xs().text_color(theme.muted).children(status);
+        let choices = (width >= CHOICES).then(|| self.choices(width, theme, cx));
+        // Beside the numbers it says “so far”.
+        let status = if width < TIGHT { div().flex_1() } else { status };
         let content = div()
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("Usage"))
+            .children(choices)
             .child(status)
-            .children(self.limits_button(cx))
-            .children((width < MEDIUM).then(|| self.about(false, theme)))
+            .children(self.limits_button(width < TIGHT, cx))
+            .child(self.about(width >= WIDE, theme))
             .child(refresh.on_click(cx.listener(|this, _, _, cx| this.refresh(cx))))
-            .child(close.on_click(cx.listener(|_, _, _, cx| cx.emit(UsageEvent::Closed))));
-        page::bar(content, WIDTH, theme)
+            .child(full.on_click(cx.listener(|_, _, _, cx| cx.emit(UsageEvent::Full))));
+        // It is one with its tab.
+        page::bar(content, WIDTH, theme).bg(theme.background)
+    }
+
+    /// The period and the provider, in the bar or below it.
+    fn choices(&self, width: f32, theme: Theme, cx: &mut Context<Self>) -> Div {
+        let choices = div().flex().flex_wrap().items_center().gap_2();
+        let periods = if width < TIGHT {
+            self.period_menu(cx).into_any_element()
+        } else {
+            self.periods(width, theme, cx).into_any_element()
+        };
+        choices.child(periods).child(self.providers(width, cx))
+    }
+
+    /// The same as `periods` in less space.
+    fn period_menu(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let (this, chosen) = (cx.weak_entity(), self.period);
+        let button = Button::new("period").outline().small().label(chosen.label()).dropdown_caret(true);
+        button.tooltip("Choose a period").dropdown_menu(move |menu, _, _| {
+            Period::ALL.into_iter().fold(menu, |menu, period| {
+                let this = this.clone();
+                let item = PopupMenuItem::new(period.label()).checked(period == chosen);
+                menu.item(item.on_click(move |_, _, cx| {
+                    this.update(cx, |this, cx| this.choose(period, cx)).ok();
+                }))
+            })
+        })
     }
 
     fn periods(&self, width: f32, theme: Theme, cx: &mut Context<Self>) -> Div {
         let button = |(index, period): (usize, Period)| {
-            let label = if width < 34. { period.short_label() } else { period.label() };
+            let label = if width < 34. || (CHOICES..WIDE).contains(&width) {
+                period.short_label()
+            } else {
+                period.label()
+            };
             Button::new(("period", index))
                 .ghost()
                 .small()
@@ -369,7 +408,7 @@ impl Usage {
     }
 
     /// A list of the providers that have numbers. There can be too many for buttons beside each other.
-    fn providers(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn providers(&self, width: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let mut providers = by_provider(&by_model(self.rows(), &Owners::new(self.rows())).0);
         // It stays, also where it has no numbers.
         providers.extend(self.provider.clone().filter(|chosen| !providers.contains(chosen)));
@@ -378,9 +417,9 @@ impl Usage {
         let choices: Vec<_> = choices.map(|it| (provider_name(it.as_ref(), cx), it)).collect();
         let label = provider_name(chosen.as_ref(), cx);
         let this = cx.weak_entity();
-        let label = div().min_w_0().truncate().child(label);
-        let button =
-            Button::new("provider").outline().small().max_w(rems(14.)).child(label).dropdown_caret(true);
+        let label = button_text(label);
+        let button = Button::new("provider").outline().small().max_w(rems(width.min(14.)));
+        let button = button.child(label).dropdown_caret(true);
         button.tooltip("Choose a provider").dropdown_menu(move |menu, _, _| {
             choices.iter().fold(menu.max_h(px(420.)).scrollable(true), |menu, (name, provider)| {
                 let (this, choice) = (this.clone(), provider.clone());
@@ -491,7 +530,7 @@ impl Usage {
             first.extend(second);
             return beside(first, true);
         }
-        let second = beside(second.collect(), true);
+        let second = beside(second.collect(), width >= TIGHT);
         div().flex().flex_col().gap_4().child(beside(first, width >= 40.)).child(second)
     }
 
@@ -507,7 +546,7 @@ impl Usage {
             let name = div()
                 .gap_2()
                 .child(div().min_w_0().truncate().child(model.name.clone()))
-                .child(small(theme).flex_none().child(provider));
+                .children((width >= TIGHT).then(|| small(theme).flex_none().child(provider)));
             let used = Ok(model.used);
             rows.push(Row { id: ("model", index).into(), name, used, color: theme.accent, about });
         }
@@ -624,16 +663,9 @@ impl Usage {
         cx: &mut Context<Self>,
     ) -> Div {
         let page = div().w_full().max_w(rems(WIDTH)).mx_auto().flex().flex_col().gap_4();
-        let choices = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .child(self.periods(width, theme, cx))
-            .child(self.providers(cx))
-            .children((width >= MEDIUM).then(|| div().ml_auto().child(self.about(true, theme))));
+        let choices = (width < CHOICES).then(|| self.choices(width, theme, cx));
         let spent = self.is_openrouter().then(|| self.spent_first(theme, cx));
-        let page = page.child(choices).children(spent);
+        let page = page.children(choices).children(spent);
         let missing_days = report.missing_days.iter().filter(|_| self.provider.is_none());
         let warnings = report.missing.iter().chain(missing_days).map(|text| warning(text.clone(), theme));
         let warnings: Vec<_> = warnings.collect();
@@ -733,7 +765,7 @@ fn exact(used: &Use) -> String {
 impl Render for Usage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = Theme::of(cx);
-        let (report, width) = (self.report(theme), page::width(WIDTH, window));
+        let (report, width) = (self.report(theme), page::width(WIDTH, self.space.width));
         let page = div().px(rems(page::SIDE)).py_4().child(self.content(&report, width, theme, window, cx));
         let content = div().id("usage").flex_1().min_h_0().overflow_y_scroll().track_scroll(&self.scroll);
         let content = content.child(page);
@@ -742,6 +774,7 @@ impl Render for Usage {
             .flex()
             .flex_col()
             .bg(theme.background)
+            .track_focus(&self.focus)
             .child(self.header(width, theme, cx))
             .child(content)
     }

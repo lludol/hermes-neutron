@@ -58,6 +58,13 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let (Some(gateway), Some(session)) = (self.gateway.clone(), self.session.clone()) else { return };
+        if self.is_closed() {
+            // The words go back to where the user writes, which isn't the message box any more.
+            if !matches!(source, Source::App) {
+                self.give_back(text, Vec::new(), None, window, cx);
+            }
+            return;
+        }
         let attachments = std::mem::take(&mut self.attachments);
         let kept = std::mem::take(&mut self.kept);
         let is_command = matches!(source, Source::Command | Source::Made(_));

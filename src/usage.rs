@@ -1,6 +1,6 @@
-//! The page of the usage: the tokens of all chats, and what they would have cost at the prices of the API.
+//! The tab with the usage: the tokens of all chats, and what they would have cost at the prices of the API.
 //!
-//! Hermes reads all its chats for these numbers. So it is asked only while the page is open.
+//! Hermes reads all its chats for these numbers. So it is asked only while the tab is in view.
 
 mod calls;
 mod chart;
@@ -11,7 +11,7 @@ mod sums;
 mod table;
 pub mod words;
 
-pub use page::warning;
+pub use page::{segments, warning};
 pub use spent::document;
 
 use self::{
@@ -26,10 +26,11 @@ use crate::{
     gateway::Gateway,
     ids::ProfileId,
     limits::{Key, Limits, Why},
+    page::Space,
     settings::defaults::sentence,
     theme::hues_apart,
 };
-use gpui::{Context, EventEmitter, ScrollHandle, SharedString, Task, point, px};
+use gpui::{Context, EventEmitter, FocusHandle, ScrollHandle, SharedString, Task, Window, point, px};
 use jiff::{Timestamp, ZonedDateTime};
 use std::{
     collections::BTreeMap,
@@ -51,7 +52,8 @@ fn next_pause(pause: Duration) -> Duration {
 pub enum UsageEvent {
     /// The user wants everything to be tried again now.
     Refresh,
-    Closed,
+    /// The user wants it over the list and the other tiles, or back beside them.
+    Full,
 }
 
 /// A machine with the profiles that are shown.
@@ -147,6 +149,9 @@ pub struct Usage {
     plans: Plans,
     bills: Late<Bill>,
     scroll: ScrollHandle,
+    focus: FocusHandle,
+    /// The tile that it is drawn in next.
+    space: Space,
 }
 
 impl EventEmitter<UsageEvent> for Usage {}
@@ -171,13 +176,23 @@ impl Usage {
             plans: Plans::default(),
             bills: Late::default(),
             scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+            space: Space::default(),
         }
     }
 
-    /// Whether any Hermes that is connected counts its usage. If the page `is_open`, it stays while a connection is
-    /// lost.
+    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus.focus(window, cx);
+    }
+
+    /// Takes over its tile, which comes with each frame.
+    pub fn set_space(&mut self, space: Space) {
+        self.space = space;
+    }
+
+    /// Whether any Hermes that is connected counts its usage. An open tab stays, and says what is missing.
     pub fn is_available(&self, is_open: bool) -> bool {
-        self.machines.iter().any(|it| it.counts == Some(true) && (is_open || it.is_connected()))
+        is_open || self.machines.iter().any(|it| it.counts == Some(true) && it.is_connected())
     }
 
     /// Takes over the machines and their profiles that are shown.
@@ -263,13 +278,12 @@ impl Usage {
         })
     }
 
-    /// Takes over whether the user sees the page.
+    /// Takes over whether the user sees it: its tab is shown in its tile, and nothing covers it.
     pub fn set_in_view(&mut self, is_in_view: bool, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.is_in_view, is_in_view) == is_in_view {
             return;
         }
         if !is_in_view {
-            (self.provider, self.shows_all) = (None, false);
             return self.stop();
         }
         let is_old = self.read_at.is_none_or(|read_at| read_at.elapsed() > FRESH);
@@ -277,6 +291,11 @@ impl Usage {
         self.ask_limits(Why::Opened, cx);
         self.ask_bills(spent::Why::Opened, cx);
         self.read_limits(true, cx);
+    }
+
+    /// The tab was closed, so the next one begins anew. Behind another tab, all of it stays.
+    pub fn closed(&mut self) {
+        (self.provider, self.shows_all) = (None, false);
         self.scroll.set_offset(point(px(0.), px(0.)));
     }
 

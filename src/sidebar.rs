@@ -9,7 +9,10 @@ mod reading;
 mod reads;
 mod unsent;
 
-pub use menu::{add_chat_menu, add_copies, add_copy_id, add_read_item, add_start_over_item};
+pub use menu::{
+    add_chat_menu, add_copies, add_copy_id, add_read_item, add_start_over_item, add_today_item,
+    add_today_item_of,
+};
 pub use permanent::Sign;
 
 use self::{
@@ -51,7 +54,7 @@ use gpui_kit::component::{
     menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     ops::Range,
     sync::Arc,
     time::{Duration, Instant},
@@ -105,6 +108,8 @@ pub enum SidebarEvent {
     Remove { chat: ChatRef, is_deleted: bool },
     /// The user wants an agent to go on without its chat so far.
     StartOver(AgentKey),
+    /// The user wants to see the tasks that a chat has handed out.
+    Today(ChatKey),
     /// The user took it back from the archive. It can be a result of the inbox.
     Restored(ChatKey),
     /// The chat was archived or deleted.
@@ -323,6 +328,8 @@ pub struct Sidebar {
     leaving: HashSet<ChatKey>,
     /// Chats that are archived or deleted, and since when.
     gone: HashMap<ChatKey, Instant>,
+    /// The machines whose Hermes has a kanban board.
+    boards: Vec<SharedString>,
 }
 
 impl Sidebar {
@@ -388,6 +395,7 @@ impl Sidebar {
             exports: Default::default(),
             leaving: HashSet::new(),
             gone: HashMap::new(),
+            boards: Vec::new(),
         }
     }
 
@@ -954,6 +962,22 @@ impl Sidebar {
 
     pub fn title(&self, key: &ChatKey) -> Option<SharedString> {
         self.known().find(|row| row.key == *key).map(|row| row.title.clone())
+    }
+
+    /// The title of the chat that has one of these ids, or had it before, with all ids that it has had.
+    pub fn same_chat(
+        &self,
+        machine: &SharedString,
+        ids: &BTreeSet<ChatId>,
+    ) -> Option<(SharedString, Vec<ChatId>)> {
+        let all = |row: &Row| std::iter::once(&row.key.id).chain(&row.other_ids).cloned().collect::<Vec<_>>();
+        let is_it = |row: &&Row| row.key.machine == *machine && all(row).iter().any(|id| ids.contains(id));
+        self.known().find(is_it).map(|row| (row.title.clone(), all(row)))
+    }
+
+    /// Takes over which machines have a kanban board. Only the next menu shows it.
+    pub fn set_boards(&mut self, machines: Vec<SharedString>) {
+        self.boards = machines;
     }
 
     pub fn is_resizing(&self) -> bool {

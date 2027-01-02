@@ -1,7 +1,7 @@
 //! What the page knows of the kanban boards of one machine, and when it asks for more. It asks nothing itself.
 
 use super::{
-    Source,
+    Source, Spot,
     calls::Said,
     cards::{Board, Boards, Card},
 };
@@ -24,6 +24,9 @@ pub const PACE: Duration = Duration::from_secs(2);
 
 /// Without the socket, or after a question that failed, it is read again after this.
 pub const PAUSE: Duration = Duration::from_secs(15);
+
+/// How long the list of the boards counts as right.
+const BOARDS_PAUSE: Duration = Duration::from_secs(5 * 60);
 
 /// What is asked of a machine by itself.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -54,8 +57,12 @@ pub struct Machine {
     /// Whether its Hermes has the plugin, and this login may see it. It is missing until that is known.
     pub has_board: Option<bool>,
     pub boards: Boards,
+    /// When Hermes said that last.
+    boards_at: Option<Instant>,
     /// The board that the user chose.
     pub chosen: Option<String>,
+    /// The one board that is read here, if it isn't that of the page.
+    pub only: Option<String>,
     pub board: Option<Board>,
     read_at: Option<(Instant, Timestamp)>,
     /// Why the last question has no answer.
@@ -69,6 +76,8 @@ pub struct Machine {
     /// Ends its questions if it is dropped.
     pub asking: Task<()>,
     pub hearing: Task<()>,
+    /// The questions about single tasks, as long as there are some.
+    pub looking: Option<Task<()>>,
     /// Has the board read again.
     pub news: Option<Sender<()>>,
 }
@@ -80,7 +89,9 @@ impl Machine {
             source,
             has_board: None,
             boards: Boards::default(),
+            boards_at: None,
             chosen: None,
+            only: None,
             board: None,
             read_at: None,
             error: None,
@@ -89,8 +100,24 @@ impl Machine {
             hears: None,
             asking: Task::ready(()),
             hearing: Task::ready(()),
+            looking: None,
             news: None,
         }
+    }
+
+    /// Reads another board than the one that the page shows.
+    pub fn of_board(source: Source, slug: String) -> Self {
+        Self { only: Some(slug), ..Self::new(source) }
+    }
+
+    /// Which board is read here.
+    pub fn spot(&self) -> Spot {
+        Spot { machine: self.source.id.clone(), other: self.only.clone() }
+    }
+
+    /// Whether this is another login than the one that all of this came with.
+    pub fn is_other_login(&self, source: &Source) -> bool {
+        source.session.is_some() && self.login != source.session
     }
 
     /// Takes over its name and its connection. Returns whether that is another connection or none.
@@ -100,8 +127,8 @@ impl Machine {
         let session = &self.source.session;
         if session.is_some() && self.login != *session {
             // It can lead to another Hermes.
-            let chosen = self.chosen.take();
-            *self = Self { chosen, ..Self::new(self.source.clone()) };
+            let (chosen, only) = (self.chosen.take(), self.only.take());
+            *self = Self { chosen, only, ..Self::new(self.source.clone()) };
         }
         !is_same
     }
@@ -128,13 +155,19 @@ impl Machine {
     /// Ends all questions, and the socket. What is known stays.
     pub fn stop(&mut self) {
         (self.asking, self.hearing) = (Task::ready(()), Task::ready(()));
-        (self.news, self.hears) = (None, None);
+        (self.news, self.hears, self.looking) = (None, None, None);
         (self.is_live, self.is_refreshing) = (false, false);
     }
 
     /// The name of the board for Hermes.
     pub fn slug(&self) -> String {
-        self.boards.shown(self.chosen.as_deref()).to_owned()
+        self.only.clone().unwrap_or_else(|| self.boards.shown(self.chosen.as_deref()).to_owned())
+    }
+
+    /// Whether Hermes is asked for its boards once more, the next time that it is asked something. It doesn't say when there
+    /// is a new one.
+    pub fn wants_boards(&self) -> bool {
+        self.boards_at.is_some_and(|at| at.elapsed() >= BOARDS_PAUSE)
     }
 
     pub fn take_boards(&mut self, said: Said<Boards>) -> Next {
@@ -142,6 +175,7 @@ impl Machine {
             Said::Yes(boards) => {
                 let before = self.slug();
                 (self.boards, self.has_board) = (boards, Some(true));
+                self.boards_at = Some(Instant::now());
                 if self.slug() != before {
                     self.forget_board();
                 }
@@ -241,9 +275,13 @@ pub fn instead(machines: &[Machine]) -> Option<Instead> {
     }
     let error = machines.iter().filter(|it| it.source.session.is_some()).find_map(|it| it.error.as_ref());
     let is_connected = machines.iter().any(|it| it.source.session.is_some());
+    // They can have a board, which isn't known yet.
+    let away = machines.iter().filter(|it| it.source.session.is_none() && it.has_board != Some(false));
+    let away = away.map(|it| &*it.source.name).collect::<Vec<_>>().join(", ");
     Some(Instead::Sentence(match error {
         Some(why) => format!("The kanban board can't be read. {why}"),
         None if !is_connected => "There is no connection to Hermes.".into(),
+        None if !away.is_empty() => format!("There is no connection to {away}."),
         None => "This Hermes has no kanban board.".into(),
     }))
 }
@@ -317,7 +355,14 @@ mod tests {
         assert_eq!(instead(std::slice::from_ref(&home)), Some(Instead::Loading));
         assert_eq!(home.take_boards(Said::No), Next::Stop);
         assert_eq!((home.has_board, home.note()), (Some(false), None));
-        assert_eq!(sentence(&[home]), "This Hermes has no kanban board.");
+        // The other machine can have one.
+        let mut server = machine("Server");
+        server.source.session = None;
+        assert_eq!(sentence(std::slice::from_ref(&server)), "There is no connection to Hermes.");
+        let mut both = [home, server];
+        assert_eq!(sentence(&both), "There is no connection to Server.");
+        both[1].has_board = Some(false);
+        assert_eq!(sentence(&both), "This Hermes has no kanban board.");
     }
 
     #[test]
@@ -346,6 +391,19 @@ mod tests {
         home.take_boards(boards(&["garden"]));
         // Its cards aren't those of the other one.
         assert_eq!((&*home.slug(), home.cards().len()), ("garden", 0));
+    }
+
+    #[test]
+    fn a_board_besides_the_one_of_the_page_stays_the_same_one() {
+        let mut balcony = Machine::of_board(machine("Home").source, "balcony".into());
+        balcony.take_boards(boards(&["main", "balcony"]));
+        assert_eq!(balcony.slug(), "balcony");
+        assert_eq!(balcony.spot(), Spot { machine: "Home".into(), other: Some("balcony".into()) });
+        // Also with another login.
+        let source = Source { session: Some(session()), ..balcony.source.clone() };
+        balcony.take_source(source);
+        assert_eq!(balcony.slug(), "balcony");
+        assert_eq!(machine("Home").spot(), Spot { machine: "Home".into(), other: None });
     }
 
     #[test]
