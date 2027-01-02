@@ -2,6 +2,7 @@
 
 use crate::{
     agents::Pins,
+    board::View,
     chat::{
         ChatRef,
         resend::{Bytes, Resend},
@@ -140,6 +141,20 @@ pub fn page_widths() -> PageWidths {
 
 pub fn save_page_widths(widths: PageWidths) {
     save(state_file("page-widths.json"), widths);
+}
+
+/// Whether the kanban board is a list or has columns. The file is its own, since an earlier version reads all others. What
+/// is missing, broken or from a later version is the default.
+pub fn kanban_view() -> View {
+    state_file("kanban-view.json").map(|file| read_kanban_view(&file)).unwrap_or_default()
+}
+
+fn read_kanban_view(file: &Path) -> View {
+    read(file).ok().flatten().unwrap_or_default()
+}
+
+pub fn save_kanban_view(view: View) {
+    save(state_file("kanban-view.json"), view);
 }
 
 /// When the user last saw which chat.
@@ -652,6 +667,23 @@ mod tests {
             super::read::<Layout<ChatRef>>(&folder.join("layout.json")).unwrap().unwrap().tabs().count(),
             0
         );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_board_is_a_list_until_the_user_chooses() {
+        let folder = env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let file = folder.join("kanban-view.json");
+        assert_eq!(read_kanban_view(&file), View::List);
+        for view in View::ALL {
+            write(&file, &view).unwrap();
+            assert_eq!(read_kanban_view(&file), view);
+        }
+        // A later version can have more of them, and a file can be broken.
+        for content in ["\"timeline\"", "{\"view\": \"board\"}", "\"boa", "", "null", "7"] {
+            fs::write(&file, content).unwrap();
+            assert_eq!(read_kanban_view(&file), View::List, "{content}");
+        }
         fs::remove_dir_all(folder).unwrap();
     }
 

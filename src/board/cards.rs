@@ -590,6 +590,21 @@ mod tests {
         assert_eq!(rows(Column::ToDo, column(Column::ToDo, &all), 1, false).len(), 3);
     }
 
+    /// The list has the rows of `rows` with the heads, and the board those without.
+    #[test]
+    fn both_views_have_the_same_tasks() {
+        let all: Vec<_> = Column::ALL
+            .into_iter()
+            .flat_map(|place| ["a", "b"].map(|name| (name.into(), cards("1 2 3 4 5", place))))
+            .collect();
+        for place in Column::ALL {
+            let [list, board] = [true, false].map(|has_head| rows(place, column(place, &all), 7, has_head));
+            assert_eq!(list[0], Row::Head(place, 10));
+            assert_eq!(list[1..], board);
+            assert_eq!(board.last() == Some(&Row::Older(3)), place == Column::Done);
+        }
+    }
+
     #[test]
     fn a_new_card_takes_none_away_from_the_end() {
         let all = |names: &str| column(Column::Done, &[("m".into(), cards(names, Column::Done))]);

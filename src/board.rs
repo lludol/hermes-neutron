@@ -1,15 +1,17 @@
-//! The tab with the kanban boards: what the agents are working on, in columns, and all about one task beside them. It
-//! only shows, but the user can answer a blocked task there: `src/chat/task_answer.rs`.
+//! The tab with the kanban boards: what the agents are working on, as a list or in columns, and all about one task beside
+//! them. It only shows, but the user can answer a blocked task there: `src/chat/task_answer.rs`.
 //!
 //! Hermes is asked only while the page is in view. Then a socket says when something happened, and the board is read
 //! again.
 
 mod calls;
 mod cards;
+mod list;
 mod machine;
 mod page;
 mod panel;
 
+pub use self::list::View;
 use self::{
     calls::{End, Told},
     cards::{Card, Column, Rows},
@@ -21,6 +23,7 @@ use crate::{
     chat::{ChatRef, task_answer::TaskAnswer},
     ids::{KanbanId, ProfileId},
     page::Space,
+    store,
 };
 use async_channel::Receiver;
 use futures::{FutureExt, select_biased};
@@ -67,6 +70,7 @@ pub struct Kanban {
     /// What the user chose to see, or none for all.
     agent: Option<ProfileId>,
     machine: Option<SharedString>,
+    view: View,
     /// How many cards of “Done” are listed.
     listed: usize,
     /// The rows of each column, and of all columns below each other.
@@ -101,6 +105,7 @@ impl Kanban {
             is_in_use: window.is_window_active(),
             agent: None,
             machine: None,
+            view: store::kanban_view(),
             listed: cards::PAGE,
             columns: Default::default(),
             all: Rows::default(),
@@ -417,6 +422,16 @@ impl Kanban {
                 open.card = card;
             }
         }
+    }
+
+    /// The same cards look different, and all else stays: the open task, the choices and the place in the list.
+    fn choose_view(&mut self, view: View, cx: &mut Context<Self>) {
+        if std::mem::replace(&mut self.view, view) == view {
+            return;
+        }
+        store::save_kanban_view(view);
+        self.all.state.remeasure();
+        cx.notify();
     }
 
     fn choose_agent(&mut self, agent: Option<ProfileId>, cx: &mut Context<Self>) {

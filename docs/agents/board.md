@@ -12,7 +12,7 @@ Read this before you change the tab “Kanban”. What it shows of one task is d
 - While it is in view, the socket `/events` says that something changed, and then the board and the open task are read again, at most every 2 seconds (`PACE`). What it says is never used for a card, only its cursor: the board is the one truth.
 - If there is no socket, the board is read every 15 seconds (`PAUSE`), but only in a window in use. This is an exception to “Hermes is asked when it says that something changed”. A lost socket is tried again after longer and longer pauses.
 - The ticket of the socket is for the plugin, and works once: `Client::kanban_ticket`. It goes into the header `Sec-WebSocket-Protocol`, and never into the address, a log or an error.
-- A 403 or 404 for the boards means that this Hermes has none. Any other failure is a line above the cards, which stay.
+- A 403 or 404 for the boards means that this Hermes has none. Any other failure is a line above the tasks, which stay.
 - `src/board/machine.rs` decides all of this for one machine and asks nothing itself, so it has tests. `src/board.rs` asks, and `src/board/calls.rs` has the requests.
 
 ## The cards
@@ -31,5 +31,10 @@ Read this before you change the tab “Kanban”. What it shows of one task is d
 
 ## How it looks
 
-- `Shape` in `src/board/page.rs` decides by the width of the tile, measured in the size of the text: four columns, with the panel beside them, or one list with all columns below each other, or the panel alone with a way back.
+- The user chooses between a list, which is the default, and the board with its cards (`View` in `src/board/list.rs`). Both have the same rows from `arrange`, so the same tasks, order, choices and “Show older”. Changing it keeps the open task, the choices and the place in the list.
+- The choice is in `kanban-view.json`, a file of its own, so that earlier versions can read all of theirs. What is missing, broken or from a later version is the list.
+- `Shape` in `src/board/page.rs` decides by the width of the tile, measured in the size of the text. The list has the panel beside it, or the panel is alone with a way back. The board has four columns, with the panel beside them, or all columns below each other, or the panel alone. Where only the panel is there in both views, the switch is not.
+- In the list, a task is one line without a frame: the title, the word for a state that its section doesn't say, the machine if there are several, the agent and the time. Only a blocked one has a second line, with the start of its text, and never a third. It has a bell in the color of a warning, and no border.
+- `line` in `src/board/list.rs` decides what a line says, without the UI, and has the tests. Where it is narrow, the machine goes first, then the agent, then the time, and the title keeps the space. What went is in the tooltip, below the whole title.
+- Dots and bells of the list are in the same slot, so that all texts begin at the same place. The machine, the agent and the time have a column each.
 - `TaskView` in `src/chat/kanban.rs` is what the chat and the panel share. Why a task is blocked, since when, and what happened are shown in the panel only. Don't make a second copy.

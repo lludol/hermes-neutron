@@ -3,6 +3,7 @@
 use super::{
     Kanban, KanbanEvent,
     cards::{Card, Column},
+    list::View,
 };
 use crate::{
     aside::About,
@@ -130,8 +131,6 @@ impl TaskView for Kanban {
         }
     }
 }
-
-const BACK: &str = "Back to the board";
 
 impl Kanban {
     /// Shows all about a task, in place of the one before.
@@ -316,8 +315,12 @@ impl Kanban {
                 .child(div().child(card.word.clone().unwrap_or(card.column.label().into())))
         });
         let close = cx.listener(|this, _: &gpui::ClickEvent, _, cx| _ = this.close_task(cx));
+        let words = match self.view {
+            View::List => "Back to the list",
+            View::Board => "Back to the board",
+        };
         let back = Button::new("back").ghost().small().icon(IconName::ArrowLeft);
-        let back = if self.is_tight() { back.tooltip(BACK) } else { back.label(BACK) };
+        let back = if self.is_tight() { back.tooltip(words) } else { back.label(words) };
         let back = back.on_click(cx.listener(|this, _, _, cx| _ = this.close_task(cx)));
         let shut = Button::new("close-task").ghost().small().icon(IconName::Close).tooltip("Close (Escape)");
         let head = div()

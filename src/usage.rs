@@ -11,7 +11,7 @@ mod sums;
 mod table;
 pub mod words;
 
-pub use page::warning;
+pub use page::{segments, warning};
 pub use spent::document;
 
 use self::{
