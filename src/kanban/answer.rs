@@ -193,6 +193,8 @@ mod tests {
     /// A Hermes with one task. Of each change it does what `fate` says.
     struct Fake {
         status: &'static str,
+        /// Why it was blocked, and how often for that.
+        block: (&'static str, i64),
         comments: Vec<Value>,
         fates: Vec<Fate>,
         sent: Vec<String>,
@@ -214,7 +216,7 @@ mod tests {
         fn new(fates: &[Fate]) -> Self {
             let comments = vec![json!({"id": 4, "author": "home", "body": "Clay, please."})];
             let fates = fates.iter().rev().copied().collect();
-            Self { status: "blocked", comments, fates, sent: Vec::new() }
+            Self { status: "blocked", block: ("", 0), comments, fates, sent: Vec::new() }
         }
 
         fn send(&mut self, request: Request) -> Answer {
@@ -234,6 +236,9 @@ mod tests {
             if request.method == Method::GET {
                 let mut answer = task(self.status);
                 answer["comments"] = self.comments.clone().into();
+                let (kind, times) = self.block;
+                answer["task"]["block_kind"] = Some(kind).filter(|it| !it.is_empty()).into();
+                answer["task"]["block_recurrences"] = times.into();
                 return Answer::Said(200, answer);
             }
             self.sent.push(format!("{} {body}", request.method));
@@ -268,6 +273,24 @@ mod tests {
         assert_eq!(say(&mut hermes, " Slate.\nAnd hurry. ", None), Commented::Done);
         assert_eq!(unblock(&place(), |it| hermes.send(it)), Unblocked::Done);
         assert_eq!(hermes.sent, [r#"POST {"body":"Slate.\nAnd hurry."}"#, r#"PATCH {"status":"ready"}"#]);
+    }
+
+    /// Hermes puts a task that is blocked for the same reason again into triage, and it still waits for the user.
+    #[test]
+    fn a_task_that_was_blocked_twice_is_answered_too() {
+        for block in [("needs_input", 2), ("capability", 2), ("", 2)] {
+            let mut hermes = Fake::new(&[]);
+            (hermes.status, hermes.block) = ("triage", block);
+            assert_eq!(say(&mut hermes, "Slate.", None), Commented::Done, "{block:?}");
+            assert_eq!(unblock(&place(), |it| hermes.send(it)), Unblocked::Done);
+            assert_eq!(hermes.sent, [r#"POST {"body":"Slate."}"#, r#"PATCH {"status":"ready"}"#]);
+            // The kind stays, and doesn't block it once more.
+            assert_eq!(unblock(&place(), |it| hermes.send(it)), Unblocked::Done);
+            assert_eq!(hermes.sent.len(), 2);
+        }
+        let mut hermes = Fake::new(&[]);
+        (hermes.status, hermes.block) = ("triage", ("dependency", 1));
+        assert!(matches!(say(&mut hermes, "Slate.", None), Commented::TooLate(_)), "nobody asked");
     }
 
     #[test]

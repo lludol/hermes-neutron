@@ -1,11 +1,14 @@
 //! How the app writes times and days.
 
 use jiff::{
-    Timestamp,
+    Timestamp, ZonedDateTime,
     civil::{Date, DateTime},
     tz::TimeZone,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    ops::Range,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 /// The days of a week as cron counts them.
 pub const WEEKDAYS: [&str; 7] =
@@ -56,6 +59,19 @@ pub fn date_and_time(time: DateTime) -> String {
     let month = &MONTHS[time.month() as usize - 1][..3];
     let clock = clock(time.hour() as usize, time.minute() as usize);
     format!("{} {month} {} at {clock}", time.day(), time.year())
+}
+
+/// From the start of a day of this computer to the start of the next one, in seconds since the Unix epoch. When the clocks
+/// change, it has 23 or 25 hours.
+pub fn today(now: Timestamp, user: &TimeZone) -> Range<f64> {
+    let day = now.to_zoned_datetime(user.clone());
+    let start = day.start_of_day();
+    let end = day.tomorrow().and_then(|it| it.start_of_day());
+    let second = |time: Result<ZonedDateTime, jiff::Error>, otherwise: f64| {
+        time.map_or(otherwise, |it| it.timestamp().as_second() as f64)
+    };
+    // The calendar of `jiff` ends in the year 9999.
+    second(start, f64::MIN)..second(end, f64::MAX)
 }
 
 /// The time of day of a point in time, such as `22:41`.
@@ -249,5 +265,27 @@ mod tests {
         let until = |seconds: i64| until(second(1000 + seconds), second(1000));
         let texts = [-500, 59, 60, 3600, 7100, 90000].map(until);
         assert_eq!(texts, ["now", "now", "in 1m", "in 1h", "in 1h", "in 1d"]);
+    }
+
+    #[test]
+    fn a_day_goes_from_midnight_to_midnight() {
+        let at = |text: &str| text.parse::<Timestamp>().unwrap();
+        let day = |now: &str, zone: &str| today(at(now), &TimeZone::get(zone).unwrap());
+        let hours = |now: &str, zone: &str| (day(now, zone).end - day(now, zone).start) / 3600.;
+        let second = |text: &str| at(text).as_second() as f64;
+        // One second before midnight, and right at it.
+        let before = day("2026-07-01T21:59:59Z", "Europe/Berlin");
+        assert_eq!(before, second("2026-06-30T22:00:00Z")..second("2026-07-01T22:00:00Z"));
+        let after = day("2026-07-01T22:00:00Z", "Europe/Berlin");
+        assert_eq!(after.start, before.end);
+        assert!(!before.contains(&before.end) && after.contains(&before.end));
+        // The same moment is on another day somewhere else.
+        assert_eq!(day("2026-07-01T22:00:00Z", "America/New_York").start, second("2026-07-01T04:00:00Z"));
+        assert_eq!(day("2026-07-01T22:00:00Z", "Asia/Kathmandu").start, second("2026-07-01T18:15:00Z"));
+        // The clocks change, in Santiago at midnight, so that the day begins at one.
+        assert_eq!(hours("2026-03-29T12:00:00Z", "Europe/Berlin"), 23.);
+        assert_eq!(hours("2026-10-25T12:00:00Z", "Europe/Berlin"), 25.);
+        assert_eq!(hours("2026-09-06T12:00:00Z", "America/Santiago"), 23.);
+        assert_eq!(day("2026-09-06T12:00:00Z", "America/Santiago").start, second("2026-09-06T04:00:00Z"));
     }
 }

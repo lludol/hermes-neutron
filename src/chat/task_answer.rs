@@ -21,8 +21,8 @@ use crate::{
 };
 use futures::channel::oneshot;
 use gpui::{
-    App, ClipboardItem, Context, Div, Entity, EventEmitter, Global, SharedString, Task, Window, div,
-    prelude::*, rems,
+    App, ClipboardItem, Context, Div, Entity, EventEmitter, Focusable, Global, SharedString, Task, Window,
+    div, prelude::*, rems,
 };
 use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
@@ -368,6 +368,8 @@ pub struct AnswerPlace {
     field: Option<Entity<TextareaState>>,
     /// It has the place of the message box.
     is_bar: bool,
+    /// What is around it says already that the task waits.
+    is_plain: bool,
     rows: usize,
     note: Option<&'static str>,
     wants_focus: bool,
@@ -378,11 +380,29 @@ impl EventEmitter<PlaceEvent> for AnswerPlace {}
 impl AnswerPlace {
     pub fn new(answer: Entity<TaskAnswer>, is_bar: bool, cx: &mut Context<Self>) -> Self {
         cx.observe(&answer, |_, _, cx| cx.notify()).detach();
-        Self { answer, field: None, is_bar, rows: super::space::MOST_ROWS, note: None, wants_focus: false }
+        Self {
+            answer,
+            field: None,
+            is_bar,
+            is_plain: false,
+            rows: super::space::MOST_ROWS,
+            note: None,
+            wants_focus: false,
+        }
+    }
+
+    /// For a box that says itself that the task waits for the user.
+    pub fn plain(answer: Entity<TaskAnswer>, cx: &mut Context<Self>) -> Self {
+        Self { is_plain: true, ..Self::new(answer, false, cx) }
     }
 
     pub fn answer(&self) -> &Entity<TaskAnswer> {
         &self.answer
+    }
+
+    /// Whether the cursor is in the field.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.field.as_ref().is_some_and(|field| field.focus_handle(cx).is_focused(window))
     }
 
     /// Whether there is something for the user here.
@@ -488,14 +508,16 @@ impl AnswerPlace {
         let instead = instead.tooltip("For what needs your permission, such as publishing");
         let end = div().flex().items_center().gap_2().ml_auto();
         let end = end.children(is_busy.then(|| loader(12., theme.accent))).child(button);
-        let waits = line(theme)
-            .child(icon_slot().child(Icon::new(IconName::Bell).xsmall().text_color(theme.warning)))
-            .child(div().min_w_0().child("This task waits for your answer."));
+        let waits = (!self.is_plain).then(|| {
+            line(theme)
+                .child(icon_slot().child(Icon::new(IconName::Bell).xsmall().text_color(theme.warning)))
+                .child(div().min_w_0().child("This task waits for your answer."))
+        });
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(waits)
+            .children(waits)
             .child(text)
             .children(error.map(|error| div().px_1().text_xs().text_color(theme.error).child(error)))
             .child(div().flex().flex_wrap().items_center().gap_2().child(instead).child(end))
@@ -632,6 +654,24 @@ mod tests {
         for status in ["running", "done", "archived", "todo", "review"] {
             assert!(!Stage::Writing(None).takes_words(&details(status, 4)), "{status}");
         }
+    }
+
+    /// Hermes has put it into triage, where it waits for the same answer.
+    #[test]
+    fn a_task_that_was_blocked_twice_takes_an_answer() {
+        let twice = |stop: i64| {
+            let mut answer = task("triage");
+            answer["task"]["block_kind"] = "needs_input".into();
+            answer["events"] = json!([{"id": stop, "kind": "block_loop_detected", "payload": Value::Null}]);
+            Details::parse(&answer, &"t_1a2b3c4d".into()).unwrap()
+        };
+        assert!(Stage::Writing(None).takes_words(&twice(4)));
+        let answered = Stage::Answered { stop: Some(4) };
+        assert_eq!(answered.clone().follow(&twice(4)), answered);
+        assert_eq!(answered.follow(&twice(9)), Stage::Writing(None), "the third question");
+        let stuck = Stage::Stuck("No".into());
+        assert_eq!(stuck.clone().follow(&twice(4)), stuck);
+        assert!(!Stage::Writing(None).takes_words(&details("triage", 4)), "a new idea asks nothing");
     }
 
     #[test]

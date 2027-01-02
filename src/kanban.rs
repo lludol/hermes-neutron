@@ -2,7 +2,9 @@
 //! and all of it once Hermes is asked. It knows nothing of the UI or of the connection.
 
 pub mod answer;
+pub mod facts;
 
+use self::facts::{Before, Facts};
 use crate::{
     ids::{ChatId, KanbanId, ProfileId},
     routines::saved::{object, told},
@@ -219,6 +221,19 @@ fn line_after<'a>(text: &'a str, start: &str) -> (Option<&'a str>, &'a str) {
     (Some(line), rest)
 }
 
+/// Whether a task was blocked and waits for the user. If it is blocked for the same kind of reason once more, Hermes puts it
+/// beside the new ideas, in triage: `_route_block` in `hermes_cli/kanban_db.py`. It keeps its `kind` there, which an idea
+/// doesn't have. Without a kind, only the count of such blocks tells them apart, which a small card doesn't have, so then
+/// there is no answer. One of the kind `dependency` only waited for another task, and nobody stopped it.
+pub fn is_blocked(status: &str, kind: &str, times: Option<i64>) -> Option<bool> {
+    match (status, kind.trim()) {
+        ("blocked", _) => Some(true),
+        ("triage", "") => times.map(|times| times > 0),
+        ("triage", kind) => Some(kind != "dependency"),
+        _ => Some(false),
+    }
+}
+
 /// All that the app shows of a task, as it is now.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Details {
@@ -235,6 +250,9 @@ pub struct Details {
     pub files: Vec<File>,
     /// The titles of the tasks that had to be done before.
     pub parents: Vec<String>,
+    /// The same tasks, as far as Hermes says how they are.
+    pub before: Vec<Before>,
+    pub facts: Facts,
     /// Where it was worked on last.
     pub chat: Option<(ProfileId, ChatId)>,
     pub body: String,
@@ -245,10 +263,12 @@ pub struct Details {
     pub since: Option<f64>,
     /// What happened to it, the oldest first.
     pub history: Vec<Happened>,
-    /// It is in the column for what a worker asked the user, and not only in that for new ones, which needs the user too.
+    /// A worker or Hermes stopped it until the user says something. A new idea in triage needs the user too, and isn't.
     pub is_blocked: bool,
     /// The event that stopped it last, by its number.
     pub stop: Option<i64>,
+    /// Hermes stopped it after failures, and no worker. What blocked it before says nothing then.
+    pub has_failed: bool,
     /// The run that goes on now.
     run: Option<i64>,
     /// The chats that its runs had, the oldest first.
@@ -308,6 +328,7 @@ impl Details {
             return None;
         }
         let state = State::of_column(string(task, "status"));
+        let facts = Facts::of(task);
         let runs = || list(&answer["runs"]);
         let mut events: Vec<_> = list(&answer["events"]).collect();
         events.sort_by_key(|event| event["id"].as_i64());
@@ -349,14 +370,21 @@ impl Details {
             result: result.unwrap_or_default(),
             files: list(&answer["attachments"]).filter_map(file).collect(),
             parents: list(&answer["links"]["parents"]).filter_map(parent).collect(),
+            before: Before::parse(answer),
             chat: workers.last().map(|it| (it.profile.clone(), it.chat.clone())),
             body: text(task, "body"),
             comments: list(&answer["comments"]).map(comment).filter(|it| !it.text.is_empty()).collect(),
             why: if state == Some(State::NeedsUser) { why(&events) } else { String::new() },
             since: since(state, task, &events),
             history: history(&events),
-            is_blocked: string(task, "status") == "blocked",
+            is_blocked: is_blocked(string(task, "status"), string(task, "block_kind"), Some(facts.times))
+                .unwrap_or(false),
             stop: last(&events, &STOPS).and_then(|event| event["id"].as_i64()),
+            has_failed: match last(&events, &STOPS) {
+                Some(event) => string(event, "kind") == "gave_up",
+                None => !facts.failure.is_empty(),
+            },
+            facts,
             run: task["current_run_id"].as_i64(),
             workers,
         })
@@ -783,6 +811,35 @@ pub mod tests {
         assert_eq!(read("blocked").state.map(State::heading), Some("What it needs"));
         assert_eq!(read("running").state.map(State::heading), Some("Result"));
         assert_eq!(read("something new").state, None);
+    }
+
+    #[test]
+    fn a_task_that_was_blocked_twice_is_no_new_idea() {
+        for (status, kind, times, blocked) in [
+            ("blocked", "", None, Some(true)),
+            ("blocked", "needs_input", Some(1), Some(true)),
+            ("triage", "needs_input", None, Some(true)),
+            ("triage", "something new", Some(0), Some(true)),
+            ("triage", "", Some(2), Some(true)),
+            ("triage", "", Some(0), Some(false)),
+            ("triage", " ", None, None),
+            // It only waited for another task.
+            ("triage", "dependency", Some(1), Some(false)),
+            // The kind stays when the task goes on.
+            ("ready", "needs_input", Some(1), Some(false)),
+            ("todo", "dependency", Some(1), Some(false)),
+        ] {
+            assert_eq!(is_blocked(status, kind, times), blocked, "{status} {kind} {times:?}");
+        }
+        let mut twice = answer("triage");
+        twice["task"]["block_kind"] = "needs_input".into();
+        twice["events"] = json!([{"id": 8, "kind": "block_loop_detected", "payload": {"reason": "Which green?"},
+            "created_at": 150}]);
+        let task = Details::parse(&twice, &"t_1a2b3c4d".into()).unwrap();
+        assert!(task.is_blocked);
+        assert_eq!((&*task.why, task.since, task.stop), ("Which green?", Some(150.), Some(8)));
+        assert_eq!(task.standing(&[]), None);
+        assert!(!Details::parse(&answer("triage"), &"t_1a2b3c4d".into()).unwrap().is_blocked);
     }
 
     /// The answer about a task of which these events are known, each with its run.

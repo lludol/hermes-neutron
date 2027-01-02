@@ -1,7 +1,7 @@
 //! How the kanban boards look. What stands beside what goes by the width of their tile, up to `WIDTH`, as in the usage.
 
 use super::{
-    Kanban, KanbanEvent,
+    Kanban, KanbanEvent, TaskPanel,
     cards::{self, Column, Placed, Row},
     machine::{Instead, Machine, instead},
 };
@@ -116,7 +116,7 @@ impl Kanban {
         (count > 1).then(|| machine.source.name.clone())
     }
 
-    pub(super) fn is_tight(&self) -> bool {
+    pub(super) fn has_tight_cards(&self) -> bool {
         page::width(WIDTH, self.space.width) < TIGHT
     }
 
@@ -212,7 +212,7 @@ impl Kanban {
             .chain(card.assignee.as_ref().map(|it| profile(it, theme).into_any_element()));
         let last = div()
             .flex()
-            .when(self.is_tight(), |it| it.flex_wrap())
+            .when(self.has_tight_cards(), |it| it.flex_wrap())
             .items_center()
             .gap_x_2()
             .text_xs()

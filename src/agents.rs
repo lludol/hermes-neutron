@@ -21,7 +21,7 @@ use crate::{
     gateway::{Refusal, is_unknown},
     ids::{ChatId, ProfileId},
     picture::Picture,
-    sidebar::{Sidebar, Sign, add_read_item, add_start_over_item},
+    sidebar::{Sidebar, Sign, add_read_item, add_start_over_item, add_today_item_of},
     store,
     theme::{BAR_HEIGHT, Theme, status_dot, title_tooltip},
     transcript::{list, string},
@@ -705,6 +705,7 @@ impl Agents {
                 Some(chat) => add_read_item(menu, &sidebar, chat, cx),
                 None => menu,
             };
+            let menu = add_today_item_of(menu, &sidebar, &key, cx);
             add_start_over_item(menu, &sidebar, &key, cx)
         }
     }

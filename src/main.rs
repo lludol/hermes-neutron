@@ -60,6 +60,7 @@ mod tags;
 mod terminal;
 mod theme;
 mod tiles;
+mod today;
 mod todo;
 mod transcript;
 mod usage;

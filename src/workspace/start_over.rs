@@ -225,6 +225,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.agents.update(cx, |agents, cx| agents.started_over(agent, cx));
+        for today in self.todays_of(old, cx) {
+            today.update(cx, |today, cx| today.lose_chat(cx));
+        }
         let mut files = Vec::new();
         let views = self.views_of(agent, cx);
         self.kept.retain(|chat| !views.contains(chat));

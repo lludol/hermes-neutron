@@ -14,6 +14,7 @@ mod sign_ins;
 mod start_over;
 mod tasks;
 mod terminals;
+mod today;
 mod usage;
 
 use self::{
@@ -52,7 +53,7 @@ use crate::{
     sign_ins::{SignIns, notices as sign_in_notices},
     store, terminal,
     theme::{self, Theme},
-    tiles::{AgentTab, PageKind, PageTab, Tab, TabRef, Tiles, TilesEvent},
+    tiles::{AgentTab, PageKind, PageTab, Tab, TabRef, Tiles, TilesEvent, TodayTab},
     transcript::{Event, REQUEST},
     usage::Usage,
     voice::Dictates,
@@ -299,7 +300,12 @@ impl Workspace {
         cx.observe(&groups, |this, _, cx| this.count(cx)).detach();
         cx.observe(&routines, |this, _, cx| this.count(cx)).detach();
         cx.observe(&usage, |this, _, cx| this.count(cx)).detach();
-        cx.observe(&kanban, |this, _, cx| this.count(cx)).detach();
+        cx.observe(&kanban, |this, kanban, cx| {
+            let machines = kanban.read(cx).with_boards();
+            this.sidebar.update(cx, |sidebar, _| sidebar.set_boards(machines));
+            this.count(cx);
+        })
+        .detach();
 
         let sign_ins = SignIns::of(cx);
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
@@ -417,7 +423,7 @@ impl Workspace {
         // What they are for is in the chat that the user has beside the kanban board or the usage.
         let is_for_chat =
             matches!(shortcut, Shortcut::NewChat | Shortcut::Find | Shortcut::AskAside | Shortcut::Dictate);
-        if is_for_chat && matches!(active, Some(Tab::Kanban(_) | Tab::Usage(_))) {
+        if is_for_chat && matches!(active, Some(Tab::Kanban(_) | Tab::Usage(_) | Tab::Today(_))) {
             active = self.tiles.read(cx).beside_page().cloned();
             // A terminal would get what the user types next.
             let has_chat = matches!(active, Some(Tab::Chat(_) | Tab::Room(_)));
@@ -512,7 +518,11 @@ impl Workspace {
                 }
                 TabRef::Room(room) => Tab::Room(self.new_room(room, window, cx)),
                 TabRef::Routine(routine) => Tab::Routine(self.routine(&routine, window, cx)),
-                TabRef::Page(PageTab { page }) => self.page_tab(page),
+                TabRef::Page(PageTab { page }) => self.page_tab(page)?,
+                TabRef::Today(TodayTab { today }) => {
+                    self.host(&today.machine)?;
+                    Tab::Today(self.new_today(today, window, cx))
+                }
             })
         });
         self.tiles = cx.new(|_| Tiles::new(layout, self.sidebar.downgrade()));
@@ -578,6 +588,7 @@ impl Workspace {
                         chat.update(cx, |chat, cx| chat.set_title(title, cx));
                     }
                 }
+                self.update_todays(cx);
                 self.read_recent_ahead(cx);
             }
             SidebarEvent::Open(chat) => self.open(chat, window, cx),
@@ -594,6 +605,10 @@ impl Workspace {
                 }
             }
             SidebarEvent::Removed(key) => {
+                // An archived chat is still there, so Hermes is asked.
+                for today in self.todays_of(key, cx) {
+                    today.update(cx, |today, cx| today.look_for_chat(cx));
+                }
                 if let Some(chat) = self.find(key, cx) {
                     chat.update(cx, |chat, cx| chat.leave(cx));
                     self.tiles.update(cx, |tiles, cx| tiles.remove(&chat.into(), window, cx));
@@ -613,6 +628,7 @@ impl Workspace {
             }
             SidebarEvent::Remove { chat, is_deleted } => self.remove_chat(chat, *is_deleted, window, cx),
             SidebarEvent::StartOver(agent) => self.ask_to_start_over(agent, window, cx),
+            SidebarEvent::Today(chat) => self.open_today(chat, window, cx),
             SidebarEvent::Refresh => self.wake_all(),
         }
     }
@@ -704,6 +720,9 @@ impl Workspace {
                 usage.update(cx, |usage, _| usage.closed());
                 self.count(cx);
             }
+            TilesEvent::Closed(Tab::Today(today)) => {
+                today.update(cx, |today, cx| today.set_in_view(false, cx))
+            }
             // A message that is on its way still has a place to come back to if it fails, and so has an answer on the side.
             TilesEvent::Closed(Tab::Chat(chat))
                 if !chat.read(cx).can_be_kept()
@@ -734,7 +753,7 @@ impl Workspace {
                 self.tiles.update(cx, |tiles, cx| tiles.place(routine.into(), *tile, *place, window, cx));
             }
             // They are in no list.
-            TilesEvent::Dropped(TabRef::Page(_), ..) => {}
+            TilesEvent::Dropped(TabRef::Page(_) | TabRef::Today(_), ..) => {}
             TilesEvent::Dropped(TabRef::Agent(AgentTab { chat, .. }) | TabRef::Chat(chat), tile, place) => {
                 self.inbox.update(cx, |inbox, _| inbox.read_item(&chat.key));
                 let open = self.find(&chat.key, cx);
@@ -793,6 +812,7 @@ impl Workspace {
                 }
                 self.remove_routines_of(id, window, cx);
                 self.remove_terminals_of(id, window, cx);
+                self.remove_todays_of(id, window, cx);
                 self.name_terminals(cx);
                 self.kept.retain(|chat| chat.read(cx).key.machine != *id);
                 self.ahead.retain(|ahead| ahead.key.machine != *id);
@@ -943,6 +963,7 @@ impl Workspace {
                     Tab::Terminal(_) => None,
                     Tab::Kanban(_) => Some(TabRef::Page(PageTab { page: PageKind::Kanban })),
                     Tab::Usage(_) => Some(TabRef::Page(PageTab { page: PageKind::Usage })),
+                    Tab::Today(today) => Some(TabRef::Today(TodayTab { today: today.read(cx).of().clone() })),
                 })
             });
             if let Ok(layout) = layout {
@@ -969,7 +990,7 @@ impl Workspace {
                 Tab::Chat(chat) => chat.read(cx).shows_newest(cx),
                 Tab::Room(room) => room.read(cx).is_live(),
                 // Nothing in them counts as read or unread.
-                Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) => false,
+                Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) | Tab::Today(_) => false,
             });
         }
         if self.drawn != drawn {
@@ -1001,7 +1022,8 @@ impl Workspace {
         let (chat, room) = match tiles.active() {
             Some(Tab::Chat(chat)) => (Some(chat.read(cx).key.clone()), None),
             Some(Tab::Room(room)) => (None, Some(room.read(cx).key.clone())),
-            Some(Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_)) | None => (None, None),
+            Some(Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) | Tab::Today(_))
+            | None => (None, None),
         };
         let key_of = |chat: &Entity<ChatView>| chat.read(cx).key.clone();
         let in_view = tiles.in_view().iter().filter_map(Tab::chat).map(key_of).collect();

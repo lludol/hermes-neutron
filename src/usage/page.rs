@@ -163,7 +163,7 @@ pub(super) fn titled(title: &'static str, about: &'static str, theme: Theme) -> 
 }
 
 /// Buttons of which one is chosen, as one control.
-pub(super) fn segments(buttons: impl IntoIterator<Item = Button>, theme: Theme) -> Div {
+pub fn segments(buttons: impl IntoIterator<Item = Button>, theme: Theme) -> Div {
     let frame = div().flex().flex_none().gap_0p5().p_0p5().rounded_md();
     frame.border_1().border_color(theme.border).bg(theme.background).children(buttons)
 }

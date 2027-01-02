@@ -5,7 +5,7 @@ use crate::{
     agents::{AgentKey, Agents, AgentsEvent, Faces, Pinned, TITLE, Talk, add_pin_items},
     chat::{ChatKey, ChatRef, ChatView},
     ids::ChatId,
-    sidebar::{ROW_HEIGHT, add_start_over_item},
+    sidebar::{ROW_HEIGHT, add_start_over_item, add_today_item_of},
     theme::{Theme, around_dot, status_dot},
     transcript::Event,
 };
@@ -69,6 +69,7 @@ impl Workspace {
             let chat = chat.read(cx);
             has_changed |= before != (chat.key.clone(), chat.title().clone(), chat.is_permanent());
         }
+        self.update_todays(cx);
         if has_changed {
             self.tiles.update(cx, |_, cx| cx.notify());
             self.mark_active(cx);
@@ -159,6 +160,7 @@ impl Workspace {
         .children(dot)
         .context_menu(move |menu, _, cx| {
             let menu = add_pin_items(menu, &entity, &key, true, cx);
+            let menu = add_today_item_of(menu, &sidebar, &key, cx);
             add_start_over_item(menu, &sidebar, &key, cx)
         })
     }

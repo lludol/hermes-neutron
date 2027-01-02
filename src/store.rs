@@ -13,7 +13,7 @@ use crate::{
     layout::Layout,
     preferences::Preferences,
     seen::Seen,
-    tiles::{PageWidths, TabRef, restore, with_one_of_each},
+    tiles::{PageKind, PageWidths, TabRef, restore, with_one_of_each},
 };
 use anyhow::{Context, Error, Result};
 use futures::channel::oneshot;
@@ -115,7 +115,8 @@ fn read_layout(folder: &Path) -> Option<Layout<TabRef>> {
     let with_groups = restore(chats, whole("layout-groups.json"), TabRef::is_chat);
     let with_routines = restore(with_groups, whole("layout-routines.json"), |tab| !tab.is_routine());
     let with_pages = restore(with_routines, whole("layout-pages.json"), |tab| !tab.is_page());
-    Some(with_one_of_each(with_pages))
+    let with_today = restore(with_pages, whole("layout-today.json"), |tab| !tab.is_today());
+    Some(with_one_of_each(with_today))
 }
 
 pub fn save_layout(layout: Layout<TabRef>) {
@@ -124,7 +125,9 @@ pub fn save_layout(layout: Layout<TabRef>) {
 
 fn write_layout(folder: Option<PathBuf>, layout: Layout<TabRef>) {
     let file = |name| folder.as_ref().map(|folder| folder.join(name));
-    // A version that doesn't know groups, routines or pages would lose all tabs if there was one in its file.
+    // A version that doesn't know groups, routines, pages or Today would lose all tabs if there was one in its file.
+    save(file("layout-today.json"), layout.clone());
+    let layout = layout.filter_map(|tab| (!tab.is_today()).then_some(tab));
     save(file("layout-pages.json"), layout.clone());
     let layout = layout.filter_map(|tab| (!tab.is_page()).then_some(tab));
     save(file("layout-routines.json"), layout.clone());
@@ -133,12 +136,20 @@ fn write_layout(folder: Option<PathBuf>, layout: Layout<TabRef>) {
     save(file("layout.json"), layout.filter_map(TabRef::into_chat));
 }
 
-/// How wide the kanban board and the usage were when they were closed.
+/// How wide the kanban board, the usage and Today were when they were closed.
 pub fn page_widths() -> PageWidths {
-    state_file("page-widths.json").and_then(|file| read(&file).ok().flatten()).unwrap_or_default()
+    let widths = state_file("page-widths.json").and_then(|file| read(&file).ok().flatten());
+    let mut widths: PageWidths = widths.unwrap_or_default();
+    let today = state_file("today-width.json").and_then(|file| read(&file).ok().flatten());
+    widths.extend(today.map(|width| (PageKind::Today, width)));
+    widths
 }
 
-pub fn save_page_widths(widths: PageWidths) {
+pub fn save_page_widths(mut widths: PageWidths) {
+    // An earlier version would take none of the widths if it doesn't know one of the pages.
+    if let Some(today) = widths.remove(&PageKind::Today) {
+        save(state_file("today-width.json"), today);
+    }
     save(state_file("page-widths.json"), widths);
 }
 
@@ -587,6 +598,8 @@ mod tests {
         let key = serde_json::json!({"machine": "m", "profile": "default", "id": id});
         serde_json::from_value(match kind {
             "page" => serde_json::json!({"page": id}),
+            "today" => serde_json::json!({"today":
+                {"machine": "m", "profile": "default", "ids": [id, "old"], "first": "old", "title": "A chat"}}),
             "chat" => serde_json::json!({"key": key, "title": "A chat"}),
             _ => serde_json::json!({kind: key, "title": "Another"}),
         })
@@ -652,6 +665,53 @@ mod tests {
             super::read::<Layout<ChatRef>>(&folder.join("layout.json")).unwrap().unwrap().tabs().count(),
             0
         );
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// An earlier version would lose all tabs if it found a Today in its file, and so would one that only knows the pages.
+    #[test]
+    fn today_is_there_again_in_its_place() {
+        let folder = env::temp_dir().join(format!("hermes-neutron-test-{}", uuid::Uuid::new_v4()));
+        let save = |layout: &Layout<TabRef>| {
+            write_layout(Some(folder.clone()), layout.clone());
+            futures::executor::block_on(finish());
+        };
+        let text = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
+        let mut whole = Layout::default();
+        whole.add(tab("chat:1"));
+        whole.add_beside(tab("today:1"), 0.3);
+        whole.add(tab("page:kanban"));
+        let whole = whole.filter_map(Some);
+        save(&whole);
+        assert_eq!(read_layout(&folder), Some(whole));
+        for name in ["layout.json", "layout-groups.json", "layout-routines.json", "layout-pages.json"] {
+            assert!(!text(name).contains("today"), "{name}");
+        }
+        assert!(text("layout-pages.json").contains("kanban"));
+        // An earlier version ran meanwhile, and opened a chat.
+        let newest = text("layout-today.json");
+        let mut earlier = Layout::default();
+        ["chat:1", "page:kanban", "chat:2"].iter().for_each(|it| earlier.add(tab(it)));
+        save(&earlier);
+        fs::write(folder.join("layout-today.json"), &newest).unwrap();
+        assert_eq!(tabs(&read_layout(&folder)), ["chat:1", "page:kanban", "chat:2", "today:1"].map(tab));
+        // A file that is broken, or of a later version, takes nothing else with it.
+        for content in [None, Some("{\"root\": {\"half"), Some(&*newest.replace("first", "something new"))] {
+            fs::remove_file(folder.join("layout-today.json")).ok();
+            if let Some(content) = content {
+                fs::write(folder.join("layout-today.json"), content).unwrap();
+            }
+            assert_eq!(
+                tabs(&read_layout(&folder)),
+                ["chat:1", "page:kanban", "chat:2"].map(tab),
+                "{content:?}"
+            );
+        }
+        // There is one for each chat, whatever the file says. These two were opened under two ids of the same chat.
+        let mut twice = Layout::default();
+        ["today:1", "chat:1", "today:2"].iter().for_each(|it| twice.add(tab(it)));
+        save(&twice);
+        assert_eq!(tabs(&read_layout(&folder)), ["today:1", "chat:1"].map(tab));
         fs::remove_dir_all(folder).unwrap();
     }
 

@@ -1,10 +1,11 @@
 //! The kanban board and the usage as tabs: where they open, and how one covers all else for a while. There is one of each
-//! at most.
+//! at most. Today opens by the same rules, and there is one for each chat at most.
 
 use super::{Menu, Tab, Tiles, TilesEvent};
 use crate::{
     layout::{Layout, Place, Side, TileId},
     page, store,
+    today::chat::OfChat,
 };
 use gpui::{Context, Window};
 use gpui_kit::component::menu::PopupMenuItem;
@@ -19,6 +20,9 @@ const LEAST: f32 = 40.;
 pub enum PageKind {
     Kanban,
     Usage,
+    /// It is never saved as one of them: `TodayTab`.
+    #[serde(skip)]
+    Today,
 }
 
 impl PageKind {
@@ -26,6 +30,7 @@ impl PageKind {
         match self {
             Self::Kanban => "Kanban",
             Self::Usage => "Usage",
+            Self::Today => "Today",
         }
     }
 }
@@ -34,6 +39,12 @@ impl PageKind {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PageTab {
     pub page: PageKind,
+}
+
+/// A tab Today in the saved arrangement.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TodayTab {
+    pub today: OfChat,
 }
 
 /// How wide each was when it was closed, in rems.
@@ -273,6 +284,8 @@ impl Tiles {
     pub(super) fn page_menu(&self, tab: &Tab, cx: &Context<Self>) -> Menu {
         let (this, tab) = (cx.weak_entity(), tab.clone());
         let label = if self.is_full() { page::BACK } else { page::FULL };
+        // In one column, more width wouldn't help.
+        let has_full = tab.page() != Some(PageKind::Today);
         Box::new(move |menu, _, _| {
             let item = |label, act: fn(&mut Self, &Tab, &mut Window, &mut Context<Self>)| {
                 let (this, tab) = (this.clone(), tab.clone());
@@ -280,7 +293,8 @@ impl Tiles {
                     _ = this.update(cx, |this, cx| act(this, &tab, window, cx))
                 })
             };
-            menu.item(item(label, Self::toggle_full)).item(item("Close", Self::close))
+            let menu = if has_full { menu.item(item(label, Self::toggle_full)) } else { menu };
+            menu.item(item("Close", Self::close))
         })
     }
 }
@@ -289,12 +303,14 @@ impl Tiles {
 mod tests {
     use super::*;
 
-    /// `K` and `U` are the kanban board and the usage, `t` is a terminal, and all others are chats.
+    /// `K` and `U` are the kanban board and the usage, `1` and `2` are Today of two chats, `t` is a terminal, and all others
+    /// are chats.
     impl MayBePage for char {
         fn page(&self) -> Option<PageKind> {
             match self {
                 'K' => Some(PageKind::Kanban),
                 'U' => Some(PageKind::Usage),
+                '1' | '2' => Some(PageKind::Today),
                 _ => None,
             }
         }
@@ -410,6 +426,26 @@ mod tests {
             desk.page(page);
         }
         assert_eq!((desk.tiles(), desk.shown()), (tiles([("a", 150.), ("KU", 150.)]), 'K'));
+    }
+
+    #[test]
+    fn today_opens_as_the_others_do_and_once_for_each_chat() {
+        let mut desk = Desk::new(200., &["ab"]);
+        desk.pages.widths.insert(PageKind::Today, 60.);
+        desk.page('1');
+        assert_eq!((desk.tiles(), desk.shown()), (tiles([("ab", 140.), ("1", 60.)]), '1'));
+        desk.chat('b');
+        desk.page('2');
+        desk.page('1');
+        assert_eq!((desk.tiles(), desk.shown()), (tiles([("ab", 140.), ("12", 60.)]), '1'));
+        // A chat doesn't open in front of it.
+        desk.chat('c');
+        assert_eq!((desk.tiles(), desk.in_view()), (tiles([("abc", 140.), ("12", 60.)]), "c1".into()));
+        desk.close('1');
+        desk.close('2');
+        assert_eq!(desk.tiles(), tiles([("abc", 200.)]));
+        desk.page('2');
+        assert_eq!(desk.tiles(), tiles([("abc", 140.), ("2", 60.)]));
     }
 
     #[test]

@@ -2,10 +2,11 @@
 
 Read this before you change the usage, or what it has in common with the kanban board as a tab.
 
-## The two tabs
+## The tabs beside the chats
 
 Lists are at the left, and what one looks at is a tab. So the kanban board and the usage are tabs of the tiles, beside the chats. There is one of each at most: `src/tiles/pages.rs` has all rules for where they are, without the UI, and its tests. `src/workspace/pages.rs` has what the icons do.
 
+- “Today” opens by the same rules, from the menu of a chat: [today.md](today.md). All of them have one width, which is in `today-width.json`, since an earlier version would lose `page-widths.json` if it doesn't know a name in it.
 - The icon opens the tab, brings it to the front if it is behind something, and closes it if it is in view. The line below the icon means that the tab is open. It can't be taken for the background of the list that is shown.
 - One opens beside the other one in the same tile. Else it gets a new tile at the right of the active one if both then have `LEAST`, with the width that it had when it was closed (`page-widths.json`), and else a tab in the active tile.
 - What opens while one of them is active goes to the tile used last that shows something else, or to a new one. So it is in front of them only if there is no space.

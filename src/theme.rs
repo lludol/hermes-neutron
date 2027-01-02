@@ -311,18 +311,7 @@ impl Render for LinkTooltip {
 /// Shows where a link in Markdown really leads. GPUI Kit asks for it as soon as the pointer is on the link, so it
 /// waits as long as GPUI does for all other tooltips, and nothing flashes while the user moves over a text.
 pub fn link_tooltip(url: &SharedString, window: &mut Window, cx: &mut App) -> AnyView {
-    let (address, host) = (whole_address(url), hidden_host(url));
-    let shown = Tooltip::element(move |window, cx| {
-        let lines = (window.viewport_size().height / (window.rem_size() * 1.5)) as usize;
-        // The host has space below also if the address is longer than the window.
-        let lines = lines.saturating_sub(if host.is_some() { 8 } else { 2 }).max(1);
-        let host = host.as_ref().map(|host| format!("Leads to {host}"));
-        div()
-            .max_w(rems(26.25))
-            .child(div().line_clamp(lines).text_ellipsis().child(address.clone()))
-            .children(host.map(|host| div().text_color(Theme::of(cx).warning).child(host)))
-    })
-    .build(window, cx);
+    let shown = address_tooltip(url.clone())(window, cx);
     let tooltip = cx.new(|cx| {
         cx.spawn(async move |this: WeakEntity<LinkTooltip>, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
@@ -336,6 +325,24 @@ pub fn link_tooltip(url: &SharedString, window: &mut Window, cx: &mut App) -> An
         LinkTooltip { shown, is_due: false }
     });
     tooltip.into()
+}
+
+/// The same for what isn't Markdown, where GPUI waits by itself.
+pub fn address_tooltip(url: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| {
+        let (address, host) = (whole_address(&url), hidden_host(&url));
+        Tooltip::element(move |window, cx| {
+            let lines = (window.viewport_size().height / (window.rem_size() * 1.5)) as usize;
+            // The host has space below also if the address is longer than the window.
+            let lines = lines.saturating_sub(if host.is_some() { 8 } else { 2 }).max(1);
+            let host = host.as_ref().map(|host| format!("Leads to {host}"));
+            div()
+                .max_w(rems(26.25))
+                .child(div().line_clamp(lines).text_ellipsis().child(address.clone()))
+                .children(host.map(|host| div().text_color(Theme::of(cx).warning).child(host)))
+        })
+        .build(window, cx)
+    }
 }
 
 /// An address with everything that could hide a part of it.

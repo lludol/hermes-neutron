@@ -1,10 +1,12 @@
-//! All about one task, at the side of the board. What is in it is drawn as in a chat: `src/chat/kanban.rs`.
+//! All about one task, at the side of the board, or in place of what a tab Today lists. What is in it is drawn as in a
+//! chat: `src/chat/kanban.rs`.
 
 use super::{
     Kanban, KanbanEvent,
     cards::{Card, Column},
 };
 use crate::{
+    api::Session,
     aside::About,
     chat::{
         ChatKey, ChatRef, Reply,
@@ -16,7 +18,9 @@ use crate::{
     kanban::{Details, Row, State, answer::Place},
     theme::{Theme, status_dot},
 };
-use gpui::{AnyElement, Context, Entity, ScrollHandle, SharedString, Task, Window, div, prelude::*, rems};
+use gpui::{
+    AnyElement, App, Context, Entity, Hsla, ScrollHandle, SharedString, Task, Window, div, prelude::*, rems,
+};
 use gpui_kit::{
     base::ElementExt,
     component::{
@@ -30,11 +34,11 @@ use std::{sync::Arc, time::Duration};
 const SLOW: Duration = Duration::from_millis(500);
 
 /// The task in the panel.
-pub(super) struct Open {
+pub struct Open {
     key: u64,
     pub machine: SharedString,
     /// What Hermes calls its board.
-    board: String,
+    pub board: String,
     /// As it was on the board last. It can be gone since.
     pub card: Arc<Card>,
     unfolded: Unfolded,
@@ -43,8 +47,22 @@ pub(super) struct Open {
     scroll: ScrollHandle,
 }
 
+impl Open {
+    pub fn files(&self) -> &Entity<Files> {
+        &self.files
+    }
+
+    /// Opens or closes a part, if `key` still is the one of this task.
+    pub fn toggle<V: 'static>(&mut self, key: u64, fold: Fold, cx: &mut Context<V>) {
+        if self.key == key {
+            self.unfolded.toggle(fold, cx);
+            cx.notify();
+        }
+    }
+}
+
 /// The texts of an answer as they are drawn.
-struct Texts {
+pub struct Texts {
     why: Reply,
     result: Reply,
     body: Option<Reply>,
@@ -53,9 +71,9 @@ struct Texts {
 
 impl Texts {
     /// A text that is the same stays as it is, so that nothing flickers. So does a part that the user closed.
-    fn new(task: &Details, before: &Unfolded, cx: &mut Context<Kanban>) -> Self {
+    fn new<V: 'static>(task: &Details, before: &Unfolded, cx: &mut Context<V>) -> Self {
         let old = before.answer.as_ref().and_then(|answer| answer.as_deref().ok());
-        let text = |new: &str, old: Option<(&str, &Reply)>, cx: &mut Context<Kanban>| match old {
+        let text = |new: &str, old: Option<(&str, &Reply)>, cx: &mut Context<V>| match old {
             Some((text, reply)) if text == new => reply.clone(),
             _ => formatted(new, cx),
         };
@@ -112,7 +130,7 @@ impl TaskView for Kanban {
     const IS_PANEL: bool = true;
 
     fn task_files(&self) -> Option<&Entity<Files>> {
-        self.open.as_ref().map(|open| &open.files)
+        self.open.as_ref().map(Open::files)
     }
 
     fn task_machine(&self) -> Option<&SharedString> {
@@ -124,14 +142,39 @@ impl TaskView for Kanban {
     }
 
     fn toggle_task_fold(&mut self, key: u64, fold: Fold, cx: &mut Context<Self>) {
-        if let Some(open) = self.open.as_mut().filter(|open| open.key == key) {
-            open.unfolded.toggle(fold, cx);
-            cx.notify();
+        if let Some(open) = &mut self.open {
+            open.toggle(key, fold, cx);
         }
     }
 }
 
-const BACK: &str = "Back to the board";
+impl TaskPanel for Kanban {
+    const BACK: &'static str = "Back to the board";
+
+    fn open(&self) -> Option<&Open> {
+        self.open.as_ref()
+    }
+
+    fn open_mut(&mut self) -> &mut Option<Open> {
+        &mut self.open
+    }
+
+    fn session(&self, machine: &SharedString, _: &App) -> Option<Session> {
+        self.source(machine)?.session.clone()
+    }
+
+    fn ask_in_new(task: Entity<TaskAnswer>, cx: &mut Context<Self>) {
+        cx.emit(KanbanEvent::AskAboutTask(task));
+    }
+
+    fn is_tight(&self) -> bool {
+        self.has_tight_cards()
+    }
+
+    fn place(&self, open: &Open, _: &App) -> Option<SharedString> {
+        self.machine_name(&open.machine)
+    }
+}
 
 impl Kanban {
     /// Shows all about a task, in place of the one before.
@@ -149,11 +192,48 @@ impl Kanban {
         }
         let Some(it) = self.of(&machine) else { return };
         let board = it.slug();
-        self.opened += 1;
-        let key = self.opened;
+        self.show_task(machine, board, card, cx);
+    }
+}
+
+/// A view that shows all about one task at a time.
+pub trait TaskPanel: TaskView {
+    /// What the button says that leads back from a task.
+    const BACK: &'static str;
+
+    fn open(&self) -> Option<&Open>;
+
+    fn open_mut(&mut self) -> &mut Option<Open>;
+
+    /// The connection to a machine, if there is one.
+    fn session(&self, machine: &SharedString, cx: &App) -> Option<Session>;
+
+    /// The user wants a new chat about a task.
+    fn ask_in_new(task: Entity<TaskAnswer>, cx: &mut Context<Self>);
+
+    /// Whether there is no space for the words on the button back.
+    fn is_tight(&self) -> bool;
+
+    /// The names of the machine and the board, as far as they are needed.
+    fn place(&self, open: &Open, cx: &App) -> Option<SharedString>;
+
+    /// How the task is, with its color.
+    fn state(&self, card: &Card, theme: Theme) -> (Hsla, SharedString) {
+        let label = card.word.clone().unwrap_or(card.column.label().into());
+        (super::page::color(card.column, theme), label)
+    }
+
+    /// What else is in the line above the task.
+    fn badge(&self, _: Theme, _: &App) -> Option<AnyElement> {
+        None
+    }
+
+    /// Asks about a task and shows it, in place of the one before.
+    fn show_task(&mut self, machine: SharedString, board: String, card: Arc<Card>, cx: &mut Context<Self>) {
         let files = cx.new(|cx| Files::new(owner(&machine, None), cx));
+        let key = files.entity_id().as_u64();
         cx.observe(&files, |_, _, cx| cx.notify()).detach();
-        self.open = Some(Open {
+        *self.open_mut() = Some(Open {
             key,
             machine,
             board,
@@ -167,7 +247,7 @@ impl Kanban {
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SLOW).await;
             this.update(cx, |this, cx| {
-                if let Some(open) = this.open.as_mut().filter(|open| open.key == key) {
+                if let Some(open) = this.open_mut().as_mut().filter(|open| open.key == key) {
                     open.unfolded.is_slow = true;
                     cx.notify();
                 }
@@ -179,28 +259,27 @@ impl Kanban {
     }
 
     /// Returns whether one was open.
-    pub(super) fn close_task(&mut self, cx: &mut Context<Self>) -> bool {
-        let was_open = self.open.take().is_some();
+    fn close_task(&mut self, cx: &mut Context<Self>) -> bool {
+        let was_open = self.open_mut().take().is_some();
         if was_open {
             cx.notify();
         }
         was_open
     }
 
-    pub(super) fn set_panel_in_view(&mut self, is_in_view: bool, cx: &mut Context<Self>) {
-        let Some(open) = &mut self.open else { return };
+    fn set_panel_in_view(&mut self, is_in_view: bool, cx: &mut Context<Self>) {
+        let Some(open) = self.open_mut() else { return };
         open.asking = Task::ready(());
         open.files.update(cx, |files, cx| files.set_closed(!is_in_view, cx));
     }
 
     /// Asks Hermes about the task in the panel, if it is on this machine or on any.
-    pub(super) fn ask_about_open(&mut self, machine: Option<&SharedString>, cx: &mut Context<Self>) {
-        let Some(open) = &self.open else { return };
+    fn ask_about_open(&mut self, machine: Option<&SharedString>, cx: &mut Context<Self>) {
+        let Some(open) = self.open() else { return };
         if machine.is_some_and(|it| *it != open.machine) {
             return;
         }
-        let source = self.machines.iter().find(|it| it.source.id == open.machine).map(|it| &it.source);
-        let Some(session) = source.and_then(|it| it.session.clone()) else {
+        let Some(session) = self.session(&open.machine, cx) else {
             if open.unfolded.answer.is_none() {
                 self.take_answer(Err(kanban::OFFLINE.into()), None, cx);
             }
@@ -211,7 +290,7 @@ impl Kanban {
         let asking = cx.spawn(async move |this, cx| {
             let Ok(answer) = asking.await else { return };
             let texts = this.update(cx, |this, cx| {
-                let open = this.open.as_ref()?;
+                let open = this.open()?;
                 open.files.update(cx, |files, cx| files.connected(login, cx));
                 is_news(open.unfolded.answer.as_ref(), &answer).then_some(())?;
                 Some(answer.as_deref().ok().map(|task| Texts::new(task, &open.unfolded, cx)))
@@ -220,13 +299,13 @@ impl Kanban {
             until_formatted(&texts.as_ref().map(Texts::all).unwrap_or_default(), cx).await;
             this.update(cx, |this, cx| this.take_answer(answer, texts, cx)).ok();
         });
-        if let Some(open) = &mut self.open {
+        if let Some(open) = self.open_mut() {
             open.asking = asking;
         }
     }
 
     fn take_answer(&mut self, answer: Answer, texts: Option<Texts>, cx: &mut Context<Self>) {
-        let Some(open) = &mut self.open else { return };
+        let Some(open) = self.open_mut() else { return };
         let owner = owner(&open.machine, answer.as_deref().ok());
         open.files.update(cx, |files, _| {
             files.set_chat(&owner.id);
@@ -252,9 +331,8 @@ impl Kanban {
 
     /// Gives the panel the place where the user answers the task, and tells that how the task is now.
     fn update_place(&mut self, cx: &mut Context<Self>) {
-        let Some(open) = &self.open else { return };
-        let source = self.machines.iter().find(|it| it.source.id == open.machine).map(|it| &it.source);
-        let session = source.and_then(|it| it.session.clone());
+        let Some(open) = self.open() else { return };
+        let session = self.session(&open.machine, cx);
         let (Some(Ok(task)), Some(session)) = (&open.unfolded.answer, session) else { return };
         let task = (**task).clone();
         let known = open.unfolded.place.as_ref().map(|it| it.read(cx).answer().clone());
@@ -269,20 +347,20 @@ impl Kanban {
         }
         let place = cx.new(|cx| AnswerPlace::new(answer.clone(), false, cx));
         cx.subscribe(&place, |_, _, event, cx| match event {
-            PlaceEvent::OpenChat(chat) => cx.emit(KanbanEvent::OpenChat(chat.clone())),
-            PlaceEvent::AskInNew(answer) => cx.emit(KanbanEvent::AskAboutTask(answer.clone())),
+            PlaceEvent::OpenChat(chat) => Self::open_task_chat(chat.clone(), cx),
+            PlaceEvent::AskInNew(answer) => Self::ask_in_new(answer.clone(), cx),
         })
         .detach();
         let key = open.key;
         cx.observe(&answer, move |this, answer, cx| this.answer_changed(key, &answer, cx)).detach();
-        if let Some(open) = &mut self.open {
+        if let Some(open) = self.open_mut() {
             open.unfolded.place = Some(place);
         }
     }
 
     /// The task is another than the panel says, such as right after the answer of the user.
     fn answer_changed(&mut self, key: u64, answer: &Entity<TaskAnswer>, cx: &mut Context<Self>) {
-        let Some(open) = self.open.as_ref().filter(|open| open.key == key) else { return };
+        let Some(open) = self.open().filter(|open| open.key == key) else { return };
         let old = open.unfolded.answer.as_ref().and_then(|it| it.as_deref().ok());
         if answer.read(cx).task().is_some_and(|new| old != Some(new)) {
             self.ask_about_open(None, cx);
@@ -291,8 +369,8 @@ impl Kanban {
     }
 
     /// The panel. If it `is_alone`, it has the place of the columns, and a way back.
-    pub(super) fn panel(&self, is_alone: bool, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let open = self.open.as_ref()?;
+    fn panel(&self, is_alone: bool, theme: Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let open = self.open()?;
         let card = &open.card;
         let task = open.unfolded.answer.as_ref().and_then(|answer| answer.as_deref().ok());
         let is_gone = open.unfolded.answer.as_ref().is_some_and(has_no_task)
@@ -307,17 +385,16 @@ impl Kanban {
             result: None,
         };
         let place = (!is_gone).then(|| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap_2()
-                .child(status_dot(super::page::color(card.column, theme)))
-                .child(div().child(card.word.clone().unwrap_or(card.column.label().into())))
+            let (color, label) = match task.is_some_and(|task| task.is_blocked) {
+                // It can be in triage, where Hermes puts a task that was blocked twice.
+                true => (theme.warning, Column::Blocked.label().into()),
+                false => self.state(card, theme),
+            };
+            div().flex().flex_none().items_center().gap_2().child(status_dot(color)).child(div().child(label))
         });
         let close = cx.listener(|this, _: &gpui::ClickEvent, _, cx| _ = this.close_task(cx));
         let back = Button::new("back").ghost().small().icon(IconName::ArrowLeft);
-        let back = if self.is_tight() { back.tooltip(BACK) } else { back.label(BACK) };
+        let back = if self.is_tight() { back.tooltip(Self::BACK) } else { back.label(Self::BACK) };
         let back = back.on_click(cx.listener(|this, _, _, cx| _ = this.close_task(cx)));
         let shut = Button::new("close-task").ghost().small().icon(IconName::Close).tooltip("Close (Escape)");
         let head = div()
@@ -331,8 +408,9 @@ impl Kanban {
             .border_color(theme.border)
             .when(is_alone, |it| it.child(back))
             .children(place)
+            .children(self.badge(theme, cx))
             .children(
-                self.machine_name(&open.machine)
+                self.place(open, cx)
                     .map(|name| div().min_w_0().truncate().text_xs().text_color(theme.faint).child(name)),
             )
             .child(div().flex_1())

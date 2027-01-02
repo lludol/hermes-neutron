@@ -3,7 +3,7 @@
 
 mod pages;
 
-pub use pages::{Click, PageKind, PageTab, PageWidths};
+pub use pages::{Click, PageKind, PageTab, PageWidths, TodayTab};
 
 use pages::{MayBePage, Pages};
 
@@ -18,13 +18,15 @@ use crate::{
     room::RoomView,
     routine::RoutineView,
     routines::RoutineRef,
-    sidebar::{Sidebar, add_chat_menu, add_copies, add_read_item, add_start_over_item},
+    sidebar::{Sidebar, add_chat_menu, add_copies, add_read_item, add_start_over_item, add_today_item},
     store,
     terminal::TerminalView,
     theme::{
         BAR_HEIGHT, Theme, beside_text, groups_icon, icon_slot, kanban_icon, loader, monitor_icon,
-        profile_dot, profile_hue, routines_icon, terminal_icon, title_tooltip, usage_icon, voice_icon,
+        profile_dot, profile_hue, routines_icon, terminal_icon, title_tooltip, todo_icon, usage_icon,
+        voice_icon,
     },
+    today::{Today, chat::OfChat},
     usage::Usage,
     voice::{Dictates, ReadsAloud},
 };
@@ -60,6 +62,7 @@ pub enum Tab {
     Terminal(Entity<TerminalView>),
     Kanban(Entity<Kanban>),
     Usage(Entity<Usage>),
+    Today(Entity<Today>),
 }
 
 impl From<Entity<ChatView>> for Tab {
@@ -98,6 +101,12 @@ impl From<Entity<Usage>> for Tab {
     }
 }
 
+impl From<Entity<Today>> for Tab {
+    fn from(today: Entity<Today>) -> Self {
+        Self::Today(today)
+    }
+}
+
 impl Tab {
     pub fn chat(&self) -> Option<&Entity<ChatView>> {
         match self {
@@ -127,14 +136,21 @@ impl Tab {
         }
     }
 
-    /// The kanban board and the usage are of all machines, so they have none.
+    pub fn today(&self) -> Option<&Entity<Today>> {
+        match self {
+            Self::Today(today) => Some(today),
+            _ => None,
+        }
+    }
+
+    /// The kanban board and the usage are of all machines, so they have none. Today is about its chat, but isn't it.
     pub fn key<'a>(&self, cx: &'a App) -> Option<Parts<'a>> {
         match self {
             Self::Chat(chat) => Some(chat.read(cx).key.parts()),
             Self::Room(room) => Some(room.read(cx).key.parts()),
             Self::Routine(routine) => Some(routine.read(cx).key.parts()),
             Self::Terminal(terminal) => Some(terminal.read(cx).key.parts()),
-            Self::Kanban(_) | Self::Usage(_) => None,
+            Self::Kanban(_) | Self::Usage(_) | Self::Today(_) => None,
         }
     }
 
@@ -146,6 +162,7 @@ impl Tab {
             Self::Terminal(terminal) => terminal.read(cx).title().clone(),
             Self::Kanban(_) => PageKind::Kanban.title().into(),
             Self::Usage(_) => PageKind::Usage.title().into(),
+            Self::Today(today) => today.read(cx).title(),
         }
     }
 
@@ -155,7 +172,7 @@ impl Tab {
             Self::Room(room) => room.read(cx).sign(cx),
             Self::Routine(routine) => routine.read(cx).status(),
             Self::Terminal(terminal) => terminal.read(cx).status(),
-            Self::Kanban(_) | Self::Usage(_) => Status::Idle,
+            Self::Kanban(_) | Self::Usage(_) | Self::Today(_) => Status::Idle,
         }
     }
 
@@ -167,6 +184,7 @@ impl Tab {
             Self::Terminal(terminal) => terminal.entity_id(),
             Self::Kanban(kanban) => kanban.entity_id(),
             Self::Usage(usage) => usage.entity_id(),
+            Self::Today(today) => today.entity_id(),
         }
     }
 
@@ -179,6 +197,7 @@ impl Tab {
             Self::Terminal(terminal) => terminal.clone().into_any_element(),
             Self::Kanban(kanban) => kanban.clone().into_any_element(),
             Self::Usage(usage) => usage.clone().into_any_element(),
+            Self::Today(today) => today.clone().into_any_element(),
         };
         let view = div().size_full().child(view).on_mouse_down(MouseButton::Left, |_, window, cx| {
             // Buttons, links and inputs keep a press for themselves. Any other begins a selection of text.
@@ -197,6 +216,7 @@ impl Tab {
             Self::Terminal(terminal) => terminal.update(cx, |terminal, cx| terminal.focus(window, cx)),
             Self::Kanban(kanban) => kanban.update(cx, |kanban, cx| kanban.focus(window, cx)),
             Self::Usage(usage) => usage.update(cx, |usage, cx| usage.focus(window, cx)),
+            Self::Today(today) => today.update(cx, |today, cx| today.focus(window, cx)),
         }
     }
 
@@ -205,6 +225,7 @@ impl Tab {
         match self {
             Self::Kanban(kanban) => kanban.update(cx, |kanban, _| kanban.set_space(space)),
             Self::Usage(usage) => usage.update(cx, |usage, _| usage.set_space(space)),
+            Self::Today(today) => today.update(cx, |today, _| today.set_space(space)),
             Self::Chat(_) | Self::Room(_) | Self::Routine(_) | Self::Terminal(_) => {}
         }
     }
@@ -221,6 +242,7 @@ impl MayBePage for Tab {
         match self {
             Self::Kanban(_) => Some(PageKind::Kanban),
             Self::Usage(_) => Some(PageKind::Usage),
+            Self::Today(_) => Some(PageKind::Today),
             Self::Chat(_) | Self::Room(_) | Self::Routine(_) | Self::Terminal(_) => None,
         }
     }
@@ -245,6 +267,7 @@ fn unselect_input(window: &mut Window, cx: &mut App) {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum TabRef {
+    Today(TodayTab),
     Room(RoomRef),
     Routine(RoutineRef),
     Page(PageTab),
@@ -273,7 +296,7 @@ impl TabRef {
             Self::Agent(AgentTab { chat, .. }) | Self::Chat(chat) => Some(chat.key.parts()),
             Self::Room(room) => Some(room.room.parts()),
             Self::Routine(routine) => Some(routine.routine.parts()),
-            Self::Page(_) => None,
+            Self::Page(_) | Self::Today(_) => None,
         }
     }
 
@@ -289,10 +312,14 @@ impl TabRef {
         matches!(self, Self::Page(_))
     }
 
+    pub fn is_today(&self) -> bool {
+        matches!(self, Self::Today(_))
+    }
+
     pub fn into_chat(self) -> Option<ChatRef> {
         match self {
             Self::Agent(AgentTab { chat, .. }) | Self::Chat(chat) => Some(chat),
-            Self::Room(_) | Self::Routine(_) | Self::Page(_) => None,
+            Self::Room(_) | Self::Routine(_) | Self::Page(_) | Self::Today(_) => None,
         }
     }
 }
@@ -317,15 +344,21 @@ pub fn restore(
     layout
 }
 
-/// The same without a second kanban board or usage, which only a wrong file can have.
+/// The same without a second kanban board or usage, or a second Today for a chat, which only a wrong file can have.
 pub fn with_one_of_each(layout: Layout<TabRef>) -> Layout<TabRef> {
-    let mut pages = Vec::new();
+    let (mut pages, mut chats) = (Vec::new(), Vec::<OfChat>::new());
     layout.filter_map(|tab| {
         if let TabRef::Page(PageTab { page }) = &tab {
             if pages.contains(page) {
                 return None;
             }
             pages.push(*page);
+        }
+        if let TabRef::Today(TodayTab { today }) = &tab {
+            if chats.iter().any(|it| it.is_same(today)) {
+                return None;
+            }
+            chats.push(today.clone());
         }
         Some(tab)
     })
@@ -425,6 +458,10 @@ impl Tiles {
 
     pub fn terminals(&self) -> Vec<Entity<TerminalView>> {
         self.layout.tabs().filter_map(Tab::terminal).cloned().collect()
+    }
+
+    pub fn todays(&self) -> Vec<Entity<Today>> {
+        self.layout.tabs().filter_map(Tab::today).cloned().collect()
     }
 
     /// What is shown in the active tile.
@@ -844,13 +881,18 @@ impl Tiles {
                 (None, None, Some(PageKind::Kanban)) => {
                     kanban_icon().xsmall().text_color(theme.muted).into_any_element()
                 }
+                (None, None, Some(PageKind::Today)) => {
+                    todo_icon().xsmall().text_color(theme.muted).into_any_element()
+                }
                 (None, None, _) => usage_icon().xsmall().text_color(theme.muted).into_any_element(),
             },
         };
         let (is_listening, is_speaking) = match tab {
             Tab::Chat(chat) => (chat.read(cx).is_listening(), chat.read(cx).is_reading_aloud()),
             Tab::Room(room) => (room.read(cx).is_listening(), room.read(cx).is_reading_aloud()),
-            Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) => (false, false),
+            Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) | Tab::Today(_) => {
+                (false, false)
+            }
         };
         let has_computer = tab.chat().is_some_and(|chat| chat.read(cx).has_computer());
         // Hermes doesn't have a new chat yet.
@@ -977,7 +1019,7 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
                 add_group_menu(menu, &groups, &named, cx)
             }));
         }
-        Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) => return None,
+        Tab::Routine(_) | Tab::Terminal(_) | Tab::Kanban(_) | Tab::Usage(_) | Tab::Today(_) => return None,
     };
     Some(Box::new(move |menu, window, cx| {
         let view = chat.read(cx);
@@ -986,6 +1028,7 @@ fn tab_menu(tab: &Tab, sidebar: &WeakEntity<Sidebar>, is_right_click: bool) -> O
         let menu = if is_right_click { add_read_item(menu, &sidebar, &named, cx) } else { menu };
         let menu = match agent {
             Some(agent) => {
+                let menu = add_today_item(menu, &sidebar, &named.key, cx);
                 let menu = add_copies(menu, &sidebar, &named, cx);
                 add_start_over_item(menu, &sidebar, &agent, cx)
             }
