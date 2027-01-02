@@ -1,6 +1,7 @@
 //! The inbox: the results of routines, which Hermes calls cron jobs.
 
 pub mod announce;
+mod archive;
 pub mod clean;
 pub mod mail;
 
@@ -60,12 +61,21 @@ pub enum InboxEvent {
     Ask(Question),
     /// Hermes has deleted these results.
     Deleted(Vec<ChatKey>),
+    /// The user wants to archive results.
+    Archive(What),
+    /// Hermes has put these results into the archive, or brought them back.
+    Moved {
+        keys: Vec<ChatKey>,
+        is_archived: bool,
+    },
 }
 
 /// What a profile has.
 struct Mailbox {
     profile: ProfileId,
     items: Vec<Item>,
+    /// Whether an archived result leaves the list, as the last list said.
+    can_archive: bool,
     /// Why the last question failed. The items are older then.
     error: Option<SharedString>,
     /// The user waits for the answer.
@@ -86,6 +96,7 @@ impl Mailbox {
         Self {
             profile,
             items: Vec::new(),
+            can_archive: false,
             error: None,
             is_loading: false,
             is_asking: false,
@@ -133,6 +144,8 @@ pub struct Inbox {
     work: Option<(Work, Instant)>,
     /// What didn't work, or what to know, which is said below the list. The first ones are errors.
     notices: Vec<(SharedString, bool)>,
+    /// The archived results that “Undo” beside the notices brings back.
+    undo: Vec<Item>,
     scroll: UniformListScrollHandle,
 }
 
@@ -158,6 +171,7 @@ impl Inbox {
             open_menu: None,
             work: None,
             notices: Vec::new(),
+            undo: Vec::new(),
             scroll: UniformListScrollHandle::new(),
         }
     }
@@ -273,6 +287,7 @@ impl Inbox {
 
     pub fn remove_machine(&mut self, id: &SharedString, cx: &mut Context<Self>) {
         self.machines.retain(|machine| machine.id != *id);
+        self.undo.retain(|item| item.key.machine != *id);
         self.arrange(cx);
     }
 
@@ -285,7 +300,7 @@ impl Inbox {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.notices.clear();
+        self.forget_notices();
         let ids: Vec<_> = self.machines.iter().map(|machine| machine.id.clone()).collect();
         ids.iter().for_each(|id| self.load_machine(id, cx));
         cx.emit(InboxEvent::Refresh);
@@ -316,10 +331,10 @@ impl Inbox {
             return;
         }
         let sidebar = self.sidebar.read(cx);
-        // A run is never among the chats, unless the user went on with it.
+        // A run is never among the chats, unless the user went on with it. It can be in the archive.
         let changed = mail::changed(payload, |profile, session| {
             let key = ChatKey { machine: id.clone(), profile: profile.clone(), id: session.clone() };
-            self.rows.iter().any(|item| item.key == key) || sidebar.updated_at(&key).is_none()
+            self.rows.iter().any(|item| item.key == key) || !sidebar.has_chat(&key)
         });
         let profiles = machine.boxes.iter().map(|mailbox| mailbox.profile.clone());
         let profiles: Vec<_> = match changed {
@@ -402,6 +417,7 @@ impl Inbox {
         match answer {
             Ok(answer) => {
                 machine.has_inbox = Some(true);
+                mailbox.can_archive = mail::can_archive(&answer);
                 let mut items = mail::parse(id, profile, &answer);
                 self.reads.correct(id, profile, &mut items, asked_at);
                 mailbox.pace.answered(mailbox.items != items);
@@ -466,6 +482,11 @@ impl Inbox {
         self.notices.sort_by_key(|(_, is_error)| !is_error);
     }
 
+    fn forget_notices(&mut self) {
+        self.notices.clear();
+        self.undo.clear();
+    }
+
     /// The list of chats told Hermes that one of them is read, or unread. It can be a run that the user went on with.
     pub fn marked(&mut self, key: &ChatKey, is_unread: bool, cx: &mut Context<Self>) {
         if self.rows.iter().any(|item| item.key == *key) {
@@ -516,7 +537,10 @@ impl Inbox {
         if !self.reads.start(key, is_unread) {
             return;
         }
-        self.notices.clear();
+        // To open another result must not take “Undo” away.
+        if self.undo.is_empty() {
+            self.notices.clear();
+        }
         self.set_unread(std::slice::from_ref(key), is_unread, cx);
         let key = key.clone();
         cx.spawn(async move |this, cx| {
@@ -599,7 +623,13 @@ impl Inbox {
     fn clean_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let this = cx.weak_entity();
         let button = Button::new("clean-inbox").ghost().small().icon(IconName::Ellipsis);
-        let button = button.tooltip("Mark all as read, and delete").disabled(self.work.is_some());
+        let has_archiver = self.rows.iter().any(|item| self.can_archive(&item.key));
+        let tooltip = if has_archiver {
+            "Mark all as read, archive, and delete"
+        } else {
+            "Mark all as read, and delete"
+        };
+        let button = button.tooltip(tooltip).disabled(self.work.is_some());
         button.dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
             let Some(this) = this.upgrade() else { return menu };
             let inbox = this.read(cx);
@@ -609,6 +639,17 @@ impl Inbox {
             let mark = PopupMenuItem::new("Mark all as read").disabled(!can_mark);
             let entity = this.clone();
             let menu = menu.item(mark.on_click(move |_, _, cx| entity.update(cx, |it, cx| it.mark_all(cx))));
+            let menu = match inbox.rows.iter().any(|item| inbox.can_archive(&item.key)) {
+                true => {
+                    let archive =
+                        PopupMenuItem::new("Archive read results").disabled(!inbox.can_archive_any());
+                    let entity = this.clone();
+                    menu.item(archive.on_click(move |_, _, cx| {
+                        entity.update(cx, |_, cx| cx.emit(InboxEvent::Archive(What::Read)));
+                    }))
+                }
+                false => menu,
+            };
             let menu = match has_deleter {
                 true => {
                     let delete = PopupMenuItem::new("Delete read results…").danger().disabled(!can_delete);
@@ -668,6 +709,16 @@ impl Inbox {
             inbox.update(cx, |inbox, cx| inbox.mark(chat.clone(), is_unread, cx));
         }));
         let menu = add_copy_id(menu, key);
+        let menu = match self.can_archive(key) {
+            true => {
+                let (inbox, key) = (this.clone(), key.clone());
+                let archive = PopupMenuItem::new("Archive").disabled(is_fixed || self.work.is_some());
+                menu.item(archive.on_click(move |_, _, cx| {
+                    inbox.update(cx, |_, cx| cx.emit(InboxEvent::Archive(What::One(key.clone()))));
+                }))
+            }
+            false => menu,
+        };
         if !self.can_delete(&key.machine) {
             return menu;
         }
@@ -690,12 +741,29 @@ impl Inbox {
         let machine = machines.into_iter().flatten().find(|machine| machine.id == item.key.machine);
         let machine = machine.map(|machine| machine.name.clone());
         let title = origin::full_title(&item.name, machine.as_ref(), &item.key.profile, is_narrow);
-        let preview = match (item.preview.is_empty(), item.is_running) {
+        let preview: SharedString = match (item.preview.is_empty(), item.is_running) {
+            (false, _) if item.has_failed => announce::cause(&item.preview).to_owned().into(),
             (false, _) => item.preview.clone(),
             (true, true) => "Still running".into(),
+            (true, false) if item.has_failed => "".into(),
             (true, false) => "Finished without an answer".into(),
         };
-        let tooltip = format!("{title}\n{preview}").into();
+        let tooltip = match (item.has_failed, preview.is_empty()) {
+            (false, _) => format!("{title}\n{preview}"),
+            (true, false) => format!("{title}\nFailed: {preview}"),
+            (true, true) => format!("{title}\nFailed"),
+        };
+        let tooltip = tooltip.into();
+        // Before the words, where it has its space also in a narrow list. The time keeps its own.
+        let failed = item.has_failed.then(|| div().flex_none().text_color(theme.error).child("Failed"));
+        let preview = div()
+            .flex()
+            .gap_2()
+            .text_xs()
+            .line_height(rems(1.))
+            .text_color(theme.muted)
+            .children(failed)
+            .child(div().min_w_0().truncate().child(preview));
         let chat = item.chat();
         let label = item.name.clone();
         let time = div().flex().flex_none().justify_end().min_w(rems(1.875)).text_xs();
@@ -709,7 +777,7 @@ impl Inbox {
             .flex_1()
             .min_w_0()
             .child(div().truncate().line_height(rems(1.25)).child(item.name.clone()))
-            .child(div().truncate().text_xs().line_height(rems(1.)).text_color(theme.muted).child(preview));
+            .child(preview);
         let content = div()
             // The tooltip belongs to the item, and must go when another one moves here.
             .id(ElementId::Name(item.key.id.text()))
@@ -781,9 +849,13 @@ impl Inbox {
         }
         let close = Button::new("close-notice").small().outline().label("OK");
         let close = close.on_click(cx.listener(|this, _, _, cx| {
-            this.notices.clear();
+            this.forget_notices();
             cx.notify();
         }));
+        let undo = (!self.undo.is_empty()).then(|| {
+            let undo = Button::new("undo-archive").small().outline().label("Undo");
+            undo.disabled(self.work.is_some()).on_click(cx.listener(|this, _, _, cx| this.undo(cx)))
+        });
         let lines = self.notices.iter().enumerate().map(|(index, (text, is_error))| {
             let color = if *is_error { theme.error } else { theme.text };
             let line = div().id(("notice", index)).line_clamp(6).text_ellipsis().text_color(color);
@@ -791,7 +863,7 @@ impl Inbox {
         });
         // Several machines can fail at once, and the list needs its space.
         let texts = div().id("notices").flex().flex_col().gap_1().max_h(rems(14.)).overflow_y_scroll();
-        Some(notice_box(theme, texts.children(lines), vec![close]))
+        Some(notice_box(theme, texts.children(lines), undo.into_iter().chain([close]).collect()))
     }
 }
 
