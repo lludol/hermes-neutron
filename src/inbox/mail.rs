@@ -27,6 +27,8 @@ pub struct Item {
     pub delivered_at: f64,
     pub is_unread: bool,
     pub is_running: bool,
+    /// Whether the run failed and the user hasn't replied. Hermes says it since 1.1.3.
+    pub has_failed: bool,
     pub hue: f32,
 }
 
@@ -55,10 +57,16 @@ pub fn parse(machine: &SharedString, profile: &ProfileId, answer: &Value) -> Vec
             delivered_at: item["delivered_at"].as_f64().unwrap_or(0.),
             is_unread: item["unread"] == true,
             is_running: item["running"] == true,
+            has_failed: item["failed"] == true && item["running"] != true,
             hue,
         })
     };
     answer["items"].as_array().into_iter().flatten().filter_map(item).collect()
+}
+
+/// Whether a result that the user archives leaves the list, from the same answer. An older Hermes keeps listing it.
+pub fn can_archive(answer: &Value) -> bool {
+    answer["archive"] == true
 }
 
 /// The items of all profiles, the newest first.
@@ -237,6 +245,20 @@ mod tests {
         assert_eq!((items[0].delivered_at, items[0].is_unread, items[0].is_running), (20.5, true, false));
         assert_eq!((items[1].delivered_at, items[1].is_unread, items[1].is_running), (0., false, true));
         assert_eq!(parse(&"m".into(), &"work".into(), &json!(null)), []);
+    }
+
+    #[test]
+    fn only_hermes_says_that_a_run_failed_and_that_it_can_archive() {
+        let has_failed = |more: Value| {
+            let mut item = json!({"session_id": "a", "preview": "⚠️ Cron 'A' failed: no."});
+            item.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            parse(&"m".into(), &"work".into(), &json!({"items": [item]})).remove(0).has_failed
+        };
+        assert!(has_failed(json!({"failed": true})));
+        assert!(!has_failed(json!({})) && !has_failed(json!({"failed": false})));
+        assert!(!has_failed(json!({"failed": true, "running": true})));
+        assert!(can_archive(&json!({"items": [], "archive": true})));
+        assert!(!can_archive(&json!({"items": []})) && !can_archive(&json!({"archive": false})));
     }
 
     #[test]

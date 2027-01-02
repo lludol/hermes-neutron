@@ -586,6 +586,7 @@ impl Workspace {
                 Copies::chat_left(key, cx);
                 self.chats_changed(&key.machine, cx);
             }
+            SidebarEvent::Restored(key) => self.inbox.update(cx, |inbox, cx| inbox.restored(key, cx)),
             SidebarEvent::Marked { key, is_unread } => {
                 self.inbox.update(cx, |inbox, cx| inbox.marked(key, *is_unread, cx));
             }
@@ -608,6 +609,8 @@ impl Workspace {
             InboxEvent::Arrived(items) => self.announce(items.clone(), window, cx),
             InboxEvent::Ask(question) => self.ask_to_clean(question, window, cx),
             InboxEvent::Deleted(keys) => self.sidebar.update(cx, |sidebar, cx| sidebar.deleted(keys, cx)),
+            InboxEvent::Archive(what) => self.archive_results(what, cx),
+            InboxEvent::Moved { keys, is_archived } => self.results_moved(keys, *is_archived, cx),
         }
     }
 

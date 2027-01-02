@@ -37,7 +37,7 @@ In detail:
 | **Files and voice** | Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Play a sound in the chat. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Questions and permissions** | Answer them in the chat, and see the change of a file before you allow it (needs Hermes 1.1.2). Connect an app in your browser, or allow Hermes to set up an MCP server, a plugin or a skill, when it asks for it: you see before what it runs or where it comes from. What Hermes warns of, such as a full disk, is one line above the message box |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
-| **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
+| **Inbox** | The results of routines from all machines, with a desktop notification for new ones. A failed run says so in its row (needs Hermes 1.1.3). Mark all as read, and delete one result or all that you read. Archive them instead, with Undo (needs Hermes 1.1.3); they are then among the archived chats |
 | **Groups** | Talk with agents of several machines, also of those without a public address that Hermes has saved (needs Hermes 1.1.2), `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. A reply to an earlier run goes on in a new chat (needs Hermes 1.1.3). See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
 | **Your computer** | Commands and the screen, only after you allow it |
@@ -131,7 +131,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/profiles/sessions` | The chats of all profiles, with the pinned and the archived ones |
 | `GET /api/sessions/search` | Finding chats by their messages |
 | `GET /api/sessions/{id}` | Whether an older chat was read in another app, whether a chat has news before it is marked as read, and whether it is a run of a routine |
-| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
+| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat or a result in the inbox (needs Hermes 1.1.3 for a result), moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `GET /api/sessions` | Whether you replied to results of routines, before the app asks to delete them |
 | `POST /api/sessions/bulk-delete` | Deleting results in the inbox. One call without any chats asks after connecting whether Hermes has it, and deletes nothing |
@@ -168,7 +168,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `command.dispatch` | Only `/goal` and `/loop`, after a click on “Start” in the form: making a goal and setting its limit, or making a loop |
 | `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh”. And `hermes machines list --json`: which machines Hermes has saved, for the agents of a group. Only once when you open “New group” with several machines, or after “Connect again”. Only the ids are kept in memory, and no address or login |
 | `projects.list` | The projects, and where a new chat in one starts |
-| `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread |
+| `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread. Which runs failed, and whether archived ones leave the list, needs Hermes 1.1.3 |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, following them, searching in them, and looking whether somebody else changed the notes |
 | `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails. `groups.peer.reachable` asks which agents Hermes reaches over its saved machines, and `groups.peer.seat` lets one join over such a machine. Both only go to a Hermes that says it has them (1.1.2), and have a connection of their own, since Hermes answers nothing else on it meanwhile |
 | `groups.rename`, `groups.members.update`, `groups.disband` | Renaming a group, changing its agents, and deleting it |

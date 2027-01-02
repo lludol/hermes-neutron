@@ -481,7 +481,7 @@ impl Routines {
         let sidebar = self.sidebar.read(cx);
         let changed = mail::changed(payload, |profile, session| {
             let (profile, session) = (profile.clone(), session.clone());
-            sidebar.updated_at(&ChatKey { machine: id.clone(), profile, id: session }).is_none()
+            !sidebar.has_chat(&ChatKey { machine: id.clone(), profile, id: session })
         });
         self.update_soon(
             id,

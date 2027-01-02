@@ -74,6 +74,11 @@ impl Waiting {
 /// About two lines of a notification.
 const LENGTH: usize = 110;
 
+/// The text of a failed run without the words at its start that say the same. Hermes adds them.
+pub fn cause(preview: &str) -> &str {
+    preview.split_once("' failed: ").map_or(preview, |(_, cause)| cause)
+}
+
 /// The title and the text of the notification of one result. `origin` has the names of the machine and the
 /// profile, if there are several machines.
 pub fn one(item: &Item, origin: Option<&str>, shows_text: bool, has_failed: bool) -> (String, String) {
@@ -81,10 +86,7 @@ pub fn one(item: &Item, origin: Option<&str>, shows_text: bool, has_failed: bool
         (false, false) => "New result".to_owned(),
         (false, true) => "Failed".to_owned(),
         (true, has_failed) => {
-            // Hermes starts the text of a failed run with words that say the same.
-            let preview = item.preview.as_ref();
-            let cause = has_failed.then(|| preview.split_once("' failed: ")).flatten();
-            let words = shorten(&plain(cause.map_or(preview, |(_, cause)| cause)));
+            let words = shorten(&plain(if has_failed { cause(&item.preview) } else { &item.preview }));
             match (has_failed, words.is_empty()) {
                 (false, false) => words,
                 (false, true) => "Finished without an answer".to_owned(),
@@ -104,7 +106,11 @@ pub fn one(item: &Item, origin: Option<&str>, shows_text: bool, has_failed: bool
 pub fn many(items: &[Item], shows_text: bool) -> (String, String) {
     let names: Vec<_> = items.iter().map(|item| harmless(&item.name)).collect();
     let names = if shows_text { shorten(&names.join(", ")) } else { String::new() };
-    (format!("{} new results", items.len()), names)
+    let title = match items.iter().filter(|item| item.has_failed).count() {
+        0 => format!("{} new results", items.len()),
+        failed => format!("{} new results, {failed} failed", items.len()),
+    };
+    (title, names)
 }
 
 /// The words of a result without the signs of Markdown and without addresses, which a desktop could make into
@@ -206,6 +212,23 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_back_from_the_archive_is_not_new() {
+        let mut heard = Heard::default();
+        let (a, b) = (item("m", "a", 20.), item("m", "b", 10.));
+        assert_eq!(heard.take(&[a.clone(), b.clone()]), []);
+        // The newest one, and then all of them, were archived here or elsewhere, and come back unread.
+        assert_eq!(heard.take(std::slice::from_ref(&b)), []);
+        assert_eq!(heard.take(&[a.clone(), b.clone()]), []);
+        assert_eq!(heard.take(&[]), []);
+        assert_eq!(heard.take(&[a.clone(), b.clone()]), []);
+        // One that was told before it was archived isn't told again either.
+        let c = item("m", "c", 30.);
+        assert_eq!(ids(&heard.take(&[c.clone(), a.clone(), b.clone()])), ["c"]);
+        assert_eq!(heard.take(&[a.clone(), b.clone()]), []);
+        assert_eq!(heard.take(&[c, a, b]), []);
+    }
+
+    #[test]
     fn finds_what_comes_later() {
         let mut heard = Heard::default();
         assert_eq!(heard.take(&[]), []);
@@ -295,9 +318,11 @@ mod tests {
         a.preview = "".into();
         assert_eq!(one(&a, None, true, false).1, "Finished without an answer");
         assert_eq!(one(&a, None, true, true).1, "Failed");
-        let items = [a, item("m", "b", 1.)];
+        let mut items = [a, item("m", "b", 1.)];
         assert_eq!(many(&items, true), ("2 new results".into(), "R＆D ‹news›, B".into()));
         assert_eq!(many(&items, false).1, "");
+        items[1].has_failed = true;
+        assert_eq!(many(&items, false), ("2 new results, 1 failed".into(), "".into()));
     }
 
     proptest! {
