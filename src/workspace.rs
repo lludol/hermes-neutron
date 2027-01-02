@@ -1,8 +1,10 @@
 //! The window's content: the rail, the list of chats or of something else, what is open or the settings, and a live
-//! connection to each machine. The page of the usage has all beside the rail.
+//! connection to each machine. The pages of the usage and of the kanban
+//! boards have all beside the rail.
 
 mod agents;
 mod announce;
+mod board;
 mod closing;
 mod rail;
 mod renew;
@@ -23,6 +25,7 @@ use self::{
 use crate::{
     agents::{AgentKey, Agents, Faces, Pinned},
     api::{Refusal, Session},
+    board::Kanban,
     chat::{
         ChatEvent, ChatKey, ChatRef, ChatView, MOVED, Page, Parts, Status, Unsent, Wish, resend::Resends,
     },
@@ -179,6 +182,7 @@ pub struct Workspace {
     groups: Entity<Groups>,
     routines: Entity<Routines>,
     usage: Entity<Usage>,
+    kanban: Entity<Kanban>,
     /// Which of these is shown.
     section: Section,
     unread: Unread,
@@ -191,6 +195,8 @@ pub struct Workspace {
     settings_page: settings::Page,
     /// The page of the usage is shown instead of the list and the tiles.
     is_in_usage: bool,
+    /// The same for the page of the kanban boards.
+    is_in_kanban: bool,
     /// The default models in the settings, where a change goes on if they are closed.
     defaults: Entity<Defaults>,
     /// Why the machines can't be saved or read.
@@ -273,12 +279,15 @@ impl Workspace {
         cx.subscribe_in(&routines, window, Self::routines_event).detach();
         let usage = cx.new(Usage::new);
         cx.subscribe_in(&usage, window, Self::usage_event).detach();
+        let kanban = cx.new(|cx| Kanban::new(window, cx));
+        cx.subscribe_in(&kanban, window, Self::kanban_event).detach();
         cx.observe(&sidebar, |this, sidebar, cx| {
             let shown = sidebar.read(cx).choices();
             this.groups.update(cx, |groups, cx| groups.set_profiles(shown.clone(), cx));
             this.routines.update(cx, |routines, cx| routines.set_profiles(shown.clone(), cx));
             this.inbox.update(cx, |inbox, cx| inbox.set_profiles(shown, cx));
             this.update_usage(cx);
+            this.update_kanban(cx);
             this.update_sign_ins(cx);
             this.count(cx);
             this.update_defaults(cx);
@@ -292,6 +301,7 @@ impl Workspace {
         cx.observe(&groups, |this, _, cx| this.count(cx)).detach();
         cx.observe(&routines, |this, _, cx| this.count(cx)).detach();
         cx.observe(&usage, |this, _, cx| this.count(cx)).detach();
+        cx.observe(&kanban, |this, _, cx| this.count(cx)).detach();
 
         let sign_ins = SignIns::of(cx);
         cx.observe(&sign_ins, |_, _, cx| cx.notify()).detach();
@@ -338,12 +348,14 @@ impl Workspace {
             groups,
             routines,
             usage,
+            kanban,
             section: Section::Chats,
             unread: Unread::default(),
             drawn: Vec::new(),
             settings: None,
             settings_page: settings::Page::default(),
             is_in_usage: false,
+            is_in_kanban: false,
             defaults,
             problem: None,
             is_file_broken: false,
@@ -774,6 +786,7 @@ impl Workspace {
                 self.routines.update(cx, |routines, cx| routines.remove_machine(id, cx));
                 SignIns::of(cx).update(cx, |sign_ins, cx| sign_ins.forget(id, cx));
                 self.update_usage(cx);
+                self.update_kanban(cx);
                 self.update_sign_ins(cx);
             }
             SettingsEvent::ComputerSwitched => self.switch_computer(cx),
@@ -817,16 +830,18 @@ impl Workspace {
         let settings = cx.new(|cx| SettingsView::new(page, is_first, defaults, window, cx));
         cx.subscribe_in(&settings, window, Self::settings_event).detach();
         self.show_usage(false, cx);
+        self.show_kanban(false, cx);
         self.settings = Some(settings);
         self.update_settings(cx);
         self.update_list(cx);
         cx.notify();
     }
 
-    /// Shows the list and the tiles again, in place of the settings or the usage.
+    /// Shows the list and the tiles again, in place of the settings or another page.
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings = None;
         self.show_usage(false, cx);
+        self.show_kanban(false, cx);
         self.update_list(cx);
         cx.notify();
     }
@@ -1519,6 +1534,7 @@ impl Workspace {
             .update(cx, |groups, cx| groups.set_connection(id, Some((gateway.clone(), session.clone())), cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, Some(session), cx));
         self.update_usage(cx);
+        self.update_kanban(cx);
         self.update_sign_ins(cx);
         self.ask_statuses(id, gateway.clone(), cx);
         self.ask_work(id, gateway, cx);
@@ -1546,6 +1562,7 @@ impl Workspace {
         self.groups.update(cx, |groups, cx| groups.set_connection(id, None, cx));
         self.routines.update(cx, |routines, cx| routines.set_session(id, None, cx));
         self.update_usage(cx);
+        self.update_kanban(cx);
         self.update_sign_ins(cx);
         for room in self.rooms_of(id, cx) {
             room.update(cx, |room, cx| room.disconnected(problem.clone(), cx));
@@ -1842,6 +1859,7 @@ impl Render for Workspace {
             .child(div().flex_1().min_w_0().h_full().map(|side| match &self.settings {
                 Some(settings) => side.child(settings.clone()),
                 None if self.is_in_usage => side.child(self.usage.clone()),
+                None if self.is_in_kanban => side.child(self.kanban.clone()),
                 None => side.child(self.tiles.clone()),
             }))
     }

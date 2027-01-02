@@ -755,11 +755,28 @@ impl Client {
         let address = format!("{}/api/host-terminal", self.url.replacen("http", "ws", 1));
         Ok(Some((address, answer.ticket)))
     }
+
+    /// The same for what happens on a kanban board. A ticket for a terminal isn't taken there. There is none if this
+    /// Hermes gives no tickets for that, which the older ones call an unknown socket.
+    pub fn kanban_ticket(&self) -> Result<Option<(String, String)>, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Ticket {
+            ticket: String,
+        }
+        let url = format!("{}/api/webapp/socket-ticket?socket=plugin&plugin=kanban", self.url);
+        let mut answer = match self.agent.post(url).send_empty() {
+            Err(ureq::Error::StatusCode(400 | 403 | 404)) => return Ok(None),
+            answer => answer?,
+        };
+        let answer: Ticket = answer.body_mut().read_json()?;
+        let address = format!("{}/api/plugins/kanban/events", self.url.replacen("http", "ws", 1));
+        Ok(Some((address, answer.ticket)))
+    }
 }
 
 /// The login of one machine, which clones share. It signs in when it has to.
 #[derive(Clone)]
-pub struct Session(Arc<Mutex<State>>, [Aside; 6]);
+pub struct Session(Arc<Mutex<State>>, [Aside; 7]);
 
 struct State {
     config: Config,
@@ -1076,6 +1093,31 @@ mod tests {
         assert!(read(500).unwrap().unwrap_err().contains("500"));
         // The app has to sign in again.
         assert!(matches!(read(401), Err(ureq::Error::StatusCode(401))));
+    }
+
+    #[test]
+    fn a_ticket_for_the_kanban_board_is_for_nothing_else() {
+        let (client, server) = gateway(vec![(200, json!({"ticket": "once"}))]);
+        let (address, ticket) = client.kanban_ticket().unwrap().unwrap();
+        assert!(address.starts_with("ws://") && address.ends_with("/api/plugins/kanban/events"));
+        assert_eq!(ticket, "once");
+        let requests = server.join().unwrap();
+        assert!(
+            requests[0].starts_with("POST /api/webapp/socket-ticket?socket=plugin&plugin=kanban "),
+            "{requests:?}"
+        );
+        let refused = |status| {
+            let (client, server) = gateway(vec![(status, json!({"detail": "No"}))]);
+            let ticket = client.kanban_ticket();
+            server.join().unwrap();
+            ticket
+        };
+        // It gives none for that, and then the board is asked from time to time.
+        for status in [400, 403, 404] {
+            assert_eq!(refused(status).unwrap(), None);
+        }
+        // The app has to sign in again, or to try again later.
+        assert!(refused(401).is_err() && refused(500).is_err());
     }
 
     #[test]

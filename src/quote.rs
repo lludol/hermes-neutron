@@ -153,6 +153,11 @@ fn words_of(item: &Item) -> Option<(Author, String)> {
     (!excerpt.is_empty()).then_some((author, excerpt))
 }
 
+/// The start of a text of Hermes in one line, without the signs of Markdown.
+pub fn plain(text: &str) -> String {
+    Quote { author: Author::Hermes, excerpt: cut(text), row: None, message: String::new() }.plain()
+}
+
 /// The start of a text, without empty lines.
 fn cut(text: &str) -> String {
     let lines = text.lines().map(one_line).filter(|line| !line.is_empty());

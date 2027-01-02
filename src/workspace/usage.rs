@@ -25,6 +25,7 @@ impl Workspace {
         self.is_in_usage = is_shown;
         if is_shown {
             self.settings = None;
+            self.show_kanban(false, cx);
         }
         self.usage.update(cx, |usage, cx| usage.set_in_view(is_shown, cx));
         self.update_list(cx);

@@ -13,6 +13,7 @@ use crate::{
     ago::{user_zone, when},
     api::{NO_TASK, Session},
     attachment::readable_size,
+    files::Files,
     highlight,
     ids::{KanbanId, ProfileId},
     kanban::{Comment, Details, Handed, Notice, Row, State},
@@ -24,7 +25,8 @@ use crate::{
     transcript::{Entry, Item},
 };
 use gpui::{
-    AnyElement, Context, Div, FontWeight, Hsla, SharedString, Stateful, Task, div, prelude::*, relative, rems,
+    AnyElement, AsyncApp, Context, Div, Entity, FontWeight, Hsla, SharedString, Stateful, Task, div,
+    prelude::*, relative, rems,
 };
 use gpui_kit::component::{
     Icon, IconName, Sizable,
@@ -42,7 +44,7 @@ const SLOW: Duration = Duration::from_millis(500);
 /// Hermes doesn't say when a task starts, so it is asked again after this, as long as the task goes on.
 const PAUSE: Duration = Duration::from_secs(30);
 
-const OFFLINE: &str = "There is no connection to Hermes, so there is no more about this task now.";
+pub const OFFLINE: &str = "There is no connection to Hermes, so there is no more about this task now.";
 const NOT_READABLE: &str = "Hermes said something about this task that this app can't read.";
 
 /// What is known of the tasks that have a row.
@@ -100,25 +102,27 @@ impl Known {
     }
 }
 
-type Answer = Result<Box<Details>, SharedString>;
+pub type Answer = Result<Box<Details>, SharedString>;
 
 #[derive(Default)]
-struct Unfolded {
+pub struct Unfolded {
     request: u64,
-    is_slow: bool,
+    pub is_slow: bool,
     /// It is missing while Hermes is asked.
-    answer: Option<Answer>,
-    result: Reply,
+    pub answer: Option<Answer>,
+    pub result: Reply,
     /// The task, if the row says how that is now. Then the box does too.
     follows: Option<KanbanId>,
+    /// Why it is blocked, in the panel of the board.
+    pub why: Reply,
     /// What the task is, once the user wants to see it.
-    body: Option<Reply>,
-    comments: Option<Vec<Reply>>,
+    pub body: Option<Reply>,
+    pub comments: Option<Vec<Reply>>,
 }
 
 /// A part of the box that is closed at first.
 #[derive(Clone, Copy, PartialEq)]
-enum Fold {
+pub enum Fold {
     Task,
     Comments,
 }
@@ -243,7 +247,8 @@ impl Tasks {
     /// The text may have another size.
     pub(super) fn forget_heights(&self) {
         for row in self.unfolded.values() {
-            let replies = [&row.result].into_iter().chain(&row.body).chain(row.comments.iter().flatten());
+            let replies =
+                [&row.result, &row.why].into_iter().chain(&row.body).chain(row.comments.iter().flatten());
             replies.for_each(|reply| reply.heights.borrow_mut().forget_all());
         }
     }
@@ -324,13 +329,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let asked = id.clone();
-        let asking = cx.background_spawn(async move {
-            match session.run(|client| client.task(&asked, &board)) {
-                Ok(Ok(answer)) => Details::parse(&answer, &asked).map(Box::new).ok_or(NOT_READABLE.into()),
-                Ok(Err(why)) => Err(SharedString::from(why)),
-                Err(error) => Err(error.to_string().into()),
-            }
-        });
+        let asking = cx.background_spawn(async move { ask(&session, &asked, &board) });
         cx.spawn(async move |this, cx| {
             let answer = asking.await;
             let result = this.update(cx, |this, cx| {
@@ -339,14 +338,7 @@ impl ChatView {
                 Some(formatted(&answer.as_ref().ok().filter(|_| is_shown)?.result, cx))
             });
             let Ok(result) = result else { return };
-            // A long one is formatted in the background, and would change its height once it is shown.
-            let step = Duration::from_millis(10);
-            for _ in 0..MAX_FORMATTING.as_millis() / step.as_millis() {
-                if !result.as_ref().is_some_and(|it| cx.update(|cx| it.is_parsing(cx))) {
-                    break;
-                }
-                cx.background_executor().timer(step).await;
-            }
+            until_formatted(result.as_slice(), cx).await;
             this.update(cx, |this, cx| {
                 if this.tasks.learn(&id, request, &answer, Instant::now()) {
                     for key in this.tasks.outdated(&id, &answer) {
@@ -386,16 +378,6 @@ impl ChatView {
             });
         }
         cx.notify();
-    }
-
-    fn toggle_task_fold(&mut self, key: u64, fold: Fold, cx: &mut Context<Self>) {
-        let Some(row) = self.tasks.unfolded.get_mut(&key) else { return };
-        let Some(Ok(task)) = &row.answer else { return };
-        match fold {
-            Fold::Task => row.body = row.body.is_none().then(|| formatted(&task.body, cx)),
-            Fold::Comments => row.comments = row.comments.is_none().then(|| comments(task, cx)),
-        }
-        self.box_changed(key, cx);
     }
 
     /// Draws the row of a task that the chat has handed out, with how that is now.
@@ -490,6 +472,54 @@ impl ChatView {
             .map(|it| div().mt_1().px(space).pt_3().pb_2().border_t_1().border_color(theme.border).child(it));
         div().child(row.child(beside_text().child(button))).children(details).into_any_element()
     }
+}
+
+impl TaskView for ChatView {
+    const IS_PANEL: bool = false;
+
+    fn task_files(&self) -> Option<&Entity<Files>> {
+        Some(&self.files)
+    }
+
+    fn task_machine(&self) -> Option<&SharedString> {
+        Some(&self.key.machine)
+    }
+
+    fn open_task_chat(chat: ChatRef, cx: &mut Context<Self>) {
+        cx.emit(ChatEvent::OpenChat(chat));
+    }
+
+    fn toggle_task_fold(&mut self, key: u64, fold: Fold, cx: &mut Context<Self>) {
+        let Some(row) = self.tasks.unfolded.get_mut(&key) else { return };
+        row.toggle(fold, cx);
+        self.box_changed(key, cx);
+    }
+}
+
+impl Unfolded {
+    pub fn toggle<V: 'static>(&mut self, fold: Fold, cx: &mut Context<V>) {
+        let Some(Ok(task)) = &self.answer else { return };
+        match fold {
+            Fold::Task => self.body = self.body.is_none().then(|| formatted(&task.body, cx)),
+            Fold::Comments => self.comments = self.comments.is_none().then(|| comments(task, cx)),
+        }
+    }
+}
+
+/// A view that shows all about a task: a chat in the box below a row, and the board in its panel.
+pub trait TaskView: Sized + 'static {
+    /// It has the space for all that is known, and not only for what the row leaves out.
+    const IS_PANEL: bool;
+
+    /// The files of the chat that the task belongs to.
+    fn task_files(&self) -> Option<&Entity<Files>>;
+
+    /// Where the task is.
+    fn task_machine(&self) -> Option<&SharedString>;
+
+    fn open_task_chat(chat: ChatRef, cx: &mut Context<Self>);
+
+    fn toggle_task_fold(&mut self, key: u64, fold: Fold, cx: &mut Context<Self>);
 
     /// All about the task as it is now, or as the row has it as long as Hermes says no more.
     fn task_details(
@@ -503,9 +533,14 @@ impl ChatView {
         let task = unfolded.answer.as_ref().and_then(|answer| answer.as_deref().ok());
         let state = task.map_or(row.state, |task| task.state);
         let title = task.map_or(row.title, |task| &task.title).to_owned();
-        let has_result = !unfolded.result.parts.is_empty();
+        let has_why = !unfolded.why.parts.is_empty();
+        let why =
+            has_why.then(|| section("Why it is blocked", theme).child(text_column(&unfolded.why, theme)));
+        // What the last run said is mostly the same.
+        let is_same = has_why && task.is_some_and(|task| task.result == task.why);
+        let has_result = !unfolded.result.parts.is_empty() && !is_same;
         let result = has_result.then(|| {
-            let label = state.or(row.state).map_or("Result", State::heading);
+            let label = state.or(row.state).filter(|_| !has_why).map_or("Result", State::heading);
             section(label, theme).child(text_column(&unfolded.result, theme))
         });
         let note = match &unfolded.answer {
@@ -519,12 +554,14 @@ impl ChatView {
             }
             _ => None,
         };
+        let since = task.filter(|_| Self::IS_PANEL).and_then(since);
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(selectable(("task-title", key), title)))
-            .child(facts(key, row, state, task, theme))
+            .child(facts(key, row, state, task, since, theme))
+            .children(why)
             .children(result)
             .children(task.map(|task| self.task_rest(key, task, unfolded, theme, cx)).into_iter().flatten())
             .children(note)
@@ -540,14 +577,13 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut parts = Vec::new();
-        if !task.files.is_empty() {
+        if let Some(drawn) = self.task_files().cloned().filter(|_| !task.files.is_empty()) {
             let files = task.files.iter().enumerate().map(|(index, file)| {
                 let size = file.size.map(|size| {
                     div().flex_none().text_xs().text_color(theme.muted).child(readable_size(size))
                 });
-                let file = self
-                    .files
-                    .update(cx, |files, cx| files.element((key, index), &file.path, false, theme, cx));
+                let file =
+                    drawn.update(cx, |files, cx| files.element((key, index), &file.path, false, theme, cx));
                 div().flex().items_center().gap_2().child(div().min_w_0().child(file)).children(size)
             });
             parts
@@ -557,13 +593,15 @@ impl ChatView {
             let titles = selectable(("task-parents", key), task.parents.join("\n"));
             parts.push(section("Comes after:", theme).child(titles).into_any_element());
         }
-        if let Some((profile, id)) = task.chat.clone() {
-            let machine = self.key.machine.clone();
+        if let Some(((profile, id), machine)) = task.chat.clone().zip(self.task_machine().cloned()) {
             let chat = ChatRef { key: ChatKey { machine, profile, id }, title: task.title.clone().into() };
-            let button = Button::new(("task-chat", key)).small().outline().label("Open its chat");
-            let button = button.on_click(cx.listener(move |_, _, _, cx| {
-                cx.emit(ChatEvent::OpenChat(chat.clone()));
-            }));
+            let button = Button::new(("task-chat", key)).small().outline().label(if Self::IS_PANEL {
+                "Open chat"
+            } else {
+                "Open its chat"
+            });
+            let button =
+                button.on_click(cx.listener(move |_, _, _, cx| Self::open_task_chat(chat.clone(), cx)));
             parts.push(div().flex().child(button).into_any_element());
         }
         if !task.body.is_empty() {
@@ -588,12 +626,36 @@ impl ChatView {
             });
             parts.push(below(theme).child(line).children(comments).into_any_element());
         }
+        if Self::IS_PANEL && !task.history.is_empty() {
+            parts.push(below(theme).child(history(key, task, theme)).into_any_element());
+        }
         parts
     }
 }
 
+/// Asks Hermes about a task, which blocks.
+pub fn ask(session: &Session, id: &KanbanId, board: &str) -> Answer {
+    match session.run(|client| client.task(id, board)) {
+        Ok(Ok(answer)) => Details::parse(&answer, id).map(Box::new).ok_or(NOT_READABLE.into()),
+        Ok(Err(why)) => Err(SharedString::from(why)),
+        Err(error) => Err(error.to_string().into()),
+    }
+}
+
+/// A long text is formatted in the background, and would change its height once it is shown. So this waits for it, but
+/// not for long.
+pub async fn until_formatted(replies: &[Reply], cx: &mut AsyncApp) {
+    let step = Duration::from_millis(10);
+    for _ in 0..MAX_FORMATTING.as_millis() / step.as_millis() {
+        if !cx.update(|cx| replies.iter().any(|it| it.is_parsing(cx))) {
+            break;
+        }
+        cx.background_executor().timer(step).await;
+    }
+}
+
 /// Formats a text of a task. Files that it names are drawn only if Hermes lists them for the task.
-fn formatted(text: &str, cx: &mut Context<ChatView>) -> Reply {
+pub fn formatted<V: 'static>(text: &str, cx: &mut Context<V>) -> Reply {
     let text = refs::without_files(text);
     let mut reply = Reply::default();
     if !text.trim().is_empty() {
@@ -603,12 +665,12 @@ fn formatted(text: &str, cx: &mut Context<ChatView>) -> Reply {
     reply
 }
 
-fn comments(task: &Details, cx: &mut Context<ChatView>) -> Vec<Reply> {
+pub fn comments<V: 'static>(task: &Details, cx: &mut Context<V>) -> Vec<Reply> {
     task.comments.iter().map(|it| formatted(&it.text, cx)).collect()
 }
 
 /// Hermes doesn't have the task, or has no board, and won't say anything else later.
-fn has_no_task(answer: &Answer) -> bool {
+pub fn has_no_task(answer: &Answer) -> bool {
     matches!(answer, Err(why) if why == NO_TASK)
 }
 
@@ -631,13 +693,20 @@ fn sign(state: State) -> Icon {
     }
 }
 
-fn profile(name: &ProfileId, theme: Theme) -> Div {
+pub fn profile(name: &ProfileId, theme: Theme) -> Div {
     let color = theme.tag(profile_hue(name));
     div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).text_color(color).child(name.text())
 }
 
 /// The line below the title. What isn't known isn't there.
-fn facts(key: u64, row: Row, state: Option<State>, task: Option<&Details>, theme: Theme) -> Div {
+fn facts(
+    key: u64,
+    row: Row,
+    state: Option<State>,
+    task: Option<&Details>,
+    since: Option<Div>,
+    theme: Theme,
+) -> Div {
     let state = state.map(|state| {
         let took = task.and_then(|task| task.took).map(|took| format!(" after {}", elapsed(took)));
         div().text_color(color(state, theme)).child(state.name().to_owned() + &took.unwrap_or_default())
@@ -653,10 +722,41 @@ fn facts(key: u64, row: Row, state: Option<State>, task: Option<&Details>, theme
         .text_xs()
         .text_color(theme.muted)
         .children(state)
+        .children(since)
         .children(assignee.map(|it| profile(it, theme)))
         .children(from.map(|from| div().min_w_0().truncate().child(format!("from {from}"))))
         .children(priority.map(|priority| div().child(format!("Priority {priority}"))))
         .children(row.task.map(|id| selectable(("task-id", key), id.to_string())))
+}
+
+/// Since when it is like this, in the line of the facts.
+fn since(task: &Details) -> Option<Div> {
+    let at = at(task.since?)?;
+    let is_over = matches!(task.state, Some(State::Done | State::Archived));
+    Some(div().child(if is_over { at } else { format!("Since: {at}") }))
+}
+
+/// A time of Hermes for a person.
+fn at(seconds: f64) -> Option<String> {
+    Some(when(Timestamp::from_second(seconds as i64).ok()?, Timestamp::now(), &user_zone()))
+}
+
+/// How many of the things that happened are listed, besides the first one.
+const MOST_HAPPENED: usize = 8;
+
+/// The first thing that happened and the last ones, each in a line of its own.
+fn history(key: u64, task: &Details, theme: Theme) -> Div {
+    let count = task.history.len();
+    let skipped = count.saturating_sub(MOST_HAPPENED + 1);
+    let mut lines = Vec::new();
+    for (index, it) in task.history.iter().enumerate() {
+        match index {
+            _ if index == 1 && skipped > 0 => lines.push(format!("… {skipped} more")),
+            _ if index > 0 && index <= skipped => {}
+            _ => lines.extend(at(it.at).map(|at| format!("{at} · {}", it.what))),
+        }
+    }
+    section("What happened", theme).child(selectable(("task-history", key), lines.join("\n")))
 }
 
 fn section(label: &'static str, theme: Theme) -> Div {
@@ -695,8 +795,7 @@ fn fold(id: (&'static str, u64), label: SharedString, is_open: bool, theme: Them
 }
 
 fn author(comment: &Comment, theme: Theme) -> Div {
-    let at = comment.at.and_then(|at| Timestamp::from_second(at as i64).ok());
-    let at = at.map(|at| when(at, Timestamp::now(), &user_zone()));
+    let at = comment.at.and_then(at);
     let name = div().min_w_0().truncate().child(comment.author.clone());
     let at = at.map(|at| div().flex_none().text_color(theme.muted).child(at));
     div().flex().gap_2().text_xs().child(name).children(at)

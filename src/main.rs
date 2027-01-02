@@ -4,6 +4,7 @@ mod api;
 mod aside;
 mod ask;
 mod attachment;
+mod board;
 mod chat;
 mod commands;
 mod config;

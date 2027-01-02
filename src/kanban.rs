@@ -237,6 +237,18 @@ pub struct Details {
     pub chat: Option<(ProfileId, ChatId)>,
     pub body: String,
     pub comments: Vec<Comment>,
+    /// All of why it waits for the user, if it does.
+    pub why: String,
+    /// When it came into its state, by the clock of its machine.
+    pub since: Option<f64>,
+    /// What happened to it, the oldest first.
+    pub history: Vec<Happened>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Happened {
+    pub what: &'static str,
+    pub at: f64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -264,6 +276,8 @@ impl Details {
         }
         let state = State::of_column(string(task, "status"));
         let runs = || list(&answer["runs"]);
+        let mut events: Vec<_> = list(&answer["events"]).collect();
+        events.sort_by_key(|event| event["id"].as_i64());
         let ended = match state {
             Some(State::Done) => task["completed_at"].as_f64(),
             Some(State::NeedsUser | State::InReview) => {
@@ -303,8 +317,80 @@ impl Details {
             chat: worker(answer),
             body: text(task, "body"),
             comments: list(&answer["comments"]).map(comment).filter(|it| !it.text.is_empty()).collect(),
+            why: if state == Some(State::NeedsUser) { why(&events) } else { String::new() },
+            since: since(state, task, &events),
+            history: history(&events),
         })
     }
+}
+
+/// What an event of a task is called, for those that somebody wants to know about.
+fn word(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "created" => "Handed out",
+        "claimed" | "spawned" => STARTED,
+        "blocked" => "Blocked",
+        "block_loop_detected" => "Blocked again and again",
+        "gave_up" => "Gave up",
+        "crashed" => "Crashed",
+        "timed_out" => "Timed out",
+        "unblocked" => "Unblocked",
+        "review_requested" => "Sent to review",
+        "changes_requested" => "Changes asked",
+        "completed" => "Done",
+        "archived" => "Archived",
+        _ => return None,
+    })
+}
+
+const STARTED: &str = "Started";
+
+/// What stops a task until the user does something.
+const STOPS: [&str; 3] = ["blocked", "block_loop_detected", "gave_up"];
+
+fn time(value: &Value) -> Option<f64> {
+    value.as_f64().filter(|at| *at > 0.)
+}
+
+/// The last event of one of these kinds.
+fn last<'a>(events: &[&'a Value], kinds: &[&str]) -> Option<&'a Value> {
+    events.iter().rev().find(|event| kinds.contains(&string(event, "kind"))).copied()
+}
+
+fn why(events: &[&Value]) -> String {
+    let payload = last(events, &STOPS).map_or(&Value::Null, |event| &event["payload"]);
+    let texts = ["reason", "error"].map(|key| string(payload, key).trim());
+    // Hermes writes the first one if a task was made like this, which is no reason.
+    texts.into_iter().find(|it| !it.is_empty() && *it != "initial_status").unwrap_or_default().to_owned()
+}
+
+fn since(state: Option<State>, task: &Value, events: &[&Value]) -> Option<f64> {
+    let of = |kinds: &[&str]| time(&last(events, kinds)?["created_at"]);
+    match state? {
+        State::NeedsUser => of(&STOPS),
+        State::Working => time(&task["current_run_started_at"]),
+        State::InReview => of(&["review_requested"]),
+        State::Done => time(&task["completed_at"]),
+        State::Archived => of(&["archived"]),
+        State::Waiting | State::Retries | State::ChangesAsked => None,
+    }
+}
+
+fn history(events: &[&Value]) -> Vec<Happened> {
+    let mut started = Vec::new();
+    let happened = |event: &&Value| {
+        let what = word(string(event, "kind"))?;
+        // Hermes says twice that a run starts.
+        let run = event["run_id"].as_i64();
+        if what == STARTED && run.is_some() {
+            if started.contains(&run) {
+                return None;
+            }
+            started.push(run);
+        }
+        Some(Happened { what, at: time(&event["created_at"])? })
+    };
+    events.iter().filter_map(happened).collect()
 }
 
 /// The chat of the newest run that has one, with the profile of that run.
@@ -599,6 +685,57 @@ pub mod tests {
         assert_eq!(read("blocked").state.map(State::heading), Some("What it needs"));
         assert_eq!(read("running").state.map(State::heading), Some("Result"));
         assert_eq!(read("something new").state, None);
+    }
+
+    /// The answer about a task of which these events are known, each with its run.
+    fn with_events(status: &str, events: &[(&str, Value, u64)]) -> Details {
+        let event = |(index, (kind, payload, run)): (usize, &(&str, Value, u64))| json!({"id": index + 1, "kind": kind, "payload": payload, "run_id": run, "created_at": 100 + index});
+        let mut answer = answer(status);
+        // Hermes may list them in any order.
+        answer["events"] = events.iter().enumerate().map(event).rev().collect();
+        Details::parse(&answer, &"t_1a2b3c4d".into()).unwrap()
+    }
+
+    #[test]
+    fn says_why_a_task_is_blocked_and_what_happened() {
+        let reason = |text: &str| json!({"reason": text});
+        let events = [
+            ("created", Value::Null, 0),
+            ("claimed", Value::Null, 1),
+            ("spawned", Value::Null, 1),
+            ("heartbeat", Value::Null, 1),
+            ("blocked", reason("An old one."), 1),
+            ("unblocked", Value::Null, 1),
+            ("spawned", Value::Null, 2),
+            ("blocked", reason(" Which green?\n\nThere are **two**. "), 2),
+            ("commented", Value::Null, 2),
+            ("something new", reason("No"), 2),
+        ];
+        let task = with_events("blocked", &events);
+        assert_eq!((&*task.why, task.since), ("Which green?\n\nThere are **two**.", Some(107.)));
+        let history: Vec<_> = task.history.iter().map(|it| (it.what, it.at)).collect();
+        let first = [("Handed out", 100.), ("Started", 101.), ("Blocked", 104.), ("Unblocked", 105.)];
+        assert_eq!(history, [&first[..], &[("Started", 106.), ("Blocked", 107.)]].concat());
+        // It goes on, so the reason is an old one.
+        assert_eq!(
+            (with_events("running", &events).why, with_events("todo", &events).since),
+            ("".into(), None)
+        );
+        // That isn't one.
+        assert_eq!(with_events("blocked", &[("blocked", reason("initial_status"), 0)]).why, "");
+        let gave_up = with_events("blocked", &[("gave_up", json!({"error": "No space left"}), 1)]);
+        assert_eq!((&*gave_up.why, gave_up.history[0].what), ("No space left", "Gave up"));
+        assert_eq!(with_events("blocked", &[("blocked", json!("text"), 1)]).why, "");
+    }
+
+    #[test]
+    fn a_time_that_is_missing_is_not_made_up() {
+        let mut task = answer("running");
+        assert_eq!(Details::parse(&task, &"t_1a2b3c4d".into()).unwrap().since, None);
+        task["task"]["current_run_started_at"] = json!(140);
+        assert_eq!(Details::parse(&task, &"t_1a2b3c4d".into()).unwrap().since, Some(140.));
+        // The events of that answer have no times.
+        assert!(Details::parse(&task, &"t_1a2b3c4d".into()).unwrap().history.is_empty());
     }
 
     #[test]

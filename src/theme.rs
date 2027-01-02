@@ -177,6 +177,10 @@ pub fn routines_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/calendar-clock.svg"))
 }
 
+pub fn kanban_icon() -> Icon {
+    Icon::default().data(include_bytes!("../assets/kanban.svg"))
+}
+
 pub fn usage_icon() -> Icon {
     Icon::default().data(include_bytes!("../assets/chart-column.svg"))
 }
