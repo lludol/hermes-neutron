@@ -1,0 +1,34 @@
+# The page of the kanban board
+
+Read this before you change the page “Kanban”. What it shows of one task is drawn by the code of the chat: [messages.md](messages.md).
+
+- The page only shows. Nothing on it changes a task, and it sends nothing but questions.
+- It is a page of its own, as the usage is: [settings.md](settings.md). Its icon is in the rail only if a connected Hermes has the plugin, and has neither a number nor a dot. An open page stays when the plugin is turned off, and says so.
+
+## What is asked, and when
+
+- Nothing is asked while the page isn't in view. The one exception is whether Hermes has boards at all, for the icon: once after connecting, and after no answer again, each time after a longer pause. What the page shows is read when it opens.
+- While it is in view, the socket `/events` says that something changed, and then the board and the open task are read again, at most every 2 seconds (`PACE`). What it says is never used for a card, only its cursor: the board is the one truth.
+- If there is no socket, the board is read every 15 seconds (`PAUSE`), but only in a window in use. This is an exception to “Hermes is asked when it says that something changed”. A lost socket is tried again after longer and longer pauses.
+- The ticket of the socket is for the plugin, and works once: `Client::kanban_ticket`. It goes into the header `Sec-WebSocket-Protocol`, and never into the address, a log or an error.
+- A 403 or 404 for the boards means that this Hermes has none. Any other failure is a line above the cards, which stay.
+- `src/board/machine.rs` decides all of this for one machine and asks nothing itself, so it has tests. `src/board.rs` asks, and `src/board/calls.rs` has the requests.
+
+## The cards
+
+- Hermes sends small cards (`cards=compact`), which leave out what is empty. A whole one is read too. A state that the app doesn't know is under “To do” with its own word, and nothing is left out because of a field that is wrong.
+- A small card doesn't say when its task was blocked or done. So the card says when it was made, and never a guess. The panel knows the time, from the events of the task.
+- Times are compared with the clock of their machine, which Hermes sends with the board (`now`).
+- The profiles that are hidden in the app are hidden here too. All agents are in the choice only if they have tasks.
+- Several machines are shown together, and their name is on the card only then.
+
+## Nothing moves by itself
+
+- New rows are compared with the old ones, and only the difference is given to the list: `steps` in `src/board/cards.rs`. So a list stays where the user scrolled to. “Done” shows 20 more with each click, and while it is scrolled, a new card at the top takes none away from the end: `listed`.
+- The panel is named by its machine and task, and not by a place in a column. So it stays while the task moves, and also when it is gone. What it knows stays as long as Hermes only can't be reached.
+- Text that is the same isn't formatted again, and what the user folded stays folded.
+
+## How it looks
+
+- `Shape` in `src/board/page.rs` decides by the width, measured in the size of the text: four columns, with the panel beside them, or one list with all columns below each other, or the panel alone with a way back.
+- `TaskView` in `src/chat/kanban.rs` is what the chat and the panel share. Why a task is blocked, since when, and what happened are shown in the panel only. Don't make a second copy.

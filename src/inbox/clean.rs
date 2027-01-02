@@ -2,7 +2,7 @@
 //! Hermes, and to delete it is for good. So this looks right before the call which of those that the user agreed to
 //! lose are still as the question said, and sends it once.
 
-use super::{Inbox, InboxEvent, LIMIT, UPDATE_DELAY, is_not_served, mail::Item, reason};
+use super::{Inbox, InboxEvent, LIMIT, UPDATE_DELAY, archive::Act, is_not_served, mail::Item, reason};
 use crate::{
     ago,
     api::{Request, Session, escape},
@@ -53,6 +53,9 @@ pub(super) enum Work {
     Marking(usize, usize),
     Checking,
     Deleting,
+    /// The same for the archive.
+    Archiving(usize, usize),
+    Restoring(usize, usize),
 }
 
 impl Work {
@@ -61,13 +64,17 @@ impl Work {
             Self::Marking(done, total) => format!("Marking {done} of {total}…"),
             Self::Checking => "Checking…".into(),
             Self::Deleting => "Deleting…".into(),
+            Self::Archiving(_, 1) => "Archiving…".into(),
+            Self::Archiving(done, total) => format!("Archiving {done} of {total}…"),
+            Self::Restoring(_, 1) => "Bringing it back…".into(),
+            Self::Restoring(done, total) => format!("Bringing back {done} of {total}…"),
         }
     }
 }
 
 /// Whether the user went on with a run, which is an ordinary chat then.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Reply {
+pub(super) enum Reply {
     No,
     Yes,
     Unknown,
@@ -88,7 +95,7 @@ impl Reply {
 
 /// Why a result stays.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Kept {
+pub(super) enum Kept {
     Gone,
     Running,
     Unread,
@@ -135,15 +142,15 @@ fn list(kept: &[Kept]) -> Option<String> {
 
 /// What the question said that is lost, apart from read results that nobody replied to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Terms {
-    unread: bool,
-    replies: bool,
-    draft: bool,
+pub(super) struct Terms {
+    pub unread: bool,
+    pub replies: bool,
+    pub draft: bool,
 }
 
 impl Terms {
-    /// Why a result can't be deleted under these terms. There is no item if the inbox doesn't have it.
-    fn refuse(self, item: Option<&Item>, reply: Reply, has_draft: bool) -> Option<Kept> {
+    /// Why a result can't be deleted, or archived, under these terms. There is no item if the inbox doesn't have it.
+    pub fn refuse(self, item: Option<&Item>, reply: Reply, has_draft: bool) -> Option<Kept> {
         let Some(item) = item else { return Some(Kept::Gone) };
         match reply {
             _ if item.is_running => Some(Kept::Running),
@@ -156,9 +163,9 @@ impl Terms {
     }
 }
 
-/// What the user wants to delete.
+/// What the user wants to delete, or to archive.
 #[derive(Clone, Debug, PartialEq)]
-pub(super) enum What {
+pub enum What {
     One(ChatKey),
     Read,
 }
@@ -367,7 +374,7 @@ async fn ask_replies(
 
 /// Whether a result was deleted, from a list that came later. The list ends after `LIMIT` items, so an older one can
 /// also have moved out of it.
-fn is_gone(item: &Item, list: &[Item]) -> bool {
+pub(super) fn is_gone(item: &Item, list: &[Item]) -> bool {
     let oldest = list.iter().map(|item| item.delivered_at).fold(f64::INFINITY, f64::min);
     list.iter().all(|it| it.key != item.key) && (list.len() < LIMIT || item.delivered_at > oldest)
 }
@@ -376,7 +383,7 @@ fn is_gone(item: &Item, list: &[Item]) -> bool {
 type Places = Vec<(ProfileId, Vec<ChatKey>)>;
 
 /// Groups keys by their machine, and there by their profile.
-fn by_place(keys: Vec<ChatKey>) -> Vec<(SharedString, Places)> {
+pub(super) fn by_place(keys: Vec<ChatKey>) -> Vec<(SharedString, Places)> {
     let mut machines: Vec<(SharedString, Places)> = Vec::new();
     for key in keys {
         let index = machines.iter().position(|(id, _)| *id == key.machine).unwrap_or_else(|| {
@@ -394,21 +401,30 @@ fn by_place(keys: Vec<ChatKey>) -> Vec<(SharedString, Places)> {
 
 /// What became of the results of one profile.
 #[derive(Default)]
-struct Outcome {
-    kept: Vec<Kept>,
-    failure: Option<String>,
+pub(super) struct Outcome {
+    pub kept: Vec<Kept>,
+    pub failure: Option<String>,
+    /// Why some results weren't archived or brought back, which Hermes does one by one, and how many.
+    pub failed: Vec<(String, usize)>,
     /// The names of the machine and the profile, if the machine isn't connected.
-    away: Option<(SharedString, ProfileId)>,
+    pub away: Option<(SharedString, ProfileId)>,
 }
 
 /// What to say after a deletion, and whether that is an error. Nothing if all of it is gone, since the list shows that.
-fn report(name: Option<&str>, outcomes: &[(String, Outcome)]) -> Vec<(String, bool)> {
+/// The same for the archive, where more is said elsewhere.
+pub(super) fn report(act: Act, name: Option<&str>, outcomes: &[(String, Outcome)]) -> Vec<(String, bool)> {
     let mut lines = Vec::new();
+    let verb = act.verb();
     let of = |place: &str| name.map_or_else(|| format!("the results of {place}"), |name| format!("“{name}”"));
     let mut away: Vec<(&str, Vec<&str>)> = Vec::new();
     for (place, outcome) in outcomes {
         let failure = outcome.failure.iter();
-        lines.extend(failure.map(|why| (format!("Couldn't delete {}. {why}", of(place)), true)));
+        lines.extend(failure.map(|why| (format!("Couldn't {verb} {}. {why}", of(place)), true)));
+        lines.extend(outcome.failed.iter().map(|(why, count)| {
+            let results = if *count == 1 { "result" } else { "results" };
+            let what = name.map_or_else(|| format!("{count} {results} of {place}"), |_| of(place));
+            (format!("Couldn't {verb} {what}. {why}"), true)
+        }));
         let Some((machine, profile)) = &outcome.away else { continue };
         match away.iter_mut().find(|(it, _)| *it == &**machine) {
             Some((_, profiles)) => profiles.push(profile),
@@ -417,12 +433,13 @@ fn report(name: Option<&str>, outcomes: &[(String, Outcome)]) -> Vec<(String, bo
     }
     // One line for a machine, however many of its profiles there are.
     lines.extend(away.into_iter().map(|(machine, profiles)| {
-        (format!("Couldn't delete {}. {machine} is not connected.", of(&profiles.join(", "))), true)
+        (format!("Couldn't {verb} {}. {machine} is not connected.", of(&profiles.join(", "))), true)
     }));
     let kept = outcomes.iter().flat_map(|(_, outcome)| outcome.kept.iter().copied()).collect::<Vec<_>>();
     match name {
         Some(name) => {
-            lines.extend(kept.iter().map(|why| (format!("“{name}” wasn't deleted. {}", why.of_one()), true)));
+            let done = act.done();
+            lines.extend(kept.iter().map(|why| (format!("“{name}” wasn't {done}. {}", why.of_one()), true)));
         }
         None => lines.extend(list(&kept).map(|kept| (format!("These stayed: {kept}."), false))),
     }
@@ -430,11 +447,11 @@ fn report(name: Option<&str>, outcomes: &[(String, Outcome)]) -> Vec<(String, bo
 }
 
 /// Says whether the user wrote something in a chat that isn't sent.
-type HasDraft = Rc<dyn Fn(&ChatKey, &App) -> bool>;
+pub(super) type HasDraft = Rc<dyn Fn(&ChatKey, &App) -> bool>;
 
 impl Inbox {
-    fn begin(&mut self, work: Work, cx: &mut Context<Self>) {
-        self.notices.clear();
+    pub(super) fn begin(&mut self, work: Work, cx: &mut Context<Self>) {
+        self.forget_notices();
         self.work = Some((work, Instant::now()));
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -447,6 +464,15 @@ impl Inbox {
     /// What changes the results of a machine, if it is connected and can delete them.
     fn deleter(&self, id: &SharedString) -> Option<(Arc<Gateway>, Session)> {
         let machine = self.machines.iter().find(|it| it.id == *id && it.can_delete == Some(true))?;
+        Some((machine.gateway.clone()?, machine.session.clone()?))
+    }
+
+    /// The same for what else changes them. Whether the list leaves out what is archived is up to the profile.
+    pub(super) fn changer(&self, act: Act, id: &SharedString) -> Option<(Arc<Gateway>, Session)> {
+        if act == Act::Delete {
+            return self.deleter(id);
+        }
+        let machine = self.machines.iter().find(|it| it.id == *id)?;
         Some((machine.gateway.clone()?, machine.session.clone()?))
     }
 
@@ -672,7 +698,7 @@ impl Inbox {
             let outcomes = join_all(deleting).await.into_iter().flatten().collect::<Vec<_>>();
             this.update(cx, |this, cx| {
                 this.work = None;
-                for (line, is_error) in report(name.as_deref(), &outcomes) {
+                for (line, is_error) in report(Act::Delete, name.as_deref(), &outcomes) {
                     this.say(line, is_error);
                 }
                 this.read_seen(cx);
@@ -721,6 +747,18 @@ impl Inbox {
         if gone.is_empty() {
             return;
         }
+        self.leave_list(id, profile, &gone, cx);
+        cx.emit(InboxEvent::Deleted(gone));
+    }
+
+    /// Hermes doesn't list these results of a profile any more.
+    pub(super) fn leave_list(
+        &mut self,
+        id: &SharedString,
+        profile: &ProfileId,
+        gone: &[ChatKey],
+        cx: &mut Context<Self>,
+    ) {
         if let Some(mailbox) = self.mailbox(id, profile) {
             if mailbox.items.len() >= LIMIT {
                 let oldest = mailbox.items.iter().map(|item| item.delivered_at).fold(f64::INFINITY, f64::min);
@@ -732,28 +770,30 @@ impl Inbox {
         self.arrange(cx);
         // This also drops the answer to an earlier question, which would still have them.
         self.ask(id, profile, Duration::ZERO, cx);
-        cx.emit(InboxEvent::Deleted(gone));
     }
 }
 
-/// Deletes results of one profile. Those of others go on if this fails.
-async fn delete_in(
+/// Looks which results of a profile are still as the user agreed to, right before they are deleted or archived. Returns
+/// them, and why the others stay, or else why nothing can be done.
+pub(super) async fn look_once_more(
+    act: Act,
     this: &WeakEntity<Inbox>,
-    id: &SharedString,
-    profile: &ProfileId,
+    (id, profile): (&SharedString, &ProfileId),
     keys: &[ChatKey],
     terms: Terms,
     has_draft: &HasDraft,
     cx: &mut AsyncApp,
-) -> Outcome {
-    let failed = |why: String| Outcome { failure: Some(why), ..Outcome::default() };
-    let Ok(Some((gateway, session))) = this.read_with(cx, |this, _| this.deleter(id)) else {
+) -> Result<(Session, Vec<Item>, Vec<Kept>), Outcome> {
+    let failed = |why: String| Err(Outcome { failure: Some(why), ..Outcome::default() });
+    let Ok(Some((gateway, session))) = this.read_with(cx, |this, _| this.changer(act, id)) else {
         let away = this.read_with(cx, |this, _| {
             let machine = this.machines.iter().find(|machine| machine.id == *id)?;
             machine.gateway.is_none().then(|| machine.name.clone())
         });
         return match away {
-            Ok(Some(machine)) => Outcome { away: Some((machine, profile.clone())), ..Outcome::default() },
+            Ok(Some(machine)) => {
+                Err(Outcome { away: Some((machine, profile.clone())), ..Outcome::default() })
+            }
             _ => failed("Its Hermes is too old for that.".into()),
         };
     };
@@ -768,6 +808,9 @@ async fn delete_in(
         }
         Err(error) => return failed(reason(&error)),
     };
+    if act == Act::Archive && !super::mail::can_archive(&list) {
+        return failed("Its Hermes is too old for that.".into());
+    }
     let chosen = this.update(cx, |this, cx| {
         let mut items = super::mail::parse(id, profile, &list);
         this.reads.apply(&mut items, asked_at);
@@ -783,7 +826,26 @@ async fn delete_in(
         }
         (chosen, kept)
     });
-    let Ok((chosen, mut kept)) = chosen else { return Outcome::default() };
+    let Ok((chosen, kept)) = chosen else { return Err(Outcome::default()) };
+    Ok((session, chosen, kept))
+}
+
+/// Deletes results of one profile. Those of others go on if this fails.
+async fn delete_in(
+    this: &WeakEntity<Inbox>,
+    id: &SharedString,
+    profile: &ProfileId,
+    keys: &[ChatKey],
+    terms: Terms,
+    has_draft: &HasDraft,
+    cx: &mut AsyncApp,
+) -> Outcome {
+    let failed = |why: String| Outcome { failure: Some(why), ..Outcome::default() };
+    let looked = look_once_more(Act::Delete, this, (id, profile), keys, terms, has_draft, cx).await;
+    let (session, chosen, mut kept) = match looked {
+        Ok(looked) => looked,
+        Err(outcome) => return outcome,
+    };
     if chosen.is_empty() {
         return Outcome { kept, ..Outcome::default() };
     }
@@ -807,19 +869,20 @@ async fn delete_in(
             return Outcome { kept, ..failed("Its Hermes is too old for that.".into()) };
         }
         Said::Unclear => {
-            let (gone, why) = look_again(this, id, profile, &chosen, cx).await;
+            let (gone, why) = look_again(Act::Delete, this, id, profile, &chosen, cx).await;
             failure = why;
             gone
         }
     };
     let gone = gone.into_iter().map(|item| item.key).collect();
     this.update(cx, |this, cx| this.deleted(id, profile, gone, cx)).ok();
-    Outcome { kept, failure, away: None }
+    Outcome { kept, failure, ..Outcome::default() }
 }
 
-/// Finds out what became of results after no clear answer. Nothing is sent again. Returns those that are gone, and what
-/// to say about the others.
-async fn look_again(
+/// Finds out what became of results after no clear answer. Nothing is sent again. Returns those that are gone, or back in
+/// the list if they should be, and what to say about the others.
+pub(super) async fn look_again(
+    act: Act,
     this: &WeakEntity<Inbox>,
     id: &SharedString,
     profile: &ProfileId,
@@ -830,11 +893,11 @@ async fn look_again(
     for pause in LOOKS {
         cx.background_executor().timer(pause).await;
         // The connection can be a new one by now.
-        let Ok(Some((gateway, _))) = this.read_with(cx, |this, _| this.deleter(id)) else { continue };
+        let Ok(Some((gateway, _))) = this.read_with(cx, |this, _| this.changer(act, id)) else { continue };
         let params = json!({"profile": profile, "limit": LIMIT});
         let Ok(list) = gateway.call("inbox.list", params).await else { continue };
         let list = super::mail::parse(id, profile, &list);
-        let gone = chosen.iter().filter(|item| is_gone(item, &list)).cloned().collect::<Vec<_>>();
+        let gone = chosen.iter().filter(|item| act.is_done(item, &list)).cloned().collect::<Vec<_>>();
         let is_done = gone.len() == chosen.len();
         last = Some(gone);
         if is_done {
@@ -848,6 +911,9 @@ async fn look_again(
     };
     let why = match (gone.len(), chosen.len() - gone.len()) {
         (_, 0) => None,
+        (..) if act == Act::Restore => {
+            Some("Hermes did not answer clearly, and it is not back in the list.".into())
+        }
         (0, 1) => Some("Hermes did not answer clearly, and it is still in the list.".into()),
         (0, _) => Some("Hermes did not answer clearly, and they are still in the list.".into()),
         (_, 1) => Some("Hermes did not answer clearly, and 1 of them is still in the list.".into()),
@@ -1073,10 +1139,11 @@ mod tests {
 
     #[test]
     fn tells_only_what_did_not_go_as_agreed() {
+        let report = |name, outcomes: &[_]| super::report(Act::Delete, name, outcomes);
         let outcome = |kept: &[Kept], failure: Option<&str>| Outcome {
             kept: kept.to_vec(),
             failure: failure.map(str::to_owned),
-            away: None,
+            ..Outcome::default()
         };
         assert!(report(None, &[("work".into(), outcome(&[Kept::Gone], None))]).is_empty());
         let outcomes = [

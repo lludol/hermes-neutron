@@ -17,7 +17,7 @@ mod follow;
 mod goal;
 mod goal_form;
 pub mod guard;
-mod kanban;
+pub mod kanban;
 mod limits;
 mod model;
 mod pieces;

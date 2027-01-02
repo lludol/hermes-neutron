@@ -3,7 +3,9 @@
 use super::Workspace;
 use crate::{
     sidebar::ROW_HEIGHT,
-    theme::{RAIL_WIDTH, Theme, chats_icon, groups_icon, routines_icon, subagent_icon, usage_icon},
+    theme::{
+        RAIL_WIDTH, Theme, chats_icon, groups_icon, kanban_icon, routines_icon, subagent_icon, usage_icon,
+    },
 };
 use gpui::{Context, Div, SharedString, Stateful, Window, div, prelude::*, rems};
 use gpui_kit::component::{Icon, IconName, WindowExt, tooltip::Tooltip};
@@ -60,6 +62,8 @@ pub(super) struct Unread {
     has_routines: bool,
     /// Whether any Hermes counts its usage. Nothing in it is unread.
     has_usage: bool,
+    /// The same for a kanban board.
+    has_kanban: bool,
 }
 
 impl Workspace {
@@ -91,6 +95,7 @@ impl Workspace {
             inbox: has_inbox.then(|| inbox.unread()),
             has_routines: self.routines.read(cx).is_available(self.section == Section::Routines),
             has_usage: self.usage.read(cx).is_available(self.is_in_usage),
+            has_kanban: self.kanban.read(cx).is_available(self.is_in_kanban),
         };
         if let Some(settings) = &self.settings {
             // The switch for notifications is only there with an inbox.
@@ -113,7 +118,7 @@ impl Workspace {
 
     /// Whether a page of its own is in front of the list and the tiles.
     pub(super) fn is_covered(&self) -> bool {
-        self.settings.is_some() || self.is_in_usage
+        self.settings.is_some() || self.is_in_usage || self.is_in_kanban
     }
 
     pub(super) fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
@@ -128,7 +133,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Does what the user chose to leave the settings or the usage. If that brought the tabs back, the shown one gets
+    /// Does what the user chose to leave the settings or another page. If that brought the tabs back, the shown one gets
     /// the cursor, as when the user changes tabs. Only for what the user does with that aim: a page that goes for
     /// another reason must not give the cursor to a shell.
     pub(super) fn leave_page(
@@ -176,6 +181,17 @@ impl Workspace {
                 },
             ))
         });
+        let kanban = self.unread.has_kanban.then(|| {
+            let is_open = self.is_in_kanban;
+            item("Kanban", kanban_icon(), 0, is_open, theme).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    this.leave_page(window, cx, |this, cx| this.show_kanban(!is_open, cx));
+                    if !is_open {
+                        this.kanban.update(cx, |kanban, cx| kanban.focus(window, cx));
+                    }
+                },
+            ))
+        });
         let settings = Icon::new(IconName::Settings);
         let settings = item("Settings", settings, 0, is_in_settings, theme).on_click(cx.listener(
             |this, _, window, cx| match this.settings {
@@ -198,6 +214,7 @@ impl Workspace {
             .bg(theme.panel)
             .children(self.pinned_agents(theme, cx))
             .children(sections)
+            .children(kanban)
             .children(usage)
             .child(div().flex_1())
             .child(settings)

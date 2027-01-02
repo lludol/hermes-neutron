@@ -22,6 +22,7 @@ pub enum About {
     /// What is read aloud, and who can do that.
     Speech,
     Dictation,
+    Kanban,
 }
 
 type Work = Box<dyn FnOnce() + Send>;

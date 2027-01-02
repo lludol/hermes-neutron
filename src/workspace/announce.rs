@@ -82,7 +82,7 @@ impl Workspace {
         }
     }
 
-    /// The list of the inbox doesn't say whether a run failed, so the runs of the routine are asked for.
+    /// The list of the inbox says only since Hermes 1.1.3 whether a run failed, so the runs of the routine are asked for.
     fn announce_one(&mut self, item: Item, window: &mut Window, cx: &mut Context<Self>) {
         let routine = RoutineKey {
             id: item.job.clone(),
@@ -92,9 +92,10 @@ impl Workspace {
         let runs = self.routines.update(cx, |routines, cx| routines.runs(&routine, 5, cx));
         cx.spawn_in(window, async move |this, cx| {
             // Without an answer, the notification says only what the result says.
-            let has_failed = runs.await.is_ok_and(|runs| {
-                runs.iter().any(|run| run.id == item.key.id && run.outcome == Some(Outcome::Failed))
-            });
+            let has_failed = item.has_failed
+                || runs.await.is_ok_and(|runs| {
+                    runs.iter().any(|run| run.id == item.key.id && run.outcome == Some(Outcome::Failed))
+                });
             this.update_in(cx, |this, window, cx| {
                 let preferences = Preferences::of(cx);
                 // It may have been read or opened meanwhile.

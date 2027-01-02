@@ -40,6 +40,9 @@ const MAX_HITS: usize = 30;
 /// them out of its list too.
 const HIDDEN_SOURCES: &str = "acp,cron,kanban,oneshot,subagent,tool";
 
+/// The same without the runs of routines, since the user can archive their results.
+const HIDDEN_IN_ARCHIVE: &str = "acp,kanban,oneshot,subagent,tool";
+
 /// Hermes has no such task any more, or its kanban plugin is off.
 pub const NO_TASK: &str =
     "Hermes has no more about this task. It was deleted, or the kanban board is turned off.";
@@ -65,6 +68,9 @@ pub struct Chat {
     last_read_at: Option<f64>,
     #[serde(default)]
     pub archived: bool,
+    source: Option<String>,
+    /// 1 if Hermes archived it by itself, since nothing happened in it for long.
+    auto_archived: Option<u8>,
     #[serde(default)]
     pub pinned: bool,
     /// The ids that the chat had before Hermes shortened its history.
@@ -114,6 +120,12 @@ impl Chat {
 
     pub fn reading(&self) -> Reading {
         Reading::new(self.unread, self.last_read_at)
+    }
+
+    /// Whether the archive shows it, if it is there. Runs of routines are only there for the user if the user archived
+    /// them, and not if Hermes did that by itself with all that are old.
+    fn is_in_archive(&self) -> bool {
+        self.source.as_deref() != Some("cron") || self.auto_archived == Some(0)
     }
 
     pub fn location(&self) -> Location {
@@ -298,7 +310,7 @@ impl Client {
         self.list(false)
     }
 
-    /// The same for the archived chats, which `chats` doesn't have.
+    /// The same for the archived chats, which `chats` doesn't have, with the results of routines that the user archived.
     pub fn archived_chats(&self) -> Result<ChatList, ureq::Error> {
         self.list(true)
     }
@@ -315,7 +327,7 @@ impl Client {
                 page.sessions
                     .into_iter()
                     // Pinned chats come in any case.
-                    .filter(|chat| chat.archived == is_archived)
+                    .filter(|chat| chat.archived == is_archived && (!is_archived || chat.is_in_archive()))
                     .filter(|chat| seen.insert((chat.profile(), chat.id.clone()))),
             );
             list.failed_profiles = page.errors.into_iter().map(|error| error.profile).collect();
@@ -422,12 +434,13 @@ impl Client {
     }
 
     fn page(&self, is_archived: bool, limit: usize, offset: usize) -> Result<Page, ureq::Error> {
+        let hidden = if is_archived { HIDDEN_IN_ARCHIVE } else { HIDDEN_SOURCES };
         self.agent
             .get(format!("{}/api/profiles/sessions", self.url))
             .query("profile", "all")
             .query("order", "recent")
             .query("archived", if is_archived { "only" } else { "exclude" })
-            .query("exclude_sources", HIDDEN_SOURCES)
+            .query("exclude_sources", hidden)
             .query("min_messages", "1")
             .query("limit", limit.to_string())
             .query("offset", offset.to_string())
@@ -755,11 +768,28 @@ impl Client {
         let address = format!("{}/api/host-terminal", self.url.replacen("http", "ws", 1));
         Ok(Some((address, answer.ticket)))
     }
+
+    /// The same for what happens on a kanban board. A ticket for a terminal isn't taken there. There is none if this
+    /// Hermes gives no tickets for that, which the older ones call an unknown socket.
+    pub fn kanban_ticket(&self) -> Result<Option<(String, String)>, ureq::Error> {
+        #[derive(Deserialize)]
+        struct Ticket {
+            ticket: String,
+        }
+        let url = format!("{}/api/webapp/socket-ticket?socket=plugin&plugin=kanban", self.url);
+        let mut answer = match self.agent.post(url).send_empty() {
+            Err(ureq::Error::StatusCode(400 | 403 | 404)) => return Ok(None),
+            answer => answer?,
+        };
+        let answer: Ticket = answer.body_mut().read_json()?;
+        let address = format!("{}/api/plugins/kanban/events", self.url.replacen("http", "ws", 1));
+        Ok(Some((address, answer.ticket)))
+    }
 }
 
 /// The login of one machine, which clones share. It signs in when it has to.
 #[derive(Clone)]
-pub struct Session(Arc<Mutex<State>>, [Aside; 6]);
+pub struct Session(Arc<Mutex<State>>, [Aside; 7]);
 
 struct State {
     config: Config,
@@ -897,6 +927,18 @@ mod tests {
         assert_eq!(chat(r#"{"id":"1","preview":"[User message] Hi you"}"#).title(), "[User message] Hi you");
         let added = r#"{"id":"1","preview":"[Internal notification, not user input] [IMPORTANT: 2 back..."}"#;
         assert_eq!(chat(added).title(), "Untitled");
+    }
+
+    #[test]
+    fn the_archive_has_the_results_that_the_user_archived() {
+        let is_in_archive =
+            |more: &str| chat(&format!(r#"{{"id":"1","archived":true{more}}}"#)).is_in_archive();
+        assert!(is_in_archive("") && is_in_archive(r#","source":"gui","auto_archived":1"#));
+        assert!(is_in_archive(r#","source":"cron","auto_archived":0"#));
+        assert!(!is_in_archive(r#","source":"cron","auto_archived":1"#));
+        assert!(!is_in_archive(r#","source":"cron""#), "Hermes doesn't say who did it");
+        let hidden = HIDDEN_SOURCES.split(',').filter(|source| *source != "cron").collect::<Vec<_>>();
+        assert_eq!(hidden.join(","), HIDDEN_IN_ARCHIVE);
     }
 
     #[test]
@@ -1076,6 +1118,31 @@ mod tests {
         assert!(read(500).unwrap().unwrap_err().contains("500"));
         // The app has to sign in again.
         assert!(matches!(read(401), Err(ureq::Error::StatusCode(401))));
+    }
+
+    #[test]
+    fn a_ticket_for_the_kanban_board_is_for_nothing_else() {
+        let (client, server) = gateway(vec![(200, json!({"ticket": "once"}))]);
+        let (address, ticket) = client.kanban_ticket().unwrap().unwrap();
+        assert!(address.starts_with("ws://") && address.ends_with("/api/plugins/kanban/events"));
+        assert_eq!(ticket, "once");
+        let requests = server.join().unwrap();
+        assert!(
+            requests[0].starts_with("POST /api/webapp/socket-ticket?socket=plugin&plugin=kanban "),
+            "{requests:?}"
+        );
+        let refused = |status| {
+            let (client, server) = gateway(vec![(status, json!({"detail": "No"}))]);
+            let ticket = client.kanban_ticket();
+            server.join().unwrap();
+            ticket
+        };
+        // It gives none for that, and then the board is asked from time to time.
+        for status in [400, 403, 404] {
+            assert_eq!(refused(status).unwrap(), None);
+        }
+        // The app has to sign in again, or to try again later.
+        assert!(refused(401).is_err() && refused(500).is_err());
     }
 
     #[test]

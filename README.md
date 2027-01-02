@@ -31,13 +31,14 @@ In detail:
 | **Agents** | The one permanent chat of each agent on a page of its own, with its photo, the last message and what it does now, from all machines. Pin agents to the bar at the left. Start over with an agent: its chat moves to the archived chats (needs Hermes 1.1.2) |
 | **Agents among themselves** | See whom an agent asked, what it wrote, whether there is an answer yet, and the answer, also from an agent on another machine. A message from another agent and the reply to it are one line until you click, and open by themselves only if they need you. If a routine sent the message, you see the reply at once, since it is for you |
 | **Kanban tasks** | See each task that a chat hands out as a row that says how it is now. When it ends, the notice and what Hermes says about it are one box, which a click folds. The whole result, files, comments, the tasks before it and the chat that worked on it are one click away |
+| **Kanban board** | A page of its own, across the window beside the icons, with what your agents are doing on all machines: blocked, running, to do and done. It is live while you look at it. A click on a card shows the whole task beside the columns: why it is blocked, the result, files, comments and what happened, and opens the chat that worked on it. Choose an agent, a board or a machine. It only shows, and changes no task |
 | **Chats** | Several side by side, search, pin, archive, projects, tags, shared read state, switch the model, save a chat as a Markdown file, copy its ID |
 | **Diagrams and formulas** | Mermaid diagrams are drawn in the colors of the app, also while Hermes writes and in groups. Click one to see it large, or show its code. Formulas in LaTeX are drawn between the words or on a line of their own, and notes, tips and warnings are colored boxes |
 | **Messages** | Write, queue, edit and retry them, reply to a certain one, copy a whole one, and see when each was written. The pointer on a link shows where it really leads. Go back to an earlier one and run the chat again from there. Change the last waiting message, or push the first one into the running work. If Hermes answers several waiting messages at once, you see only what you wrote. One quiet line says what Hermes learned after a turn, or that the model changed. `@` suggests files and folders, `/` suggests and runs the commands and skills of Hermes, and Up brings back earlier messages |
 | **Files and voice** | Send and get files, with one copy of each, and copy a picture or a file with a right click, or show it in its folder. Play a sound in the chat. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Questions and permissions** | Answer them in the chat, and see the change of a file before you allow it (needs Hermes 1.1.2). Connect an app in your browser, or allow Hermes to set up an MCP server, a plugin or a skill, when it asks for it: you see before what it runs or where it comes from. What Hermes warns of, such as a full disk, is one line above the message box |
 | **While Hermes works** | Follow its to-do list live, ask something on the side, see and stop subagents and background commands, follow what one subagent does and correct it, see at once what you write in another app. Set a goal or a loop, with which Hermes goes on by itself, always with a limit, and pause or stop it. See how full the context of a chat is and what fills it, and compress it. Cards for limits |
-| **Inbox** | The results of routines from all machines, with a desktop notification for new ones. Mark all as read, and delete one result or all that you read |
+| **Inbox** | The results of routines from all machines, with a desktop notification for new ones. A failed run says so in its row (needs Hermes 1.1.3). Mark all as read, and delete one result or all that you read. Archive them instead, with Undo (needs Hermes 1.1.3); they are then among the archived chats |
 | **Groups** | Talk with agents of several machines, also of those without a public address that Hermes has saved (needs Hermes 1.1.2), `@`, permissions, search, make, rename and delete a group, change its agents, give it a purpose and notes that all agents see. Dictate a message, and have an answer read aloud, with a button that you turn on in the settings |
 | **Routines** | Make, change, run, stop, pause and delete them, start from a template, choose their model and skills, see earlier runs. A reply to an earlier run goes on in a new chat (needs Hermes 1.1.3). See in the chat what Hermes did to one, and undo a new one that it saved without a question (needs Hermes 1.1.0) |
 | **Your computer** | Commands and the screen, only after you allow it |
@@ -55,6 +56,7 @@ As of Hermes 1.1.1. Both talk to the same Hermes, so you can use them side by si
 | **Chats** | Nearly all | Branching a chat, asking for another answer to the same message, tasks in the background, suggested messages, undoing changes of files |
 | **Groups** | Nearly all | Choosing who leads and how agents are asked. Agents of other machines can't be added or removed later in either app |
 | **Inbox and routines** | All that I use | |
+| **Kanban board** | What is on it, live, from all machines | Changing tasks |
 | **Usage** | Tokens, prices, plans, OpenRouter | Billing of Nous |
 | **Your computer** | Commands and the screen, allowed for each chat | A saved permission for each agent |
 | **Voice** | Dictating and reading aloud | Live voice chat |
@@ -77,6 +79,7 @@ Everything that was planned works. What is left waits for something else, or is 
 - After a new Hermes, check whether 1 % of a limit of Anthropic still arrives as 100 (`_usage_windows` in `agent/account_usage.py`). If not, delete `trusted` in `src/limits.rs`.
 - After a new Hermes, check whether it sends the weekly limit of Fable (`weekly_scoped` in the answer of Anthropic), which it leaves out in 1.1.0. The line would show it by itself.
 - Making and changing agents, their photos, and sections for them (`profiles.create`, `profiles.set_asset`, `profiles.configure`).
+- Change tasks from the kanban board: answer, unblock, comment on and make them.
 - A row for the first message in the chat of a worker of the kanban board, which looks like the notice about the end of a task.
 - Branch a chat from a message (`session.branch`).
 - Ask for another answer to the same message.
@@ -131,7 +134,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/profiles/sessions` | The chats of all profiles, with the pinned and the archived ones |
 | `GET /api/sessions/search` | Finding chats by their messages |
 | `GET /api/sessions/{id}` | Whether an older chat was read in another app, whether a chat has news before it is marked as read, and whether it is a run of a routine |
-| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat, moving it to a project, and marking it as read or unread |
+| `PATCH /api/sessions/{id}` | Renaming, pinning, archiving and restoring a chat or a result in the inbox (needs Hermes 1.1.3 for a result), moving it to a project, and marking it as read or unread |
 | `DELETE /api/sessions/{id}` | Deleting a chat |
 | `GET /api/sessions` | Whether you replied to results of routines, before the app asks to delete them |
 | `POST /api/sessions/bulk-delete` | Deleting results in the inbox. One call without any chats asks after connecting whether Hermes has it, and deletes nothing |
@@ -147,8 +150,10 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `GET /api/credentials/pool` | Which old sign-in for Anthropic a new one replaces, for the command that the app shows. Only asked when you open “How to renew”, and after “Check again” if it still doesn't work. Only the ids are kept |
 | `GET /api/fs/download` | Showing, opening and saving the files that Hermes sends |
 | `POST /api/webapp/socket-ticket?socket=host-terminal` | A ticket for one connection of a terminal, only after you opened one |
+| `POST /api/webapp/socket-ticket?socket=plugin&plugin=kanban` | A ticket for one connection to the events of a kanban board, only while you see its page |
 | `GET /api/plugins/chat-tags/tags` | Tags, with the plugin [Chat Tags](https://github.com/lludol/hermes-chat-tags) |
-| `GET /api/plugins/kanban/tasks/{id}` | All about a task on the kanban board, when you unfold its row. Also how a task is that a chat handed out, while you see its row: once, and every 30 seconds until it is done or needs you. Without that plugin, the app shows what the chat says |
+| `GET /api/plugins/kanban/tasks/{id}` | All about a task on the kanban board, when you unfold its row, or open its card on the page of the board. Also how a task is that a chat handed out, while you see its row: once, and every 30 seconds until it is done or needs you. Without that plugin, the app shows what the chat says |
+| `GET /api/plugins/kanban/boards`, `GET /api/plugins/kanban/board` | The page of the kanban board. Read when it opens, and again when something changed there, at most every 2 seconds. Without the WebSocket for that, every 15 seconds while you look at it. Nothing is asked while the page is closed, apart from one question after connecting, whether Hermes has boards |
 
 | WebSocket | For |
 |---|---|
@@ -168,7 +173,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | `command.dispatch` | Only `/goal` and `/loop`, after a click on “Start” in the form: making a goal and setting its limit, or making a loop |
 | `cli.exec` | Only `hermes -p PROFILE usage --provider openrouter --json`: what was spent at OpenRouter. Only while the page of the usage is open, for profiles that have OpenRouter, and at most every 5 minutes or after “Refresh”. And `hermes machines list --json`: which machines Hermes has saved, for the agents of a group. Only once when you open “New group” with several machines, or after “Connect again”. Only the ids are kept in memory, and no address or login |
 | `projects.list` | The projects, and where a new chat in one starts |
-| `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread |
+| `inbox.list`, `inbox.read` | The inbox with the results of your routines (cron jobs), and marking them as read or unread. Which runs failed, and whether archived ones leave the list, needs Hermes 1.1.3 |
 | `groups.capabilities`, `groups.list_all`, `groups.list`, `groups.state`, `groups.log` | Showing your group chats, following them, searching in them, and looking whether somebody else changed the notes |
 | `groups.create`, `groups.disband`, `groups.peer.*` | Making a group, also with agents of several machines, and taking it back if that fails. `groups.peer.reachable` asks which agents Hermes reaches over its saved machines, and `groups.peer.seat` lets one join over such a machine. Both only go to a Hermes that says it has them (1.1.2), and have a connection of their own, since Hermes answers nothing else on it meanwhile |
 | `groups.rename`, `groups.members.update`, `groups.disband` | Renaming a group, changing its agents, and deleting it |
@@ -192,6 +197,7 @@ It talks to your own Hermes gateway, and uses only a small part of its API.
 | Events `review.summary`, `notification.show` and `notification.clear` | What Hermes learned after a turn, and its warnings |
 | `sudo`, `secret`, `vault.*` | Passwords that Hermes asks for, which are never saved or logged |
 | `/api/host-terminal` | A terminal: what you type, what the shell writes, and its size. A socket of its own for each one, which also ends the shell when you close the tab or the app |
+| `/api/plugins/kanban/events` | That something changed on a kanban board. A socket of its own for each machine, only while you see the page |
 | `client.capabilities`, `device.*` | Telling Hermes about your computer, and its commands and screen, see below |
 
 </details>

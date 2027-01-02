@@ -12,8 +12,9 @@ use crate::{
         resend::{Resend, Resends, Stage},
     },
     config::Machine,
+    device,
     groups::Unfinished,
-    inbox::clean::Question as Cleaning,
+    inbox::clean::{Question as Cleaning, What},
     store,
     voice::Dictates,
 };
@@ -263,6 +264,34 @@ impl Workspace {
                 move |key: &ChatKey, cx: &App| this.upgrade().is_none_or(|it| it.read(cx).has_draft(key, cx));
             inbox.update(cx, |inbox, cx| inbox.delete(plan.clone(), has_draft, cx));
         });
+    }
+
+    /// Archives results of routines without a question, since that can be undone and their tabs stay open.
+    pub(super) fn archive_results(&mut self, what: &What, cx: &mut Context<Self>) {
+        // To archive a chat ends its access to the computer, and this would end what still runs without a question.
+        if let What::One(key) = what
+            && let Some(chat) = self.find(key, cx).filter(|chat| chat.read(cx).is_using_computer())
+        {
+            let title = chat.read(cx).title().clone();
+            let why =
+                format!("“{title}” wasn't archived. Hermes still uses your computer there. End that first.");
+            return self.inbox.update(cx, |inbox, cx| inbox.tell_user(why, cx));
+        }
+        let this = cx.weak_entity();
+        // Without an answer, nothing is known, and so the result stays.
+        let has_draft =
+            move |key: &ChatKey, cx: &App| this.upgrade().is_none_or(|it| it.read(cx).has_draft(key, cx));
+        self.inbox.update(cx, |inbox, cx| inbox.archive(what, has_draft, cx));
+    }
+
+    /// Hermes has archived these results, or brought them back.
+    pub(super) fn results_moved(&mut self, keys: &[ChatKey], is_archived: bool, cx: &mut Context<Self>) {
+        for key in keys.iter().filter(|_| is_archived) {
+            if let Some(chat) = self.find(key, cx) {
+                chat.update(cx, |chat, cx| chat.end_access(device::NOT_LET, cx));
+            }
+        }
+        self.sidebar.update(cx, |sidebar, cx| sidebar.results_moved(keys, is_archived, cx));
     }
 
     /// Saves a new address or login of a machine, if the user agrees to what that ends. Without anything to lose, it is

@@ -123,7 +123,7 @@ fn nothing_text(is_failed: bool, provider: Option<&str>) -> String {
 }
 
 /// Says whose numbers are missing.
-pub(super) fn warning(text: String, theme: Theme) -> Div {
+pub fn warning(text: String, theme: Theme) -> Div {
     let icon = Icon::new(IconName::TriangleAlert).xsmall().text_color(theme.warning);
     div()
         .flex()

@@ -105,6 +105,8 @@ pub enum SidebarEvent {
     Remove { chat: ChatRef, is_deleted: bool },
     /// The user wants an agent to go on without its chat so far.
     StartOver(AgentKey),
+    /// The user took it back from the archive. It can be a result of the inbox.
+    Restored(ChatKey),
     /// The chat was archived or deleted.
     Removed(ChatKey),
     /// Hermes has the chat as unread now, or as read.
@@ -904,6 +906,11 @@ impl Sidebar {
         keys.take(count).cloned().collect()
     }
 
+    /// Whether a chat is in the list. The archive has results of routines too, which are none of the chats.
+    pub fn has_chat(&self, key: &ChatKey) -> bool {
+        self.rows.iter().any(|row| row.key == *key)
+    }
+
     pub fn updated_at(&self, key: &ChatKey) -> Option<f64> {
         self.known().find(|row| row.key == *key)?.updated_at
     }
@@ -1047,6 +1054,7 @@ impl Sidebar {
         self.find(cx);
         if is_restored {
             self.gone.remove(&chat.key);
+            cx.emit(SidebarEvent::Restored(chat.key.clone()));
             // An older chat isn't among the most recent ones.
             return self.load(&chat.key.machine, cx);
         }
@@ -1065,6 +1073,21 @@ impl Sidebar {
         for key in keys {
             cx.emit(SidebarEvent::Removed(key.clone()));
         }
+    }
+
+    /// The inbox has put these results into the archive, or brought them back. The user can have gone on with one, which is
+    /// a chat of the list then. Its tab stays open.
+    pub fn results_moved(&mut self, keys: &[ChatKey], is_archived: bool, cx: &mut Context<Self>) {
+        self.retain(|row| !keys.contains(&row.key));
+        self.find(cx);
+        if is_archived {
+            self.gone.extend(keys.iter().map(|key| (key.clone(), Instant::now())));
+        } else {
+            self.gone.retain(|key, _| !keys.contains(key));
+            let machines = keys.iter().map(|key| &key.machine).collect::<HashSet<_>>();
+            machines.into_iter().for_each(|id| self.load(id, cx));
+        }
+        self.load_archived(cx);
     }
 
     pub fn renamed(&mut self, key: &ChatKey, title: &str, cx: &mut Context<Self>) {

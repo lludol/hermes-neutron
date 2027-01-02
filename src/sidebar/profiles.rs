@@ -29,6 +29,14 @@ impl Sidebar {
         !self.hidden.contains(&(machine.clone(), profile.clone()))
     }
 
+    /// The profiles of a machine that are hidden, also those that don't exist any more.
+    pub fn hidden_profiles(&self, machine: &SharedString) -> Vec<ProfileId> {
+        let hidden = self.hidden.iter().filter(|(it, _)| it == machine);
+        let mut hidden: Vec<_> = hidden.map(|(_, profile)| profile.clone()).collect();
+        hidden.sort();
+        hidden
+    }
+
     /// All profiles of all machines.
     fn all_origins(&self) -> Vec<Origin> {
         let of_source = |source: &Source| {
