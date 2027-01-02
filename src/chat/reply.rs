@@ -60,7 +60,7 @@ impl ChatView {
     /// Whether Hermes can take a reply, as far as anybody knows.
     fn can_reply(&self) -> bool {
         let is_saving = self.editing.is_some() && self.is_preparing;
-        !is_saving && self.gateway.as_ref().is_none_or(|gateway| gateway.has_replies())
+        !is_saving && !self.is_closed() && self.gateway.as_ref().is_none_or(|gateway| gateway.has_replies())
     }
 
     /// The button beside a message that shows up when the pointer is there.

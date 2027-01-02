@@ -137,6 +137,7 @@ impl ChatView {
         self.subscription = subscription.map(Arc::new);
         self.connecting.looked();
         self.look_after(&snapshot, cx);
+        self.follow_source(&snapshot, cx);
         if goes_on {
             return self.take_new(&snapshot, if missed.is_empty() { events } else { missed }, cx);
         }

@@ -224,7 +224,7 @@ impl Render for GoalForm {
 impl ChatView {
     /// Whether the menu of the chat has a way to start one. An older Hermes can't do it, and a new chat isn't there yet.
     pub fn can_offer_goal(&self) -> bool {
-        self.goals.is_known() && !self.key.is_new()
+        self.goals.is_known() && !self.key.is_new() && !self.is_closed()
     }
 
     /// Why nothing can start now. Hermes would refuse some of it, and take other things for a part of the goal.

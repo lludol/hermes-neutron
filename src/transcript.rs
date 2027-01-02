@@ -1106,6 +1106,15 @@ impl Transcript {
         is_waiting || self.has_asked(submission) || self.is_elsewhere(submission)
     }
 
+    /// The words of the last message, if an app sent it under this name.
+    fn asked_text(&self, submission: &SubmissionId) -> Option<&str> {
+        let (_, key) = self.asked.as_ref().filter(|it| it.0 == *submission)?;
+        match &self.entries.iter().find(|entry| entry.key == *key)?.item {
+            Item::User(text) | Item::Said(text) => Some(text),
+            _ => None,
+        }
+    }
+
     /// Whether the last message is the one that an app sent under this name.
     fn has_asked(&self, submission: &SubmissionId) -> bool {
         let asked = self.asked.as_ref().filter(|it| it.0 == *submission);

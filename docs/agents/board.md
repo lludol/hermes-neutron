@@ -2,7 +2,7 @@
 
 Read this before you change the tab “Kanban”. What it shows of one task is drawn by the code of the chat: [messages.md](messages.md).
 
-- The board only shows. Nothing on it changes a task, and it sends nothing but questions.
+- One thing here changes a task: the answer to one that is blocked, in its panel. It is the same field as in a chat, with the same code, and its rules are in [messages.md](messages.md), “The chat of a worker”. Apart from that, the board only shows, and sends nothing but questions.
 - It is a tab, as the usage is: [usage.md](usage.md) has the rules for both. Its icon is in the rail if a connected Hermes has the plugin, or while its tab is open, and has neither a number nor a dot. An open tab stays when the plugin is turned off or while no Hermes with it is connected, and says so in one sentence: `instead` in `src/board/machine.rs`. That there is no board is said only if all machines are known.
 - “Open chat” in the details never puts the chat in front of the board if there is another tile, or space for one: `take_from_behind` in `src/tiles/pages.rs`.
 

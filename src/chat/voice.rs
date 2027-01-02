@@ -26,6 +26,10 @@ impl Speaks for ChatView {
         self.session.as_ref().filter(|_| self.is_connected())
     }
 
+    fn can_listen(&self, _: &App) -> bool {
+        self.voice_session().is_some() && !self.is_closed()
+    }
+
     fn answer_in(&self, entry: u64) -> Option<&str> {
         let entry = self.transcript.entries().iter().find(|it| it.key == entry);
         match entry.map(|entry| &entry.item) {

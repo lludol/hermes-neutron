@@ -25,6 +25,7 @@ impl Workspace {
                 }
                 self.open(chat, window, cx);
             }
+            KanbanEvent::AskAboutTask(task) => self.ask_about_task(task, None, window, cx),
         }
     }
 

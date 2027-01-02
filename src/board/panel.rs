@@ -9,10 +9,11 @@ use crate::{
     chat::{
         ChatKey, ChatRef, Reply,
         kanban::{self, Answer, Fold, TaskView, Unfolded, comments, formatted, has_no_task, until_formatted},
+        task_answer::{AnswerPlace, PlaceEvent, TaskAnswer},
     },
     files::Files,
     ids::{ChatId, ProfileId},
-    kanban::{Details, Row, State},
+    kanban::{Details, Row, State, answer::Place},
     theme::{Theme, status_dot},
 };
 use gpui::{AnyElement, Context, Entity, ScrollHandle, SharedString, Task, Window, div, prelude::*, rems};
@@ -245,6 +246,47 @@ impl Kanban {
         unfolded.body = texts.body.filter(|_| has_body || is_first);
         unfolded.comments = texts.comments.filter(|_| has_comments || is_first);
         unfolded.answer = Some(answer);
+        self.update_place(cx);
+        cx.notify();
+    }
+
+    /// Gives the panel the place where the user answers the task, and tells that how the task is now.
+    fn update_place(&mut self, cx: &mut Context<Self>) {
+        let Some(open) = &self.open else { return };
+        let source = self.machines.iter().find(|it| it.source.id == open.machine).map(|it| &it.source);
+        let session = source.and_then(|it| it.session.clone());
+        let (Some(Ok(task)), Some(session)) = (&open.unfolded.answer, session) else { return };
+        let task = (**task).clone();
+        let known = open.unfolded.place.as_ref().map(|it| it.read(cx).answer().clone());
+        let place = Place { id: open.card.id.clone(), board: open.board.clone() };
+        let answer = known.clone().unwrap_or_else(|| TaskAnswer::of(&open.machine, place, cx));
+        answer.update(cx, |answer, cx| {
+            answer.set_session(session);
+            answer.learn(task, cx);
+        });
+        if known.is_some() {
+            return;
+        }
+        let place = cx.new(|cx| AnswerPlace::new(answer.clone(), false, cx));
+        cx.subscribe(&place, |_, _, event, cx| match event {
+            PlaceEvent::OpenChat(chat) => cx.emit(KanbanEvent::OpenChat(chat.clone())),
+            PlaceEvent::AskInNew(answer) => cx.emit(KanbanEvent::AskAboutTask(answer.clone())),
+        })
+        .detach();
+        let key = open.key;
+        cx.observe(&answer, move |this, answer, cx| this.answer_changed(key, &answer, cx)).detach();
+        if let Some(open) = &mut self.open {
+            open.unfolded.place = Some(place);
+        }
+    }
+
+    /// The task is another than the panel says, such as right after the answer of the user.
+    fn answer_changed(&mut self, key: u64, answer: &Entity<TaskAnswer>, cx: &mut Context<Self>) {
+        let Some(open) = self.open.as_ref().filter(|open| open.key == key) else { return };
+        let old = open.unfolded.answer.as_ref().and_then(|it| it.as_deref().ok());
+        if answer.read(cx).task().is_some_and(|new| old != Some(new)) {
+            self.ask_about_open(None, cx);
+        }
         cx.notify();
     }
 
