@@ -16,7 +16,8 @@ use crate::{
     routine::heading,
     settings::card,
     theme::{
-        NUMBER_HEIGHT, Theme, beside_text, icon_slot, main_number, placeholder, profile_dot, title_tooltip,
+        NUMBER_HEIGHT, Theme, beside_text, button_text, icon_slot, main_number, placeholder, profile_dot,
+        title_tooltip,
     },
 };
 use gpui::{
@@ -378,7 +379,7 @@ impl Usage {
         let choices: Vec<_> = choices.map(|it| (provider_name(it.as_ref(), cx), it)).collect();
         let label = provider_name(chosen.as_ref(), cx);
         let this = cx.weak_entity();
-        let label = div().min_w_0().truncate().child(label);
+        let label = button_text(label);
         let button =
             Button::new("provider").outline().small().max_w(rems(14.)).child(label).dropdown_caret(true);
         button.tooltip("Choose a provider").dropdown_menu(move |menu, _, _| {

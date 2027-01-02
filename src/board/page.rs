@@ -8,7 +8,7 @@ use super::{
 use crate::{
     chat::kanban::profile,
     page,
-    theme::{Theme, loader, status_dot, title_tooltip},
+    theme::{Theme, button_text, loader, status_dot, title_tooltip},
     usage::warning,
 };
 use gpui::{
@@ -86,7 +86,7 @@ fn choices<T: Clone + PartialEq + 'static>(
     cx: &mut Context<Kanban>,
 ) -> AnyElement {
     let label = all.iter().find(|(_, it)| *it == chosen).map(|(name, _)| name.clone()).unwrap_or_default();
-    let label = div().min_w_0().truncate().child(label);
+    let label = button_text(label);
     let button = Button::new(id).outline().small().max_w(rems(14.)).child(label).dropdown_caret(true);
     let this = cx.weak_entity();
     let menu = button.tooltip(about).dropdown_menu(move |menu, _, _| {

@@ -458,18 +458,39 @@ impl Styled for BesideText {
 
 impl RenderOnce for BesideText {
     fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
-        let style = window.text_style();
-        let size = style.font_size.to_pixels(window.rem_size());
-        let text = window.text_system();
-        let font = text.resolve_font(&style.font());
-        let shift = letters_below_middle(
-            text.ascent(font, size),
-            text.descent(font, size),
-            text.cap_height(font, size),
-            text.x_height(font, size),
-        );
-        self.0.relative().top(shift)
+        self.0.relative().top(shift_of_letters(window, |_, small| small))
     }
+}
+
+/// The words on a button that has a frame and other signs, such as the arrow of a list. The middle of the frame is fixed,
+/// so it is the letters that have to move: their capitals are in the middle. Too long ones are cut off.
+pub fn button_text(text: impl Into<SharedString>) -> impl IntoElement {
+    ButtonText(text.into())
+}
+
+#[derive(IntoElement)]
+struct ButtonText(SharedString);
+
+impl RenderOnce for ButtonText {
+    fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+        div()
+            .min_w_0()
+            .truncate()
+            .relative()
+            .top(-shift_of_letters(window, |capital, _| capital))
+            .child(self.0)
+    }
+}
+
+/// The same as `letters_below_middle`, for the text that is drawn now. `second` chooses which letters count besides the
+/// capitals, from the height of the capitals and of the small ones.
+fn shift_of_letters(window: &Window, second: fn(Pixels, Pixels) -> Pixels) -> Pixels {
+    let style = window.text_style();
+    let size = style.font_size.to_pixels(window.rem_size());
+    let text = window.text_system();
+    let font = text.resolve_font(&style.font());
+    let (capital, small) = (text.cap_height(font, size), text.x_height(font, size));
+    letters_below_middle(text.ascent(font, size), text.descent(font, size), capital, second(capital, small))
 }
 
 /// How far the middle of the letters is below the middle of their line. The middle of the letters is between
@@ -1462,6 +1483,9 @@ mod tests {
         assert_eq!(middle(13., 3., 10., 7.), 0.75);
         // Some systems count what is below the letters as negative.
         assert_eq!(middle(13., -3., 10., 7.), 0.75);
+        // The capitals alone.
+        assert_eq!(middle(13., 3., 10., 10.), 0.);
+        assert_eq!(middle(14., 2., 10., 10.), 1.);
         // Nothing moves if the font doesn't say how high its letters are.
         assert_eq!(middle(13., 3., 0., 7.), 0.);
         assert_eq!(middle(13., 3., 10., 0.), 0.);
